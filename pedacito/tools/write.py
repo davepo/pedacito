@@ -80,6 +80,86 @@ def _note_mutation(cfg, *rels: str) -> None:
             seen.append(rel)
 
 
+def _normalised_append_content(content: str) -> str:
+    text = str(content or "").replace("\r\n", "\n").replace("\r", "\n")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def _trimmed_content_lines(content: str) -> list[str]:
+    lines = edits_mod._content_lines(content)
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    return lines
+
+
+def _append_receipt_key(rel: str, content: str) -> tuple[str, str]:
+    norm = _normalised_append_content(content)
+    return (fileio.path_key(rel),
+            hashlib.sha256(norm.encode("utf-8")).hexdigest())
+
+
+def _append_receipts(cfg) -> list:
+    receipts = getattr(cfg, "_task_append_receipts", None)
+    if receipts is None:
+        receipts = []
+        try:
+            cfg._task_append_receipts = receipts
+        except Exception:
+            return []
+    return receipts
+
+
+def _note_append_applied(cfg, rel: str, content: str) -> None:
+    """Record one successful task-scoped append for replay suppression."""
+    if cfg is None or not rel:
+        return
+    key = _append_receipt_key(rel, content)
+    receipts = _append_receipts(cfg)
+    if key not in receipts:
+        receipts.append(key)
+
+
+def _content_present_anywhere(text: str, content: str) -> bool:
+    want = _trimmed_content_lines(content)
+    if not want:
+        return False
+    hay = edits_mod._content_lines(text)
+    for i in range(len(hay) - len(want) + 1):
+        if hay[i:i + len(want)] == want:
+            return True
+    return False
+
+
+def _append_is_replay(cfg, rel: str, original: str, new_text: str) -> bool:
+    """True when this append operation already landed and must not be replayed.
+
+    Covers both a repeated operation in the same task (tracked receipt while
+    its content is still in the file) and the same content already sitting at
+    the file tail (e.g. a retry after the task ledger was reset). Distinct
+    append content never matches either check and is still appended.
+    """
+    if edits_mod.duplicate_tail_refusal(rel, original, new_text) is not None:
+        return True
+    if cfg is None:
+        return False
+    key = _append_receipt_key(rel, new_text)
+    if key in _append_receipts(cfg) \
+            and _content_present_anywhere(original, new_text):
+        return True
+    return False
+
+
+def _append_replay_message(rel: str, original: str) -> str:
+    n = len((original or "").splitlines())
+    return (f"ALREADY APPENDED to {rel}: this exact content is already present "
+            f"in the file (now {n} lines total); skipped the duplicate append.\n"
+            "[No change was made -- the same append already landed this task.]")
+
+
 def _note_refusal(cfg, *rels: str) -> None:
     """Record that a gather-phase mutation of `rels` was refused by a
     protected-path, sensitive-path or policy guard. The task loop reads the
@@ -258,12 +338,19 @@ def _syntax_note(path: Path, text: str) -> str:
 
 def _protected_error(cfg, rel: str, verb: str) -> str:
     """ERROR observation when `rel` is a path the model may never write
-    (.git/, .pedacito/, the plan file, protected_paths), else ''."""
+    (.git/, .pedacito/, the plan file, protected_paths, task denials), else ''."""
     why = safety.is_protected(rel, cfg)
+    # Explicit task denials are mandatory even with auto_allowlist off.
+    # Match the answer edit guard, including a task naming just the basename.
+    denied = getattr(cfg, "_task_deny", None)
+    if not why and denied:
+        from ..edits.guards import forbidden_target_refusal
+        why = forbidden_target_refusal(
+            None, rel, denied, forbids_existing=False, created_keys=set())
     if not why:
         return ""
     _note_refusal(cfg, rel)
-    return f"ERROR: {verb} refused: {why}."
+    return f"ERROR: {verb} refused: {why.removeprefix('refused: ')}."
 
 
 def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
@@ -276,14 +363,6 @@ def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
     reads = getattr(cfg, "_task_reads", None)
     if reads is None:
         return ""                  # no gather ever armed the ledger
-    # WP-8103: a hard-deny path ("do not modify <path>") outranks the
-    # allowlist: even a read/title-named file may not be written.
-    deny = {fileio.path_key(p)
-            for p in (getattr(cfg, "_task_deny", None) or ())}
-    if fileio.path_key(rel) in deny:
-        return (f"ERROR: {verb} of {rel} blocked: the task forbids modifying "
-                "this file (\"do not modify\"). It may not be written even "
-                "though it was read or named.")
     allowed = {fileio.path_key(p)
                for p in (getattr(cfg, "_task_allowlist", None) or ())}
     allowed |= {fileio.path_key(p) for p in reads}
@@ -451,6 +530,21 @@ def tool_write_chunked(index, cfg, file: str, content: str,
                 f"{max_chars:,}-char file limit (max_write_chars). Split the "
                 "file into smaller files or raise max_write_chars; do not "
                 "minify the code.")
+    rel_for_receipt = None
+    if append and not _is_external_write_candidate(file):
+        try:
+            rel_for_receipt = _root_rel(index, file)
+            if rel_for_receipt:
+                root = Path(index.root).resolve()
+                p = (root / rel_for_receipt).resolve()
+                p.relative_to(root)
+                if p.is_file():
+                    original, _sty = fileio.read(p, errors="strict")
+                    full = _normalised_append_content(content)
+                    if _append_is_replay(cfg, rel_for_receipt, original, full):
+                        return _append_replay_message(rel_for_receipt, original)
+        except Exception:
+            pass
     # Reserve a little room for the existing file when appending.
     chunks = chunk_write_content(content, budget, max_chars)
     if len(chunks) <= 1:
@@ -467,6 +561,9 @@ def tool_write_chunked(index, cfg, file: str, content: str,
                     f"landed before the failure. Fix the error, then continue "
                     f"with `append` -- do not re-write the whole file.]")
         done += 1
+    if append and rel_for_receipt:
+        _note_append_applied(cfg, rel_for_receipt,
+                             _normalised_append_content(content))
     return (note + f"\n[Chunked {verb}: applied {len(chunks)} chunks of at "
                    f"most {budget} line(s)/{max_chars:,} chars each. Never "
                    "minify code to fit a budget.]")
@@ -582,6 +679,11 @@ def _external_write_run(index, cfg, file: str, content: str,
     raw = str(file or "").strip().strip("`\"'")
     if not raw:
         return _result(False, f"ERROR: {verb} needs a `file` path.")
+    denial = security.permission_denial_for(
+        cfg, action=verb, target=raw, root=index.root)
+    if denial:
+        _note_refusal(cfg, raw)
+        return _result(False, denial)
     if not isinstance(content, str):
         return _result(False, (f"ERROR: {verb} needs `content` to be a string "
                                f"of file text, not "
@@ -722,8 +824,13 @@ def _external_write_run(index, cfg, file: str, content: str,
             always_allow_blocked=always_blocked,
             always_allow_block_reason=always_reason)
         if not allowed:
+            refusal = msg or security.EXTERNAL_WRITE_DENIED_MESSAGE
+            security.record_permission_denial(
+                cfg, action=verb, target=raw, root=index.root,
+                category=security.CAT_EXTERNAL_WRITE, key=str(grant_dir),
+                message=refusal)
             _note_refusal(cfg, raw)
-            return _result(False, msg or security.EXTERNAL_WRITE_DENIED_MESSAGE)
+            return _result(False, refusal)
 
         message = _perform_external_write(index, cfg, resolved, text, existed,
                                           raw, verb, append)
@@ -857,6 +964,11 @@ def tool_write(index, cfg, file: str, content: str,
     rel = _root_rel(index, file)
     if rel is None:
         return f"ERROR: refusing to write outside the project root: {file}"
+    denial = security.permission_denial_for(
+        cfg, action=verb, target=rel, root=index.root)
+    if denial:
+        _note_refusal(cfg, rel)
+        return denial
     if not isinstance(content, str):
         return (f"ERROR: {verb} needs `content` to be a string of file text, "
                 f"not {type(content).__name__}.")
@@ -903,8 +1015,13 @@ def tool_write(index, cfg, file: str, content: str,
         _note_refusal(cfg, rel)
         return f"ERROR: {sensitive_error}"
     err = _protected_error(cfg, rel, verb) \
-        or _task_allowlist_error(index, cfg, rel, verb)
+        or _task_allowlist_error(index, cfg, rel, verb) \
+        or security.unexpected_creation_refusal(
+            cfg, root, rel, verb=verb, exists=path.is_file())
     if err:
+        if ("unexpected creation" in err.lower()
+                or "target substitution" in err.lower()):
+            _note_refusal(cfg, rel)
         return err
 
     existed = path.is_file()
@@ -922,6 +1039,9 @@ def tool_write(index, cfg, file: str, content: str,
     new_text = content.replace("\r\n", "\n").replace("\r", "\n")
     if not new_text.endswith("\n"):
         new_text += "\n"
+    if append and existed and not chunked \
+            and _append_is_replay(cfg, rel, original or "", new_text):
+        return _append_replay_message(rel, original or "")
     if append and existed:
         base = original or ""
         if base and not base.endswith("\n"):
@@ -984,6 +1104,8 @@ def tool_write(index, cfg, file: str, content: str,
         print(f"  [write] index refresh failed for {rel}: {e}", file=sys.stderr)
 
     _note_mutation(cfg, rel)
+    if append and not chunked:
+        _note_append_applied(cfg, rel, new_text)
 
     n = len(text.splitlines())
     syntax = _syntax_note(path, text)
@@ -1027,6 +1149,12 @@ def tool_move(index, cfg, file: str, to: str) -> str:
     dst_rel = _root_rel(index, dst_name)
     if src_rel is None or dst_rel is None:
         return f"ERROR: refusing to move outside the project root: {file} -> {to}"
+    for rel in (src_rel, dst_rel):
+        denial = security.permission_denial_for(
+            cfg, action="move", target=rel, root=index.root)
+        if denial:
+            _note_refusal(cfg, rel)
+            return denial
     root = Path(index.root).resolve()
     src = (root / src_rel).resolve()
     dst = (root / dst_rel).resolve()
@@ -1145,6 +1273,11 @@ def tool_delete(index, cfg, file: str) -> str:
     rel = index.resolve_file(name) or _root_rel(index, name)
     if rel is None:
         return f"ERROR: refusing to delete outside the project root: {file}"
+    denial = security.permission_denial_for(
+        cfg, action="delete", target=rel, root=index.root)
+    if denial:
+        _note_refusal(cfg, rel)
+        return denial
     root = Path(index.root).resolve()
     path = (root / rel).resolve()
     try:
@@ -1394,6 +1527,11 @@ def tool_codemod(index, cfg, operation: str = "", recipe: str = "",
     # is about to commit, so every path is gated before the one atomic write
     # and a concurrent change cannot add an ungated file.
     def _write_gate(rel: str, _path: Path) -> str | None:
+        denial = security.permission_denial_for(
+            cfg, action="codemod", target=rel, root=root)
+        if denial:
+            _note_refusal(cfg, rel)
+            return denial
         denial = _pkg_call("_policy_denied", cfg, "write", rel, root=root)
         if denial:
             return denial.removeprefix("ERROR: ")

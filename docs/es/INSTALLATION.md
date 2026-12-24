@@ -25,9 +25,9 @@ Instalación rápida desde PyPI:
 
 ```bash
 pip install pedacito                     # Windows: py -m pip install pedacito
-pipx install pedacito                    # isolated CLI install, recommended for a tool
-pip install "pedacito[browser,vision]"   # browser verification (Playwright) + screenshot analysis (Pillow)
-python -m playwright install chromium    # one-time, after the browser extra
+pipx install pedacito                    # instalación CLI aislada, recomendada para una herramienta
+pip install "pedacito[browser,vision]"   # verificación de navegador (Playwright) + análisis de capturas (Pillow)
+python -m playwright install chromium    # una sola vez, después del extra de navegador
 ```
 
 Con pipx, instala los extras con `pipx install "pedacito[browser,vision]"` y luego ejecuta `pipx run --spec playwright playwright install chromium` para descargar el navegador.
@@ -48,8 +48,10 @@ No necesitas un paso aparte para ninguno de estos. Si no se encuentra el comando
 `pip install -r requirements.txt` instala el mismo conjunto núcleo sin instalar
 Pedacito en sí. Úsalo cuando solo quieras las dependencias.
 
-Funciones opcionales: `pip install -e ".[full]"` agrega capturas de pantalla (Pillow) y el
-navegador headless (playwright). O elige una: `pip install -e ".[vision]"` o
+Funciones opcionales: `pip install -e ".[full]"` instala los seis extras opcionales
+(`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`). Si solo quieres
+capturas de pantalla (Pillow) y el navegador headless (playwright), instala
+`pip install -e ".[browser,vision]"` — o elige una: `pip install -e ".[vision]"` o
 `pip install -e ".[browser]"`. Tras instalar el extra del navegador, ejecuta
 `python -m playwright install chromium`.
 
@@ -78,6 +80,12 @@ instalar:
 
 El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo) funciona de forma nativa
 en el shell de escritorio, manteniendo desactivadas las DevTools.
+
+El almacenamiento y la caché de QtWebEngine del shell nativo (Nivel 1) los
+gestiona la aplicación por identidad en su `browser_data_dir` (`<cache_dir>/browser`,
+expuesto en solo lectura por `pedacito instance status --json` e `inspect --json`).
+El navegador del sistema (Nivel 2) conserva su propio perfil del usuario; Pedacito
+no lo lee, mueve ni elimina.
 
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>

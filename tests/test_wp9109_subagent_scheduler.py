@@ -86,7 +86,7 @@ def _parent(root: Path, cfg, *, client=None, lease=None) -> session_ctx.SessionC
 def _patch_derive(monkeypatch, mapping: dict[str, dict]) -> None:
     """Resolve profile references through a tiny fake (no Config machinery)."""
 
-    def _derive(cfg, profile):
+    def _derive(cfg, profile, *, _policy_res=None):
         body = mapping.get(profile)
         if body is None:
             return None

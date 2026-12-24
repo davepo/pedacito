@@ -465,7 +465,7 @@ def test_r7v2_new_06_non_git_scheduler_does_not_self_conflict(
     # the child a lock-handoff bootstrap instead of letting it re-acquire.
     seen: dict = {}
 
-    def fake_run(argv, *, timeout=None, cwd=None):
+    def fake_run(argv, *, timeout=None, cwd=None, env=None):
         seen["argv"] = list(argv)
         seen["timeout"] = timeout
         seen["locked_during_child"] = (

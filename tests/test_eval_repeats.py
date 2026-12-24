@@ -98,7 +98,7 @@ def test_cli_default_run_does_not_touch_the_sampler(monkeypatch, tmp_path):
 
 
 def test_cli_repeats_seed_each_repeat_without_touching_the_users_config(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, strict_grader):
     cfg = _cfg(top_k=40)
     code, report, client = _run_cli(monkeypatch, tmp_path, cfg, repeats=3,
                                     seed=5)
@@ -222,8 +222,8 @@ def test_gate_time_growth_must_exceed_the_repeat_spread():
     assert any("standard errors" in n for n in notes)
 
 
-def test_report_from_run_cli_round_trips_through_the_gate(monkeypatch,
-                                                          tmp_path):
+def test_report_from_run_cli_round_trips_through_the_gate(
+        monkeypatch, tmp_path, strict_grader):
     _c, report, _client = _run_cli(monkeypatch, tmp_path, _cfg(), repeats=3,
                                    seed=0)
     assert evalrun.compare_reports(report, report) == ([], [])

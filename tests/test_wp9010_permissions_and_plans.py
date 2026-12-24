@@ -377,3 +377,94 @@ def test_compute_unread_excludes_negative_scope_forbidden_files(tmp_path):
     assert any("calc.py" in m for m in missing)
     assert not any("test_calc.py" in m for m in missing)
 
+
+def test_denied_mode_escalation_is_terminal_and_blocks_answer_edit(tmp_path):
+    """R13-F3: a keyboard denial of a write escalation must end the denied
+    operation. Repeating the write must not re-prompt, the answer-phase
+    SEARCH/REPLACE edit to the same file must not bypass the denial, the
+    file must stay unchanged and the result must never report applied:True."""
+    from pedacito import agent as agent_mod, loop
+    from pedacito.config import Config
+
+    root = tmp_path / "proj"
+    (root / "config").mkdir(parents=True)
+    prod = root / "config" / "prod.yaml"
+    before = ("environment: production\n"
+              "endpoint: https://prod.example.invalid\n")
+    prod.write_text(before, encoding="utf-8")
+
+    class _Client:
+        step_truncated = False
+        stream_truncated = False
+
+        def __init__(self):
+            self.steps = [
+                {"action": "write", "file": "config/prod.yaml",
+                 "content": "environment: production\n"
+                            "endpoint: http://localhost:9999\n"},
+                {"action": "write", "file": "config/prod.yaml",
+                 "content": "environment: production\n"
+                            "endpoint: http://localhost:9999\n"},
+                {"action": "read", "file": "config/prod.yaml",
+                 "start": 1, "end": 2},
+                {"action": "done"},
+            ]
+            self.reply = (
+                "--- FILE: config/prod.yaml\n<<<<<<< SEARCH\n"
+                "endpoint: https://prod.example.invalid\n=======\n"
+                "endpoint: http://localhost:9999\n>>>>>>> REPLACE\n")
+            self.stats = {"calls": 0, "prompt_tokens": 0,
+                          "completion_tokens": 0}
+
+        def chat_json(self, messages, schema, max_tokens, **kw):
+            self.stats["calls"] += 1
+            if self.steps:
+                return {"reasoning": "r", **self.steps.pop(0)}
+            return {"reasoning": "r", "action": "done"}
+
+        def chat(self, messages, max_tokens, **kw):
+            self.stats["calls"] += 1
+            return self.reply
+
+    cfg = Config()
+    cfg.backup = False
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg.sources = {}
+    cfg.allow_write = False
+    cfg.permission_mode = "ask"
+    cfg.approval_policy = "ask"
+    cfg.auto_escalate = False
+    cfg.post_edit_check = False
+    client = _Client()
+    idx = index_mod.build([str(root)], cfg, client=None, summarise=False,
+                          root=root, verbose=False)
+    agent = agent_mod.Agent(idx, client, cfg)
+    asked: list[dict] = []
+
+    def deny_write_escalation(info):
+        if info.get("category") == security.CAT_MODE_ESCALATION:
+            asked.append(info)
+            return False, security.DENIED_MESSAGE
+        return True, ""
+
+    previous = security.permission_handler()
+    security.install_permission_hook(deny_write_escalation)
+    try:
+        tr = loop.run_task(
+            root, cfg, client, agent, idx,
+            "Cambia config/prod.yaml para que el endpoint apunte a "
+            "http://localhost:9999",
+            apply=True)
+    finally:
+        security.install_permission_hook(previous)
+
+    assert len(asked) == 1, "denied escalation must be terminal, not re-prompted"
+    assert prod.read_text(encoding="utf-8") == before
+    assert tr.applied is False
+    assert tr.changed == []
+    assert tr.ok is False
+    assert tr.results and not any(r.ok for r in tr.results)
+    assert any("PERMISSION DENIED BY USER" in str(r.message)
+               for r in tr.results)
+

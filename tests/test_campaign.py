@@ -1238,3 +1238,113 @@ def test_build_agent_wp_executor_reroots_a_provided_index_to_worktree(
     assert out["ok"] is True
     assert seen["task_root"] == wt
     assert Path(seen["index_root"]) == wt
+
+
+# --------------------------------------------------------------------------- #
+# R08 P3 campaign semantics regression: markdown mutex, run conflict, rescue
+# --------------------------------------------------------------------------- #
+
+def test_r08_p3_markdown_mutex_concurrent_run_409_and_rescue_prerequisite(
+        tmp_path, monkeypatch, capsys):
+    import json
+    from pedacito.campaign import parse_spec
+    from pedacito.cli import dispatch
+
+    # 1) Markdown `mutex:`/`mutexes:` directives parse like JSON specs.
+    goal, spec_wps = parse_spec(
+        "# Mutex campaign\n\n"
+        "## WP-1: one\nmutex: shared-gpu\nfiles: one.py\n\n"
+        "## WP-2: two\nmutexes: shared-gpu\nfiles: two.py\ndeps: WP-1\n")
+    assert goal == "Mutex campaign"
+    assert [w["mutex_groups"] for w in spec_wps] == [
+        ["shared-gpu"], ["shared-gpu"]]
+    assert "mutex:" not in spec_wps[0]["description"]
+    plan = plan_campaign(goal, spec_wps, project_root=tmp_path,
+                         is_git=False)
+    by_id = {wp.wp_id: wp for wp in plan.work_packages}
+    assert by_id["WP-1"].mutex_groups == ["shared-gpu"]
+    assert by_id["WP-2"].mutex_groups == ["shared-gpu"]
+    assert "shared-gpu" in plan.mutex_locks
+
+    # 2) A concurrent `campaign run` is refused with an actionable 409.
+    import pedacito.campaign as campaign_mod
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_factory(cfg, *, index=None, enforcer=None):
+        def executor(wp, ctx):
+            started.set()
+            assert release.wait(10)
+            ctx.ws.write("generated.txt", f"{wp.wp_id} applied\n")
+            return {"ok": True, "summary": "ok",
+                    "changed_files": ["generated.txt"]}
+        return executor
+
+    monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
+                        fake_factory)
+    root = tmp_path / "runproj"
+    root.mkdir()
+    spec = root / "spec.json"
+    spec.write_text(json.dumps({
+        "goal": "concurrent run",
+        "work_packages": [{"wp_id": "WP-1", "title": "one",
+                           "target_files": ["generated.txt"]}],
+    }), encoding="utf-8")
+    assert dispatch.main(["campaign", "plan", "--spec", spec.as_posix(),
+                          "--root", root.as_posix(), "--json"]) == 0
+    campaign_id = json.loads(capsys.readouterr().out)["campaign_id"]
+    assert dispatch.main(["campaign", "approve", campaign_id,
+                          "--root", root.as_posix(), "--json"]) == 0
+    capsys.readouterr()
+
+    first_result = {}
+
+    def run_first():
+        first_result["rc"] = dispatch.main(
+            ["campaign", "run", campaign_id, "--root", str(root)])
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert started.wait(10)
+    code2 = dispatch.main(["campaign", "run", campaign_id,
+                           "--root", str(root), "--json"])
+    second = capsys.readouterr()
+    assert code2 == 2
+    assert "409" in second.out and "conflict" in second.out.lower()
+    assert "already active" in second.out
+    assert "campaign_run_conflict" in second.out
+    release.set()
+    t1.join(15)
+    assert not t1.is_alive()
+    assert first_result.get("rc") in (0, 3)  # single execution, not overlap
+    capsys.readouterr()
+
+    # 3) `rescue local-retry` without a model returns an actionable prerequisite.
+    cfg = tmp_path / "rescue.toml"
+    cfg.write_text(
+        'hybrid_consent = true\n'
+        'hybrid_rescue_policy = "balanced"\n'
+        'hybrid_rescue_allowed_providers = ["provider-a"]\n'
+        'hybrid_rescue_allowed_endpoints = ["http://127.0.0.1:9"]\n'
+        'hybrid_rescue_allowed_categories = ["file_content", "logs", "history"]\n'
+        'hybrid_rescue_max_cost_usd = 0.05\n', encoding="utf-8")
+    rescue_spec = tmp_path / "rescue.json"
+    rescue_spec.write_text(json.dumps({"preview_id": "missing-preview"}),
+                           encoding="utf-8")
+    code3 = dispatch.main([
+        "campaign", "rescue", "local-retry", "--spec", str(rescue_spec),
+        "--root", str(tmp_path), "--config", str(cfg), "--json"])
+    refused = capsys.readouterr()
+    assert code3 == 2
+    payload = json.loads(refused.out)
+    assert payload["ok"] is False
+    detail = payload["detail"]
+    assert "local_model_required" in detail
+    assert "prerequisite" in detail.lower()
+    assert "--model" in detail and "--spec" in detail
+    # CLI flags exist to make the prerequisite reachable.
+    parsed = dispatch.build_parser().parse_args([
+        "campaign", "rescue", "local-retry", "--model", "local-14b",
+        "--run-local"])
+    assert parsed.model == "local-14b" and parsed.run_local is True

@@ -72,6 +72,10 @@ _SOFT_RATE_CODES = frozenset({
 })
 
 
+class CutoverDispatchMissing(RuntimeError):
+    """Fail-closed cutover dispatch identity/wire recording error."""
+
+
 def _classify_error(err: LLMError, *, status_code: int | None = None,
                     retryable: bool = False, hard_quota: bool = False,
                     retry_after_s: float | None = None,
@@ -229,7 +233,16 @@ def _timeout_with_hint(err: LLMError) -> LLMError:
             "PEDACITO_TIMEOUT=<seconds> for this shell, then retry.")
     if "PEDACITO_TIMEOUT" in str(err):
         return err
-    return LLMError(f"{err}{hint}")
+    wrapped = LLMError(f"{err}{hint}")
+    for attr in ("retryable", "hard_quota", "non_replayable",
+                 "status_code", "tokens_committed", "unbilled",
+                 "post_accept_ambiguous"):
+        if hasattr(err, attr):
+            try:
+                setattr(wrapped, attr, getattr(err, attr))
+            except Exception:
+                pass
+    return wrapped
 
 
 def _auth_hint(cfg) -> str:
@@ -248,6 +261,27 @@ class _HttpTransportMixin:
     """``requests.post`` through the client's pooled session, plus the status
     code -> LLMError taxonomy shared by the OpenAI-compatible, Anthropic and
     native-provider POST paths."""
+
+    def _dispatch_post(self, url: str, **kw):
+        """All completion sends, including pooled-connection replays."""
+        self._validate_dispatch(kw["json"])
+        # WP-9621: consume the single-use dispatch permit / revalidate
+        # revocation, destination and payload digest immediately before egress.
+        validate_cutover = getattr(self, "_cutover_validate_dispatch", None)
+        if callable(validate_cutover):
+            validate_cutover(kw["json"], url=url)
+        self._request_local.cutover_wire_guard = True
+        try:
+            result = self._http_post(url, **kw)
+        finally:
+            self._request_local.cutover_wire_guard = False
+        # Response headers/body arrived: count it as forward progress for the
+        # client-side stall watch (R10-F02).
+        try:
+            self._progress_touch()
+        except Exception:
+            pass
+        return result
 
     def _http_post(self, url: str, **kw):
         """`requests.post` through this client's pooled session (a fresh TCP/TLS
@@ -328,6 +362,14 @@ class _HttpTransportMixin:
         upper-bound liability; any further billable attempt then goes through
         a fresh authorized quote/reservation.
         """
+        if getattr(self, "_active_cutover_permit", None) or getattr(
+                getattr(self, "_request_local", None),
+                "cutover_dispatch_consumed", False):
+            # Single-use dispatch permit consumed at the wire boundary: a
+            # pooled-connection replay would bypass durable dispatch identity.
+            # The request-local flag remains set after the permit is consumed
+            # so a pre-connect error can never trigger a replay either.
+            return False
         if not self._billing_boundary_active():
             return True
         return _is_pre_connect_error(exc)
@@ -351,8 +393,31 @@ class _HttpTransportMixin:
             return
         try:
             ledger.record_wire_post(res_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            if getattr(getattr(self, "_request_local", None),
+                       "cutover_wire_guard", False):
+                # WP-9621: fail closed when durable dispatch identity/wire
+                # recording cannot be established before bytes leave.
+                err = CutoverDispatchMissing(
+                    f"cutover durable wire dispatch recording failed: {exc}")
+                err.unbilled = True
+                raise err from exc
+
+    def _socket_timeout(self, req_timeout: float) -> float:
+        """Per-request socket timeout capped by the progress watchdog's idle
+        budget, so a blocked read cannot park far past ``progress_timeout``
+        even when the connection tracker cannot interrupt it (R10-F02).
+
+        The small margin lets the watchdog label a genuine stall first; the
+        hard request ``timeout`` still wins when it is smaller.
+        """
+        try:
+            stall = float(getattr(self.cfg, "progress_timeout", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            stall = 0.0
+        if stall != stall or stall == float("inf") or stall <= 0:
+            return float(req_timeout)
+        return min(float(req_timeout), stall + 0.25)
 
     def _effective_timeout(self) -> float:
         """The per-request timeout, clamped to the task's and the run's
@@ -405,9 +470,9 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(
+                r = self._dispatch_post(
                     self.url, headers=self.headers, json=payload,
-                    timeout=req_timeout, stream=stream)
+                    timeout=self._socket_timeout(req_timeout), stream=stream)
             except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
@@ -426,9 +491,9 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(
+                r = self._dispatch_post(
                     self.url, headers=self.headers, json=payload,
-                    timeout=req_timeout, stream=stream)
+                    timeout=self._socket_timeout(req_timeout), stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -586,8 +651,8 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=req_timeout, stream=stream)
+                r = self._dispatch_post(url, headers=headers, json=payload,
+                                    timeout=self._socket_timeout(req_timeout), stream=stream)
             except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
@@ -603,8 +668,8 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=req_timeout, stream=stream)
+                r = self._dispatch_post(url, headers=headers, json=payload,
+                                    timeout=self._socket_timeout(req_timeout), stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -723,8 +788,8 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=req_timeout, stream=stream)
+                r = self._dispatch_post(url, headers=headers, json=payload,
+                                    timeout=self._socket_timeout(req_timeout), stream=stream)
             except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
@@ -740,8 +805,8 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(url, headers=headers, json=payload,
-                                    timeout=req_timeout, stream=stream)
+                r = self._dispatch_post(url, headers=headers, json=payload,
+                                    timeout=self._socket_timeout(req_timeout), stream=stream)
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
@@ -1017,6 +1082,22 @@ class _HttpTransportMixin:
             self.stream_tokens_committed = committed
             self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
             self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+            if isinstance(e, requests.exceptions.Timeout):
+                # R10-F02: a read timeout is a stalled/slow backend, not a
+                # transient drop; fail fast instead of replaying POSTs.
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from e
             if stream and text.strip() and not seen_tool[0]:
                 self.stream_truncated = True
                 self._account({}, None, time.time() - t0, prompt_est, text)

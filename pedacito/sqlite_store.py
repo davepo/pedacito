@@ -19,7 +19,8 @@ slightly differently (and sometimes unsafely):
   ``BEGIN IMMEDIATE`` so a read-modify-write sequence takes the write lock
   up front: two writers can never interleave their reads, and a deferred
   transaction never has to upgrade a read lock mid-flight (the classic
-  SQLITE_BUSY deadlock).
+  SQLITE_BUSY deadlock). Lock acquisition is retried a bounded number of
+  times with a short backoff before surfacing :class:`StoreBusyError`.
 
 Pure stdlib; cross-platform (no POSIX-only calls here).
 """
@@ -28,11 +29,49 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 BUSY_TIMEOUT_MS = 5000
+# Bounded outer retries on top of SQLite's per-statement busy_timeout. Each
+# BEGIN IMMEDIATE attempt already waits up to BUSY_TIMEOUT_MS inside SQLite;
+# these attempts cover a lock held marginally longer than that without
+# hanging a CLI invocation forever on a stuck writer.
+BUSY_RETRY_ATTEMPTS = 2
+BUSY_RETRY_BACKOFF_S = 0.1
+BUSY_RETRY_BACKOFF_MAX_S = 1.0
+
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
+
+
+class StoreBusyError(sqlite3.OperationalError):
+    """A local SQLite store stayed locked by another writer after retries."""
+
+
+def is_busy_error(exc: BaseException) -> bool:
+    """True for SQLite lock-contention errors (BUSY/LOCKED, incl. extended).
+
+    The message fallback keeps this working on Python/SQLite builds without
+    ``sqlite_errorcode``.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (_SQLITE_BUSY,
+                                                    _SQLITE_LOCKED):
+        return True
+    msg = str(exc).lower()
+    return ("database is locked" in msg
+            or "database table is locked" in msg
+            or "database is busy" in msg)
+
+
+def _busy_backoff_sleep(delay: float) -> None:
+    if delay > 0:
+        time.sleep(delay)
 
 
 def connect(db_path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
@@ -102,15 +141,48 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     hold the store's lock (``SQLiteStore.write_transaction`` does both) and
     must NOT nest this around code that uses ``with conn:`` -- the inner
     context manager would commit this transaction early.
+
+    Lock acquisition is retried ``BUSY_RETRY_ATTEMPTS`` times with a short
+    bounded exponential backoff. The transaction body is never re-run: only
+    the ``BEGIN IMMEDIATE`` lock acquisition is retried, so a persistent
+    lock fails closed with :class:`StoreBusyError`.
     """
-    conn.execute("BEGIN IMMEDIATE")
+    attempts = max(1, int(BUSY_RETRY_ATTEMPTS))
+    backoff = max(0.0, float(BUSY_RETRY_BACKOFF_S))
+    max_backoff = max(backoff, float(BUSY_RETRY_BACKOFF_MAX_S))
+    for attempt in range(1, attempts + 1):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            if attempt >= attempts:
+                raise StoreBusyError(
+                    "database is locked by another process; retry after it "
+                    "finishes"
+                ) from exc
+            _busy_backoff_sleep(
+                min(max_backoff, backoff * (2 ** (attempt - 1))))
     try:
         yield conn
     except BaseException:
         conn.rollback()
         raise
     else:
-        conn.commit()
+        try:
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise StoreBusyError(
+                "database is locked by another process; retry after it "
+                "finishes"
+            ) from exc
 
 
 class SQLiteStore:
@@ -172,5 +244,15 @@ class SQLiteStore:
         if self._read_only:
             raise sqlite3.OperationalError("store is open read-only")
         with self._lock:
-            with write_transaction(self._conn):
-                yield self._conn
+            try:
+                with write_transaction(self._conn):
+                    yield self._conn
+            except StoreBusyError as exc:
+                raise StoreBusyError(f"{self._db_path}: {exc}") from exc
+            except sqlite3.OperationalError as exc:
+                if is_busy_error(exc):
+                    raise StoreBusyError(
+                        f"{self._db_path}: database is locked by another "
+                        "process; retry after it finishes"
+                    ) from exc
+                raise

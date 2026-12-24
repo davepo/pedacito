@@ -65,7 +65,7 @@ _ROOT_DOC_NAMES = (
     "QUICKSTART.md", "QUICKSTART.es.md",
     "MODEL_GUIDE.md", "MODEL_GUIDE.es.md",
     "TECHNIQUES.md", "TECHNIQUES.es.md",
-    "CHANGELOG.md", "RELEASE.md", "LICENSE",
+    "CHANGELOG.md", "LICENSE",
 )
 
 # Documentation assets copied with the Markdown guides.

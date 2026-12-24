@@ -5,7 +5,7 @@ import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
 from ..errors import LLMError, _Transient
-from ..routing import _api_key, _is_local_server
+from ..routing import _is_local_server
 from ..tokens import estimate_messages
 from .http import _classify_error
 
@@ -135,9 +135,22 @@ class _OpenAIResponsesTransportMixin:
         if service_tier:
             payload["service_tier"] = service_tier
         headers = transport_openai.build_headers(
-            _api_key(self.cfg), idempotency_key=self.idempotency_key())
+            self._bound_api_key, idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)
 
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(payload.get("max_output_tokens") or max_tokens or 0),
+                endpoint=url, cost_decision=cost_decision,
+                effort=effective_effort):
+            # Return to the transport dispatcher so cross-transport cutovers
+            # (e.g. Responses -> OpenAI-compatible) render for the new route.
+            return self._chat_once(
+                messages, max_tokens, schema=schema, stream=stream,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema, cancel_event=cancel_event,
+                on_stream=on_stream, _count_call=_count_call,
+                trip_circuit=trip_circuit, tools=tools, tool_choice=tool_choice)
         # WP-9208: reserve AFTER complete payload rendering.
         self._reserve_rendered_attempt(
             payload=payload,

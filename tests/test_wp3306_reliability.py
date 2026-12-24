@@ -18,6 +18,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import checkpoints, cli, loop, webcheck  # noqa: E402
 from pedacito import chunker_ts, profiles  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_ts_parser_cache():
+    """Never leak fake parser objects from these tests into warmer tests."""
+    chunker_ts._clear_parsers()
+    yield
+    chunker_ts._clear_parsers()
 from pedacito.config import Config  # noqa: E402
 
 

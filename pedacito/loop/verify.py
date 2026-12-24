@@ -23,8 +23,8 @@ from .types import (
 )
 
 
-def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
-               ) -> tuple[bool, str]:
+def run_verify(root: Path, command: str, timeout: int = 600, cfg=None,
+               *, strict: bool | None = None) -> tuple[bool, str]:
     """Run `command` (a shell string) in `root`. Returns (passed, output).
 
     The command is user-authored config, so it still runs through the shell,
@@ -33,9 +33,15 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     the project's venv bin directories to PATH via `with_venv_path`, so a bare
     `pytest`/`ruff` resolves as before. The whole process group is killed on
     timeout, so a GUI/launcher child cannot keep a window alive after the
-    check gives up."""
+    check gives up.
+
+    ``strict`` (or a cfg marked for strict grading) runs the command inside
+    :mod:`pedacito.confinement` instead; confinement refusal/stopped/unreaped
+    and timeouts fail closed and never return True."""
     if getattr(cfg, "safe_mode", False):
         return False, "(safe mode: command execution is disabled)"
+    from .. import confinement
+    strict_ctx = confinement.is_strict_context(cfg, strict)
     # WP-8104: a verify binary that cannot resolve is an infrastructure fact,
     # reported in canonical English regardless of the shell's locale.
     missing_exe = _svc._verify_command_missing(
@@ -43,11 +49,34 @@ def run_verify(root: Path, command: str, timeout: int = 600, cfg=None
     if missing_exe:
         return False, ("(could not run verification: command not found: "
                        f"{missing_exe})")
-    rc, out, stopped, _ = proc_mod.run(
-        command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
-        env=safety.child_env(cfg))
-    _svc._journal_append(cfg, "subprocess", command=command, returncode=rc,
-                    stopped=stopped)
+    if strict_ctx:
+        sh = shutil.which("sh") or "/bin/sh"
+        res = confinement.run_confined(
+            [sh, "-c", command], root=Path(root), timeout=timeout,
+            cwd=Path(root), cfg=cfg, max_output=200_000)
+        if res.status == "blocked":
+            _svc._journal_append(cfg, "subprocess", command=command,
+                                 returncode=None, stopped="blocked")
+            return False, f"(verification blocked: {res.error})"
+        if res.status == "timeout":
+            _svc._journal_append(cfg, "subprocess", command=command,
+                                 returncode=res.rc, stopped="timeout")
+            return False, f"(verification timed out after {timeout}s)"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            _svc._journal_append(cfg, "subprocess", command=command,
+                                 returncode=res.rc, stopped=res.status)
+            detail = res.error or res.output or res.status
+            return False, (f"(could not run verification: confinement "
+                           f"{res.status}: {detail[:400]})")
+        rc, out, stopped = res.rc, res.output or "", ""
+        _svc._journal_append(cfg, "subprocess", command=command,
+                             returncode=rc, stopped=stopped)
+    else:
+        rc, out, stopped, _ = proc_mod.run(
+            command, cwd=root, timeout=timeout, shell=True, max_output=200_000,
+            env=safety.child_env(cfg))
+        _svc._journal_append(cfg, "subprocess", command=command, returncode=rc,
+                        stopped=stopped)
     if stopped == "timeout":
         return False, f"(verification timed out after {timeout}s)"
     if stopped == "error":

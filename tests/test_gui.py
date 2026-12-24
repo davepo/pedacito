@@ -144,27 +144,19 @@ def _clear_thread_store(tmp_path):
 
 
 def _reset_gui_state(tmp_path, *, teardown=False):
-    """Stop workers and replace STATE; on teardown also leave it empty."""
+    """Stop workers and replace STATE; teardown leaves a fresh active thread."""
     _stop_gui_job()
     try:
         core.STATE.bus.close()
     except Exception:
         pass
     _clear_thread_store(tmp_path)
-    core.STATE.__init__()          # fresh bus, transcript, review and job slot
     if teardown:
         from pedacito import lsp, mcp
         mcp.close_all()
         lsp.close_all()
-        with core.STATE.lock:
-            core.STATE.job = None
-            core.STATE.review = None
-            core.STATE.messages = []
-            core.STATE._mid = 0
-            core.STATE.threads = {}
-            core.STATE.thread_id = ""
-        core.STATE.bus.close()
-        _clear_thread_store(tmp_path)
+    # A fresh State always owns one active thread (never threads={}/thread_id="").
+    core.STATE.__init__()
 
 
 @pytest.fixture
@@ -934,8 +926,17 @@ def test_settings_probe_server_reports_models_or_the_error(gui):
 
 # --- end to end with the fake server ---------------------------------------------------
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def fake_port():
+    """Fresh fake model server per test.
+
+    The fake server keeps an action cursor in process-global state that only
+    resets on a non-schema request. A schema-only test (e.g. a New-project
+    preview) can therefore leave the cursor advanced for the next GUI test in
+    the same xdist worker, turning its first gather step into ``done`` and
+    suppressing the activity event. Starting a fresh server per test isolates
+    that cursor deterministically.
+    """
     port = _free_port()
     env = dict(os.environ, FAKE_PORT=str(port), FAKE_REPLY=EDIT_REPLY,
                FAKE_READ_FILE="app.py")

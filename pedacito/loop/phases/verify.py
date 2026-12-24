@@ -10,6 +10,7 @@ adds the phrase-matching layer on top.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import re
@@ -24,7 +25,7 @@ from ... import safety
 from ... import test_classify
 from ... import tools as tools_mod
 from ..types import LoopServices
-from ..verify import pip_name, run_verify
+from ..verify import _task_named_tests, pip_name, run_verify
 
 
 _NOOP_PHRASES = (
@@ -912,7 +913,9 @@ def _evidence_failure(task: str, tr) -> str:
         return (f"independent runner failure ({tests_infra}): checks did not "
                 "produce a valid passing verdict")
     tests_ok = getattr(tr, "tests_ok", None)
-    if tests_ok is False and not getattr(tr, "tests_preexisting_only", False):
+    if tests_ok is False and (
+            not getattr(tr, "tests_preexisting_only", False)
+            or _task_requires_passing_tests(task)):
         return "independent test runner failed (tests_ok=False)"
     self_cert = detect_self_certification(tr.reply or "", tr=tr)
     if self_cert:
@@ -921,9 +924,15 @@ def _evidence_failure(task: str, tr) -> str:
     if live_ok is None:                 # callers/tests predating the flag
         live_ok = _svc._used_live_evidence(getattr(tr, "steps", ()))
     if _needs_live_evidence(task) and not live_ok:
-        return ("it never successfully drove the app (no run/browser/"
-                "screenshot step produced an observation); reading source "
-                "or a failed launch attempt is not live evidence")
+        # A task that explicitly names a test command and whose independent
+        # impacted-test run is GREEN already has the runner evidence it asked
+        # for (e.g. "Use run_test to run test_mathops.py and confirm it
+        # passes"). This does NOT count as visual/app evidence: the visual
+        # gate below still requires a real browser/screenshot observation.
+        if not (_task_named_tests(task) and tests_ok is True):
+            return ("it never successfully drove the app (no run/browser/"
+                    "screenshot step produced an observation); reading source "
+                    "or a failed launch attempt is not live evidence")
     if live_ok and _needs_visual_evidence(task) and not _observed_the_app(tr):
         return ("it never OBSERVED the app: the title asks what the page/"
                 "canvas showed, and only a `browser` or `screenshot` step "
@@ -1602,6 +1611,155 @@ def _command_test_coverage(root: Path, command: str, target: str,
     return covered, whole
 
 
+_VERIFY_CLAUSE_WORD_RE = re.compile(
+    r"\b(?:test|tests|pytest|unittest|suite|specs?|verify|verification|"
+    r"check|checks|checking|green)\b", re.IGNORECASE)
+_VERIFY_CLAUSE_ACTION_RE = re.compile(
+    r"\b(?:run|runs|running|execute|pass|passes|passing|green|verify|"
+    r"confirm|ensure|check|make\s+sure)\b", re.IGNORECASE)
+_REQUIRED_TESTS_RE = re.compile(
+    r"\buse\s+run_test\b"
+    r"|\brun_test\b[^.\n]{0,80}\btests?\b"
+    r"|\b(?:make|get|ensure|confirm|verify|check)\b[^.\n]{0,80}"
+    r"\b(?:tests?|test\s+suite|suite|pytest|specs?)\b"
+    r"[^.\n]{0,80}\b(?:pass|passes|passing|green)\b"
+    r"|\buntil\s+(?:all\s+)?(?:the\s+)?tests?\s+"
+    r"(?:pass|passes|are\s+green|go\s+green)\b"
+    r"|\brun\s+(?:the\s+)?(?:tests?|pytest|test\s+suite|suite)\b",
+    re.IGNORECASE)
+
+
+def _task_requires_passing_tests(task, tracker=None) -> bool:
+    """True when the task/plan clause itself requires tests to pass.
+
+    Such a task cannot treat a red final suite as an unrelated pre-existing
+    failure: its own declared verification is still unsatisfied. Tasks that
+    never ask for passing tests keep the existing BUG-220 pre-existing
+    exemption."""
+    from ... import verify as verify_mod
+    try:
+        cleaned = verify_mod.clean_task_for_coverage(str(task or ""))
+    except Exception:
+        cleaned = str(task or "")
+    if _is_conditional_repair_task(cleaned) \
+            or _REQUIRED_TESTS_RE.search(cleaned or ""):
+        return True
+    if tracker is not None:
+        try:
+            if verify_mod.tracker_matches_task(tracker, task):
+                for req in tracker.items:
+                    if _is_test_verification_clause(req, verify_mod):
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_test_verification_clause(req, verify_mod=None) -> bool:
+    """True for a task clause that asks to run/confirm tests rather than edit
+    a source file. A clause naming only test files (e.g. "Use run_test to run
+    test_mathops.py and confirm it passes") IS a verification clause; a clause
+    naming a source file or asking to author tests is not."""
+    if verify_mod is None:
+        from ... import verify as verify_mod
+    from ... import fileio, testlinks
+    if getattr(req, "kind", "") != "edit" or getattr(req, "final", False):
+        return False
+    text = str(getattr(req, "text", "") or "")
+    if not text or verify_mod._is_test_author_clause(text):
+        return False
+    saw_test_file = False
+    for m in verify_mod._FILE_TOKEN_RE.finditer(text):
+        tok = fileio.normalise_rel(m.group(0))
+        try:
+            is_test = bool(tok) and bool(testlinks.classify(tok)[0])
+        except Exception:
+            is_test = False
+        if not is_test:
+            return False
+        saw_test_file = True
+    low = text.lower()
+    # `run_test` and `test_mathops.py` have no word boundary around "test"
+    # (underscore/dot are word chars), so the standalone-word regex misses
+    # the canonical R05 verification clause. A named test file or the
+    # run_test tool is itself the test reference.
+    if not (saw_test_file or "run_test" in low
+            or _VERIFY_CLAUSE_WORD_RE.search(low)):
+        return False
+    return bool(_VERIFY_CLAUSE_ACTION_RE.search(low))
+
+
+def _clause_named_test_files(req, verify_mod, workspace_tests) -> set[str]:
+    """Workspace test files named by a verification clause (unmatched tokens
+    are kept so a missing/non-workspace test target can never be covered)."""
+    from ... import fileio
+    out: set[str] = set()
+    for m in verify_mod._FILE_TOKEN_RE.finditer(
+            str(getattr(req, "text", "") or "")):
+        tok = fileio.normalise_rel(m.group(0))
+        if not tok:
+            continue
+        matches = [
+            t for t in workspace_tests
+            if t == tok or t.rsplit("/", 1)[-1] == tok.rsplit("/", 1)[-1]
+        ]
+        if matches:
+            out.update(matches)
+        else:
+            out.add(tok)
+    return out
+
+
+def _credit_verification_clauses(root, task, tracker, *, tests_ok,
+                                 check_cmd: str = "",
+                                 runner_output: str = "") -> list:
+    """Promote verification-only task clauses to VERIFIED after a green test
+    run that actually covers their named test file(s).
+
+    This never credits an edit clause, a test-authoring clause, or a clause
+    whose named test file was not covered by the run; tests_ok must be True
+    (red/infra/skipped runs leave the clause outstanding)."""
+    if tests_ok is not True or tracker is None:
+        return []
+    from ... import verify as verify_mod
+    from ...verify.requirements import REQ_VERIFIED, _compute_evidence_sha
+    if not verify_mod.tracker_matches_task(tracker, task):
+        return []
+    command = str(check_cmd or "").strip()
+    m = re.search(r"`([^`]+)`", command)
+    if m:
+        command = m.group(1).strip()
+    rootp = Path(root) if root is not None else None
+    workspace_tests = _workspace_test_files(rootp) if rootp is not None else []
+    covered: set[str] = set()
+    whole = False
+    if rootp is not None and command:
+        covered, whole = _command_test_coverage(
+            rootp, command, "", workspace_tests)
+    changed: list = []
+    for req in tracker.items:
+        if not _is_test_verification_clause(req, verify_mod):
+            continue
+        targets = _clause_named_test_files(req, verify_mod, workspace_tests)
+        if targets:
+            if not (whole or targets.issubset(covered)):
+                continue
+        elif not (whole or covered):
+            continue
+        req.tested = True
+        req.blocked_reason = ""
+        if command:
+            req.check_cmd = command
+        if req.workspace_revision is None \
+                and tracker.workspace_revision is not None:
+            req.workspace_revision = copy.deepcopy(tracker.workspace_revision)
+        req.evidence_sha = _compute_evidence_sha(
+            req, runner_output=runner_output, verified_files=[], root=rootp)
+        if tracker._advance(req, REQ_VERIFIED):
+            changed.append(req)
+    return changed
+
+
 def _conditional_repair_run_relevant(
         root: Path | str | None, task: str, run: dict,
         outcome: dict) -> tuple[bool, str]:
@@ -1799,8 +1957,9 @@ def _conditional_repair_miss(root: Path | str | None, task: str, tr) -> str:
     tests_infra = str(getattr(tr, "tests_infra", "") or "")
     if tests_infra:
         return f"independent tests stopped on infrastructure ({tests_infra})"
-    if getattr(tr, "tests_ok", None) is False \
-            and not getattr(tr, "tests_preexisting_only", False):
+    if getattr(tr, "tests_ok", None) is False:
+        # A conditional repair task's own contract is "tests pass": a red
+        # suite is not excused merely because it was red at baseline.
         return "independent test runner reported failures"
     runs = getattr(tr, "test_runs", None)
     if not isinstance(runs, list) or not runs:
@@ -1830,6 +1989,103 @@ def _conditional_repair_satisfied(root: Path | str | None, task: str,
     evidence on the current workspace."""
     return (bool(_is_conditional_repair_task(task))
             and not _conditional_repair_miss(root, task, tr))
+
+
+@dataclass
+class _PendingTestCheck:
+    """A landed edit whose only open obligation is a shared test file."""
+
+    agent: Any
+    results: list
+    blocks: list
+    target: str
+    protected: dict[str, str]
+    retry_truth: dict
+
+    @staticmethod
+    def _hashes(root, paths) -> dict[str, str]:
+        from ... import security
+        hashes = {}
+        try:
+            for rel in paths:
+                path = security.resolve_safe_path(root, rel)
+                if not path.is_file():
+                    return {}
+                hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (OSError, security.SecurityError):
+            return {}
+        return hashes
+
+    @classmethod
+    def from_retry(cls, root, task, agent, original, retry,
+                   following) -> _PendingTestCheck | None:
+        from ... import fileio, verify as verify_mod
+        from ...edits import parse_edits
+        from ..answer import _replacements_on_disk
+
+        tracker = getattr(agent, "requirements", None)
+        truth = getattr(retry, "terminal_result", {})
+        runs = getattr(retry, "test_runs", None)
+        if (not runs or retry.results or retry.settled
+                or retry.fabricated or retry.budget_hit or retry.tests_infra
+                or truth.get("resolved_by_recheck") is not False
+                or _needs_visual_evidence(task) or _is_conditional_repair_task(task)
+                or not verify_mod.tracker_matches_task(tracker, task)
+                or original.tests_ok is not False or original.tests_infra
+                or original.ok is False or original.budget_hit or original.rolled_back
+                or not original.applied or not all(r.ok for r in original.results)
+                or any(f.severity == "error" and f.kind != "tests"
+                       for f in original.findings + retry.findings)):
+            return None
+        # Never carry missing edits/reports or prior-context obligations into
+        # the test-only close. Preserve the actual edit tracker, not the
+        # empty tracker built for the no-op retry.
+        checks = [r for r in tracker.items if _is_test_verification_clause(r)]
+        if len(checks) != 1 or len(tracker.outstanding_obligations()) != 1:
+            return None
+        tests = _workspace_test_files(root)
+        targets = _clause_named_test_files(checks[0], verify_mod, tests)
+        run = runs[-1]
+        if (len(targets) != 1 or run.get("target") not in targets
+                or not targets <= _task_named_test_files(following, tests)
+                or run.get("returncode") != 1 or not run.get("relevant")
+                or run.get("stale_after")
+                or run.get("workspace_fingerprint") != _workspace_fingerprint(root)):
+            return None
+        denied = set(verify_mod.deny_paths_from_task(task))
+        blocks = parse_edits(original.reply)
+        files = {b.file for b in blocks}
+        named = {fileio.normalise_rel(m.group(0))
+                 for r in tracker.items if r.is_edit and r.final
+                 for m in verify_mod._FILE_TOKEN_RE.finditer(r.text)}
+        if (not blocks or files != set(original.changed) or named - denied != files
+                or files & (denied | set(tests))
+                or not _replacements_on_disk(root, blocks)):
+            return None
+        protected = cls._hashes(root, targets | denied)
+        if not protected:
+            return None
+        return cls(agent, original.results, blocks, run["target"], protected, truth)
+
+    def recheck(self, root, cfg, idx, task) -> bool:
+        from ..answer import _replacements_on_disk
+        from ..repair import _emit_two_phase_close
+
+        tracker = self.agent.requirements
+        green = False
+        if (_replacements_on_disk(root, self.blocks)
+                and self._hashes(root, self.protected) == self.protected):
+            before = _workspace_fingerprint(root)
+            run = _parse_test_run_observation(
+                tools_mod.tool_run_test(idx, cfg, target=self.target))
+            green = (run["ok"] and before == _workspace_fingerprint(root)
+                     and _conditional_repair_run_relevant(root, task, {}, run)[0])
+            if green:
+                _credit_verification_clauses(
+                    root, task, tracker, tests_ok=True,
+                    check_cmd=run["command"], runner_output=run["output"])
+        _emit_two_phase_close(root, cfg, self.agent, self.results, green, [])
+        return green and not tracker.outstanding_obligations()
 
 
 # ---------------------------------------------------------------------------
@@ -1872,23 +2128,32 @@ def _decode_literal_escaped_newlines(text: str) -> str:
         return alt
 
 
+def _strip_prefixed_lines(body: str) -> tuple[str, bool]:
+    """Strip read-style ``NNN | `` prefixes from whichever lines carry one."""
+    lines = body.split("\n")
+    out: list[str] = []
+    changed = False
+    for ln in lines:
+        m = re.match(r"^[ \t]*\d+[ \t]*\|[ \t]?(.*)$", ln)
+        if m:
+            changed = True
+            out.append(m.group(1))
+        else:
+            out.append(ln)
+    return "\n".join(out), changed
+
+
 def _strip_numbered_body(body: str) -> tuple[str, bool]:
     lines = body.split("\n")
     nonempty = [ln for ln in lines if ln.strip()]
     if not nonempty:
         return body, False
-    out: list[str] = []
-    matched = 0
-    for ln in lines:
-        m = re.match(r"^[ \t]*\d+[ \t]*\|[ \t]?(.*)$", ln)
-        if m:
-            matched += 1
-            out.append(m.group(1))
-        else:
-            out.append(ln)
+    new_body, changed = _strip_prefixed_lines(body)
+    matched = sum(1 for ln in lines
+                  if re.match(r"^[ \t]*\d+[ \t]*\|", ln))
     if matched != len(nonempty):
         return body, False
-    return "\n".join(out), True
+    return new_body, changed
 
 
 def _normalize_numbered_edit_reply(reply: str) -> str:
@@ -1935,6 +2200,17 @@ def _normalize_numbered_edit_reply(reply: str) -> str:
         replace = "\n".join(lines[sep_idx + 1:close_idx])
         new_search, c1 = _strip_numbered_body(search)
         new_replace, c2 = _strip_numbered_body(replace)
+        if c1 or c2:
+            # A mixed body (a quoted numbered line plus a newly added
+            # unprefixed line, e.g. an appended marker) must be stripped too;
+            # leaving the prefix on only one side writes "NNN | " into the
+            # file and mutates the quoted existing line.
+            if not c1:
+                new_search, p1 = _strip_prefixed_lines(search)
+                c1 = c1 or p1
+            if not c2:
+                new_replace, p2 = _strip_prefixed_lines(replace)
+                c2 = c2 or p2
         c3 = c4 = False
         if target.lower().endswith(".py"):
             dec_search = _decode_literal_escaped_newlines(new_search)

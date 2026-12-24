@@ -590,6 +590,14 @@ def test_malformed_blocks_are_reported_not_silently_dropped():
     assert out and "--- FILE:" in out[0][1]
 
 
+def test_malformed_blocks_names_a_dashed_header_missing_the_file_keyword():
+    text = ("--- SHOP/pricing.py\n<<<<<<< SEARCH\nx\n=======\ny\n"
+            ">>>>>>> REPLACE\n")
+    out = malformed_blocks(text, len(parse_edits(text)))
+    assert out and out[0][0] == "SHOP/pricing.py"
+    assert "--- FILE:" in out[0][1]
+
+
 def test_apply_reports_a_malformed_block_as_a_failure_for_the_repair_loop(tmp_path):
     client = Scripted(replies=["nothing more"])
     agent = _verify_agent(tmp_path, client)
@@ -725,3 +733,29 @@ def test_json_parse_recovery_preserves_alternating_roles(tmp_path):
     for call in client.json_calls:
         roles = [m["role"] for m in call]
         assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1)), roles
+
+
+def test_preflight_unread_file_blocks_edit_before_apply(tmp_path):
+    """A persistent `unread` error for a never-read file must strip the edit
+    blocks before apply so the mutation cannot land."""
+    unread = _edit("other.py", "VALUE = 1", "VALUE = 2")
+    agent = _verify_agent(tmp_path, Scripted(replies=[unread]))
+    reply, findings = agent.preflight("bump value", unread, "")
+    assert parse_edits(reply) == []
+    assert agent._refused_unread == ["other.py"]
+    assert any(f.kind == "unread" and f.severity == "error"
+               for f in findings)
+    results, _out = agent.apply(reply, dry_run=False, task="bump value")
+    assert not results
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_apply_refuses_unread_file_even_without_preflight(tmp_path):
+    """The mutation layer itself refuses an edit to a never-read existing
+    file (zero-edit recovery or a direct apply cannot bypass the gate)."""
+    unread = _edit("other.py", "VALUE = 1", "VALUE = 2")
+    agent = _verify_agent(tmp_path, Scripted())
+    results, _out = agent.apply(unread, dry_run=False, task="bump value")
+    assert results and not results[0].ok
+    assert "unread" in results[0].message.lower()
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "VALUE = 1\n"

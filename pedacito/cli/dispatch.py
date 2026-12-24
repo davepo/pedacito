@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import tomllib
@@ -351,6 +352,11 @@ def _resolve_handler(cmd):
     synced runtime namespace at call time, so monkeypatch overrides applied
     to ``pedacito.cli`` behave exactly as they did with the old inline
     dispatch tables."""
+    if cmd == "cutover" and cmd not in _registry.COMMAND_HANDLERS:
+        # WP-9621 B: owner-only cutover chain controls live in cmd_state so
+        # they resolve through the same synced runtime namespace as usage.
+        from .cmd_state import _cmd_cutover
+        return _cmd_cutover if globals().get("_cmd_cutover") is None else globals()["_cmd_cutover"]
     _module, name = _registry.COMMAND_HANDLERS[cmd]
     return globals()[name]
 
@@ -798,6 +804,19 @@ def _redact_cli_text(text: str, cfg=None) -> str:
         return raw
 
 
+def _cli_sqlite_busy_message(exc: BaseException) -> str | None:
+    """One-line user message for SQLite lock contention, else None."""
+    from .. import sqlite_store
+    if isinstance(exc, sqlite_store.StoreBusyError):
+        return (str(exc).strip()
+                or "index database is locked by another process; retry after "
+                   "it finishes")
+    if sqlite_store.is_busy_error(exc):
+        return ("index database is locked by another process; retry after "
+                "it finishes")
+    return None
+
+
 _LAST_BUDGET_EXPORT_FAILURE = ""
 
 
@@ -880,6 +899,12 @@ def main(argv=None) -> int:
         broken_pipe = True
         _silence_broken_pipe(real_stdout, real_stderr)
         return 0
+    except sqlite3.OperationalError as exc:
+        busy = _cli_sqlite_busy_message(exc)
+        if busy is None:
+            raise
+        print(f"ERROR: {busy}", file=sys.stderr)
+        return 1
     except OSError as exc:
         if sys.platform == "win32":
             import errno as _errno
@@ -897,6 +922,20 @@ def main(argv=None) -> int:
         except (BrokenPipeError, OSError, ValueError):
             pass
         return 130
+    except ModuleNotFoundError as exc:
+        # A `--no-deps` minimal install skips required core packages. Never
+        # surface a raw ModuleNotFoundError traceback for a required dependency:
+        # fail with an actionable install diagnostic instead.
+        try:
+            from .. import deps as _deps_mod
+            if _deps_mod.is_required_dependency_error(exc):
+                name = str(getattr(exc, "name", "") or "").split(".", 1)[0]
+                print(_deps_mod.required_runtime_deps_message([name]),
+                      file=sys.stderr)
+                return 2
+        except Exception:
+            pass
+        raise
     finally:
         try:
             from .. import isolation as _isolation_mod
@@ -1158,6 +1197,10 @@ def _dispatch_main(argv=None) -> int:
     try:
         raw_argv, explicit_instance = _instances_mod.extract_instance_flag(
             raw_argv)
+        env_instance = str(os.environ.get(
+            _instances_mod.ENV_INSTANCE, "") or "")
+        if env_instance:
+            _instances_mod.validate_instance_name(env_instance)
         raw_argv, isolated, protect_config = (
             _isolation.extract_isolation_flags(raw_argv))
         env_iso = env_iso_flag(_isolation.ENV_ISOLATED)
@@ -1216,6 +1259,17 @@ def _dispatch_main(argv=None) -> int:
 
     if getattr(args, "lang", None):
         i18n.set_current_lang(args.lang)
+    # WP-9619 read-only usage reports never load config, a model or an index.
+    if getattr(args, "cmd", "") == "usage":
+        try:
+            return _resolve_handler("usage")(args)
+        except Exception as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
+    # WP-9621 B: cutover status/preview/refresh never load a model or index;
+    # the handler loads a light config itself and keeps zero inference.
+    if getattr(args, "cmd", "") == "cutover":
+        return _resolve_handler("cutover")(args)
     # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
     # onto the config surface before path/config resolution so both share one
     # implementation (and one set of probes).
@@ -1494,6 +1548,22 @@ def _dispatch_main(argv=None) -> int:
         except LLMError as e:
             print(f"\nERROR: {e}", file=sys.stderr)
             return 1
+        except KeyboardInterrupt:
+            print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
+            return 130
+
+    # `bench economy` is the offline WP-9306 economy benchmark-readiness
+    # comparator: it must exit through a model-free path BEFORE any normal
+    # bench execution (no config load, no model, no vram budget, no live
+    # run). Route it explicitly so the guarantee survives any reordering of
+    # the bench handling below.
+    if args.cmd == "bench" \
+            and str(getattr(args, "benchmark", "") or "").strip() == "economy":
+        try:
+            return _resolve_handler("bench")(args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
         except KeyboardInterrupt:
             print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
             return 130
@@ -1970,14 +2040,28 @@ def _dispatch_main(argv=None) -> int:
             print(f"[replaying {args.replay}: no model server is used]",
                   file=sys.stderr)
         else:
+            # R12-F3: before touching the model transport, fail with a
+            # controlled diagnostic when the required HTTP client is absent
+            # (e.g. a `pip install --no-deps` minimal install). Offline paths
+            # (`map`/`files`/`cost`, `index --no-summaries`, `acp` startup)
+            # keep working without it.
+            _needs_model_http = not (
+                args.cmd == "acp"
+                or args.cmd in _OFFLINE_INDEX_COMMANDS
+                or (args.cmd == "index"
+                    and getattr(args, "no_summaries", False)))
+            if _needs_model_http:
+                from .. import deps as _deps_mod
+                _missing_deps = _deps_mod.missing_required_runtime_deps()
+                if _missing_deps:
+                    _msg = _deps_mod.required_runtime_deps_message(_missing_deps)
+                    print(_msg, file=sys.stderr)
+                    return _emit_ask_json_early_error(_msg, 2, cfg)
             client = LLMClient(cfg)
             # DF-026: a static `index --no-summaries` never talks to the
             # server. DF-015: `acp` must answer initialize/session/new before
             # a model is reachable; a real prompt turn still uses this client.
-            if not (args.cmd == "acp"
-                    or args.cmd in _OFFLINE_INDEX_COMMANDS
-                    or (args.cmd == "index"
-                        and getattr(args, "no_summaries", False))):
+            if _needs_model_http:
                 # A budgeted run avoids even the non-billable /models probe
                 # before the durable ledger is enforcing the ceiling.
                 _budget_active = bool(
@@ -2091,14 +2175,23 @@ def _dispatch_main(argv=None) -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
             _LOCKED.append(root)
-            workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
-            idx = index_mod.build(args.paths, cfg,
-                                  client=None if args.no_summaries
-                                  else roles_mod.client_for(cfg, "summarizer",
-                                                            client),
-                                  root=root, summarise=not args.no_summaries,
-                                  matcher=_matcher(args, root),
-                                  resummarise=args.resummarise)
+            try:
+                workspace.ensure(root, cfg.manage_gitignore,
+                                 cfg.create_ignore_file)
+                idx = index_mod.build(
+                    args.paths, cfg,
+                    client=None if args.no_summaries
+                    else roles_mod.client_for(cfg, "summarizer", client),
+                    root=root, summarise=not args.no_summaries,
+                    matcher=_matcher(args, root),
+                    resummarise=args.resummarise)
+            except sqlite3.Error as e:
+                busy = _cli_sqlite_busy_message(e)
+                if busy is not None:
+                    print(f"ERROR: {busy}", file=sys.stderr)
+                else:
+                    print(f"ERROR: index database error: {e}", file=sys.stderr)
+                return 1
             print(f"Indexed {len(idx.chunks)} units across {len(idx.files)} files "
                   f"({len(idx.code_files)} code, {len(idx.reference_files)} reference) "
                   f"-> {index_mod.state_dir(root)}", file=sys.stderr)
@@ -2108,9 +2201,22 @@ def _dispatch_main(argv=None) -> int:
         # initialize/session/new with no model server; a prompt turn still runs
         # through the same engine and the already-built LLMClient (DF-015).
         defer_model = args.cmd == "acp"
-        idx = _get_index(args, cfg, None if defer_model else client,
+        # RPC/chat-RPC resolve strict_cost/max_cost per request, after startup
+        # has already finished. Never spend startup model summaries outside a
+        # task ledger/receipt: build the static index (reusing cached
+        # summaries) and let each request's budgeted ledger own its calls.
+        rpc_surface = args.cmd == "rpc" or bool(getattr(args, "rpc", False))
+        defer_summaries = defer_model or rpc_surface
+        task_summaries_ok = not defer_summaries
+        if not defer_model and args.cmd in ("ask", "auto") \
+                and not getattr(args, "replay", None):
+            _task_pre = str(getattr(args, "task", "") or "").strip()
+            if _task_pre:
+                _proceed, task_summaries_ok = _cli_task_context_preflight(
+                    args, cfg, client, _task_pre)
+        idx = _get_index(args, cfg, None if defer_summaries else client,
                          rebuild=getattr(args, "reindex", False),
-                         summarise=not defer_model)
+                         summarise=not defer_summaries and task_summaries_ok)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
         if not defer_model and _cli_evict_other_local_servers(cfg):
@@ -2120,7 +2226,8 @@ def _dispatch_main(argv=None) -> int:
         # silently inside the first gather step.
         if not defer_model:
             client.warmup()
-        if not defer_model and args.cmd in ("ask", "chat", "auto", "rpc") \
+        if not defer_summaries and task_summaries_ok \
+                and args.cmd in ("ask", "chat", "auto", "rpc") \
                 and cfg.refresh_summaries:
             index_mod.refresh_summaries(
                 idx, roles_mod.client_for(cfg, "summarizer", client), cfg,
@@ -2502,6 +2609,8 @@ def _dispatch_main(argv=None) -> int:
             # tree, export and rewind.
             mirror = _SessionMirror(root, "ask", str(ask_task or "")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
 
             try:
                 outcome = run(ask_task)
@@ -2672,6 +2781,8 @@ def _dispatch_main(argv=None) -> int:
                 root, "auto",
                 str(getattr(args, "task", "") or "auto plan run")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
             try:
                 auto_handler = _resolve_handler("auto")
                 try:
@@ -2702,6 +2813,8 @@ def _dispatch_main(argv=None) -> int:
                 root, "goal",
                 str(getattr(args, "condition", "") or "goal")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
             try:
                 code = _resolve_handler("goal")(args, cfg, client, idx, root,
                                                 mirror=mirror)
@@ -2735,6 +2848,8 @@ def _dispatch_main(argv=None) -> int:
         # assistant output into this same session via `locals_ref["mirror"]`.
         mirror = _SessionMirror(root, "chat", "").start()
         locals_ref["mirror"] = mirror
+        if mirror.session_id:
+            cfg._session_id = mirror.session_id
 
         while True:
             if sys.stdin is None or getattr(sys.stdin, "closed", False):
@@ -2817,6 +2932,13 @@ def _dispatch_main(argv=None) -> int:
         err_msg = _redact_cli_text(str(e), cfg)
         print(err_msg, file=sys.stderr)
         return _emit_ask_json_early_error(err_msg, 2, cfg)
+    except sqlite3.OperationalError as e:
+        busy = _cli_sqlite_busy_message(e)
+        if busy is None:
+            raise
+        err_msg = _redact_cli_text(busy, cfg)
+        print(f"ERROR: {err_msg}", file=sys.stderr)
+        return _emit_ask_json_early_error(err_msg, 1, cfg)
     except BrokenPipeError:
         _cancel_client(locals_ref)
         if locals_ref is not None:

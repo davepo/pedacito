@@ -219,13 +219,14 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
-| `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
+| `pedacito daemon [start\|stop\|restart\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
 | `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NAME] [--temporary] [--yes] [--json]` | Show the active runtime identity and manage stored OS-isolated instances. `restart` preserves named state but recreates stale temporary instances; `cleanup` removes the instance root and protects the active instance and live resources. `--isolated` and `--protect-config` select the isolation mode for a run |
 | `pedacito agents ACTION [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions. `list` exits 0 with an empty list when no daemon runs. See [Session controls](#session-controls) for steering and retry. |
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Find and manage SessionStore sessions: list (default), full-text search, rename, pin, archive, retention `gc`, and worktree merge-back. Bare `pedacito sessions` with no action still lists the live daemon/background sessions, as `pedacito agents list`. See [`sessions`](#sessions-find-pin-archive-and-clean-up) |
+| `pedacito cutover [status\|preview\|save\|confirm\|cancel\|edit\|disable\|resume] [--policy SOURCE] [--expected-revision N] [--stage N] [--resume-stage N] [--expected-stage-revision N] [--session ID] [--yes] [--json] [--actor ID]` | Manage the opt-in WP-9621 session cutover policy on the canonical routed-session billing ledger. Every action except `status` is owner-only and uses an expected-revision compare-and-swap; viewing and refreshing never call a model (zero inference). When no chain is enabled the legacy dispatch path is preserved, and delegated, read-only or project-controlled identities are rejected |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (inert TOML or stdlib YAML subset): declarative personas, goal loops, bounded parallel helpers and blackboard handoffs, with one shared cost/time budget and atomic redacted state per node. `run` also takes `--config`, `--profile`, `--max-cost USD` and `--max-minutes N`; `list --personas` adds the personas. See [Agent workflows](#agent-workflows) |
 | `pedacito workspace init [--force]\|list\|status\|index [--root DIR] [--json]` | Multi-repo/monorepo workspace: `list` discovers in-tree members (`pyproject.toml`, `package.json` workspaces, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml` or `workspace_roots`; `index` builds each root's index without summaries and prints the counts; `init` writes a starter manifest (`--force` overwrites it). External roots and per-package policies are trust-gated and can only narrow the workspace policy. See [Multi-repo workspaces](#multi-repo-workspaces) |
-| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Plan-first multi-work-package campaigns. `plan` builds the WP DAG (dependencies, mutex locks, tiers, test commands) and saves an unapproved journal under `.pedacito/campaigns/`; `approve` unlocks it; `run` executes through `CampaignRunner` (never reruns applied WPs on `resume`); `status`/`report` show per-WP checkpoints, spend/elapsed ledger and the handoff report. `--channels NAME` relays gate, WP-failure and completion alerts; `--allow-unsafe-self-edit` is required for an editable in-place self-hosting campaign. The full guide, with the live cockpit and manual takeover, is [CAMPAIGNS.md](CAMPAIGNS.md) |
+| `pedacito campaign plan\|approve\|run\|resume\|gate\|pause\|takeover\|restore\|rescue\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Plan-first multi-work-package campaigns. `plan` builds the WP DAG (dependencies, mutex locks, tiers, test commands) and saves an unapproved journal under `.pedacito/campaigns/`; `approve` unlocks it; `run` executes through `CampaignRunner` (never reruns applied WPs on `resume`); `gate`/`pause`/`takeover`/`restore`/`rescue` control live checkpoints and recovery; `status`/`report` show per-WP checkpoints, spend/elapsed ledger and the handoff report. `--channels NAME` relays gate, WP-failure and completion alerts; `--allow-unsafe-self-edit` is required for an editable in-place self-hosting campaign. The full guide, with the live cockpit and manual takeover, is [CAMPAIGNS.md](CAMPAIGNS.md) |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks (no OS registration). `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every triggered run is worktree-isolated, D14 sandbox-gated and budget-capped (`--max-cost`, `--max-minutes`) |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--max-cost 0.50] [--max-minutes 5] [--once [--wait]] [--json]` | Debounced file-triggered tasks. The `os.scandir` snapshotter skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks; each run uses the same worktree + sandbox + budget guard. `--once` is an instant script/CI check (`"waited": false` in JSON); `--once --wait` polls until the first matching change or `--max-minutes`, then fires once and exits |
 | `pedacito how "..."` | Built-in help for the CLI, the GUI, and settings |
@@ -235,14 +236,15 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito export [SESSION\|last] [PROJ] [--format\|--fmt html\|md\|json] [--out FILE] [--include-artifacts]` | Export one session log with secrets masked, as Markdown, JSON or a self-contained HTML page (no scripts or external resources). `--fmt` is an alias for `--format`. `--out` writes inside the project only. TUI: `/export [html\|md\|json] [FILE]` |
 | `pedacito context [PROJ] [--task TEXT] [--json]` | Show what the next task would load: repo brief, map tier, instructions, path-scoped nested instructions, rules, matched skills, memory, token estimates and the active `prompt_profile`. With `--task`, paths it names contribute their nested `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` files as `nested_instructions`. Offline; no model call |
 | `pedacito history [PROJ] [--limit N] [--search QUERY] [--json]` | One timeline of session logs and checkpoints, newest first, with redacted token and cost totals |
+| `pedacito usage [PROJECT] [--scope session\|tree\|project\|campaign\|day] [--session ID] [--tree ID] [--project ID] [--campaign ID] [--day YYYY-MM-DD] [--timezone IANA] [--breakdown NAME ...] [--refresh] [--json] [--csv] [--output PATH] [--legacy-receipt PATH]` | Read-only usage and cost evidence report over the durable billing ledger: scope it to one session, task tree, project, campaign or calendar day, roll up by session, root, project, campaign, day, model, provider, upstream, role or attempt, and print a human summary, redacted versioned JSON (`--json`) or injection-safe CSV (`--csv`). `--refresh` re-reads the ledger snapshot; nothing in this command ever calls a model |
 | `pedacito checkout ID` | Restore the whole workspace or one `--file` from a checkpoint id (a unique prefix works) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` shows unfinished journals by UUID; `rollback TASK_ID [PROJECT] [--apply]` previews the bound pre-run checkpoint and writes only with `--apply`. `resume` and `cleanup` refuse when safety cannot be proved |
-| `pedacito import {claude,opencode,pi,cursor} [PROJECT]` | Preview imported instructions, commands, skills and rules; writes only with `--apply`, skips existing files unless `--overwrite`, and never activates hooks |
+| `pedacito import {claude,opencode,pi,cursor,mcp} [PROJECT]` | Preview imported instructions, commands, skills, rules and MCP server configs; writes only with `--apply`, skips existing files unless `--overwrite`, requires `--allow-suspicious-instructions` to apply flagged instruction files, and never activates hooks |
 | `pedacito update [--run]` | Check PyPI for a newer Pedacito and optionally upgrade this install |
-| `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `desktop`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
+| `pedacito deps [status\|install EXTRA]` | Show the optional extras' installed/version state and install one (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`, `full`) via `pipx inject` or `pip install`, always after `--yes` confirmation or a `--dry-run` preview; never through a shell |
 | `pedacito connect user@host:/project [--port N] [--local-port N] [--browser] [--dry-run]` | Open an argv-only SSH tunnel (`ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remote> user@host`) to a remote workspace and (by default) the local browser at the tunneled loopback port, with clean teardown on exit. The target is strictly validated: leading `-` is refused, so SSH option injection is impossible |
 | `pedacito restore PROJ` | Undo the last write |
-| `pedacito pkg install|uninstall|list|audit|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits. `list` and `reload` inspect BOTH the user store and the current project's `.pedacito/packages/` unless `--scope user|project` narrows them; every row is tagged with its scope. An untrusted audit prints the `pdc trust --package NAME` hint |
+| `pedacito pkg install\|uninstall\|list\|audit\|reload` | Manage offline-first local packages, their SHA-256 lockfile, and package audits. `list` and `reload` inspect BOTH the user store and the current project's `.pedacito/packages/` unless `--scope user\|project` narrows them; every row is tagged with its scope. An untrusted audit prints the `pdc trust --package NAME` hint |
 | `pedacito commit [--all] [-m MSG] [-y]` | Scan the staged diff for secrets, then create a local commit. Never pushes; `--no-model` drafts the message offline and `--allow-secrets` is the explicit override |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Draft a grounded title/body from the branch diff, commit log and recent checkpoints, then open the pull request with `gh`. Never pushes the branch |
 | `pedacito pr --watch [--pr NUM] [--interval 30] [--max-cycles 20] [--max-cost USD] [--once] [--json]` | Poll a PR's CI checks and review comments. On a failure it stages one bounded fix in an isolated worktree and writes a redacted proposal under `.pedacito/pr_watch/<pr>/`. Never pushes or force-pushes |
@@ -268,7 +270,7 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart|remove|test|probe` manages named MCP servers (`remove NAME` deletes a table, `test`/`probe NAME` probes tools), `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list\|status\|login\|logout\|restart\|remove\|test\|probe` manages named MCP servers (`remove NAME` deletes a table, `test`/`probe NAME` probes tools), `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -729,6 +731,26 @@ or `go.work` are found without a manifest. External roots are used only after yo
 policy. `workspace index` prints the file and chunk counts for each root. Cross-repo
 import resolution is available to library callers (`MultiRepoWorkspace.resolve_cross_repo_imports`);
 the CLI does not print it yet.
+
+### Strict cost budget scope and the $2 per-call ceiling
+
+With `strict_cost_budget = true`, `max_cost` is enforced as a task-scoped
+reservation ledger: every billable call reserves its known-pricing worst-case
+cost before dispatch. The task scope is one durable ledger/root (`root_task_id`).
+A daemon session owns one such ledger, so a stale-state retry (or another client
+prompting the same session after the boundary fired) reloads the authoritative
+spend and cannot reset the boundary; a fresh session/task root starts a fresh
+task budget, and session-level totals aggregate task roots. CLI invocations bind
+to an existing task root with `PEDACITO_USAGE_ROOT_TASK_ID` (or a reused
+`root_task_id`).
+
+Independently of `max_cost`, a single call cannot reserve more than the hard
+**$2.00 per-call liability safety ceiling** (`MAX_LIABILITY_RESERVATION_USD`).
+`--max-cost` and `--strict-cost` never raise that per-call ceiling; a refusal
+names the $2 ceiling and its hard-bound source explicitly instead of failing
+silently. Snapshots, receipts, CLI JSON `budget` and daemon session metadata
+expose `effective_limits` with the effective task cap, per-call bound and
+scope.
 
 ### Agent workflows
 
@@ -1191,8 +1213,6 @@ task, so its result is reported by `--json`; the trajectory records the
 in-loop verification that existed when the task finished. The full metadata
 contract and the privacy trade are in
 [SECURITY.md — Trajectory export](SECURITY.md#trajectory-export).
-
-## Pinning context with `@`
 
 ## Local packages and custom commands
 
@@ -2005,11 +2025,6 @@ reviews,comments`. When a check fails or a review asks for a change it cuts a
 run yourself. The watcher stops after the first healthy poll, `--once`, or the
 `--max-cycles` / `--max-cost` bounds.
 
-CI recipes are ready to copy from `docs/ci/github-actions/` (`issue-to-pr.yml`,
-`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) and
-`docs/ci/gitlab-ci/pedacito-ci.yml`. They grant read-only repository access,
-upload proposals as artifacts, and contain no push step.
-
 Machine clients can drive one warm session from Python or Node:
 
 ```python
@@ -2163,7 +2178,7 @@ pedacito webcheck PROJ             # static contract checks for web files
 pedacito domcheck PROJ             # headless DOM smoke check (needs Playwright)
 pedacito memory PROJ [--add T | --forget T | --consolidate]
 pedacito skills [list | show NAME | add NAME | draft "PROMPT" | rm NAME] [PROJ] [--global]
-pedacito import {claude,opencode,pi,cursor} [PROJECT] [--apply] [--overwrite] [--json]
+pedacito import {claude,opencode,pi,cursor,mcp} [PROJECT] [--apply] [--overwrite] [--allow-suspicious-instructions] [--json]
 pedacito prune PROJ --keep-sessions 50 --keep-backups 20 [--dry-run]
 pedacito reset PROJ [--dry-run] [--keep-memory] [--keep-config] [--reindex]
 pedacito trust PROJ                # approve a project's .pedacito.toml
@@ -2184,10 +2199,12 @@ pedacito procs --root PROJ [logs|stop NAME] [--all]
 pedacito lsp --root PROJ --file src/a.py --line 12 --op definition
 ```
 
-`pedacito import` previews project instructions, commands, skills and Cursor rules
-from Claude Code, OpenCode, Pi or Cursor without writing anything. Review the
-preview, then pass `--apply` to create the files; existing targets are skipped
-unless `--overwrite` is explicit. Claude hook settings become a commented,
+`pedacito import` previews project instructions, commands, skills, Cursor rules
+and MCP server definitions from Claude Code, OpenCode, Pi, Cursor or `mcp` without
+writing anything. Review the preview, then pass `--apply` to create the files;
+existing targets are skipped unless `--overwrite` is explicit, and flagged
+instruction files are refused unless `--allow-suspicious-instructions` is passed.
+Claude hook settings become a commented,
 untrusted `.pedacito/imported_hooks.toml.example` proposal and are never
 activated or executed. `--json` prints the plan (and, with `--apply`, the result).
 

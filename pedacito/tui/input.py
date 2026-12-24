@@ -87,6 +87,8 @@ def parse_escape_sequence(buf: str) -> tuple[str, int]:
         "\x1b[6;3~": "ALT_PAGE_DOWN",
         "\x1b[1;2A": "SHIFT_UP",
         "\x1b[1;2B": "SHIFT_DOWN",
+        "\x1b[D": "LEFT",
+        "\x1b[C": "RIGHT",
         "\x1b[1;2C": "SHIFT_RIGHT",
         "\x1b[1;2D": "SHIFT_LEFT",
         "\x1b[3~": "DELETE",

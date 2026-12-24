@@ -14,6 +14,8 @@ Personal (no instance selected, the default and fully backwards compatible):
     state_dir   = $XDG_STATE_HOME/pedacito (or ~/.local/state/pedacito;
                   LOCALAPPDATA on Windows)
     cache_dir   = config_dir (existing user caches keep their legacy home)
+    browser_data_dir = cache_dir/browser (embedded native shell profile only;
+                  Tier-2 system-browser profiles remain user-owned)
     locks/sockets/workers/tmp/logs = state_dir/<category>
     project state = <project>/.pedacito (unchanged)
 
@@ -96,6 +98,12 @@ PATH_SURFACES = {
                     "pedacito/model_catalog.py", "pedacito/providers.py"),
         "resolver": "InstanceIdentity.config_dir",
         "note": "settings, themes, model cards/catalogs, trust and user prompts",
+    },
+    "browser_data": {
+        "modules": ("pedacito/gui/desktop.py",),
+        "resolver": "InstanceIdentity.browser_data_dir",
+        "note": "app-managed embedded QtWebEngine storage/cache profile; "
+                "system browsers keep their own user-owned profiles",
     },
     "state": {
         "modules": ("pedacito/daemon.py", "pedacito/session_store.py",
@@ -200,6 +208,41 @@ class InstanceIdentity:
     def themes_file(self) -> Path:
         return self.config_dir / "themes.json"
 
+    @property
+    def browser_data_dir(self) -> Path:
+        """Per-identity app-managed directory for the embedded browser shell.
+
+        The native PySide6/QtWebEngine shell stores its persistent Chromium
+        storage and cache under this directory.  Named and temporary instances
+        isolate it under their own ``cache_dir``; personal keeps the legacy
+        cache home beside config.  Tier-2 system browsers keep their own
+        user-owned profiles, which Pedacito neither reads nor manages.
+        """
+        return self.cache_dir / "browser"
+
+    def ensure_browser_data_dir(self) -> Path:
+        """Create/validate the per-identity browser data directory fail-closed.
+
+        Never follows a symlink or overwrites a non-directory, so the embedded
+        shell cannot silently inherit a shared browser profile location.
+        """
+        path = self.browser_data_dir
+        if path.is_symlink():
+            raise InstanceInvalidError(
+                f"browser data directory {path} is a symlink; refusing to follow it")
+        if path.exists() and not path.is_dir():
+            raise InstanceInvalidError(
+                f"browser data path {path} is not a directory")
+        try:
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise InstanceError(
+                f"cannot prepare browser data directory {path}: {exc}") from exc
+        if path.is_symlink() or not path.is_dir():
+            raise InstanceInvalidError(
+                f"browser data path {path} is not a safe directory")
+        return path
+
     def project_state_dir(self, root: Path | str) -> Path:
         """Project state/caches directory for this instance.
 
@@ -227,6 +270,7 @@ class InstanceIdentity:
             "config_dir": str(self.config_dir),
             "state_dir": str(self.state_dir),
             "cache_dir": str(self.cache_dir),
+            "browser_data_dir": str(self.browser_data_dir),
             "locks_dir": str(self.locks_dir),
             "sockets_dir": str(self.sockets_dir),
             "workers_dir": str(self.workers_dir),
@@ -969,6 +1013,7 @@ def create_instance(name: str | None = None, *, temporary: bool = False,
         created = True
         for subdir, _field in _SUBDIRS:
             os.mkdir(root / subdir, 0o700)
+        os.mkdir(root / "cache" / "browser", 0o700)
         owner = _current_owner()
         manifest = {
             "schema_version": SCHEMA_VERSION,
@@ -1132,6 +1177,16 @@ def _ensure_instance_dirs(root: Path, name: str) -> None:
         except OSError as exc:
             raise InstanceError(
                 f"cannot prepare instance {name!r} path {path}: {exc}") from exc
+    browser_path = root / "cache" / "browser"
+    if browser_path.is_symlink() or (
+            browser_path.exists() and not browser_path.is_dir()):
+        raise InstanceInvalidError(
+            f"instance {name!r} path {browser_path} is not a safe directory")
+    try:
+        browser_path.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise InstanceError(
+            f"cannot prepare instance {name!r} path {browser_path}: {exc}") from exc
 
 
 def restart_instance(name: str, *,

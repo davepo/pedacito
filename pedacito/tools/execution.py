@@ -56,7 +56,11 @@ from .schema import (
 from .navigation import (
     DEFAULT_OBSERVATION_CHARS as DEFAULT_OBSERVATION_CHARS,
     SCRATCH_SPILL_ACTIONS as SCRATCH_SPILL_ACTIONS,
+    economy_child_gate as economy_child_gate,
+    economy_fan_out_gate as economy_fan_out_gate,
+    economy_state as economy_state,
     hosted_observation_cap as hosted_observation_cap,
+    inherit_economy_state as inherit_economy_state,
     spill_observation as spill_observation,
     tool_api as tool_api,
     tool_callers as tool_callers,
@@ -161,8 +165,12 @@ def _deny_error(cfg, argv: list[str]) -> str:
     if base.lower().endswith(".exe"):
         base = base[:-4]
     rebased = " ".join([base, *argv[1:]])
+    # Check the same versionless name used by project allow rules, while
+    # retaining exact paths and version-specific denials.
+    canonical = " ".join([security._exe_name(head), *argv[1:]])
     lines = {joined, " ".join(joined.split()),
-             rebased, " ".join(rebased.split())}
+             rebased, " ".join(rebased.split()),
+             canonical, " ".join(canonical.split())}
     for pat in pats:
         pl = str(pat).lower()
         for line in lines:
@@ -517,6 +525,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
                 "it to run tests or linters from the gather loop, or run the "
                 "command yourself.")
     cmd = _as_text(command).strip()
+    from .. import confinement as _confinement
+    _strict_ctx = _confinement.is_strict_context(cfg)
     # --- async command jobs (task-scoped) ---------------------------------
     action = str(job_action or "").strip().lower()
     if action == "status":
@@ -528,6 +538,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         info = processes.stop_async_job(index.root, str(job_id or "").strip())
         return _render_async_job(info)
     if action == "start" or (background and not str(job_id or "").strip()):
+        if _strict_ctx:
+            return ("ERROR: background commands are disabled under strict "
+                    "grading confinement.")
         # Route through the SAME approval gate as the foreground path before
         # spawning anything: policy, allowlist, install + broker, unattended
         # gate (WP-8101 closes the async approval bypass here).
@@ -574,46 +587,62 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     cmd_rw_paths = security.select_command_external_rw_paths(
         argv, security.collect_external_write_roots(cfg, index.root),
         cwd=index.root)
-    try:
-        run_argv, box = sandbox.wrap(
-            argv, cfg, index.root,
-            extra_rw_paths=cmd_rw_paths,
-            allowed_loopback_ports=cmd_loopback_ports)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, index.root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
-        bin_dirs=resolved.bin_dirs,
-        sandbox_extra_rw=cmd_rw_paths,
-        sandbox_loopback_ports=cmd_loopback_ports)
     plugin_retry_note = ""
-    if (stopped == ""
-            and _is_pytest_argv(argv)
-            and not _argv_has_pytest_plugin_override(argv)
-            and _needs_pytest_plugin_retry(rc, (out or "").strip())):
-        initial_rc = rc
-        retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+    if _strict_ctx:
+        resolved, env = _strict_resolved_execution_env(index.root)
+        res = _confinement.run_confined(
+            argv, root=index.root, timeout=timeout, cwd=index.root,
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=idle)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: confined command failed ({res.status}): "
+                    f"{(res.error or res.output or '')[:300]}")
+        rc = res.rc
+        out = res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(
+                argv, cfg, index.root,
+                extra_rw_paths=cmd_rw_paths,
+                allowed_loopback_ports=cmd_loopback_ports)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, index.root)
         rc, out, stopped, _elapsed = proc.run(
-            run_argv + retry_flags, cwd=index.root, timeout=timeout,
-            idle_timeout=idle, max_output=cap, env=retry_env,
+            run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
+            max_output=cap, env=env,
             cancel_event=_session_cancel_event(),
             windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
             sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
             bin_dirs=resolved.bin_dirs,
             sandbox_extra_rw=cmd_rw_paths,
             sandbox_loopback_ports=cmd_loopback_ports)
-        flags_str = " ".join(retry_flags)
-        cmd = f"{cmd} {flags_str}"
-        plugin_retry_note = (
-            "[note: initial pytest run failed due to missing pytest "
-            f"plugin/addopts (exit {initial_rc}); automatically retried "
-            f"with `{flags_str}`]"
-        )
+        if (stopped == ""
+                and _is_pytest_argv(argv)
+                and not _argv_has_pytest_plugin_override(argv)
+                and _needs_pytest_plugin_retry(rc, (out or "").strip())):
+            initial_rc = rc
+            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv + retry_flags, cwd=index.root, timeout=timeout,
+                idle_timeout=idle, max_output=cap, env=retry_env,
+                cancel_event=_session_cancel_event(),
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
+                bin_dirs=resolved.bin_dirs,
+                sandbox_extra_rw=cmd_rw_paths,
+                sandbox_loopback_ports=cmd_loopback_ports)
+            flags_str = " ".join(retry_flags)
+            cmd = f"{cmd} {flags_str}"
+            plugin_retry_note = (
+                "[note: initial pytest run failed due to missing pytest "
+                f"plugin/addopts (exit {initial_rc}); automatically retried "
+                f"with `{flags_str}`]"
+            )
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 
@@ -752,6 +781,13 @@ def _resolved_execution_env(cfg, root) -> tuple:
     return resolved, env_resolve.command_env(resolved, cfg)
 
 
+def _strict_resolved_execution_env(root) -> tuple:
+    """Strict-grading child environment: ignore cfg.env_passthrough and
+    scrub_env=false; always use the allow-list scrub."""
+    resolved = env_resolve.resolve_environment(root)
+    return resolved, env_resolve.command_env(resolved, None)
+
+
 # ------------------------------------------------------------ run_test ----
 # The gather phase's scoped test runner: ONE pytest invocation, argv-only
 # (NEVER a shell), a workspace-validated file/node target, a tight timeout,
@@ -808,6 +844,17 @@ def _pytest_runner_ok(argv: list[str], root: Path, cfg) -> bool:
     if hit is not None:
         return True
     try:
+        from .. import confinement
+        if confinement.is_strict_context(cfg):
+            _resolved, env = _strict_resolved_execution_env(root)
+            res = confinement.run_confined(
+                argv + ["--version"], root=Path(root), timeout=15, cwd=Path(root),
+                env=env, cfg=cfg, max_output=4096,
+                cancel_event=_session_cancel_event())
+            if res.ok:
+                cache[key] = argv
+                return True
+            return False
         resolved, env = _resolved_execution_env(cfg, root)
         rc, _out, stopped, _el = proc.run(
             argv + ["--version"], cwd=root, timeout=15, max_output=4096,
@@ -871,6 +918,14 @@ def _run_test_runner(root: Path, cfg) -> list[str] | None:
             candidates.append(argv)
     if shutil.which("pytest"):
         candidates.append(["pytest"])
+    try:
+        from .. import confinement
+        if confinement.is_strict_context(cfg):
+            # Strict grading always runs the canonical interpreter argv; the
+            # confined execution + refusal path lives in tool_run_test.
+            return [sys.executable, "-m", "pytest"]
+    except Exception:
+        pass
     for argv in candidates:
         if _pytest_runner_ok(argv, root, cfg):
             return list(argv)
@@ -975,20 +1030,36 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-        bin_dirs=resolved.bin_dirs)
-    if stopped == "error":
-        return f"ERROR: could not run the Node tests: {str(out)[:300]}"
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run the Node tests under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+            bin_dirs=resolved.bin_dirs)
+        if stopped == "error":
+            return f"ERROR: could not run the Node tests: {str(out)[:300]}"
     try:
         from .. import memory
         memory.observe_command(root, display, rc == 0 and stopped == "",
@@ -1158,20 +1229,36 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-        bin_dirs=resolved.bin_dirs)
-    if stopped == "error":
-        return f"ERROR: could not run the tests: {str(out)[:300]}"
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run the tests under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+            bin_dirs=resolved.bin_dirs)
+        if stopped == "error":
+            return f"ERROR: could not run the tests: {str(out)[:300]}"
     try:
         from .. import memory
         memory.observe_command(root, display, rc == 0 and stopped == "",
@@ -1585,48 +1672,64 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
-    # of the project root (also a Windows sandbox writable dir and temp env).
-    from .. import testsel as testsel_mod
-    scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
-    run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
-    env = dict(env)
-    env.update(testsel_mod._pytest_temp_env(scratch))
     plugin_retry_note = ""
-    try:
-        rc, out, stopped, _elapsed = proc.run(
-            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-            max_output=cap, env=env,
-            cancel_event=_session_cancel_event(),
-            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-            writable_dirs=(Path(scratch),),
-            bin_dirs=resolved.bin_dirs)
-        if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
-            initial_rc = rc
-            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run pytest under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
+        # of the project root (also a Windows sandbox writable dir and temp env).
+        from .. import testsel as testsel_mod
+        scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+        run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
+        env = dict(env)
+        env.update(testsel_mod._pytest_temp_env(scratch))
+        try:
             rc, out, stopped, _elapsed = proc.run(
-                run_argv + retry_flags, cwd=root, timeout=timeout,
-                idle_timeout=timeout, max_output=cap, env=retry_env,
+                run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+                max_output=cap, env=env,
                 cancel_event=_session_cancel_event(),
                 windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
                 sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
                 writable_dirs=(Path(scratch),),
                 bin_dirs=resolved.bin_dirs)
-            flags_str = " ".join(retry_flags)
-            display = f"{display} {flags_str}"[:200]
-            plugin_retry_note = (
-                "[note: initial pytest run failed due to missing pytest "
-                f"plugin/addopts (exit {initial_rc}); automatically retried "
-                f"with `{flags_str}`]"
-            )
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+            if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
+                initial_rc = rc
+                retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+                rc, out, stopped, _elapsed = proc.run(
+                    run_argv + retry_flags, cwd=root, timeout=timeout,
+                    idle_timeout=timeout, max_output=cap, env=retry_env,
+                    cancel_event=_session_cancel_event(),
+                    windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                    sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                    writable_dirs=(Path(scratch),),
+                    bin_dirs=resolved.bin_dirs)
+                flags_str = " ".join(retry_flags)
+                display = f"{display} {flags_str}"[:200]
+                plugin_retry_note = (
+                    "[note: initial pytest run failed due to missing pytest "
+                    f"plugin/addopts (exit {initial_rc}); automatically retried "
+                    f"with `{flags_str}`]"
+                )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     if stopped == "error":
         return f"ERROR: could not run pytest: {str(out)[:300]}"
 
@@ -1764,6 +1867,14 @@ def _broker_approve_capability(
             or str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower() == "plan"
             or not security.permission_broker_active()):
         return disabled_msg
+    root = getattr(index, "root", "") or ""
+    # An explicit denial earlier in this task is terminal for the same
+    # operation/target: never re-prompt or let a retry slip through.
+    prior = security.permission_denial_for(
+        cfg, action=action, target=detail, root=root)
+    if prior:
+        _note_broker_refusal(cfg, action, detail, root)
+        return prior
     summary = f"{action}: `{detail[:120]}`" if detail else f"Allow `{action}`"
     allowed, msg = security.request_permission(
         category=security.CAT_MODE_ESCALATION,
@@ -1773,9 +1884,33 @@ def _broker_approve_capability(
         reason=f"{setting_key} is off in the config",
         key=f"{setting_key}:{action}:{detail}",
         setting_key=setting_key,
-        project_root=str(getattr(index, "root", "") or ""),
+        project_root=str(root),
     )
-    return "" if allowed else msg
+    if allowed:
+        return ""
+    refusal = msg or security.DENIED_MESSAGE
+    security.record_permission_denial(
+        cfg, action=action, target=detail or action, root=root,
+        category=security.CAT_MODE_ESCALATION, setting_key=setting_key,
+        key=f"{setting_key}:{action}:{detail}", message=refusal)
+    _note_broker_refusal(cfg, action, detail, root)
+    return refusal
+
+
+def _note_broker_refusal(cfg, action: str, detail: str, root) -> None:
+    """Record a denied file mutation in the task refusal ledger so a refused
+    write cannot leave the task reported as a clean success (BUG-03/R13-F3)."""
+    if not security.is_file_mutation_action(action):
+        return
+    try:
+        from .write import _note_refusal
+        if action == "move" and " -> " in str(detail or ""):
+            for part in str(detail).split(" -> ", 1):
+                _note_refusal(cfg, part.strip())
+        else:
+            _note_refusal(cfg, str(detail or "").strip())
+    except Exception:
+        pass
 
 
 def tool_screenshot(index, cfg, client, command: str = "", file: str = "",
@@ -2428,6 +2563,33 @@ def _build_child_cfg(
     from .. import session_ctx
     from ..loop.types import detach_task_context
     child = session_ctx.clone_config(base_cfg)
+    # WP-9630: descendants share the root action recorder and carry their
+    # own role/child scope tags; a child's actions aggregate into the root
+    # log without duplicating entries.
+    _rec = (getattr(parent_cfg, "_action_recorder", None)
+            or getattr(base_cfg, "_action_recorder", None))
+    if _rec is not None:
+        try:
+            child._action_recorder = _rec
+        except Exception:
+            pass
+    try:
+        child._action_source = "subagent"
+        child._action_source_override = ""
+        child._action_role = str(role or "subagent")
+        child._action_parent_action_id = (
+            getattr(parent_cfg, "_action_parent_action_id", None)
+            if getattr(parent_cfg, "_action_parent_action_id", None) is not None
+            else getattr(base_cfg, "_action_parent_action_id", None))
+    except Exception:
+        pass
+    # WP-9306 §3: the child shares the root economy execution state through
+    # the usage lineage -- the same root allowances, never a fresh budget
+    # (opt-in; inert without cfg._economy_execution_state).
+    try:
+        inherit_economy_state(parent_cfg, child)
+    except Exception:
+        pass
     try:
         child._task_context = detach_task_context(parent_cfg)
     except Exception:
@@ -2449,7 +2611,8 @@ def _build_child_cfg(
         child._root = str(root)
     for scratch in (
         "_backup_dir", "_task_reads", "_task_allowlist", "_task_mutations",
-        "_task_preexisting", "_agent", "_steer", "_conversation_context",
+        "_task_append_receipts", "_task_preexisting", "_agent", "_steer",
+        "_conversation_context",
         "_prior_turn_failure", "_role_clients", "_scout_clients",
         "_specialist_clients",
     ):
@@ -2577,9 +2740,21 @@ def _prepare_child_plan_item(
     allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
     avail = getattr(cfg, "_available_profiles", None)
 
-    parent_prof, _ = delegation_plan.resolve_profile_ref(
+    parent_prof, parent_issues = delegation_plan.resolve_profile_ref(
         cfg, "", available_profiles=avail,
     )
+    # WP-9618 Repair 1: never synthesize a parent ProfileResolution that
+    # ignores policy issues/denials from resolve_profile_ref. A policy denial
+    # (hybrid consent missing, spend cap, custom rule, ...) blocks BEFORE any
+    # child is planned or spawned -- not after it was already allowed through.
+    if parent_prof is None and parent_issues:
+        msg = "; ".join(i.message for i in parent_issues) \
+            or "model policy denied delegation"
+        return None, f"ERROR: {msg}"
+    blocking_parent = [i for i in parent_issues if i.blocking]
+    if blocking_parent:
+        msg = "; ".join(i.message for i in blocking_parent)
+        return None, f"ERROR: {msg}"
     if parent_prof is None:
         parent_prof = delegation_plan.ProfileResolution(
             requested_ref="",
@@ -2616,11 +2791,28 @@ def _prepare_child_plan_item(
                 f"ERROR: hosted delegation to '{prof_res.profile_name}' ({prof_res.model_id}) "
                 "is refused because auto_route_allow_hosted is false or local_only is active."
             )
+        cfg_ep = str(getattr(cfg, "base_url", "") or "").rstrip("/")
+        cfg_model = str(getattr(cfg, "model", "") or "")
+        client_cfg = getattr(client, "cfg", None) if client is not None else None
+        cli_ep = str(getattr(client_cfg, "base_url", "") or "").rstrip("/") if client_cfg is not None else cfg_ep
+        cli_model = str(getattr(client_cfg, "model", "") or "") if client_cfg is not None else cfg_model
+        prof_ep = str(prof_res.base_url or "").rstrip("/")
+        prof_model = str(prof_res.model_id or "")
+        client_matches_prof = (
+            client is not None
+            and (not prof_ep or prof_ep == cli_ep)
+            and (not prof_model or prof_model == cli_model)
+        )
+        cfg_matches_prof = (
+            (not prof_ep or prof_ep == cfg_ep)
+            and (not prof_model or prof_model == cfg_model)
+        )
         same_as_parent = (
             parent_prof.profile_name
             and prof_res.profile_name == parent_prof.profile_name
             and not prof_res.thinking_effort
-            and client is not None
+            and client_matches_prof
+            and cfg_matches_prof
         )
         if same_as_parent:
             item_client = client
@@ -2648,26 +2840,91 @@ def _prepare_child_plan_item(
             item_base_cfg = derived
             needs_client = True
     else:
-        if client is None:
-            return None, "ERROR: task needs a model client."
-        if parent_prof.is_hosted and local_only:
-            return None, (
-                f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
-                "is refused because local_only is active."
-            )
-        cli_err = _verify_profile_client(
-            client,
-            getattr(cfg, "model", "") or parent_prof.model_id,
-            parent_prof.profile_name,
-            is_hosted=parent_prof.is_hosted,
-            probe_new=False,
+        cfg_ep = str(getattr(cfg, "base_url", "") or "").rstrip("/")
+        cfg_model = str(getattr(cfg, "model", "") or "")
+        client_cfg = getattr(client, "cfg", None) if client is not None else None
+        cli_ep = str(getattr(client_cfg, "base_url", "") or "").rstrip("/") if client_cfg is not None else cfg_ep
+        cli_model = str(getattr(client_cfg, "model", "") or "") if client_cfg is not None else cfg_model
+        prof_ep = str(parent_prof.base_url or "").rstrip("/")
+        prof_model = str(parent_prof.model_id or "")
+        cfg_differs = bool(
+            (prof_ep and prof_ep != cfg_ep)
+            or (prof_model and prof_model != cfg_model)
         )
-        if cli_err:
-            return None, cli_err
-        prof_res = parent_prof
-        item_client = client
-        item_base_cfg = cfg
-        needs_client = False
+        client_matches_prof = bool(
+            client is not None
+            and client_cfg is not None
+            and (not prof_ep or prof_ep == cli_ep)
+            and (not prof_model or prof_model == cli_model)
+        )
+        if cfg_differs or (client is not None and client_cfg is not None and not client_matches_prof):
+            # WP-9618 Repair 2: policy redirected the empty-profile target to a
+            # different route than the parent cfg/client (e.g. hosted-active +
+            # local profile under hybrid local-first or fixed_model pin). Never
+            # assign the hosted parent client/base_cfg -- derive the resolved
+            # target config and only reuse client when it already targets that
+            # exact resolved endpoint/model.
+            if parent_prof.is_hosted and local_only:
+                return None, (
+                    f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
+                    "is refused because local_only is active."
+                )
+            derived = None
+            if parent_prof.profile_name and parent_prof.profile_name in (
+                getattr(cfg, "profiles", None) or {}
+            ):
+                derived = roles.derive_config(cfg, parent_prof.profile_name)
+            if derived is None:
+                from .. import model_policy as _mp
+                pol_res = _mp.resolve_cfg_route(cfg, profile_ref="")
+                if pol_res.configured and pol_res.route is not None:
+                    derived = _mp.apply_route_to_cfg(
+                        cfg, pol_res.route,
+                        selected_profile=pol_res.selected_profile)
+            if derived is None:
+                return None, (
+                    f"ERROR: could not derive config for policy-resolved "
+                    f"profile '{parent_prof.profile_name}'."
+                )
+            prof_res = parent_prof
+            eff_profile = parent_prof.profile_name or eff_profile
+            item_base_cfg = derived
+            if client_matches_prof:
+                cli_err = _verify_profile_client(
+                    client,
+                    parent_prof.model_id,
+                    parent_prof.profile_name,
+                    is_hosted=parent_prof.is_hosted,
+                    probe_new=False,
+                )
+                if cli_err:
+                    return None, cli_err
+                item_client = client
+                needs_client = False
+            else:
+                item_client = None
+                needs_client = True
+        else:
+            if client is None:
+                return None, "ERROR: task needs a model client."
+            if parent_prof.is_hosted and local_only:
+                return None, (
+                    f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
+                    "is refused because local_only is active."
+                )
+            cli_err = _verify_profile_client(
+                client,
+                parent_prof.model_id or getattr(cfg, "model", ""),
+                parent_prof.profile_name,
+                is_hosted=parent_prof.is_hosted,
+                probe_new=False,
+            )
+            if cli_err:
+                return None, cli_err
+            prof_res = parent_prof
+            item_client = client
+            item_base_cfg = cfg
+            needs_client = False
 
     independent = (
         delegation_plan.is_independent_verification(parent_prof, prof_res)
@@ -2793,6 +3050,27 @@ def _run_prepared_child(
             "cross_family": False,
         }
 
+    # WP-9306 §3: per-child admission against the root economy child budget,
+    # enforced BEFORE the child is spawned (opt-in; inert without
+    # cfg._economy_execution_state; a refusal never consumes budget).
+    _eco_child, _child_ok = economy_child_gate(parent_cfg)
+    if not _child_ok:
+        return {
+            "ok": False,
+            "role": role,
+            "session_id": sid,
+            "profile": prof_res.profile_name,
+            "model": prof_res.model_id,
+            "digest": "",
+            "error": "economy execution bound reached: the child budget for "
+                     "this root task is exhausted",
+            "spans": [],
+            "files_touched": [],
+            "worktree_branch": worktree_branch,
+            "independent_verification": False,
+            "cross_family": False,
+        }
+
     if item_client is None and prepared.get("needs_client"):
         item_client, cli_err = _resolve_and_verify_child_client(
             prepared, parent_client=prepared.get("parent_client"),
@@ -2837,6 +3115,16 @@ def _run_prepared_child(
         root=child_root,
         parent_cfg=parent_cfg,
     )
+    try:
+        child_cfg._action_role = str(role or "subagent")
+        child_cfg._action_child_id = str(sid)
+        child_cfg._action_source = "subagent"
+        child_cfg._action_source_override = ""
+        if getattr(parent_cfg, "_action_parent_action_id", None) is not None:
+            child_cfg._action_parent_action_id = getattr(
+                parent_cfg, "_action_parent_action_id", None)
+    except Exception:
+        pass
     use_interleaved = _child_uses_interleaved(child_cfg, item_client)
     t0 = time.monotonic()
 
@@ -3250,34 +3538,49 @@ def make_subagent_runner(
         if child_idx is None and child_root is not None:
             from ..index import Index
             child_idx = Index.load(child_root) or Index(child_root, [])
-        res = _run_prepared_child(
-            eff_prepared,
-            parent_cfg=parent_cfg,
-            child_root=child_root,
-            child_idx=child_idx,
-            persist_root=parent_root or child_root,
-            child_session_id=eff_prepared["session_id"] or child_ctx.session_id,
-            parent_agent=parent_agent,
-            parent_bus=parent_bus,
-            ws=ws,
-            cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
-            run_id=run_id,
-            parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
-        )
-        if outcomes_meta is not None:
-            with queue_lock:
-                outcomes_meta[res["session_id"]] = res
-        return subagent.SubagentOutcome(
-            role=res["role"],
-            session_id=res["session_id"],
-            ok=res["ok"],
-            digest=res["digest"],
-            spans=res["spans"],
-            worktree_branch=res["worktree_branch"],
-            verifier_family=res["profile"] if res["role"] == "verifier" else "",
-            cross_family=res["cross_family"],
-            error=res["error"],
-        )
+        # WP-9306 §3: concurrent fan-out admission against the root economy
+        # bound, enforced BEFORE the child runs (opt-in; inert without
+        # cfg._economy_execution_state). The slot is released when the child
+        # finishes; queued children inherit the same root allowances.
+        _fan_state, _fan_ok = economy_fan_out_gate(parent_cfg)
+        if not _fan_ok:
+            return subagent.SubagentOutcome(
+                spec.role, child_ctx.session_id, False, "", [],
+                error="economy execution bound reached: the concurrent "
+                      "fan-out limit for this root task is exhausted",
+            )
+        try:
+            res = _run_prepared_child(
+                eff_prepared,
+                parent_cfg=parent_cfg,
+                child_root=child_root,
+                child_idx=child_idx,
+                persist_root=parent_root or child_root,
+                child_session_id=eff_prepared["session_id"] or child_ctx.session_id,
+                parent_agent=parent_agent,
+                parent_bus=parent_bus,
+                ws=ws,
+                cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
+                run_id=run_id,
+                parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
+            )
+            if outcomes_meta is not None:
+                with queue_lock:
+                    outcomes_meta[res["session_id"]] = res
+            return subagent.SubagentOutcome(
+                role=res["role"],
+                session_id=res["session_id"],
+                ok=res["ok"],
+                digest=res["digest"],
+                spans=res["spans"],
+                worktree_branch=res["worktree_branch"],
+                verifier_family=res["profile"] if res["role"] == "verifier" else "",
+                cross_family=res["cross_family"],
+                error=res["error"],
+            )
+        finally:
+            if _fan_state is not None:
+                _fan_state.release_fan_out()
 
     return _runner
 
@@ -3424,13 +3727,17 @@ def tool_task_dispatch(
 
     def _build_parent_ctx():
         if cur_sess is not None:
-            if cur_sess.client is None and client is not None:
+            _needs_action_cfg = (
+                getattr(cfg, "_action_recorder", None) is not None
+                and getattr(cur_sess, "cfg", None) is not cfg
+            )
+            if (cur_sess.client is None and client is not None)                     or _needs_action_cfg:
                 return session_ctx.SessionContext(
                     session_id=cur_sess.session_id,
                     root=root_path or cur_sess.root,
                     cfg=cfg,
                     idx=index,
-                    client=client,
+                    client=client if client is not None else cur_sess.client,
                     event_bus=cur_sess.event_bus,
                     permission_broker=cur_sess.permission_broker,
                     cancel_event=cur_sess.cancel_event,
@@ -3576,18 +3883,36 @@ def tool_task_dispatch(
             return err if err.startswith("ERROR") else f"ERROR: {err}"
         return f"SUBAGENT RESULT (role={prep['role']}, session_id={out.session_id}):\n{out.digest}"
 
-    res = _run_prepared_child(
-        prep,
-        parent_cfg=cfg,
-        child_root=root_path,
-        child_idx=index,
-        child_session_id=prep["session_id"],
-        parent_agent=parent,
-        parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
-        ws=ws,
-        cancel_event=cancel_ev,
-        parent_session_id=parent_sid,
-    )
+    # WP-9306 Repair 1 follow-up (F08 family): this direct dispatch path
+    # acquires the concurrent fan-out admission BEFORE the child admission
+    # inside _run_prepared_child -- the same order as the parallel runner
+    # path above. A refused spawn never consumes child budget
+    # (children_spawned stays unchanged), and the acquired slot is always
+    # released here (opt-in; inert without cfg._economy_execution_state).
+    _eco_fan, _fan_ok = economy_fan_out_gate(cfg)
+    if not _fan_ok:
+        return ("ERROR: economy execution bound reached: the concurrent "
+                "fan-out limit for this root task is exhausted. Do the "
+                "work yourself with the existing tools.")
+    try:
+        res = _run_prepared_child(
+            prep,
+            parent_cfg=cfg,
+            child_root=root_path,
+            child_idx=index,
+            child_session_id=prep["session_id"],
+            parent_agent=parent,
+            parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
+            ws=ws,
+            cancel_event=cancel_ev,
+            parent_session_id=parent_sid,
+        )
+    finally:
+        if _eco_fan is not None:
+            try:
+                _eco_fan.release_fan_out()
+            except Exception:
+                pass
     return _format_single_outcome(res, parent_agent=parent)
 
 

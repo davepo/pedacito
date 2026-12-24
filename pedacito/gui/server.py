@@ -22,6 +22,8 @@ import logging
 import mimetypes
 import os
 import re
+import select as _select
+import socket as _socket
 import subprocess
 import sys
 import tempfile
@@ -493,6 +495,26 @@ _CLIENT_DISCONNECT = (
     ConnectionResetError,
 )
 
+# Per-request callbacks registered by a route handler to run only after the
+# response has been fully written and flushed to the client.  Keeping this
+# thread-local avoids cross-request bleed on the threaded HTTP server.
+_AFTER_RESPONSE = threading.local()
+
+
+def defer_after_response(callback) -> bool:
+    """Run ``callback`` after the current route response is flushed.
+
+    Returns True when queued for the active HTTP request, False when there is
+    no active request (direct/embedded invocation) and the callback was run
+    immediately to preserve the route's synchronous behavior.
+    """
+    queue = getattr(_AFTER_RESPONSE, "callbacks", None)
+    if queue is None:
+        callback()
+        return False
+    queue.append(callback)
+    return True
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "PedacitoGUI"
@@ -540,16 +562,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send(self, code: int, body: bytes, ctype: str,
-              cors_origin: str | None = None) -> None:
+              cors_origin: str | None = None) -> bool:
         try:
             self._headers(code, ctype, len(body), cors_origin=cors_origin)
             self.wfile.write(body)
+            self.wfile.flush()
+            return True
         except _CLIENT_DISCONNECT:
-            return
+            return False
 
-    def _json(self, code: int, obj) -> None:
-        self._send(code, json.dumps(obj, default=str).encode(),
-                   "application/json")
+    def _json(self, code: int, obj) -> bool:
+        return self._send(code, json.dumps(obj, default=str).encode(),
+                          "application/json")
 
     def _static(self, name: str) -> None:
         if name in ("", "/"):
@@ -978,22 +1002,35 @@ class _Handler(BaseHTTPRequestHandler):
             return
         scope = (session_ctx.use_session(session_ctx.SessionContext(session_id=sid))
                  if sid else contextlib.nullcontext())
+        after: list = []
+        _AFTER_RESPONSE.callbacks = after
+        delivered = False
         try:
-            with scope:
-                res = route(query, body) if body is not None else route(query)
-        except ConfigError as e:
-            self._json(400, {"ok": False, "detail": str(e)})
-            return
-        except Exception as e:
-            print(f"[gui] {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
-            self._json(500, {"ok": False, "detail": f"{type(e).__name__}: {e}"})
-            return
-        if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], (bytes, bytearray)):
-            code, raw, ctype = res
-            self._send(code, bytes(raw), str(ctype))
-            return
-        code, obj = res
-        self._json(code, obj)
+            try:
+                with scope:
+                    res = route(query, body) if body is not None else route(query)
+            except ConfigError as e:
+                self._json(400, {"ok": False, "detail": str(e)})
+                return
+            except Exception as e:
+                print(f"[gui] {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
+                self._json(500, {"ok": False, "detail": f"{type(e).__name__}: {e}"})
+                return
+            if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], (bytes, bytearray)):
+                code, raw, ctype = res
+                delivered = self._send(code, bytes(raw), str(ctype))
+                return
+            code, obj = res
+            delivered = self._json(code, obj)
+        finally:
+            if getattr(_AFTER_RESPONSE, "callbacks", None) is after:
+                _AFTER_RESPONSE.callbacks = None
+            if delivered:
+                for callback in after:
+                    try:
+                        callback()
+                    except Exception:
+                        _LOG.exception("after-response callback failed")
 
     def _events(self, query) -> None:
         """Server-Sent Events: everything after `since` (or Last-Event-ID).
@@ -1017,16 +1054,27 @@ class _Handler(BaseHTTPRequestHandler):
             self._headers(200, "text/event-stream", None)
             self.wfile.write(b"retry: 1500\n\n")
             self.wfile.flush()
+            next_keepalive = time.monotonic() + 15.0
             while not bus.closed:
-                events, resync = bus.wait(last, 15.0)
+                # Poll the bus in short slices so a client that closed its
+                # EventSource (tab switch/close/reload) is noticed promptly.
+                # Writing to a half-closed TCP peer only fails after a second
+                # keepalive (~30s), which stranded rapid-switch sockets/threads.
+                events, resync = bus.wait(last, 0.25)
+                if self._sse_client_gone():
+                    return
                 if resync:
                     self.wfile.write(b"event: resync\ndata: {}\n\n")
                     self.wfile.flush()
                     return
                 if not events:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
+                    now = time.monotonic()
+                    if now >= next_keepalive:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        next_keepalive = now + 15.0
                     continue
+                next_keepalive = time.monotonic() + 15.0
                 chunk = []
                 for e in events:
                     last = e["seq"]
@@ -1036,6 +1084,26 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (*_CLIENT_DISCONNECT, OSError, ValueError):
             return
+
+    def _sse_client_gone(self) -> bool:
+        """True when the SSE client closed its end of the connection.
+
+        The event loop only writes on keepalives/events, so a peer FIN would
+        otherwise sit unnoticed (and half-closed writes can succeed once,
+        leaving the handler/socket alive for ~30s). A non-consuming peek sees
+        EOF immediately without stealing any pipelined request bytes."""
+        try:
+            if self.connection.fileno() < 0:
+                return True
+            readable, _w, _x = _select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            peek = self.connection.recv(1, _socket.MSG_PEEK)
+            return peek == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError, AttributeError):
+            return True
 
 
 def shutdown_server() -> None:

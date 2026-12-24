@@ -21,6 +21,7 @@ import fnmatch
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -233,6 +234,20 @@ def _shared_prefix_eligible(cfg) -> bool:
 def child_config(cfg):
     """A read-only copy of `cfg` for a child agent."""
     child = copy.copy(cfg)
+    # WP-9630: the child shares the root's private action recorder (same
+    # thread-safe ledger) and is tagged with its own role/child/parent scope.
+    try:
+        rec = getattr(cfg, "_action_recorder", None)
+        if rec is not None:
+            child._action_recorder = rec
+        child._action_source = "subagent"
+        child._action_source_override = ""
+        child._action_role = str(getattr(cfg, "_subagent_role", "") or "explore")
+        child._action_child_id = f"child_{uuid.uuid4().hex[:8]}"
+        child._action_parent_action_id = getattr(
+            cfg, "_action_parent_action_id", None)
+    except Exception:
+        pass
     # ARCH-23: `copy.copy(cfg)` aliases the parent's mutable runtime blackboard
     # (`cfg._*` dict/list/set attrs). Give the child a fresh, isolated
     # `TaskRunContext` so it never mutates the parent's in-flight state.
@@ -243,6 +258,14 @@ def child_config(cfg):
         pass
     depth = int(getattr(cfg, "_depth", 0) or 0) + 1
     child._depth = depth
+    # WP-9306 §3: a descendant inherits the root economy execution state
+    # through the usage lineage -- the same root allowances, never a fresh
+    # budget (opt-in; inert without cfg._economy_execution_state).
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, child)
+    except Exception:
+        pass
     for flag in ("allow_write", "allow_shell", "allow_browser",
                  "allow_screenshots", "allow_mcp", "enable_mcp",
                  "allow_fetch", "enable_web",
@@ -257,7 +280,8 @@ def child_config(cfg):
     child.__dict__.pop("_steer", None)
     child.log_events = getattr(cfg, "log_events", True)
     for scratch in ("_backup_dir", "_task_reads", "_task_allowlist",
-                    "_task_mutations", "_task_preexisting", "_agent"):
+                    "_task_mutations", "_task_append_receipts",
+                    "_task_preexisting", "_agent"):
         child.__dict__.pop(scratch, None)
     # WP-4005: a subagent can only ever NARROW the parent's capabilities. The
     # parent's policy (cfg.policy or the bound session's) is intersected into a
@@ -305,6 +329,30 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
         return "ERROR: task needs a model client."
     if int(getattr(cfg, "_depth", 0) or 0) >= max_depth(cfg):
         return "ERROR: sub-agent depth limit reached; do this yourself."
+    # WP-9306 §3: child + concurrent fan-out admission against the root
+    # economy budget, enforced BEFORE the child is spawned (opt-in: inert
+    # without cfg._economy_execution_state; a refusal never consumes budget).
+    # WP-9306 Repair 1 (F08): the fan-out slot is acquired FIRST and the
+    # child slot second, so a refused spawn (fan-out limit reached) never
+    # consumes children_spawned; if the child admission is then refused,
+    # the fan-out slot acquired here is released immediately.
+    from .tools import navigation as _nav_mod
+    _eco_fan, _fan_ok = _nav_mod.economy_fan_out_gate(cfg)
+    if not _fan_ok:
+        return ("ERROR: economy execution bound reached: the concurrent "
+                "fan-out limit for this root task is exhausted. Do the work "
+                "yourself with the existing tools.")
+    _eco_child, _child_ok = _nav_mod.economy_child_gate(cfg)
+    if not _child_ok:
+        if _eco_fan is not None:
+            try:
+                _eco_fan.release_fan_out()
+            except Exception:
+                pass
+        return ("ERROR: economy execution bound reached: the child budget "
+                "for this root task is exhausted. Do the work yourself with "
+                "the existing tools.")
+    _fan_state = _eco_fan
     from .agent import Agent
     from .explain import EXPLAIN_GATHER_BASE
 
@@ -323,58 +371,62 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
         except Exception:
             gather_client = client
 
-    child_cfg = child_config(cfg)
-    # Single-slot shared-prefix forking: with no scout on a local tiny/small
-    # profile, reuse the parent's System Prompt + First User Turn byte-for-byte
-    # and append the helper brief, instead of wiping the server's cached KV.
-    seed: list[dict] = []
-    if parent is not None and not scout_active and _shared_prefix_eligible(cfg):
-        parent_msgs = getattr(parent, "_messages", None) or []
-        if (len(parent_msgs) >= 2
-                and parent_msgs[0].get("role") == "system"
-                and parent_msgs[1].get("role") == "user"):
-            seed = [dict(m) for m in parent_msgs[:2]]
-
-    child = Agent(index, gather_client, child_cfg)
-    prev_site = getattr(gather_client, "site", "")
     try:
-        gather_client.site = "subagent"
-        gathered = child.gather(brief, verbose=False,
-                                base=EXPLAIN_GATHER_BASE
-                                + "\n\n" + SUBAGENT_BASE_NOTE,
-                                prefix_messages=seed or None)
-        digest = child.answer(brief, gathered, system=DIGEST_SYSTEM,
-                              include_edit_format=False, stream=False,
-                              max_tokens=700)
-    except Exception as e:                          # a child never kills the parent
-        return f"ERROR: helper agent failed ({type(e).__name__}: {str(e)[:160]})."
+        child_cfg = child_config(cfg)
+        # Single-slot shared-prefix forking: with no scout on a local tiny/small
+        # profile, reuse the parent's System Prompt + First User Turn byte-for-byte
+        # and append the helper brief, instead of wiping the server's cached KV.
+        seed: list[dict] = []
+        if parent is not None and not scout_active and _shared_prefix_eligible(cfg):
+            parent_msgs = getattr(parent, "_messages", None) or []
+            if (len(parent_msgs) >= 2
+                    and parent_msgs[0].get("role") == "system"
+                    and parent_msgs[1].get("role") == "user"):
+                seed = [dict(m) for m in parent_msgs[:2]]
+
+        child = Agent(index, gather_client, child_cfg)
+        prev_site = getattr(gather_client, "site", "")
+        try:
+            gather_client.site = "subagent"
+            gathered = child.gather(brief, verbose=False,
+                                    base=EXPLAIN_GATHER_BASE
+                                    + "\n\n" + SUBAGENT_BASE_NOTE,
+                                    prefix_messages=seed or None)
+            digest = child.answer(brief, gathered, system=DIGEST_SYSTEM,
+                                  include_edit_format=False, stream=False,
+                                  max_tokens=700)
+        except Exception as e:                          # a child never kills the parent
+            return f"ERROR: helper agent failed ({type(e).__name__}: {str(e)[:160]})."
+        finally:
+            gather_client.site = prev_site
+            # Drop the child's ephemeral turns: only its digest + evidence cross
+            # the boundary back to the parent.
+            try:
+                del child._messages[len(seed):]
+            except (AttributeError, TypeError):
+                pass
+        digest = (digest or "").strip()
+        spans = []
+        if parent is not None and hasattr(parent, "absorb_subagent_evidence"):
+            try:
+                spans = parent.absorb_subagent_evidence(child)
+            except Exception:
+                spans = []
+        if not digest:
+            steps = "; ".join(getattr(child, "steps_log", [])[:6]) or "no steps"
+            return f"HELPER RESULT: the helper produced no answer ({steps})."
+        if len(digest) > DIGEST_MAX_CHARS:
+            digest = digest[:DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
+        if spans and hasattr(parent, "append_subagent_evidence"):
+            try:
+                digest = parent.append_subagent_evidence(digest, spans)
+            except Exception:
+                pass
+        return ("HELPER RESULT (a read-only helper's digest; verify what you will "
+                "rely on):\n" + digest)
     finally:
-        gather_client.site = prev_site
-        # Drop the child's ephemeral turns: only its digest + evidence cross
-        # the boundary back to the parent.
-        try:
-            del child._messages[len(seed):]
-        except (AttributeError, TypeError):
-            pass
-    digest = (digest or "").strip()
-    spans = []
-    if parent is not None and hasattr(parent, "absorb_subagent_evidence"):
-        try:
-            spans = parent.absorb_subagent_evidence(child)
-        except Exception:
-            spans = []
-    if not digest:
-        steps = "; ".join(getattr(child, "steps_log", [])[:6]) or "no steps"
-        return f"HELPER RESULT: the helper produced no answer ({steps})."
-    if len(digest) > DIGEST_MAX_CHARS:
-        digest = digest[:DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
-    if spans and hasattr(parent, "append_subagent_evidence"):
-        try:
-            digest = parent.append_subagent_evidence(digest, spans)
-        except Exception:
-            pass
-    return ("HELPER RESULT (a read-only helper's digest; verify what you will "
-            "rely on):\n" + digest)
+        if _fan_state is not None:
+            _fan_state.release_fan_out()
 
 
 # --------------------------------------------------------------------------- #
@@ -644,7 +696,20 @@ def _child_context(
     from . import events as events_mod
     from . import security
 
-    cfg = session_ctx.clone_config(getattr(parent_ctx, "cfg", None))
+    parent_cfg_for_actions = getattr(parent_ctx, "cfg", None)
+    cfg = session_ctx.clone_config(parent_cfg_for_actions)
+    try:
+        rec = getattr(parent_cfg_for_actions, "_action_recorder", None)
+        if rec is not None:
+            cfg._action_recorder = rec
+        cfg._action_source = "subagent"
+        cfg._action_source_override = ""
+        cfg._action_role = str(spec.role or "subagent")
+        cfg._action_child_id = str(spec.child_id or "")
+        cfg._action_parent_action_id = getattr(
+            parent_cfg_for_actions, "_action_parent_action_id", None)
+    except Exception:
+        pass
     # ARCH-18: a child is exactly one level deeper and may never spawn another
     # subagent (recursive allow_subagents / fork_subagents are disabled), so a
     # fan-out can never blow past the depth cap.
@@ -662,6 +727,13 @@ def _child_context(
         pass
     approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
     run_root = Path(root) if root is not None else getattr(parent_ctx, "root", None)
+    # WP-9306 §3: the child shares the root economy allowances (same root
+    # identity and counters); it can never acquire a fresh budget.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(getattr(parent_ctx, "cfg", None), cfg)
+    except Exception:
+        pass
 
     # ARCH-18: resolve the verifier's REAL model via `roles.client_for` /
     # `spec.profile` (a distinct family where configured) instead of reusing the
@@ -673,23 +745,25 @@ def _child_context(
         # explicitly (so the child runs on the resident model, not the parent).
         client = client_override
     elif spec.role == "verifier":
-        try:
-            from . import roles
-            profile = str(getattr(spec, "profile", "") or "").strip()
-            verifier_client = client
-            if profile:
-                derived = roles.derive_config(cfg, profile)
-                if derived is not None:
-                    from .llm import LLMClient
-                    verifier_client = LLMClient(derived)
-                else:
-                    verifier_client = roles.client_for(cfg, "verifier", client)
+        # WP-9618 Repair 1: policy denials and derive failures must block the
+        # verifier child here -- never swallow them back to cfg/parent.
+        from . import roles
+        profile = str(getattr(spec, "profile", "") or "").strip()
+        verifier_client = client
+        if profile:
+            derived = roles.derive_config(cfg, profile)
+            if derived is not None:
+                from .llm import LLMClient
+                verifier_client = LLMClient(derived)
             else:
+                from . import model_policy as mp
+                if mp.cfg_policy_mode(cfg):
+                    raise mp.ModelPolicyError(f"unknown subagent profile {profile!r}")
                 verifier_client = roles.client_for(cfg, "verifier", client)
-            if verifier_client is not None:
-                client = verifier_client
-        except Exception:
-            client = getattr(parent_ctx, "client", None)
+        else:
+            verifier_client = roles.client_for(cfg, "verifier", client)
+        if verifier_client is not None:
+            client = verifier_client
 
     child = session_ctx.SessionContext(
         root=run_root,
@@ -701,6 +775,41 @@ def _child_context(
         parent_session_id=str(parent_ctx.session_id),
         mode="subagent",
     )
+    try:
+        parent_cfg = getattr(parent_ctx, "cfg", None)
+        parent_ident = session_ctx.usage_lineage_identity(parent_cfg)
+        parent_task = str(parent_ident.get("child_id")
+                          or parent_ident.get("root_task_id")
+                          or parent_ctx.session_id or "")
+        session_ctx.apply_usage_lineage(
+            cfg,
+            root_task_id=str(parent_ident.get("root_task_id")
+                             or getattr(cfg, "_root_task_id", "") or ""),
+            parent_task_id=parent_task,
+            child_id=str(spec.child_id or ""),
+            session_id=str(child.session_id),
+            campaign_id=str(parent_ident.get("campaign_id")
+                            or getattr(cfg, "_campaign_id", "") or ""),
+            actor=str(spec.role or "subagent"),
+            role=str(spec.role or "subagent"),
+            site="subagent",
+        )
+        try:
+            cfg._child_task_id = str(spec.child_id or "")
+            cfg._parent_task_id = parent_task
+            cfg._session_id = str(child.session_id)
+        except Exception:
+            pass
+        # WP-9621 B: trusted lineage identity propagates to the child, but a
+        # subagent never inherits cutover policy-write rights.  The machine
+        # surfaces read this fail-closed posture and present a delegated
+        # authority, which the frozen core refuses.
+        try:
+            cfg._cutover_delegated = True
+        except Exception:
+            pass
+    except Exception:
+        pass
     sink = _event_sink(run_root, cfg)
     bus = events_mod.SessionEventBus(child.session_id, sink=sink)
     child.event_bus = bus
@@ -842,13 +951,49 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
     cfg = getattr(parent_ctx, "cfg", None)
     profile = str(getattr(spec, "profile", "") or "").strip()
     child_cfg = cfg
-    if profile and cfg is not None:
-        try:
-            derived = roles.derive_config(cfg, profile)
+    if cfg is not None:
+        # WP-9618 Repair 1 & 2: run the SAME policy resolver as dispatch for
+        # BOTH explicit profiles AND empty-profile defaults (spec.profile == "").
+        # Denials (e.g. hybrid consent false on a hosted-only config) block
+        # before spawn, and policy-selected routes (e.g. hybrid local-first or
+        # fixed_model pin) become the resolved child target instead of keeping
+        # an unpoliced hosted parent config.
+        from . import model_policy as mp
+        policy_res = None
+        if mp.cfg_policy_mode(cfg):
+            policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
+            if policy_res.configured and (policy_res.decision is None
+                                          or not policy_res.decision.allowed):
+                reasons = (", ".join(policy_res.decision.reasons)
+                           if policy_res.decision else "denied")
+                target_label = (
+                    profile or str(getattr(cfg, "active_profile", "") or "default"))
+                raise mp.ModelPolicyError(
+                    f"model policy denied subagent target {target_label!r}: "
+                    f"{reasons}")
+        if profile:
+            derived = roles.derive_config(cfg, profile, _policy_res=policy_res)
+            if derived is None and policy_res is not None:
+                raise mp.ModelPolicyError(
+                    f"unknown subagent profile {profile!r}")
             if derived is not None:
                 child_cfg = derived
-        except Exception:
-            child_cfg = cfg
+                if policy_res is not None and policy_res.selected_profile:
+                    profile = policy_res.selected_profile
+        elif policy_res is not None and policy_res.configured:
+            sel_prof = str(policy_res.selected_profile or "")
+            profiles_map = getattr(cfg, "profiles", None) or {}
+            if sel_prof and sel_prof in profiles_map:
+                derived = roles.derive_config(
+                    cfg, sel_prof, _policy_res=policy_res)
+                if derived is not None:
+                    child_cfg = derived
+                    profile = sel_prof
+            elif policy_res.route is not None:
+                child_cfg = mp.apply_route_to_cfg(
+                    cfg, policy_res.route, selected_profile=sel_prof)
+                if sel_prof:
+                    profile = sel_prof
     base_url = str(getattr(child_cfg, "base_url", "") or "").strip() \
         if child_cfg is not None else ""
     model = str(getattr(child_cfg, "model", "") or "").strip() \
@@ -1625,9 +1770,21 @@ class SubagentScheduler:
             finally:
                 done.set()
 
-        with session_ctx.use_session(child):
-            session_ctx.spawn_thread_with_context(
-                _target, name=f"pedacito-subagent-{cid}")
+        try:
+            ident = session_ctx.usage_lineage_identity(getattr(child, "cfg", None))
+            root = getattr(child, "root", None) or getattr(self.parent_ctx, "root", None)
+            with session_ctx.use_session(child):
+                with session_ctx.usage_ledger_scope(
+                        getattr(child, "cfg", None), root,
+                        task_id=str(ident.get("root_task_id") or "") or None,
+                        **{k: v for k, v in ident.items()
+                           if k in session_ctx._USAGE_LINEAGE_FIELDS}):
+                    session_ctx.spawn_thread_with_context(
+                        _target, name=f"pedacito-subagent-{cid}")
+        except Exception:
+            with session_ctx.use_session(child):
+                session_ctx.spawn_thread_with_context(
+                    _target, name=f"pedacito-subagent-{cid}")
         start = time.monotonic()
         deadline = start + max_seconds if max_seconds > 0 else None
         error_kind = ""
@@ -2649,6 +2806,25 @@ class SubagentScheduler:
                                client_override=client_override)
         child.child_id = cid
         child.attempt_id = attempt
+        try:
+            if getattr(child, "cfg", None) is not None:
+                ident = session_ctx.usage_lineage_identity(child.cfg)
+                session_ctx.apply_usage_lineage(
+                    child.cfg,
+                    session_id=str(child.session_id),
+                    child_id=str(cid),
+                    role=str(spec.role or "subagent"),
+                    actor=str(spec.role or "subagent"),
+                    site="subagent",
+                    retry_of=(str(ident.get("parent_task_id") or "")
+                              if attempt > 1 else ""),
+                    attempt_index=int(attempt or 1),
+                    root_task_id=str(ident.get("root_task_id") or ""),
+                    parent_task_id=str(ident.get("parent_task_id") or ""),
+                    campaign_id=str(ident.get("campaign_id") or ""),
+                )
+        except Exception:
+            pass
         child.cancel_event = self._cancel_events[cid]
         child.dependency_evidence = self._evidence_for(spec)
         self._emit_start(spec, child, attempt)

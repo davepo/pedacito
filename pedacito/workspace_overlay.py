@@ -610,6 +610,11 @@ class VirtualWorkspace:
                 text, style = self._current(rel, path)
             except WorkspaceError as exc:
                 return Result(False, rel, str(exc))
+            if text is None:
+                refusal = security.unexpected_creation_refusal(
+                    self.cfg, self.root, rel, verb="edit")
+                if refusal:
+                    return Result(False, rel, refusal)
             res = self._scratch_apply(rel, text, style, edit)
             if not res.ok:
                 return res

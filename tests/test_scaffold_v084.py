@@ -285,6 +285,44 @@ def test_scaffold_write_gate_flags_broken_package_json(tmp_path):
     assert any("package.json" in i and "JSON" in i for i in issues)
 
 
+def test_scaffold_write_gate_flags_broken_pyproject_toml(tmp_path):
+    plan = _plan(["pyproject.toml", "main.py"])
+    (tmp_path / "main.py").write_text("def main():\n    return 0\n",
+                                      encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndescription = "\\"\n', encoding="utf-8")
+    issues = scaffold._scaffold_write_gate(tmp_path, plan, _cfg(),
+                                           verbose=False)
+    assert any("pyproject.toml" in i and "TOML" in i for i in issues)
+
+
+def test_apply_skeleton_escapes_special_pyproject_description(tmp_path):
+    import tomllib
+    spec_text = 'Build a "quoted"\\path tool.\n'
+    plan = scaffold.Plan(
+        "demo", "", [scaffold.PlannedFile("main.py", "entry")],
+        spec=scaffold.Spec(spec_text))
+    scaffold.apply_skeleton(tmp_path, plan, dry_run=False, verbose=False)
+    data = tomllib.loads((tmp_path / "pyproject.toml").read_text(
+        encoding="utf-8"))
+    assert data["project"]["description"] == 'Build a "quoted"\\path tool'
+
+
+def test_interface_and_completeness_reject_bare_self_path_stubs(tmp_path):
+    class Stub:
+        def chat_json(self, messages, schema, max_tokens=0, **kw):
+            return {"files": [
+                {"path": "calc.py", "code": "calc.py"},
+                {"path": "test_calc.py", "code": "test_calc.py"},
+            ]}
+
+    plan = _plan(["calc.py", "test_calc.py"])
+    assert scaffold.build_interface(plan, Stub(), _cfg(), verbose=False) == {}
+    assert not scaffold._stub_is_implemented("calc.py", "", "calc.py")
+    assert not scaffold._stub_is_implemented("test_calc.py", "",
+                                             "test_calc.py")
+
+
 def test_scaffold_write_gate_flags_comment_only_test_stub(tmp_path):
     plan = _plan(["tests/logic.test.js"])
     (tmp_path / "tests").mkdir(parents=True)

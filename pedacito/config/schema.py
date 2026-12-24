@@ -116,6 +116,11 @@ class Config:
     # own default).
     image_default_steps: int = 0
     timeout: float = 600.0
+    # Seconds without forward progress (response bytes or streamed tokens)
+    # before the client aborts a request as stalled. A stalled/crawling local
+    # backend used to keep a long client waiting/retrying for minutes; 0
+    # disables the progress watchdog (the hard `timeout` still applies).
+    progress_timeout: float = 120.0
     # Concurrent requests this endpoint can serve. Local servers default to
     # one stream; a local-moe server is always pinned to 1 (its prefill and
     # weight residency assume a single queue). 0 = let the runtime decide.
@@ -992,6 +997,43 @@ class Config:
     # routing ladder only when it is safe, "aggressive" also steps reasoning
     # effort down under budget pressure, "off" disables every hosted saving.
     cost_optimization: str = "auto"
+    # WP-9618 model policy (one explicit resolver in `model_policy.py`):
+    # "" preserves legacy routing. Otherwise one of economy, balanced,
+    # performance, fixed_model, hybrid, custom. Every mode still obeys
+    # local_only, grants, privacy, deadlines and spend ceilings.
+    model_policy_mode: str = ""
+    # Fixed-model pin or profile reference (`fixed_model` requires it). Pins
+    # model AND endpoint through retries, delegation and compaction.
+    model_policy_pin: str = ""
+    # Manual override profile/model reference: wins over mode ranking, never
+    # over the hard invariants.
+    model_policy_override: str = ""
+    # Set model_policy_mode = "custom" for ordered rules. To avoid a long-prompt
+    # surcharge above 50,000 input tokens OR switch at $10 spent, define an
+    # economy profile and put this list above any TOML tables:
+    # model_policy_rules = [ { when = { min_input_tokens = 50001 }, profile =
+    # "economy" }, { when = { min_cumulative_spend_usd = 10 }, profile = "economy" } ].
+    # Minimums are inclusive. Conditions in one rule must all match; the last
+    # satisfied rule wins. Other conditions: task_type, route_available,
+    # route_unavailable. Routing never grants permission or sets a spending
+    # limit. For a separate strict $15 cap set max_cost = 15.0 and
+    # strict_cost_budget = true on separate lines. Configure prices and an
+    # output bound for each billable profile.
+    model_policy_rules: list[dict] = field(default_factory=list)
+    # WP-9613 hybrid-assistance consent flags consumed by the policy resolver.
+    # Absence/false is NOT consent and hosted rescue is never silent.
+    hybrid_consent: bool = False
+    hybrid_consent_revoked: bool = False
+    hybrid_consent_provider: str = ""
+    # WP-9613 explicit one-use scoped rescue workflow settings.
+    hybrid_rescue_policy: str = "local_preferred"
+    hybrid_rescue_max_cost_usd: float = 2.0
+    hybrid_rescue_allowed_providers: tuple[str, ...] = ()
+    hybrid_rescue_allowed_categories: tuple[str, ...] = (
+        "file_content", "history", "logs", "tool_output", "summary", "public")
+    hybrid_rescue_max_sensitivity: str = "internal"
+    hybrid_rescue_allowed_endpoints: tuple[str, ...] = ()
+    hybrid_rescue_state_path: str = ""
     # Provider service tier preference: "auto" lets the cost router pick
     # flex/batch for latency-tolerant work; an explicit value pins it.
     service_tier: str = "auto"
@@ -1549,7 +1591,10 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
                  "package_registries", "workspace_roots",
-                 "allowed_read_roots", "allowed_write_roots")
+                 "allowed_read_roots", "allowed_write_roots",
+                 "hybrid_rescue_allowed_providers",
+                 "hybrid_rescue_allowed_categories",
+                 "hybrid_rescue_allowed_endpoints")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1585,7 +1630,12 @@ PROFILE_EXTRA_FIELDS = {"model_size_bytes": int, "sort_order": int,
                          "model_digest": str, "server_build": str,
                          "server_version": str, "runtime_version": str,
                          "hardware_id": str, "capability_overrides": dict,
-                         "calibration_overrides": dict}
+                         "calibration_overrides": dict,
+                         # WP-9306: optional validated economy routing table
+                         # (limits/quality/evidence policy). Validated by
+                         # model_policy.validate_economy_settings; absent
+                         # means legacy WP-9618 economy behavior.
+                         "economy": dict}
 
 PROFILE_SORT_MODES = (
     "manual",
@@ -1703,12 +1753,19 @@ _ENUM_FIELDS = {
                             "deepseek", "ddg"),
     "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
     "cost_optimization": ("auto", "aggressive", "off"),
+    "model_policy_mode": ("", "economy", "balanced", "performance",
+                          "fixed_model", "hybrid", "custom"),
+    "hybrid_rescue_policy": ("local_only", "local_preferred", "balanced",
+                             "quality_first", "custom"),
+    "hybrid_rescue_max_sensitivity": ("public", "internal", "private",
+                                      "confidential", "secret", "unknown"),
     "service_tier": ("auto", "standard", "flex", "batch"),
     "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
 }
 
 
-_ENUM_EMPTY_OK = ("prompt_pack", "answer_mode", "modality")
+_ENUM_EMPTY_OK = ("prompt_pack", "answer_mode", "modality",
+                  "model_policy_mode")
 
 
 class ConfigError(RuntimeError):

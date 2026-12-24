@@ -4,11 +4,48 @@ from __future__ import annotations
 import json
 import sys
 import time
+from functools import wraps
 
 from ..diagnostics import _close
 from ..errors import LLMError, RunCancelledError, _Transient
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, _content_plain_text
+
+
+def _reset_cutover_request_local(local) -> None:
+    """Clear per-request/per-attempt cutover bookkeeping (WP-9621 F01/F03)."""
+    local.cutover_tried = set()
+    local.cutover_prepared = None
+    local.cutover_dispatch_consumed = False
+
+
+def request_scope(fn):
+    """Keep route changes private to this call, including reentrant calls."""
+    @wraps(fn)
+    def scoped(self, *args, **kwargs):
+        local = self._request_local
+        outer = getattr(local, "binding", None)
+        if outer is None:
+            with self._binding_lock:
+                local.binding = vars(self).copy()
+            # A new top-level request starts with clean cutover bookkeeping;
+            # any route retargeting/replay state belongs only to this call.
+            _reset_cutover_request_local(local)
+        else:
+            local.binding = outer.copy()
+            local.binding.pop("dispatch", None)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            # Preserve reporting and retry cadence, never publish credentials
+            # or a prompt-dependent route back to the session.
+            finished = local.binding
+            local.binding = outer
+            self.last_cost_route = finished.get("last_cost_route")
+            self.last_policy_resolution = finished.get("last_policy_resolution")
+            if outer is None:
+                _reset_cutover_request_local(local)
+    return scoped
 
 
 def _normalize_tool_args(args) -> str:
@@ -54,6 +91,32 @@ def _turn_key(content, tool_calls) -> str:
         return "__calls__" + json.dumps(sorted(parts), sort_keys=True)
     except (TypeError, ValueError):
         return "__calls__" + repr(parts)
+
+
+class _ProgressTouchProxy:
+    """Forward a response while touching the attempt's progress watchdog for
+    every non-comment stream line (R10-F02 stall detection)."""
+
+    def __init__(self, resp, touch):
+        self._resp = resp
+        self._touch = touch
+
+    def iter_lines(self, *args, **kwargs):
+        for raw in self._resp.iter_lines(*args, **kwargs):
+            text = (raw.decode("utf-8", "replace")
+                    if isinstance(raw, bytes) else str(raw or ""))
+            if text and not text.startswith(":"):
+                try:
+                    self._touch()
+                except Exception:
+                    pass
+            yield raw
+
+    def close(self):
+        return self._resp.close()
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
 
 
 class _BaseTransportMixin:
@@ -149,7 +212,10 @@ class _BaseTransportMixin:
                 emit()
 
         def cancel_check() -> bool:
-            return self._cancel_requested(external_cancel)
+            if self._cancel_requested(external_cancel):
+                return True
+            fired = getattr(self, "_watch_fired", None)
+            return bool(fired()) if callable(fired) else False
 
         with self._active_response_lock:
             self._active_response = r
@@ -159,8 +225,11 @@ class _BaseTransportMixin:
                     return on_json_fallback(r.json())
                 finally:
                     _close(r)
+            touch = getattr(self, "_progress_touch", None)
+            stream_resp = (_ProgressTouchProxy(r, touch)
+                           if callable(touch) else r)
             parsed = parse_stream_fn(
-                r, on_text=on_text, on_reasoning=on_reasoning,
+                stream_resp, on_text=on_text, on_reasoning=on_reasoning,
                 cancel_check=cancel_check)
         except stream_cancelled_cls:
             cancelled = True

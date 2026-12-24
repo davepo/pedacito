@@ -204,10 +204,28 @@ def test_campaign_cli_plan_approve_status_list_report_self_check(
     assert check["is_editable_in_place"] is False
 
 
+def _verified_run_spec(tmp_path, goal):
+    """Spec with an explicit acceptance test so a real CLI run can Verify."""
+    spec = tmp_path / "run_spec.json"
+    spec.write_text(json.dumps({
+        "goal": goal,
+        "work_packages": [{
+            "wp_id": "WP-1",
+            "title": goal,
+            "target_files": ["generated.txt"],
+            "test_command": (
+                "python -c \"import pathlib; raise SystemExit("
+                "0 if pathlib.Path('generated.txt').is_file() else 1)\""),
+        }],
+    }), encoding="utf-8")
+    return spec
+
+
 def test_campaign_run_emits_completion_alert(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
+    spec = _verified_run_spec(tmp_path, "Run the campaign")
     code, out, err = _run(
-        capsys, ["campaign", "plan", "Run the campaign", "--json"])
+        capsys, ["campaign", "plan", "--spec", str(spec), "--json"])
     assert code == 0, err
     campaign_id = json.loads(out)["campaign_id"]
     assert _run(capsys, ["campaign", "approve", campaign_id])[0] == 0
@@ -247,7 +265,9 @@ def test_campaign_run_json_stdout_is_pure_json(tmp_path, monkeypatch, capsys):
     stdout; loop/progress noise ("--- looking things up ---", "[map: ...]")
     is diverted to stderr instead of corrupting the JSON for callers."""
     monkeypatch.chdir(tmp_path)
-    code, out, err = _run(capsys, ["campaign", "plan", "Run quietly", "--json"])
+    spec = _verified_run_spec(tmp_path, "Run quietly")
+    code, out, err = _run(
+        capsys, ["campaign", "plan", "--spec", str(spec), "--json"])
     assert code == 0, err
     campaign_id = json.loads(out)["campaign_id"]
     assert _run(capsys, ["campaign", "approve", campaign_id])[0] == 0

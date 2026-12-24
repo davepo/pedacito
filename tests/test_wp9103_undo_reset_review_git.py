@@ -483,3 +483,50 @@ def test_w030_git_status_stage_unstage_return_staged_tree_and_conflict_fallback(
     assert status_code == 200 and conflict_st["ok"] is True
     assert "init.txt" in conflict_st["conflicts"]
     assert conflict_st["staged_tree"] == ""
+
+
+def test_w030_non_stage_all_unbound_commit_rejects_drifted_index(gui):  # noqa: F811
+    """F-GP05-a: an unbound non-stage_all commit must never commit a drifted index."""
+    from pedacito.gui import core
+    root = gui.tmp / "proj_unbound_drift"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@t")
+    _git(root, "config", "user.name", "t")
+    (root / "calc.py").write_text("def add(a, b):\n    return a + b\n",
+                                  encoding="utf-8")
+    _git(root, "add", "calc.py")
+    _git(root, "commit", "-qm", "init")
+
+    core.STATE.root = root
+    core.STATE.cfg = SimpleNamespace(model="")
+
+    code, staged = gui.post("/api/git/stage", {"paths": ["calc.py"]})
+    assert code == 200 and staged["ok"] is True
+
+    # External `git add` drifts the index after the staged preview.
+    (root / "calc.py").write_text("def add(a, b):\n    return a - b\n",
+                                  encoding="utf-8")
+    _git(root, "add", "calc.py")
+    drifted_tree = _git(root, "write-tree")
+    assert drifted_tree != staged["staged_tree"]
+
+    count_before = _git(root, "rev-list", "--count", "HEAD")
+    code, body = gui.post("/api/git/commit", {
+        "message": "probe unbound stale commit",
+    })
+    assert code == 409, body
+    assert body.get("stale") is True
+    assert _git(root, "rev-list", "--count", "HEAD") == count_before
+    assert "return a - b" not in _git(root, "show", "HEAD:calc.py")
+
+    # A valid bound commit after a fresh preview succeeds.
+    code, fresh = gui.get("/api/git/status")
+    assert code == 200 and fresh["ok"] is True
+    code, done = gui.post("/api/git/commit", {
+        "message": "fix: calc subtraction",
+        "staged_tree": fresh["staged_tree"],
+        "branch": fresh["branch"],
+    })
+    assert code == 200 and done.get("ok") is True, done
+    assert "return a - b" in _git(root, "show", "HEAD:calc.py")

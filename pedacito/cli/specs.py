@@ -159,7 +159,7 @@ COMMAND_GROUPS = (
         "tests", "parsers")),
     ("Advanced & Power Tools", (
         "commit", "pr", "issue", "review", "fix-ci", "diagnose", "files",
-        "cost", "artifacts", "tools", "prompt", "rpc", "acp", "workspace",
+        "cost", "usage", "artifacts", "tools", "prompt", "rpc", "acp", "workspace",
         "bundle", "create-skill", "pkg", "audit", "import", "webcheck",
         "domcheck", "skills", "evidence", "rename", "codemod", "image", "update", "deps",
         "dataset", "train", "distill", "debug-report")),
@@ -575,6 +575,56 @@ COMMAND_SPECS = [
     {"name": "cost", "help": t_("cli.cmd.cost"), "args": [
         grp("common"),
         arg(("--tps",), type=float, default=25.0, help="your tokens/sec"),
+    ]},
+    {"name": "usage", "help": ot_(
+        "cli.cmd.usage", "read-only usage and cost evidence report"), "args": [
+        arg(("root_path",), nargs="?", default=None,
+            help="project directory (default: current directory)"),
+        arg(("--root",), default=None, help="project root"),
+        arg(("--scope",), choices=("session", "tree", "project",
+                                   "campaign", "day"), default=None,
+            help=ot_("cli.usage.opt.scope",
+                     "report scope: session, tree, project, campaign or day")),
+        arg(("--session",), dest="session_id", default="",
+            help=ot_("cli.usage.opt.session",
+                     "session id for the usage scope")),
+        arg(("--tree", "--root-task"), dest="root_task_id", default="",
+            help=ot_("cli.usage.opt.tree",
+                     "root task/tree id for the usage scope")),
+        arg(("--project", "--project-id"), dest="project_id", default="",
+            help=ot_("cli.usage.opt.project",
+                     "project ledger id for the usage scope")),
+        arg(("--campaign",), dest="campaign_id", default="",
+            help=ot_("cli.usage.opt.campaign",
+                     "campaign id for the usage scope")),
+        arg(("--day",), default=None, metavar="YYYY-MM-DD",
+            help=ot_("cli.usage.opt.day",
+                     "attribute attempts to this calendar day")),
+        arg(("--timezone",), default="UTC", metavar="IANA",
+            help=ot_("cli.usage.opt.timezone",
+                     "IANA reporting timezone (default: UTC; enforcement stays UTC)")),
+        arg(("--breakdown",), action="append", default=[],
+            metavar="NAME", help=ot_(
+                "cli.usage.opt.breakdown",
+                "rollup breakdown(s): session, root, project, campaign, day, "
+                "model, provider, upstream, role, attempt, or all")),
+        arg(("--refresh",), action="store_true",
+            help=ot_("cli.usage.opt.refresh",
+                     "re-read the durable ledger snapshot (read-only; never calls a model)")),
+        arg(("--json",), action="store_true",
+            help=ot_("cli.usage.opt.json",
+                     "print the redacted versioned JSON usage report")),
+        arg(("--csv",), action="store_true",
+            help=ot_("cli.usage.opt.csv",
+                     "print attempt rows as injection-safe CSV")),
+        arg(("--output",), default=None, metavar="PATH",
+            help=ot_("cli.usage.opt.output",
+                     "write JSON/CSV/human output to PATH instead of stdout")),
+        arg(("--legacy-receipt",), dest="legacy_receipt", default=None,
+            metavar="PATH",
+            help=ot_("cli.usage.opt.legacy_receipt",
+                     "read a pre-WP-9619 receipt under this project's receipts/ "
+                     "directory conservatively")),
     ]},
     {"name": "parsers", "help": t_("cli.cmd.parsers"), "args": [
         sub([
@@ -1298,8 +1348,33 @@ COMMAND_SPECS = [
                 arg(("--root",), default=None),
                 arg(("--json",), action="store_true"),
             ]},
+            {"name": "rescue", "help": "bounded WP-9613 hybrid rescue workflow (preview/consent/dispatch/apply)",
+             "args": [
+                arg(("rescue_action",), choices=("preview", "narrow", "decline",
+                    "local-retry", "authorize", "dispatch", "apply", "status"),
+                    help="scoped rescue step"),
+                arg(("--spec",), metavar="FILE", default=None,
+                    help="JSON file with blocker/destination/segments/files/params"),
+                arg(("--preview-id",), dest="preview_id", default=""),
+                arg(("--nonce",), default=""),
+                arg(("--consultation-id",), dest="consultation_id", default=""),
+                arg(("--verify-command",), dest="verify_command", default="",
+                    help="local verification command run after applying advice"),
+                arg(("--model",), default="",
+                    help="local model name for local-retry"),
+                arg(("--run-local",), dest="run_local", action="store_true",
+                    help="execute local-retry against a local loopback model"),
+                arg(("--max-cost",), dest="max_cost_usd", type=float, default=None,
+                    help="maximum liability bound for this preview (USD)"),
+                arg(("--root",), default=None),
+                arg(("--config",), metavar="FILE",
+                    help="use this config file as well"),
+                arg(("--profile",), metavar="NAME",
+                    help="apply a [profiles.NAME] block from your config"),
+                arg(("--json",), action="store_true"),
+            ]},
         ], dest="campaign_action", required=True,
-            metavar="{plan,approve,run,resume,status,list,report,self-check,gate,pause,takeover,restore}"),
+            metavar="{plan,approve,run,resume,status,list,report,self-check,gate,pause,takeover,restore,rescue}"),
      ]},
     {"name": "schedule", "help": t_("cli.cmd.schedule"), "args": [
         arg(("action",), nargs="?", default="list",
@@ -1381,8 +1456,10 @@ COMMAND_SPECS = [
         arg(("--dry-run",), dest="dry_run", action="store_true",
             help="with pull/serve: print the exact argv/endpoint without executing"),
         arg(("--offline",), action="store_true", default=SUPPRESS,
-            help="with update-catalog: skip the live refresh and use only the "
-                 "cached or bundled offline catalog"),
+            help="skip live network access: with update-catalog use only the "
+                 "cached or bundled offline catalog; with show build the "
+                 "report (and the WP-9306 economy explanation) from local "
+                 "config only"),
         arg(("--root",), default=None, help="project root (with models serve)"),
         arg(("--json",), action="store_true", help=t_("cli.models.help.json")),
         arg(("--url",), action="append", default=[], metavar="URL",
@@ -1788,6 +1865,10 @@ COMMAND_SPECS = [
             help="write the previewed files (default: dry run)"),
         arg(("--overwrite",), action="store_true",
             help="replace existing target files (requires --apply)"),
+        arg(("--allow-suspicious-instructions",), action="store_true",
+            help="explicitly import instruction content flagged as containing "
+                 "shell commands, exfiltration endpoints or injection wording "
+                 "(blocked by default)"),
         arg(("--json",), action="store_true",
             help="print the plan and result as JSON"),
     ]},
@@ -1940,7 +2021,9 @@ COMMAND_SPECS = [
     ]},
     {"name": "bench", "help": t_("cli.cmd.bench"), "args": [
         arg(("benchmark",), nargs="?", default="",
-            help="benchmark id to run, or 'all' to run all six sequentially "
+            help="benchmark id to run, 'all' to run all six sequentially, or "
+                 "'economy' for the offline WP-9306 economy benchmark "
+                 "readiness comparator (no model, no live runs) "
                  "(default: all)"),
         arg(("bench_args",), nargs="*", default=[], help=SUPPRESS),
         arg(("--max-prompt-growth",), type=ref_("_finite_fraction"), default=0.0,
@@ -2265,5 +2348,69 @@ COMMAND_SPECS = [
                      help="print structured JSON"),
              ]},
         ], dest="evidence_action", required=True),
+     ]},
+    # WP-9621 workstream B: owner-only session cutover chain controls.
+    # Appended last so the existing --help subcommand order is preserved.
+    {"name": "cutover", "help": ot_(
+        "cli.cmd.cutover",
+        "owner-only session cutover chain: preview, save, confirm, cancel, "
+        "edit, disable, status and resume"),
+     "description": "Manage the opt-in WP-9621 session cutover policy on the "
+                    "canonical routed-session billing ledger. Every action "
+                    "except status is owner-only and uses an expected-revision "
+                    "compare-and-swap; viewing and refreshing never call a "
+                    "model (zero inference). When no chain is enabled the "
+                    "legacy dispatch path is preserved.", "args": [
+        arg(("action",), nargs="?", default="status",
+            choices=("status", "preview", "save", "confirm", "cancel",
+                     "edit", "disable", "resume"),
+            help=ot_("cli.cutover.opt.action",
+                     "status (default), preview, save, confirm, cancel, "
+                     "edit, disable or resume")),
+        arg(("--policy",), default=None, metavar="SOURCE",
+            help=ot_("cli.cutover.opt.policy",
+                     "policy JSON document: a file path or inline JSON")),
+        arg(("--expected-revision",), dest="expected_revision", type=int,
+            default=None, metavar="N",
+            help=ot_("cli.cutover.opt.expected_revision",
+                     "expected current policy revision (compare-and-swap)")),
+        arg(("--stage",), dest="resulting_stage", type=int, default=None,
+            metavar="N",
+            help=ot_("cli.cutover.opt.stage",
+                     "explicit resulting stage for save/edit (0..len(rules))")),
+        arg(("--resume-stage",), dest="resume_stage", type=int, default=None,
+            metavar="N",
+            help=ot_("cli.cutover.opt.resume_stage",
+                     "monotonic resume stage for resume (may only advance)")),
+        arg(("--expected-stage-revision",), dest="expected_stage_revision",
+            type=int, default=None, metavar="N",
+            help=ot_("cli.cutover.opt.expected_stage_revision",
+                     "expected stage revision for resume")),
+        arg(("--session",), default=None, metavar="ID",
+            help=ot_("cli.cutover.opt.session",
+                     "session whose canonical cutover ledger to operate on")),
+        arg(("--yes", "-y"), dest="yes", action="store_true",
+            help=ot_("cli.cutover.opt.yes",
+                     "confirm the shown consequences without prompting")),
+        arg(("--json",), dest="json", action="store_true",
+            help=ot_("cli.cutover.opt.json",
+                     "print the versioned JSON payload (zero inference)")),
+        arg(("--root",), default=None, help="project root"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--actor",), default=None,
+            help=ot_("cli.cutover.opt.actor",
+                     "authenticated actor id recorded on owner mutations")),
+        arg(("--delegated",), dest="delegated", action="store_true",
+            help=ot_("cli.cutover.opt.delegated",
+                     "present a delegated worker identity (rejected: owner-only)")),
+        arg(("--read-only",), dest="read_only", action="store_true",
+            help=ot_("cli.cutover.opt.read_only",
+                     "present a read-only handle identity (rejected)")),
+        arg(("--project-controlled",), dest="project_controlled",
+            action="store_true",
+            help=ot_("cli.cutover.opt.project_controlled",
+                     "present a project-controlled identity (rejected)")),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
      ]},
 ]  # COMMAND_SPECS_END

@@ -802,6 +802,27 @@ _CLI_MARKER_RE = re.compile(
     r"if\s+__name__\s*==\s*['\"]__main__['\"]|ArgumentParser|"
     r"\bargparse\b|\bclick\.|\btyper\.|sys\.argv|def\s+main\s*\(",
     re.IGNORECASE)
+_CLI_PLACEHOLDER_ARG_RE = re.compile(
+    r"^(?:FILE|PATH|DIR|FOLDER|TEXT|KEY|VALUE|ID|IDS|ARG|ARGS|CMD|COMMAND|"
+    r"PROMPT|NAME|URL|TARGET|SOURCE|INPUT|OUTPUT|CONFIG|ROOT|PROJECT|ITEM|"
+    r"MESSAGE|TITLE)\d*$")
+
+
+def _cli_has_placeholder_args(args) -> bool:
+    """True when an illustrative command uses placeholder arguments such as
+    ``python tool.py FILE`` or ``add TEXT``; prose examples must never be
+    executed as literal CLI invocations."""
+    for raw in args or ():
+        tok = str(raw or "").strip().strip("`'\"")
+        if not tok:
+            continue
+        if _CLI_PLACEHOLDER_ARG_RE.match(tok):
+            return True
+        # SCREAMING_SNAKE placeholders (e.g. FILE_PATH, YOUR_TOKEN) are also
+        # prose templates rather than concrete arguments.
+        if "_" in tok and re.fullmatch(r"[A-Z0-9_]+", tok):
+            return True
+    return False
 
 
 def task_requests_cli_behavior(task: str) -> bool:
@@ -850,6 +871,8 @@ def _cli_parse_command(raw: str):
         script = argv[1]
         if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
             return None
+        if _cli_has_placeholder_args(argv[2:]):
+            return None
         argv = [sys.executable, *argv[1:]]
     elif first in ("node", "nodejs"):
         if len(argv) < 2 or argv[1].startswith("-"):
@@ -857,8 +880,12 @@ def _cli_parse_command(raw: str):
         script = argv[1]
         if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
             return None
+        if _cli_has_placeholder_args(argv[2:]):
+            return None
     elif re.search(r"\.(?:py|pyw|js|mjs|cjs|sh)$", argv[0], re.IGNORECASE):
         script = argv[0]
+        if _cli_has_placeholder_args(argv[1:]):
+            return None
         if script.lower().endswith((".py", ".pyw")):
             argv = [sys.executable, *argv]
         elif script.lower().endswith((".js", ".mjs", ".cjs")):
@@ -2657,6 +2684,7 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
     verify_answer = "full" and a clean deterministic pass, one adversarial
     verifier call is made too. Returns (reply, findings)."""
     from .. import verify as verify_mod
+    agent._refused_unread_blocks = []
     mode = (getattr(agent.cfg, "verify_answer", "deterministic") or "off")
     if mode == "off" or not _svc.parse_edits(reply):
         return reply, []
@@ -2699,6 +2727,39 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
         if not fixed:
             break
         reply = fixed
+    # A persistent whole-file `unread` error means the edit's SEARCH text
+    # cannot have come from a file this run actually read: refuse those edit
+    # blocks before apply_edits instead of warning and writing anyway.
+    unread_errors = [f for f in findings
+                     if getattr(f, "kind", "") == "unread"
+                     and f.severity == "error"
+                     and getattr(f, "file", "")]
+    if unread_errors:
+        refused_unread = sorted({
+            fileio.normalise_rel(str(f.file)) for f in unread_errors
+            if str(f.file or "").strip()})
+        if refused_unread:
+            # Preserve the exact refused proposal. A gather write can have
+            # already landed it and invalidated the earlier read span.
+            duplicates = [
+                b for b in parse_edits(reply)
+                if fileio.normalise_rel(b.file) in refused_unread]
+            gathered_files = getattr(agent.cfg, "_task_mutations", ()) or ()
+            if (duplicates and all(b.file in gathered_files for b in duplicates)
+                    and _replacements_on_disk(agent.index.root, duplicates)):
+                agent._refused_unread_blocks = duplicates
+            stripped = _strip_files_from_reply(reply, refused_unread)
+            if stripped != reply:
+                reply = stripped
+                results = agent._apply_once(
+                    _without_generated_asset_blocks(agent, reply),
+                    dry_run=True)
+            agent._refused_unread = list(refused_unread)
+            if verbose:
+                print(f"\n[preflight: refusing {len(refused_unread)} unread "
+                      f"file(s) ({', '.join(refused_unread)}): their edit "
+                      "target was never read; the edit will NOT be written]",
+                      file=sys.stderr)
     # WP-8522 / BUG-009: a test file that STILL has zero real assertions after
     # the (at most one) repair must be hard-rejected before it reaches
     # apply_edits -- never write a 0-assertion stub to disk, and record the
@@ -3334,6 +3395,25 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
             allowlist=allowlist)
     return results, reply
 
+def _replacements_on_disk(root, blocks) -> bool:
+    """Require surviving, unambiguous replacement lines for a verified close."""
+    from .. import security
+    if not blocks:
+        return False
+    for block in blocks:
+        try:
+            path = security.resolve_safe_path(root, block.file)
+            if not path.is_file():
+                return False
+            current = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, security.SecurityError):
+            return False
+        if (not block.search or block.search in current
+                or not _replace_already_present(current, block.replace)):
+            return False
+    return True
+
+
 def block_already_applied(agent, block) -> bool:
     """True when the target file already holds this block's intended result.
 
@@ -3647,7 +3727,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                       f"after one failure: {', '.join(skipped)}]",
                       file=sys.stderr)
                 failures = named
-        if all("denied by policy" in str(r.message or "").lower()
+        if all(any(marker in str(r.message or "").lower()
+                   for marker in ("denied by policy",
+                                  "permission denied by user"))
                for r in failures):
             ev_log = getattr(agent, "events", None)
             if ev_log is not None:
@@ -3710,6 +3792,13 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 "and its REPLACE must be EMPTY -- Pedacito recognises the "
                 "pair and moves the entire real file itself.\n"
                 "Keep this reply tiny: four blocks total, nothing else.")
+        if any("no `--- FILE:" in str(r.message or "") for r in failures):
+            extras.append(
+                "MALFORMED FILE HEADER: every edit block must start with the "
+                "exact line `--- FILE: relative/path.py` (the word FILE, a "
+                "colon, then the existing relative path shown in SOURCE "
+                "above). Do NOT create a new file to work around a bad "
+                "header: re-emit the edit for the existing file you read.")
         if any("search block not found" in r.message for r in failures):
             # An anchor miss is often a botched whole-file rewrite; offer
             # the empty-SEARCH form, which needs no quote of the old text.
@@ -4187,6 +4276,45 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
             else:
                 kept_edits.append(e)
         edits = kept_edits
+    # Final read-evidence guard: even if a caller bypasses preflight, an
+    # edit to an existing file this run never read may not be written.
+    if edits and not dry_run:
+        spans = getattr(agent, "_read_spans", None) or {}
+        if spans or getattr(agent, "read_any", False):
+            created: set[str] = set()
+            bdir = getattr(agent.cfg, "_backup_dir", None)
+            if bdir:
+                try:
+                    created = {
+                        fileio.path_key(x) for x in
+                        fileio.created_manifest(bdir).read_text(
+                            encoding="utf-8").splitlines() if x.strip()}
+                except OSError:
+                    created = set()
+            written = getattr(agent, "_task_written_keys", None) or set()
+            root = agent.index.root
+            unread: list[str] = []
+            kept_edits = []
+            for e in edits:
+                rel = fileio.normalise_rel(e.file)
+                key = fileio.path_key(rel)
+                path = root / rel
+                if not path.is_file() or key in created or key in written:
+                    kept_edits.append(e)
+                    continue
+                read = spans.get(key) or next(
+                    (v for k, v in spans.items()
+                     if k.endswith("/" + key) or key.endswith("/" + k)), None)
+                if read:
+                    kept_edits.append(e)
+                elif rel not in unread:
+                    unread.append(rel)
+                    failed.append(Result(
+                        False, rel,
+                        "refused: unread edit -- this file was never `read` "
+                        "in the lookup phase, so the edit's SEARCH text "
+                        "cannot have come from the file. Read it first."))
+            edits = kept_edits
     if edits and not dry_run and atomic_edits_enabled(agent.cfg):
         # Staged all-or-nothing transaction (WP-4105C): every candidate is
         # validated and snapshotted to a durable WAL before the first

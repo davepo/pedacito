@@ -35,10 +35,15 @@ _OS_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.08)
 
 
 def _is_transient_replace_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", 0) or 0
+    # A WinError-tagged exception is a real Windows sharing/access denial;
+    # recognising it by attribute also lets controlled fixtures inject the
+    # exact Windows failure on POSIX without global platform spoofing.
+    if winerror in (5, 32):
+        return True
     if os.name != "nt":
         return False
-    winerror = getattr(exc, "winerror", 0) or 0
-    return winerror in (5, 32) or exc.errno in (5, 32)
+    return exc.errno in (5, 32)
 
 
 def _os_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:

@@ -23,8 +23,8 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
-import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
-import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, focusThemePill, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
+import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, syncModalChrome, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 import { openDiagnostics } from './views/diagnostics.js';
@@ -227,71 +227,6 @@ const GENERIC_PERSONA_LABELS = new Set(['ok', 'submit', 'confirm']);
 let modalSeq = 0;
 let pendingAutoSetupModal = false;
 const modalStack = [];
-const MODAL_FOCUSABLE = 'button:not(:disabled),[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';
-
-function _modalFocusables(box) {
-  if (!box) return [];
-  return Array.from(box.querySelectorAll(MODAL_FOCUSABLE)).filter((el) => {
-    if (el.hidden || el.closest('[hidden]')) return false;
-    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
-    return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden');
-  });
-}
-
-function _syncModalChrome() {
-  const hasModal = modalStack.length > 0;
-  const blocking = modalStack.some((m) => !m.autoSetup);
-  const top = hasModal ? modalStack[modalStack.length - 1] : null;
-  const shell = $('shell');
-  if (shell) {
-    shell.inert = blocking;
-    if (blocking) shell.setAttribute('aria-hidden', 'true');
-    else shell.removeAttribute('aria-hidden');
-  }
-  if (document.body) document.body.classList.toggle('modal-open', hasModal);
-  modalStack.forEach((entry, idx) => {
-    const isTop = entry === top;
-    entry.overlay.inert = !isTop;
-    if (isTop) entry.overlay.removeAttribute('aria-hidden');
-    else entry.overlay.setAttribute('aria-hidden', 'true');
-    entry.overlay.style.zIndex = String(100 + idx * 10);
-  });
-}
-
-function _onModalKeyDown(e) {
-  if (!modalStack.length || e.defaultPrevented) return;
-  const top = modalStack[modalStack.length - 1];
-  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (top && !top.opts.locked) {
-      e.preventDefault();
-      e.stopPropagation();
-      const wasAutoSetup = !!top.autoSetup;
-      top.close();
-      if (wasAutoSetup && S && S.howDrawer && S.howDrawer.open) helpClose();
-    }
-    return;
-  }
-  if (e.key === 'Tab' && top && top.box) {
-    const focusables = _modalFocusables(top.box);
-    if (!focusables.length) {
-      e.preventDefault();
-      top.box.focus({ preventScroll: true });
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement;
-    if (e.shiftKey) {
-      if (active === first || active === top.box || !top.box.contains(active)) {
-        e.preventDefault();
-        last.focus({ preventScroll: true });
-      }
-    } else if (active === last || !top.box.contains(active)) {
-      e.preventDefault();
-      first.focus({ preventScroll: true });
-    }
-  }
-}
 
 PDC.modalStack = modalStack;
 PDC.topModal = () => (modalStack.length ? modalStack[modalStack.length - 1] : null);
@@ -320,13 +255,13 @@ PDC.modal = (title, body, buttons, opts) => {
     const idx = modalStack.findIndex((m) => m.id === id);
     if (idx >= 0) modalStack.splice(idx, 1);
     overlay.remove();
-    if (!modalStack.length) window.removeEventListener('keydown', _onModalKeyDown, true);
-    _syncModalChrome();
+    if (!modalStack.length) window.removeEventListener('keydown', onModalKeyDown, true);
+    syncModalChrome();
     const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
     if (nextTop && nextTop.box && nextTop.box.isConnected) {
       const f = (prevFocus && prevFocus.isConnected && nextTop.box.contains(prevFocus))
         ? prevFocus
-        : (_modalFocusables(nextTop.box)[0] || nextTop.box);
+        : (modalFocusables(nextTop.box)[0] || nextTop.box);
       try { f.focus({ preventScroll: true }); } catch (e) {}
     } else if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
       try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
@@ -371,12 +306,12 @@ PDC.modal = (title, body, buttons, opts) => {
   });
   // The top modal gets first refusal, even above a permission dialog whose
   // own shortcuts listen during document capture.
-  if (!modalStack.length) window.addEventListener('keydown', _onModalKeyDown, true);
+  if (!modalStack.length) window.addEventListener('keydown', onModalKeyDown, true);
   const entry = { id, overlay, box, opts, close, prevFocus, autoSetup: isAutoSetup };
   modalStack.push(entry);
   document.body.appendChild(overlay);
-  _syncModalChrome();
-  const initialFocus = _modalFocusables(box).find((el) => !el.classList.contains('ghost')) || _modalFocusables(box)[0] || box;
+  syncModalChrome();
+  const initialFocus = modalFocusables(box).find((el) => !el.classList.contains('ghost')) || modalFocusables(box)[0] || box;
   try { initialFocus.focus({ preventScroll: true }); } catch (e) {}
   return { close: close, box: box, body: box.querySelector('.modal-body') };
 };
@@ -1597,6 +1532,17 @@ async function send(forceAuto) {
   const submittedDraft = S.drafts[S.mode] || '';
   const text = submittedDraft.trim();
   if (handleSideCommand(text)) return;
+  if (S.btw.open && text) {
+    // The /btw overlay owns the composer while open: Enter / Send asks the
+    // ephemeral side question instead of starting (or steering) a main-task
+    // turn. Never touch the coding transcript.
+    S.drafts[S.mode] = '';
+    if (inputEl) inputEl.value = '';
+    clearDraft();
+    askBtw(text);
+    emit();
+    return;
+  }
   if (j) {
     if (!text) return;
     if (j.kind === 'task' && s.allow_steering) {
@@ -1834,13 +1780,17 @@ PDC.popout = (view, title) => {
   const v = String(view || '').trim().toLowerCase();
   if (!v) return;
   const label = title || ('Pedacito \u00b7 ' + v);
+  const sid = (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION)
+    ? String(S.activeSessionId) : '';
   if (window.DesktopBridge && typeof window.DesktopBridge.popout_window === 'function') {
     try {
-      window.DesktopBridge.popout_window(v, label);
+      window.DesktopBridge.popout_window(v, label, sid);
       return;
     } catch (e) {}
   }
-  window.open('/?view=' + encodeURIComponent(v) + '&popout=1', '_blank', 'noopener,noreferrer');
+  const q = new URLSearchParams({ view: v, popout: '1' });
+  if (sid) q.set('session_id', sid);
+  window.open('/?' + q.toString(), '_blank', 'noopener,noreferrer');
 };
 
 
@@ -2111,6 +2061,7 @@ function showThemeManager(initial) {
       ui.syncInputs(st.draft);
       ui.delBtn.disabled = true;
       renderGrid();
+      focusThemePill(ui && ui.grid, name);
       ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
       if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
         const hcSync = loadActiveTheme();
@@ -2145,6 +2096,7 @@ function showThemeManager(initial) {
       ui.updateCommitted();
       ui.syncInputs(st.draft);
       renderGrid();
+      focusThemePill(ui && ui.grid, st.selected);
       ui.delBtn.disabled = st.builtin.has(st.selected);
       ui.say('Active: ' + st.selected + (st.project ? ' (project override)' : ''), 'ok');
     }).catch(() => ui.say('Could not switch theme.', 'err'));
@@ -3156,8 +3108,8 @@ function App() {
             ${dm === 'collapsed' ? html`
               <button class="small primary" id="diffPill" title=${PDC.t('gui.diff.pill_title', null, 'show the staged diff beside the chat')}
                       onClick=${() => { S.ui.diffOpen = true; emit(); }}>
-                \u29C6 ${s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
-                ${(s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
+                \u29C6 ${s.review && s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
+                ${s.review && (s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
                     value=${s.active_thread_id || ''} disabled=${!!s.job}
                     onchange=${(e) => selectThread(e.target.value)}>
@@ -3309,6 +3261,8 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
       if (params.get('popout') !== '1') return;
       const view = params.get('view') || '';
       if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
+      const sid = (params.get('session_id') || '').trim();
+      if (sid) S.activeSessionId = sid;
       S.ui.popout = view;
       S.ui.view = view;
       document.body.dataset.popout = '1';

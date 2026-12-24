@@ -368,12 +368,70 @@ def _reconcile_legacy_modality(model: str, modality: str, labels, recipe,
     return mod, labs, rec
 
 
-def profile_is_image_model(cfg, name: str | None = None) -> bool:
+def _classify_profile_image(cfg, model: str, modality: str, labels, recipe,
+                            base_url: str, *, probe_server: bool = False,
+                            timeout: float = 1.0) -> bool:
+    """Classify one profile after filling metadata gaps.
+
+    Explicit profile metadata always wins. When it is absent the cached
+    model-card metadata is consulted, and callers that are about to contact
+    the endpoint anyway (calibration) can pass ``probe_server=True`` so live
+    authoritative labels/recipe veto an image-looking model name. Only a
+    metadata-free endpoint falls through to the model-id heuristic.
+    """
+    if metadata_modality(labels=labels, recipe=recipe) is None:
+        cached: dict = {}
+        if model and base_url:
+            try:
+                from . import modelcard
+                cached = modelcard.server_metadata_for(base_url, model)
+            except Exception:
+                cached = {}
+        live: dict = {}
+        if probe_server and model and base_url:
+            headers = None
+            try:
+                from .llm import _api_key
+                key = _api_key(cfg) or ""
+                if key:
+                    headers = {"Authorization": f"Bearer {key}"}
+            except Exception:
+                headers = None
+            try:
+                live = fetch_server_model_metadata(
+                    base_url, model, headers=headers, timeout=timeout)
+            except Exception:
+                live = {}
+        # Live server metadata is freshest; the cached card fills any gap.
+        for source in (live, cached):
+            if not isinstance(source, dict):
+                continue
+            if labels is None and source.get("labels") is not None:
+                labels = source.get("labels")
+            if not recipe and source.get("recipe"):
+                recipe = source.get("recipe")
+            if metadata_modality(labels=labels, recipe=recipe) is not None:
+                break
+    modality, labels, recipe = _reconcile_legacy_modality(
+        model, modality, labels, recipe, base_url)
+    return is_image_model(model, labels=labels, recipe=recipe,
+                          modality=modality or None)
+
+
+def profile_is_image_model(cfg, name: str | None = None, *,
+                           probe_server: bool = False,
+                           timeout: float = 1.0) -> bool:
     """True when profile `name` (the active profile when None) is an image
     generator, from its `modality`, server labels/recipe, and `model` (or the
     top-level config). A legacy explicit ``modality="image"`` contradicted by
     authoritative server metadata (labels/recipe or a cached metadata card) is
-    reconciled to text; with no contradicting metadata it is preserved."""
+    reconciled to text; with no contradicting metadata it is preserved.
+
+    ``probe_server=True`` is opt-in (calibration dispatch): when the profile
+    and cached card carry no labels/recipe, one bounded GET of the endpoint's
+    `/models` listing supplies authoritative metadata before the name
+    heuristic is considered. Rendering/listing callers keep the no-network
+    default."""
     if name is None:
         name = str(getattr(cfg, "active_profile", "") or "")
     profiles = getattr(cfg, "profiles", None) or {}
@@ -384,20 +442,16 @@ def profile_is_image_model(cfg, name: str | None = None) -> bool:
         if modality or model:
             base_url = str(
                 body.get("base_url") or getattr(cfg, "base_url", "") or "")
-            modality, labels, recipe = _reconcile_legacy_modality(
-                model, modality, body.get("labels"), body.get("recipe"),
-                base_url)
-            return is_image_model(
-                model, labels=labels, recipe=recipe,
-                modality=modality or None)
+            return _classify_profile_image(
+                cfg, model, modality, body.get("labels"), body.get("recipe"),
+                base_url, probe_server=probe_server, timeout=timeout)
     modality = str(getattr(cfg, "modality", "") or "").strip()
     model = str(getattr(cfg, "model", "") or "")
     base_url = str(getattr(cfg, "base_url", "") or "")
-    modality, labels, recipe = _reconcile_legacy_modality(
-        model, modality, getattr(cfg, "labels", None),
-        getattr(cfg, "recipe", None), base_url)
-    return is_image_model(model, labels=labels, recipe=recipe,
-                          modality=modality or None)
+    return _classify_profile_image(
+        cfg, model, modality, getattr(cfg, "labels", None),
+        getattr(cfg, "recipe", None), base_url,
+        probe_server=probe_server, timeout=timeout)
 
 
 def _profile_cfg(cfg, name: str):
@@ -1068,6 +1122,29 @@ def _validate_image_destination(cfg, resolved_root: Path, dest: Path,
                 raise ImageGenError(f"refused: {why}")
 
 
+def _check_output_destination(dest: Path) -> None:
+    """Fail fast when `dest` cannot be used as a file path (for example it is
+    an existing directory, or one of its ancestors is a regular file). Called
+    before any network request so an invalid save path never triggers an
+    image generation."""
+    if dest.exists() and dest.is_dir():
+        raise ImageGenError(
+            f"invalid image output path {dest}: it is a directory; choose a "
+            "file path (for example --out image.png)")
+    parent = dest.parent
+    while True:
+        if parent.exists():
+            if not parent.is_dir():
+                raise ImageGenError(
+                    f"invalid image output path {dest}: parent {parent} is "
+                    "not a directory")
+            return
+        nxt = parent.parent
+        if nxt == parent:
+            return
+        parent = nxt
+
+
 def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                    cfg_scale=None, seed=None, negative_prompt="", profile=None,
                    root=None, timeout=None, user_out: bool = False,
@@ -1104,20 +1181,33 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
             f"the [profiles.{profile_name}] table (model and base_url).")
 
     # Resolve and validate an explicit output path BEFORE eviction probes or
-    # the image POST, so a refused path never makes the server generate an
-    # image only to discard it.
+    # the image POST, so a refused or unwritable path never makes the server
+    # generate an image only to discard it.
     early_dest = None
     early_rel = ""
-    if output_path and not user_out:
-        early_dest = security.resolve_safe_path(resolved_root,
-                                                str(output_path))
-        try:
-            early_rel = early_dest.relative_to(resolved_root).as_posix()
-        except ValueError:
-            early_rel = str(early_dest)
-        _validate_image_destination(
-            cfg, resolved_root, early_dest, early_rel,
-            output_path_supplied=True)
+    if output_path:
+        if user_out:
+            # Explicit CLI --out: honor an absolute path (or one relative to
+            # the current directory / parent dir); the model-called tool never
+            # reaches this branch.
+            out_p = Path(str(output_path)).expanduser()
+            early_dest = (out_p.resolve() if out_p.is_absolute()
+                          else (resolved_root / out_p).resolve())
+            try:
+                early_rel = early_dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                early_rel = str(early_dest)
+        else:
+            early_dest = security.resolve_safe_path(resolved_root,
+                                                    str(output_path))
+            try:
+                early_rel = early_dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                early_rel = str(early_dest)
+            _validate_image_destination(
+                cfg, resolved_root, early_dest, early_rel,
+                output_path_supplied=True)
+        _check_output_destination(early_dest)
 
     try:
         local_server = bool(_is_local_server(pcfg))
@@ -1324,21 +1414,8 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
     fmt, width, height = sniff_image_format(image_bytes)
 
     if output_path:
-        if user_out:
-            # Explicit CLI --out: honor an absolute path (or one relative to
-            # the current directory / parent dir); the model-called tool never
-            # reaches this branch.
-            out_p = Path(str(output_path)).expanduser()
-            dest = (out_p.resolve() if out_p.is_absolute()
-                    else (resolved_root / out_p).resolve())
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                rel = dest.relative_to(resolved_root).as_posix()
-            except ValueError:
-                rel = str(dest)
-        else:
-            dest = early_dest
-            rel = early_rel
+        dest = early_dest
+        rel = early_rel
     else:
         ext = {"png": "png", "jpg": "jpg", "webp": "webp"}.get(fmt, "bin")
         name = f"{time.strftime('%Y%m%d-%H%M%S')}_{_slug(str(prompt or ''))}.{ext}"
@@ -1358,7 +1435,12 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         _validate_image_destination(
             cfg, resolved_root, dest, rel, output_path_supplied=bool(output_path))
 
-    fileio.write_bytes(dest, image_bytes)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(dest, image_bytes)
+    except OSError as exc:
+        raise ImageGenError(
+            f"could not save generated image to {dest}: {exc}") from exc
 
     # W096: after LOCAL image generation, unload the diffusion weights and
     # re-warm the chat LLM so the conversation continues with context intact.

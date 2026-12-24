@@ -13,7 +13,11 @@
         "pedacito.evidence": "public_api / WP-9504 04a bounded cited evidence capabilities over the frozen pedacito/evidence-v1 schema (tests/test_wp9504_evidence_04a.py)",
         "pedacito.evidence_recipes": "public_api / WP-9504 04b skill recipes over the frozen evidence schema (tests/test_wp9504_evidence_recipes_04b.py)",
         "pedacito.failure_triage": "public_api / WP-9501 01b deterministic historical failure triage fixtures (tests/test_wp9501_failure_fixtures.py)",
-        "pedacito.strategy_controls": "public_api / WP-9505 05a measured control registry, matrix runner and policy gates (tests/test_wp9505_slice05a.py)"
+        "pedacito.strategy_controls": "public_api / WP-9505 05a measured control registry, matrix runner and policy gates (tests/test_wp9505_slice05a.py)",
+        "pedacito.cutover_handoff": "public_api / WP-9621 portable session-cutover handoff builder/validator/projector (tests/test_wp9621_core.py, tests/test_wp9621_repair1_core.py)",
+        "pedacito.hosted_context_opt": "public_api / WP-9616 offline hosted-context optimization and deterministic replay contract (tests/test_wp9616_hosted_context_opt.py)",
+        "pedacito.redteam_injection": "public_api / WP-9614 deterministic prompt-injection regression harness and scripted loopback model (tests/test_wp9614_prompt_injection.py)",
+        "pedacito.supervision": "public_api / WP-9612 deterministic unattended supervision engine (tests/test_wp9612_supervision.py, hosted_context_opt.py)"
       },
       "symbols": {
         "pedacito/best_effort.py::best_effort": "public_api / documented non-fatal-operation helper (WP-8204c; tests/test_best_effort_v082.py)",
@@ -175,7 +179,11 @@
         "pedacito/strategy_controls.py::run_control_matrix": "public_api / WP-9505 05a control matrix runner (tests/test_wp9505_slice05a.py)",
         "pedacito/strategy_controls.py::evaluate_control_report": "public_api / WP-9505 05a report evaluator (tests/test_wp9505_slice05a.py)",
         "pedacito/strategy_controls.py::default_control_policy": "public_api / WP-9505 05a policy entrypoint (tests/test_wp9505_slice05a.py)",
-        "pedacito/comparison.py::sha256_file": "public_api / WP-9501 01d file-digest helper companion to sha256_json/sha256_bytes"
+        "pedacito/comparison.py::sha256_file": "public_api / WP-9501 01d file-digest helper companion to sha256_json/sha256_bytes",
+        "pedacito/adaptive_context.py::select_stronger_local_profile": "public_api / WP-9624 local-only stronger-profile selection helper (tests/test_wp9624_adaptive_context.py)",
+        "pedacito/adaptive_context.py::build_occupancy_diagnostics": "public_api / WP-9624 occupancy/counts diagnostics convenience wrapper",
+        "pedacito/adaptive_context.py::select_tool_plan": "public_api / WP-9624 deterministic task-aware tool plan (tests/test_wp9624_adaptive_context.py, hosted_context_opt.py, calibration.py)",
+        "pedacito/calibration.py::adaptive_calibration_report": "public_api / WP-9624 offline adaptive calibration report entrypoint (tests/test_wp9624_adaptive_context.py); calls adaptive_profile_key/validate_adaptive_profile"
       }
     },
     "dynamic_cli_entrypoint": {
@@ -209,7 +217,8 @@
         "pedacito/processes.py::_windows_descendants": "platform_api / test helper (tests/test_windows_portability.py)",
         "pedacito/sandbox.py::reset_linux_probe": "platform_api / test helper (tests/test_sandbox_parity.py)",
         "pedacito/sandbox.py::reset_win_probe": "platform_api / test helper (tests/test_sandbox_windows.py)",
-        "pedacito/watcher.py::reset_watch_warnings": "test_helper / deterministic watch-warning reset (tests/test_wp8109_cross_platform.py)"
+        "pedacito/watcher.py::reset_watch_warnings": "test_helper / deterministic watch-warning reset (tests/test_wp8109_cross_platform.py)",
+        "pedacito/rpc.py::_cutover_billing_dir": "test_helper / RPC cutover session-ref containment test alias to _rpc_billing_dir (tests/test_wp9621_repair1_machine.py)"
       }
     }
   }

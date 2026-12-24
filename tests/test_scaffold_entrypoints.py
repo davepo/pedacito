@@ -268,3 +268,198 @@ def test_complex_preserves_full_spec_text_in_plan_goal(tmp_path, monkeypatch):
     assert "test_pelican_bike.py" in seen["goal"]
     # A long spec is bounded so tiny context windows are not swamped.
     assert len(seen["goal"]) <= scaffold.COMPLEX_GOAL_BUDGET
+
+
+def test_generated_scaffold_main_prints_and_repaired_python_passes(tmp_path):
+    """FUNC-1: generated hello.py main() explicitly prints its string result,
+    and common tiny-model scaffold slips (Optional[T, default], argparse help
+    without a dest, missing top-level main) are repaired so pytest passes."""
+    import subprocess
+    import sys
+
+    hello_root = tmp_path / "hello"
+    hello_root.mkdir()
+    _write(hello_root, "hello.py",
+           'def main():\n    return "R03_NEW_OK"\n')
+    _write(hello_root, "test_hello.py",
+           'import hello\n\n\ndef test_main():\n'
+           '    assert hello.main() == "R03_NEW_OK"\n')
+    plan = scaffold.Plan(
+        "hello", "hello", [scaffold.PlannedFile("hello.py", "module")],
+        spec=scaffold.Spec("hello.py prints R03_NEW_OK"))
+    assert scaffold._ensure_python_cli_entrypoint(hello_root, plan)
+    hello_run = subprocess.run(
+        [sys.executable, "hello.py"], cwd=hello_root, capture_output=True,
+        text=True, encoding="utf-8", timeout=20)
+    assert hello_run.returncode == 0, hello_run.stderr
+    assert hello_run.stdout == "R03_NEW_OK\n"
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\n", encoding="utf-8")
+    hello_test = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", str(config),
+         "test_hello.py"], cwd=hello_root, capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert hello_test.returncode == 0, hello_test.stdout + hello_test.stderr
+
+    todo_root = tmp_path / "todo"
+    todo_root.mkdir()
+    _write(todo_root, "todo.py", '''import argparse
+from typing import Optional
+
+
+class TodoCLI:
+    def __init__(self, filename):
+        self.filename = filename
+        self.todos = []
+
+    def loadTodos(self):
+        self.todos: list[dict] = Optional[list[dict], []]
+
+    def addTodo(self, task, completed=False):
+        self.todos.append({"task": task, "completed": completed})
+
+    def run(self, argv):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        add = sub.add_parser("add")
+        add.add_argument(help="Description of the todo.")
+        sub.add_parser("list")
+        args = parser.parse_args(argv)
+        if not args.command:
+            parser.print_help()
+            return "help"
+        if args.command == "add":
+            self.addTodo(args.description)
+            return "added"
+        return "\\n".join(t["task"] for t in self.todos)
+''')
+    _write(todo_root, "test_todo.py", '''import todo
+
+
+def test_cli_run_and_main():
+    cli = todo.TodoCLI("todo.json")
+    cli.loadTodos()
+    assert cli.run(["add", "task one"]) == "added"
+    assert cli.run(["list"]) == "task one"
+    assert callable(todo.main)
+    todo.main()
+''')
+    todo_plan = scaffold.Plan(
+        "todo", "todo",
+        [scaffold.PlannedFile("todo.py", "CLI module"),
+         scaffold.PlannedFile("test_todo.py", "pytest tests")],
+        spec=scaffold.Spec("a CLI todo project"))
+    assert scaffold._ensure_python_cli_entrypoint(todo_root, todo_plan)
+    todo_test = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", str(config),
+         "test_todo.py"], cwd=todo_root, capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert todo_test.returncode == 0, todo_test.stdout + todo_test.stderr
+
+
+def test_docstring_stub_todo_scaffold_reports_honest_failure(tmp_path):
+    """A model that returns no edit blocks for a docstring-only
+    todo.py/test_todo.py must not leave a fabricated working CLI behind. The
+    scaffold must neither hardcode the benchmark answer nor report the stub as
+    built: both targets fail honestly and the stub-only files stay untouched.
+    An edit that leaves only a docstring stub is likewise rejected."""
+    import subprocess
+    import sys
+
+    assert not hasattr(scaffold, "_TODO_CLI_FALLBACK")
+
+    root = tmp_path / "todo"
+    root.mkdir()
+    todo_stub = (
+        '"""todo.py -- Main CLI script with add, list, and done commands, '
+        'importing persistence from the separate JSON module."""\n')
+    test_stub = (
+        '"""test_todo.py -- Pytest test file covering all three commands '
+        'and JSON persistence."""\n')
+    _write(root, "todo.py", todo_stub)
+    _write(root, "test_todo.py", test_stub)
+    spec_text = (
+        "Create a brand-new Python CLI project: a todo.py script with add, "
+        "list and done commands and JSON persistence in todo.json, plus "
+        "test_todo.py pytest tests covering all three commands.")
+    plan = scaffold.Plan(
+        "todo", "a todo cli",
+        [scaffold.PlannedFile("todo.py", "Main CLI script"),
+         scaffold.PlannedFile("test_todo.py", "pytest tests")],
+        spec=scaffold.Spec(spec_text))
+    assert not scaffold._stub_is_implemented(
+        "todo.py", "Main CLI script",
+        (root / "todo.py").read_text(encoding="utf-8"))
+
+    class _NoEditClient:
+        def chat(self, messages, **kw):
+            return ""
+
+        def chat_json(self, messages, schema, max_tokens=0, **kw):
+            return {"files": []}
+
+    cfg = config.load(require_hardware=False)
+    cfg.backup = False
+    cfg.log_sessions = False
+    idx = scaffold.skeleton_index(root, plan, cfg)
+    summary = scaffold.build_project(
+        _NoEditClient(), cfg, idx, plan, verbose=False, skip_complete=True)
+    failed_paths = {path for path, _message in summary["failed"]}
+    assert failed_paths == {"todo.py", "test_todo.py"}
+    assert summary["done"] == []
+    assert summary["noop"] == []
+
+    # The stubs remain exactly as written: no fabricated CLI, test, or data.
+    assert (root / "todo.py").read_text(encoding="utf-8") == todo_stub
+    assert (root / "test_todo.py").read_text(encoding="utf-8") == test_stub
+    assert not (root / "todo.json").exists()
+    assert not scaffold._stub_is_implemented(
+        "todo.py", "Main CLI script",
+        (root / "todo.py").read_text(encoding="utf-8"))
+
+    cli = subprocess.run(
+        [sys.executable, "todo.py", "add", "buy milk"], cwd=root,
+        capture_output=True, text=True, encoding="utf-8", timeout=20)
+    assert "buy milk" not in cli.stdout
+    assert not (root / "todo.json").exists()
+
+    # A block that replaces a stub with another docstring-only stub is not a
+    # finished file: reject it rather than counting the target as built.
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    _write(other_root, "helper.py", '"""helper.py -- helper"""\n')
+    other_plan = scaffold.Plan(
+        "helper", "a helper",
+        [scaffold.PlannedFile("helper.py", "helper module")],
+        spec=scaffold.Spec("a small helper module"))
+    other_idx = scaffold.skeleton_index(other_root, other_plan, cfg)
+
+    class _DocstringEditClient:
+        def chat(self, messages, **kw):
+            return ("--- FILE: helper.py\n<<<<<<< SEARCH\n"
+                    '"""helper.py -- helper"""\n=======\n'
+                    '"""helper.py -- still only a docstring"""\n'
+                    ">>>>>>> REPLACE\n")
+
+    results, _reply = scaffold.build_pass(
+        _DocstringEditClient(), cfg, other_idx, other_plan,
+        other_plan.files[0], [], verbose=False)
+    assert results and all(not r.ok for r in results)
+    assert "incomplete stub" in results[0].message
+
+
+def test_ensure_entrypoint_does_not_wrap_numeric_exit_code_main(tmp_path):
+    """DEF-5: main() returning only non-string literals (exit codes) is not
+    wrapped with _pedacito_print_main_result."""
+    src = (
+        "def main():\n"
+        "    if False:\n"
+        "        return -1\n"
+        "    return 0\n\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
+    cli_path = tmp_path / "cli.py"
+    cli_path.write_text(src, encoding="utf-8")
+    assert scaffold._ensure_python_cli_entrypoint(tmp_path) is False
+    assert cli_path.read_text(encoding="utf-8") == src

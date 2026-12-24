@@ -22,6 +22,7 @@ Only dependency is ``requests``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import random
@@ -32,6 +33,7 @@ import uuid
 from urllib.parse import urlparse
 
 from . import cooldowns as _cooldowns
+from .transports.base import request_scope
 
 from .errors import (
     BudgetExceeded,
@@ -56,7 +58,7 @@ from .tokens import (
     merge_consecutive,
     repair_truncated_json,
 )
-from .streaming import CallTiming, RetryPolicy
+from .streaming import CallTiming, RetryPolicy, _RequestProgressWatch
 from .routing import (
     _api_key,
     _is_local_server,
@@ -214,6 +216,33 @@ class _ThreadLocalSession:
                 pass
 
 
+class CutoverDispatchMissing(RuntimeError):
+    """Fail-closed cutover egres boundary missing durable dispatch identity."""
+
+
+class _RouteField:
+    """Session default outside a call; private snapshot during dispatch."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def _state(self, client):
+        local = getattr(client, "_request_local", None)
+        binding = getattr(local, "binding", None)
+        return binding if binding is not None else vars(client)
+
+    def __get__(self, client, owner=None):
+        if client is None:
+            return self
+        try:
+            return self._state(client)[self.name]
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, client, value):
+        self._state(client)[self.name] = value
+
+
 class LLMClient(
     _HttpTransportMixin,
     _BaseTransportMixin,
@@ -231,58 +260,79 @@ class LLMClient(
     differs per server, so they have no first-class config field.
     """
 
+    cfg = _RouteField()
+    _bound_cfg = _RouteField()
+    _bound_key = _RouteField()
+    _bound_api_key = _RouteField()
+    url = _RouteField()
+    headers = _RouteField()
+    _wire_model = _RouteField()
+    _prov = _RouteField()
+    _caps = _RouteField()
+    cli_effort = _RouteField()
+    inline_effort = _RouteField()
+    context_manager = _RouteField()
+    local_moe = _RouteField()
+    max_concurrency = _RouteField()
+    _policy_rev = _RouteField()
+    _policy_sig = _RouteField()
+    _policy_parent_rev = _RouteField()
+    _policy_parent_sig = _RouteField()
+    _policy_source_cfg = _RouteField()
+    _policy_parent_cfg = _RouteField()
+    _policy_profile_ref = _RouteField()
+    last_cost_route = _RouteField()
+    last_policy_resolution = _RouteField()
+
     def __init__(self, cfg):
-        self.cfg = cfg
-        self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
-        clean_model, inline_effort = parse_model_effort(
-            str(getattr(cfg, "model", "") or ""))
-        if not inline_effort:
-            from .. import thinking as _thinking_mod
-            clean_model, inline_thinking = _thinking_mod.parse_inline_thinking(
-                str(getattr(cfg, "model", "") or ""))
-            inline_effort = inline_thinking
-        self._wire_model = clean_model
-        self.inline_effort = inline_effort
-        from .. import context_manager as context_manager_mod
-        self.context_manager = context_manager_mod.ContextManager(
-            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        self._request_local = threading.local()
+        self._binding_lock = threading.RLock()
+        # WP-9618: apply the configured model policy before the client captures
+        # its endpoint/model/headers. A denial blocks construction (well before
+        # any request); fixed pins/overrides select the exact route, and the
+        # selected profile's credential fields are applied when it has its own.
+        # WP-9618 Repair 1: NO broad exception swallow here -- policy denials
+        # and derive/policy failures surface instead of silently routing on
+        # the unpoliced config.
+        self._policy_source_cfg = cfg
+        parent_cfg = getattr(cfg, "_policy_parent_cfg", None)
+        self._policy_parent_cfg = (
+            parent_cfg if (parent_cfg is not None and parent_cfg is not cfg)
+            else None)
+        self._policy_profile_ref = str(
+            getattr(cfg, "_policy_profile_ref", "")
+            or getattr(cfg, "active_profile", "") or "")
+        from .. import model_policy as _mp
+        policy_res = _mp.resolve_cfg_route(
+            cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
+        if policy_res.configured:
+            cfg = self._cfg_for_policy_resolution(cfg, policy_res)
+        # WP-9618 Repair 1 & 2: remember the source (and optional parent) config
+        # + policy revision/signature so dispatch detects ALL in-place policy /
+        # consent / constraint / rule updates and never sends on a stale route.
+        self._policy_rev = int(
+            getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
+        self._policy_sig = self._policy_signature(self._policy_source_cfg)
+        self._policy_parent_rev = (
+            int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
+            if self._policy_parent_cfg is not None else 0)
+        self._policy_parent_sig = (
+            self._policy_signature(self._policy_parent_cfg)
+            if self._policy_parent_cfg is not None else None)
         self.cache_metrics: dict[str, float] = {
             "cache_hit_ratio": 0.0, "cache_hit_tokens": 0.0,
             "cache_input_tokens": 0.0, "cache_write_tokens": 0.0,
         }
-        # Tiered local-MoE execution (Strata/Avalon): floor the output budget
-        # so a reasoning block is not cut mid-thought, pin a single stream,
-        # and keep the long timeout that covers weight loading and a 30k
-        # prefill. apply_local_moe_defaults is idempotent per model/server.
-        try:
-            from .. import config as config_mod
-            self.local_moe = bool(config_mod.apply_local_moe_defaults(cfg))
-        except Exception:
-            self.local_moe = False
-        if self.local_moe:
-            try:
-                cfg.max_concurrency = 1
-            except Exception:
-                pass
-        self.max_concurrency = int(getattr(cfg, "max_concurrency", 0) or 0)
-        self.url = cfg.base_url.rstrip("/") + "/chat/completions"
-        key = _api_key(cfg)
-        self.headers = {"Content-Type": "application/json"}
-        # Local servers need no credential. Sending `Bearer ` with an empty
-        # key is rejected by some proxies, so omit the header entirely.
-        if key:
-            self.headers["Authorization"] = f"Bearer {key}"
-        # Anthropic authenticates its OpenAI-compatible surface (and its
-        # native /v1/messages API) with `x-api-key` + a version stamp. Send
-        # both spellings when the server is Anthropic's so either accepted
-        # auth path works; every other provider ignores these headers.
-        if key and "anthropic.com" in (urlparse(cfg.base_url).hostname or ""):
-            self.headers["x-api-key"] = key
-            self.headers["anthropic-version"] = "2023-06-01"
+        self._rebind_cfg(cfg)
         self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
-                      "seconds": 0.0, "cost": 0.0, "by_site": {}}
+                      "provider_total_tokens": 0,
+                      "seconds": 0.0, "cost": 0.0, "by_site": {},
+                      "usage_complete_calls": 0, "usage_partial_calls": 0,
+                      "usage_missing_calls": 0,
+                      "prompt_tokens_estimated": 0,
+                      "completion_tokens_estimated": 0}
         self._active_connections: set = set()
         self._active_connections_lock = threading.Lock()
         self._active_cooldown_ticket = None
@@ -446,6 +496,7 @@ class LLMClient(
         # Both are in-memory only, so /api/state never touches disk for them.
         self.last_cache_hit_at = 0.0
         self.last_cost_route = None
+        self.last_policy_resolution = None
         self.active_model_role = {
             "profile": str(getattr(cfg, "active_profile", "") or ""),
             "model": str(cfg.model or ""),
@@ -499,6 +550,14 @@ class LLMClient(
         self._reservation_local.ledger_res_id = value
 
     @property
+    def _active_cutover_permit(self):
+        return getattr(self._reservation_local, "cutover_permit", None)
+
+    @_active_cutover_permit.setter
+    def _active_cutover_permit(self, value) -> None:
+        self._reservation_local.cutover_permit = value
+
+    @property
     def context_tokens(self) -> int:
         """The configured prompt window this client's model runs with."""
         base = int(getattr(self.cfg, "context_tokens", 0) or 0)
@@ -530,6 +589,392 @@ class LLMClient(
         if site in ("subagent", "scout", "summarizer", "eval", "audit"):
             return site
         return "worker"
+
+    @staticmethod
+    def _policy_signature(cfg) -> tuple:
+        """Fingerprint of ALL policy-affecting fields of the config."""
+        from .. import model_policy as _mp
+        return _mp.policy_signature(cfg)
+
+    @staticmethod
+    def _cfg_binding_key(cfg, key) -> tuple:
+        """Key identifying the client's bound endpoint, model, credentials and
+        local/hosted posture so cross-endpoint switches always trigger rebind."""
+        return (
+            str(getattr(cfg, "base_url", "") or "").rstrip("/"),
+            str(getattr(cfg, "model", "") or ""),
+            str(getattr(cfg, "active_profile", "") or ""),
+            str(getattr(cfg, "provider", "") or ""),
+            str(key or ""),
+            bool(getattr(cfg, "_hosted_server", False)),
+            str(getattr(cfg, "active_tier", "") or ""),
+        )
+
+    @staticmethod
+    def _cfg_for_policy_resolution(base_cfg, policy_res):
+        """Build the target config for an allowed ConfigPolicyResolution."""
+        if policy_res is None or not policy_res.configured:
+            return base_cfg
+        from .. import model_policy as _mp
+        decision = policy_res.decision
+        if decision is None or not decision.allowed:
+            reasons = ", ".join(decision.reasons) if decision else "denied"
+            raise _mp.ModelPolicyError(
+                "model policy denied dispatch: " + reasons)
+        cfg = base_cfg
+        sel_prof = str(policy_res.selected_profile or "")
+        cur_prof = str(getattr(cfg, "active_profile", "") or "")
+        profiles = getattr(cfg, "profiles", None) or {}
+        route = policy_res.route
+        route_differs = bool(
+            route is not None and (
+                route.model != str(getattr(cfg, "model", "") or "")
+                or str(route.endpoint).rstrip("/")
+                != str(getattr(cfg, "base_url", "") or "").rstrip("/")
+            ))
+        if sel_prof and sel_prof in profiles and (
+                sel_prof != cur_prof or route_differs):
+            from .. import roles as _roles
+            derived = _roles.derive_config(cfg, sel_prof, _policy_res=policy_res)
+            if derived is None:
+                raise _mp.ModelPolicyError(f"unknown target profile {sel_prof!r}")
+            cfg = derived
+        if route is not None and (
+                route.model != str(getattr(cfg, "model", "") or "")
+                or str(route.endpoint).rstrip("/")
+                != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
+            cfg = _mp.apply_route_to_cfg(
+                cfg, route, selected_profile=sel_prof)
+            from .. import roles as _roles
+            _roles._refresh_hosted_flags(cfg)
+        return cfg
+
+    def _rebind_cfg(self, cfg) -> None:
+        """Bind endpoint URL, headers (including Anthropic auth), wire model,
+        provider/context manager, and local_moe/concurrency state to ``cfg``."""
+        key = _api_key(cfg)
+        self.cfg = cfg
+        self._bound_cfg = cfg
+        self._prov = self._caps = None
+        self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
+        clean_model, inline_effort = parse_model_effort(
+            str(getattr(cfg, "model", "") or ""))
+        if not inline_effort:
+            from .. import thinking as _thinking_mod
+            clean_model, inline_thinking = _thinking_mod.parse_inline_thinking(
+                str(getattr(cfg, "model", "") or ""))
+            inline_effort = inline_thinking
+        self._wire_model = clean_model
+        self.inline_effort = inline_effort
+        from .. import context_manager as context_manager_mod
+        self.context_manager = context_manager_mod.ContextManager(
+            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        # Tiered local-MoE execution (Strata/Avalon): floor the output budget
+        # so a reasoning block is not cut mid-thought, pin a single stream,
+        # and keep the long timeout that covers weight loading and a 30k
+        # prefill. apply_local_moe_defaults is idempotent per model/server.
+        try:
+            from .. import config as config_mod
+            self.local_moe = bool(config_mod.apply_local_moe_defaults(cfg))
+        except Exception:
+            self.local_moe = False
+        if self.local_moe:
+            try:
+                cfg.max_concurrency = 1
+            except Exception:
+                pass
+        self.max_concurrency = int(getattr(cfg, "max_concurrency", 0) or 0)
+        base_url = str(getattr(cfg, "base_url", "") or "")
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self._bound_api_key = key
+        self._bound_key = self._cfg_binding_key(cfg, key)
+        self.headers = {"Content-Type": "application/json"}
+        # Local servers need no credential. Sending `Bearer ` with an empty
+        # key is rejected by some proxies, so omit the header entirely.
+        if key:
+            self.headers["Authorization"] = f"Bearer {key}"
+        # Anthropic authenticates its OpenAI-compatible surface (and its
+        # native /v1/messages API) with `x-api-key` + a version stamp. Send
+        # both spellings when the server is Anthropic's so either accepted
+        # auth path works; every other provider ignores these headers.
+        if key and "anthropic.com" in (urlparse(base_url).hostname or ""):
+            self.headers["x-api-key"] = key
+            self.headers["anthropic-version"] = "2023-06-01"
+        role_info = getattr(self, "active_model_role", None)
+        if isinstance(role_info, dict) and getattr(self._request_local, "binding", None) is None:
+            role_info["profile"] = str(getattr(cfg, "active_profile", "") or "")
+            role_info["model"] = str(getattr(cfg, "model", "") or "")
+
+    def _sync_external_cfg_replacement(self) -> None:
+        """If external code replaced ``self.cfg = new_cfg``, adopt it as the
+        policy source so we never silently override an explicit test/caller cfg."""
+        if self.cfg is not getattr(self, "_bound_cfg", None):
+            self._policy_source_cfg = self.cfg
+            parent_cfg = getattr(self.cfg, "_policy_parent_cfg", None)
+            self._policy_parent_cfg = (
+                parent_cfg
+                if (parent_cfg is not None and parent_cfg is not self.cfg)
+                else None)
+            self._policy_profile_ref = str(
+                getattr(self.cfg, "_policy_profile_ref", "")
+                or getattr(self.cfg, "active_profile", "") or "")
+            self._policy_rev = int(
+                getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
+            self._policy_sig = self._policy_signature(self._policy_source_cfg)
+            self._policy_parent_rev = (
+                int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
+                if self._policy_parent_cfg is not None else 0)
+            self._policy_parent_sig = (
+                self._policy_signature(self._policy_parent_cfg)
+                if self._policy_parent_cfg is not None else None)
+            self._bound_cfg = self.cfg
+
+    def _policy_base_cfg(self):
+        """Return ``(base_cfg, profile_ref)`` for request-time policy resolution."""
+        parent = getattr(self, "_policy_parent_cfg", None)
+        if parent is not None:
+            return parent, str(getattr(self, "_policy_profile_ref", "") or "")
+        src = getattr(self, "_policy_source_cfg", None)
+        if src is not None:
+            return src, str(getattr(src, "active_profile", "") or "")
+        return self.cfg, str(getattr(self.cfg, "active_profile", "") or "")
+
+    def invalidate_policy_binding(self) -> None:
+        """Fail closed after a policy refresh denial.
+
+        Scrub the bound endpoint/model/credentials without advancing the
+        applied policy revision/signature, so (a) no stale hosted binding or
+        key survives for a non-chat path to reuse, and (b) the next request
+        still retries policy resolution (and blocks again while denied).
+        """
+        with self._binding_lock:
+            stale = copy.copy(self.cfg)
+            for key in ("api_key", "api_key_env", "api_key_keyring",
+                        "api_key_ref", "credential_id"):
+                try:
+                    setattr(stale, key, "")
+                except Exception:
+                    pass
+            try:
+                stale.base_url = ""
+                stale.model = ""
+                stale.provider = ""
+            except Exception:
+                pass
+            self._rebind_cfg(stale)
+            self.last_policy_resolution = None
+
+    def refresh_policy(self, *, expected_input_tokens: int | None = None,
+                       expected_output_tokens: int | None = None,
+                       spent_usd: float | None = None) -> bool:
+        """Re-apply the model policy after the SOURCE (or parent) config changed
+        in place.
+
+        WP-9618 Repair 1 & 2: the GUI (or callers) may mutate policy, consent,
+        constraints, or custom rules on the open session config; a client built
+        before the update must not keep dispatching to the old endpoint/model
+        or credentials. When revision or signature changed, re-resolve and
+        rebind endpoint/headers/wire model/provider/context/local_moe state
+        (a denial raises and leaves the client stale so later attempts block).
+        """
+        # An explicit GUI refresh publishes a new session default. Never
+        # snapshot it halfway through updating url, provider and credentials.
+        if getattr(self._request_local, "binding", None) is None:
+            with self._binding_lock:
+                return self._refresh_binding(
+                    expected_input_tokens=expected_input_tokens,
+                    expected_output_tokens=expected_output_tokens,
+                    spent_usd=spent_usd)
+        return self._refresh_binding(
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
+            spent_usd=spent_usd)
+
+    def _refresh_binding(self, *, expected_input_tokens: int | None = None,
+                         expected_output_tokens: int | None = None,
+                         spent_usd: float | None = None) -> bool:
+        self._sync_external_cfg_replacement()
+        src = getattr(self, "_policy_source_cfg", None)
+        parent = getattr(self, "_policy_parent_cfg", None)
+        if src is None and parent is None:
+            return False
+        parent_changed = False
+        parent_rev = 0
+        parent_sig = None
+        if parent is not None:
+            parent_rev = int(getattr(parent, "_policy_revision", 0) or 0)
+            parent_sig = self._policy_signature(parent)
+            if (parent_rev != int(getattr(self, "_policy_parent_rev", 0) or 0)
+                    or parent_sig != getattr(self, "_policy_parent_sig", None)):
+                parent_changed = True
+        src_changed = False
+        rev = 0
+        sig = None
+        if src is not None:
+            rev = int(getattr(src, "_policy_revision", 0) or 0)
+            sig = self._policy_signature(src)
+            if (rev != int(getattr(self, "_policy_rev", 0) or 0)
+                    or sig != getattr(self, "_policy_sig", None)):
+                src_changed = True
+        if not parent_changed and not src_changed:
+            return False
+        from .. import model_policy as _mp
+        if parent_changed:
+            base = parent
+            prof_ref = str(getattr(self, "_policy_profile_ref", "") or "")
+        else:
+            base = src
+            prof_ref = str(getattr(src, "active_profile", "") or "")
+        resolve_kwargs = {}
+        if expected_input_tokens is not None:
+            resolve_kwargs["expected_input_tokens"] = expected_input_tokens
+        if expected_output_tokens is not None:
+            resolve_kwargs["expected_output_tokens"] = expected_output_tokens
+        if spent_usd is not None:
+            resolve_kwargs["spent_usd"] = float(spent_usd)
+        policy_res = _mp.resolve_cfg_route(
+            base, profile_ref=prof_ref, **resolve_kwargs)
+        if policy_res.configured:
+            cfg = self._cfg_for_policy_resolution(base, policy_res)
+        elif parent_changed and prof_ref:
+            from .. import roles as _roles
+            cfg = _roles.derive_config(base, prof_ref)
+            if cfg is None:
+                raise _mp.ModelPolicyError(f"unknown role profile {prof_ref!r}")
+        else:
+            cfg = base
+        self._rebind_cfg(cfg)
+        # Mark the refresh applied ONLY after success; a denial raised above
+        # leaves the client stale so every later attempt retries (and blocks).
+        if src is not None:
+            self._policy_rev = rev
+            self._policy_sig = sig
+        if parent is not None:
+            self._policy_parent_rev = parent_rev
+            self._policy_parent_sig = parent_sig
+        return True
+
+    def _enforce_model_policy(
+        self,
+        *,
+        expected_input_tokens: int | None = None,
+        expected_output_tokens: int | None = None,
+    ):
+        """Resolve and bind the configured policy before EVERY attempt
+        (including retries and request-time custom rule switches).
+
+        Returns the resolution or None when no policy is configured; raises
+        ModelPolicyError when consent/constraints deny the hop. When the
+        resolved route targets a different endpoint/profile/model, rebinds
+        URL, headers/credentials, wire model, provider/context and local/hosted
+        flags BEFORE dispatch so a target model is never sent to the old
+        endpoint with the old API key.
+        """
+        from .. import model_policy as mp
+        spent = float(self.stats.get("cost", 0.0) or 0.0)
+        # WP-9618 Repair 1 & 2: pick up in-place policy updates (GUI settings
+        # or source/parent mutations) BEFORE the attempt so a stale client
+        # never dispatches an old endpoint/model; a denial raises and blocks.
+        # Pass the request's own token estimates so token/cap-dependent custom
+        # rules resolve with real evidence (not the token-less default).
+        self.refresh_policy(
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
+            spent_usd=spent)
+        base_cfg, prof_ref = self._policy_base_cfg()
+        # WP-9621 authoritative cutover policy owns destination selection while
+        # active; fixed-model pins still fail closed and never get overridden.
+        if self._cutover_is_active():
+            if mp.cfg_policy_mode(base_cfg) == "fixed_model":
+                raise mp.ModelPolicyError(
+                    "fixed model remains pinned; cutover chain cannot override")
+            self.last_policy_resolution = None
+            return None
+        if not mp.cfg_policy_mode(base_cfg):
+            if self._cfg_binding_key(self.cfg, _api_key(self.cfg)) != self._bound_key:
+                self._rebind_cfg(self.cfg)
+            return None
+        res = mp.resolve_cfg_route(
+            base_cfg, role=self._cost_role(),
+            profile_ref=prof_ref,
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
+            spent_usd=spent)
+        if res.decision is None or not res.decision.allowed:
+            reasons = ", ".join(res.decision.reasons) if res.decision else "denied"
+            raise mp.ModelPolicyError(
+                f"model policy denied dispatch: {reasons}")
+        target_cfg = self._cfg_for_policy_resolution(base_cfg, res)
+        if self._cfg_binding_key(target_cfg, _api_key(target_cfg)) != self._bound_key:
+            self._rebind_cfg(target_cfg)
+        self.last_policy_resolution = res
+        return res
+
+    def _bind_request(self, prompt_tokens, max_tokens):
+        """Freeze the selected transport config before constructing a payload."""
+        from .. import model_policy as mp
+        self._sync_external_cfg_replacement()
+        base, profile = self._policy_base_cfg()
+        signature = self._policy_signature(base)
+        res = self._enforce_model_policy(
+            expected_input_tokens=prompt_tokens, expected_output_tokens=max_tokens)
+        if signature != self._policy_signature(base):
+            raise mp.ModelPolicyError("model policy changed during request binding")
+        self.cfg = self._bound_cfg = copy.copy(self.cfg)
+        self.headers = dict(self.headers)
+        self._request_local.binding["dispatch"] = (
+            base, profile, signature, self._bound_key, prompt_tokens, max_tokens, res)
+        # WP-9306: bind the immutable wp9306.decision.v1 record (when the
+        # economy ranking path ran) alongside the dispatch binding. Every
+        # new attempt/retry rebinds through _enforce_model_policy, so the
+        # decision is recomputed per attempt; an already rendered replay is
+        # never retargeted (see _validate_dispatch).
+        self._request_local.binding["economy_decision"] = (
+            getattr(res, "economy_decision", None) if res is not None else None)
+        return res
+
+    def _validate_dispatch(self, payload):
+        """Reauthorize the original payload; never retarget a replay."""
+        from .. import model_policy as mp
+        binding = getattr(self._request_local, "binding", None)
+        if not binding or "dispatch" not in binding:
+            if mp.cfg_policy_mode(self._policy_base_cfg()[0]):
+                raise mp.ModelPolicyError("missing request policy binding")
+            return
+        base, profile, signature, key, prompt, output, previous = binding["dispatch"]
+        if signature != self._policy_signature(base):
+            raise mp.ModelPolicyError("model policy changed before dispatch")
+        target = self.cfg
+        if previous is not None:
+            # Some adapters raise the wire limit to fit a thinking budget.
+            wire_output = (payload.get("max_output_tokens")
+                           or payload.get("max_completion_tokens")
+                           or payload.get("max_tokens")
+                           or (payload.get("generationConfig") or {}).get("maxOutputTokens"))
+            if wire_output:
+                output = int(wire_output)
+            current = mp.resolve_cfg_route(
+                base, role=self._cost_role(), profile_ref=profile,
+                expected_input_tokens=prompt, expected_output_tokens=output,
+                spent_usd=float(self.stats.get("cost", 0.0) or 0.0))
+            target = self._cfg_for_policy_resolution(base, current)
+            if current.route != previous.route:
+                raise mp.ModelPolicyError("model policy route changed before dispatch")
+            # WP-9306: a bound economy decision must still select the same
+            # route at dispatch; any drift fails closed and a rendered
+            # replay is never retargeted.
+            economy_prev = binding.get("economy_decision")
+            if economy_prev is not None:
+                economy_now = getattr(current, "economy_decision", None)
+                prev_id = str(getattr(economy_prev, "selected_route_id", "")
+                              or "")
+                now_id = (str(getattr(economy_now, "selected_route_id", "")
+                              or "") if economy_now is not None else "")
+                if prev_id != now_id:
+                    raise mp.ModelPolicyError(
+                        "economy decision changed before dispatch")
+        if key != self._cfg_binding_key(target, _api_key(target)) or key != self._bound_key:
+            raise mp.ModelPolicyError("request credentials or endpoint changed before dispatch")
 
     def _routed_wire_model(self, cost_decision) -> str:
         """The model to send for THIS request without changing session identity.
@@ -604,6 +1049,33 @@ class LLMClient(
                 except (TypeError, ValueError):
                     pass
         return total
+
+    def scoped_rescue_session(self, *, root=None, transport=None,
+                              offline: bool = False, state_path=None,
+                              clock=None):
+        """WP-9613/9618/9625/9611: build the application scoped rescue session.
+
+        The session is bound to this client's policy source config (WP-9618),
+        the SendGate outbound policy/audit + durable consent store (WP-9625),
+        and the active/durable billing ledger (WP-9611).
+        """
+        from .. import hybrid_routing
+        cfg = getattr(self, "_policy_source_cfg", None) or self.cfg
+        return hybrid_routing.rescue_session_from_cfg(
+            cfg, root if root is not None else self._outbound_root(),
+            transport=transport, offline=offline, state_path=state_path,
+            billing_ledger=self._billing_ledger(), clock=clock)
+
+    def rescue_action(self, action: str, params=None, *, root=None,
+                      transport=None, clock=None) -> dict:
+        """Run one scoped-rescue action through the real client path."""
+        from .. import hybrid_routing
+        cfg = getattr(self, "_policy_source_cfg", None) or self.cfg
+        hybrid_routing.check_cfg_rescue_consent(cfg)
+        return hybrid_routing.rescue_workflow_action(
+            cfg, root if root is not None else self._outbound_root(),
+            action, params, transport=transport, clock=clock,
+            billing_ledger=self._billing_ledger())
 
     def telemetry(self) -> dict:
         """One snapshot for the GUI footer / CLI ribbon / `/status`: the
@@ -700,6 +1172,7 @@ class LLMClient(
             chars_per_token=float(self.chars_per_token or 0.0),
         )
 
+    @request_scope
     def complete_once(self, messages: list[dict], max_tokens: int,
                       *, schema: dict | None = None, stream: bool = False,
                       disable_thinking: bool | None = None,
@@ -860,11 +1333,135 @@ class LLMClient(
                 "is a time-budget stop, not a server failure. `timeout` is "
                 f"{self.cfg.timeout:g}s; raise --max-minutes (or "
                 "max_task_seconds) to allow more.")
-        return LLMError(
+        err = LLMError(
             f"The server at {self.cfg.base_url} did not answer within "
             f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
             "local model may need a larger timeout; a hosted API may be "
             "overloaded.")
+        err.retryable = False
+        # R10-F02: a timed-out local request must fail fast instead of being
+        # replayed into a stalled/crawling backend.
+        err.non_replayable = True
+        err.hard_quota = False
+        return err
+
+    @staticmethod
+    def _shutdown_response_socket(response) -> None:
+        """Shutdown the underlying socket of a live response so a blocked
+        stream read returns immediately instead of waiting for its timeout."""
+        import socket as _socket
+        raw = getattr(response, "raw", None)
+        if raw is None:
+            return
+        candidates = []
+        for holder in (raw, getattr(raw, "_connection", None),
+                       getattr(raw, "connection", None),
+                       getattr(raw, "_fp", None)):
+            if holder is None:
+                continue
+            sock = getattr(holder, "sock", None)
+            if sock is not None:
+                candidates.append(sock)
+            inner = getattr(holder, "fp", None)
+            if inner is not None:
+                candidates.append(inner)
+                raw_inner = getattr(inner, "raw", None)
+                if raw_inner is not None:
+                    candidates.append(getattr(raw_inner, "_sock", raw_inner))
+        seen: set[int] = set()
+        for sock in candidates:
+            if sock is None or not isinstance(sock, _socket.socket):
+                continue
+            if id(sock) in seen:
+                continue
+            seen.add(id(sock))
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _abort_for_progress_watch(self) -> None:
+        """Abort the in-flight socket/response for a stalled request."""
+        self._abort_active_connections()
+        with self._active_response_lock:
+            response = self._active_response
+        if response is not None:
+            self._shutdown_response_socket(response)
+            _close(response)
+
+    def _start_request_watch(self, cancel_event=None):
+        """Start a client-side progress watchdog for one request attempt.
+
+        The watchdog aborts a request that makes no forward progress for
+        ``cfg.progress_timeout`` seconds (or exceeds the effective request
+        timeout, or is cancelled while a blocking socket read is parked).
+        Bounded client-side mitigation for R10-F02: it never changes server
+        model residency or unload behavior.
+        """
+        try:
+            stall = float(getattr(self.cfg, "progress_timeout", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            stall = 0.0
+        if stall != stall or stall == float("inf") or stall < 0:
+            stall = 0.0
+        req_timeout = float(self._effective_timeout())
+        watch = _RequestProgressWatch(
+            stall_timeout=stall,
+            total_timeout=req_timeout,
+            cancel_check=(lambda: self._cancel_requested(cancel_event)),
+            on_abort=self._abort_for_progress_watch,
+        )
+        self._request_local.watch = watch
+        watch.start()
+        return watch
+
+    def _progress_touch(self) -> None:
+        """Record forward progress (response headers or a streamed line)."""
+        watch = getattr(getattr(self, "_request_local", None), "watch", None)
+        if watch is not None:
+            watch.touch()
+
+    def _watch_fired(self) -> bool:
+        """True when the active attempt's progress watchdog has fired."""
+        watch = getattr(getattr(self, "_request_local", None), "watch", None)
+        return bool(getattr(watch, "reason", "")) if watch is not None else False
+
+    def _watch_error(self, watch):
+        """Turn a fired progress watchdog into a typed, non-retryable error."""
+        reason = getattr(watch, "reason", "")
+        if not reason:
+            return None
+        if reason == "cancel":
+            return RunCancelledError(
+                "Stopped by user; the request was cancelled.")
+        if reason == "stall":
+            try:
+                limit = float(getattr(self.cfg, "progress_timeout", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                limit = 0.0
+            idle = float(getattr(watch, "idle_s", 0.0) or 0.0)
+            self._emit_event(
+                "timeout", timeout_s=round(idle, 1), reason_code="server_stall")
+            err = LLMError(
+                f"The server at {self.cfg.base_url} stalled: no response or "
+                f"token progress for {idle:.1f}s (progress_timeout={limit:g}s). "
+                "The request was stopped instead of being retried against a "
+                "stalled/crawling backend. Check server health/residency "
+                "before retrying; raise progress_timeout for genuinely slow "
+                "local models, or set it to 0 to disable this guard.")
+            err.retryable = False
+            err.non_replayable = True
+            err.hard_quota = False
+            return err
+        total = float(getattr(watch, "total_timeout", 0.0) or 0.0)
+        err = self._timeout_error(total or float(self._effective_timeout()))
+        err.retryable = False
+        err.non_replayable = True
+        return err
 
     def _check_run_deadline(self) -> None:
         """Refuse a retry that would start after the run's or the task's
@@ -1008,6 +1605,7 @@ class LLMClient(
         with self._active_response_lock:
             response = self._active_response
         if response is not None:
+            self._shutdown_response_socket(response)
             _close(response)
 
     def reset_cancel(self) -> None:
@@ -1802,6 +2400,7 @@ class LLMClient(
         mgr.verify_url(self.cfg.base_url, cfg=self.cfg)
         return last_res
 
+    @request_scope
     def _execute_with_retry(self, fn, *args, **kwargs):
         """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
         call-level retry pipeline shared by ``chat()`` and ``chat_turn()``:
@@ -1834,6 +2433,15 @@ class LLMClient(
         self._await_shared_cooldown(cancel_event=cancel_event)
         while True:
             attempt += 1
+            # Each retry attempt is a fresh cutover decision/dispatch: clear
+            # request-local retarget/prepared/dispatch bookkeeping (WP-9621).
+            self._request_local.cutover_tried = set()
+            self._request_local.cutover_prepared = None
+            self._request_local.cutover_dispatch_consumed = False
+            # Policy/consent routing is bound inside _chat_once with the real
+            # prompt/output token estimates before every attempt (including
+            # retries); a token-less pre-check here could falsely deny valid
+            # custom-rule/cap situations.
             self.last_tool_calls = []
             if attempt > 1:
                 self._check_run_deadline()
@@ -1849,8 +2457,36 @@ class LLMClient(
                 self._check_device_lease()
             attempt_mono0 = time.monotonic()
             attempt_wall0 = time.time()
+            # R10-F02: bound every attempt with a client-side progress
+            # watchdog so a stalled/crawling backend cannot park the call or
+            # be replayed in a runaway POST loop.
+            watch = self._start_request_watch(cancel_event)
             try:
-                return fn(*call_args, **call_kwargs)
+                try:
+                    try:
+                        result = fn(*call_args, **call_kwargs)
+                    except BaseException as exc:
+                        fired = self._watch_error(watch)
+                        if fired is not None:
+                            if (not isinstance(fired, RunCancelledError)
+                                    and not getattr(
+                                        watch, "_error_recorded", False)):
+                                watch._error_recorded = True
+                                self._record_failure()
+                            raise fired from exc
+                        raise
+                    fired = self._watch_error(watch)
+                    if fired is not None:
+                        if (not isinstance(fired, RunCancelledError)
+                                and not getattr(
+                                    watch, "_error_recorded", False)):
+                            watch._error_recorded = True
+                            self._record_failure()
+                        raise fired
+                    return result
+                finally:
+                    watch.stop()
+                    self._request_local.watch = None
             except LeaseLostError:
                 if headroom_v2:
                     self.reconcile_reservation(reason="lease_lost")
@@ -1915,6 +2551,18 @@ class LLMClient(
                     # The raw (unclamped) server delay drives the pause-vs-inline
                     # decision; RetryPolicy only caps the synthetic backoff.
                     retry_after_s = policy.retry_delay(rate_waits, raw, rng=random)
+                    # Rate-card retry decision: when the measured/documented
+                    # card gives requests-per-minute, never retry faster than
+                    # that cadence (bounded to the inline wait ceiling).
+                    try:
+                        rpm = float(getattr(self.last_cost_route,
+                                            "rate_limit_rpm", 0) or 0)
+                        if rpm > 0:
+                            retry_after_s = max(
+                                retry_after_s,
+                                min(60.0, 60.0 / rpm))
+                    except Exception:
+                        pass
                     reset_at = time.time() + retry_after_s
                     hard_quota = bool(getattr(e, "hard_quota", False))
                     is_429 = getattr(e, "status_code", None) == 429
@@ -2111,6 +2759,7 @@ class LLMClient(
                     )
                     or self._has_accepted_side_effects(e, self)
                     or bool(getattr(e, "hard_quota", False))
+                    or bool(getattr(e, "non_replayable", False))
                 )
                 if non_replayable:
                     if headroom_v2 and not isinstance(e, BudgetExceeded):
@@ -2135,6 +2784,25 @@ class LLMClient(
                 # (tokens_committed=True) and hard-quota/auth failures fail
                 # fast with zero retries.
                 if getattr(e, "retryable", False):
+                    # A post-accept ambiguous response (SSE headers accepted,
+                    # then dropped before tokens) is never hidden-replayed
+                    # under a durable billing ledger or strict RunBudget:
+                    # the transport already retained its upper-bound liability,
+                    # so retrying would dispatch a duplicate billable POST.
+                    if getattr(e, "post_accept_ambiguous", False) and (
+                        self._billing_ledger() is not None
+                        or (
+                            self._run_budget() is not None
+                            and self._run_budget().strict
+                        )
+                    ):
+                        if headroom_v2:
+                            self.reconcile_reservation(
+                                reason="lost_response",
+                                unbilled=False,
+                                status_code=getattr(e, "status_code", None),
+                            )
+                        raise
                     if drop_waits >= _MAX_RATE_LIMIT_RETRIES:
                         if headroom_v2:
                             self.reconcile_reservation(
@@ -2142,6 +2810,16 @@ class LLMClient(
                                 unbilled=bool(getattr(e, "unbilled", False)),
                                 status_code=getattr(e, "status_code", None),
                             )
+                        # Bounded-retry diagnostic: state the exact attempt
+                        # budget instead of hiding the repeated POST loop.
+                        try:
+                            e.attempts = drop_waits + 1
+                        except Exception:
+                            pass
+                        print(
+                            f"[giving up after {drop_waits + 1} attempts: "
+                            "the model server kept dropping before any "
+                            "output]", file=sys.stderr)
                         raise
                     drop_waits += 1
                     if headroom_v2:
@@ -2478,6 +3156,260 @@ class LLMClient(
                 "continue.",
                 "max_cost")
 
+    # ---- WP-9621 authoritative session cutover dispatch boundary ----------
+    def _cutover_ledger(self):
+        try:
+            return self._billing_ledger()
+        except Exception:
+            return None
+
+    def _cutover_is_active(self) -> bool:
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            return False
+        try:
+            if not ledger.ledger_path.exists():
+                return False
+        except Exception:
+            pass
+        try:
+            with ledger._locked_state(mutate=False) as st:
+                routing = st.get("routing") if isinstance(st, dict) else None
+                policy = routing.get("policy") if isinstance(routing, dict) else None
+                return bool(isinstance(policy, dict)
+                            and policy.get("enabled", False))
+        except Exception:
+            return False
+
+    def _cutover_build_quote(self, *, payload, messages, max_tokens, endpoint,
+                             cost_decision, effort):
+        from .. import billing
+        wire_model = ""
+        if isinstance(payload, dict) and payload.get("model"):
+            wire_model = str(payload["model"])
+        elif cost_decision is not None:
+            wire_model = str(self._routed_wire_model(cost_decision) or "")
+        if not wire_model:
+            wire_model = str(getattr(self.cfg, "model", "") or "")
+        service_tier = ""
+        if isinstance(payload, dict) and payload.get("service_tier"):
+            service_tier = str(payload["service_tier"])
+        ledger = self._cutover_ledger()
+        root_task_id = (
+            getattr(ledger, "root_task_id", "")
+            or str(getattr(self.cfg, "_root_task_id", "") or ""))
+        child_id = str(getattr(self.cfg, "_child_task_id", "") or "")
+        return ledger, billing.quote_attempt(
+            self.cfg,
+            payload=payload,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+            wire_model=wire_model,
+            endpoint=endpoint or str(getattr(self.cfg, "base_url", "") or ""),
+            effort=str(effort or ""),
+            service_tier=service_tier,
+            root_task_id=root_task_id,
+            child_id=child_id,
+            estimate_fn=self.estimate_tokens,
+        )
+
+    def _cutover_apply_route(self, selected_ref: str) -> bool:
+        """Rebind transport config/credentials to an approved route profile."""
+        from .. import model_policy as mp
+        base_cfg, _prof = self._policy_base_cfg()
+        from .. import session_cutover as sc
+        route, profile = sc.resolve_route_ref(base_cfg, selected_ref)
+        if route is None:
+            raise sc.CutoverValidationError(
+                f"approved route {selected_ref!r} is no longer configured",
+                reasons=["destination_not_configured"])
+        if not bool(getattr(route, "available", True)):
+            raise sc.CutoverValidationError(
+                f"approved route {selected_ref!r} is unavailable",
+                reasons=["route_unavailable"])
+        new_cfg = mp.apply_route_to_cfg(
+            base_cfg, route, selected_profile=profile or "")
+        try:
+            from .. import roles as _roles
+            _roles._refresh_hosted_flags(new_cfg)
+        except Exception:
+            pass
+        # apply_route_to_cfg clears inherited credentials on profile change
+        # and applies only the target profile's own credential fields.
+        new_cfg._cutover_selected_route = selected_ref
+        old_key = self._bound_key
+        new_key = self._cfg_binding_key(new_cfg, _api_key(new_cfg))
+        if new_key != old_key or str(self.cfg.base_url) != str(new_cfg.base_url):
+            self._rebind_cfg(new_cfg)
+        else:
+            self.cfg = new_cfg
+            self._bound_cfg = new_cfg
+        return True
+
+    def _cutover_prepare_payload(self, *, payload, messages, max_tokens, endpoint,
+                                 cost_decision, effort):
+        """Decide the destination for the CURRENT fully rendered payload.
+
+        Returns ``(action, prepared)`` where action is one of:
+        ``"none"`` (no active chain / legacy path),
+        ``"ready"`` (same route; reservation will commit atomically),
+        ``"retarget"`` (caller must re-render against the rebound destination).
+        """
+        from .. import session_cutover as sc
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            return "none", None
+        if not isinstance(payload, dict):
+            # Legacy reservation without rendered payload cannot bind a
+            # dispatch permit; fail closed only when a chain is active.
+            if self._cutover_is_active():
+                raise sc.CutoverError(
+                    "cutover_active_without_rendered_payload",
+                    "cutover dispatch requires a fully rendered payload")
+            return "none", None
+        # Snapshot policy state first to avoid building quotes needlessly.
+        try:
+            if not ledger.ledger_path.exists():
+                return "none", None
+            with ledger._locked_state(mutate=False) as st:
+                routing = st.get("routing") if isinstance(st, dict) else None
+                policy = routing.get("policy") if isinstance(routing, dict) else None
+            if not isinstance(policy, dict) or not policy.get("enabled", False):
+                return "none", None
+        except Exception:
+            return "none", None
+        _led_obj, quote = self._cutover_build_quote(
+            payload=payload, messages=messages, max_tokens=max_tokens,
+            endpoint=endpoint, cost_decision=cost_decision, effort=effort)
+        digest = sc.payload_digest(payload)
+        base_cfg, _prof = self._policy_base_cfg()
+        prepared = sc.prepare_attempt(
+            ledger, base_cfg, quote,
+            payload_digest_value=digest, payload=payload,
+            max_tokens=int(max_tokens or 0))
+        status = prepared.get("status")
+        if status == "disabled":
+            return "none", None
+        if status == "paused":
+            pause = prepared.get("pause") or {}
+            try:
+                sc.record_pause(
+                    ledger, pause,
+                    expected_policy_revision=int(prepared.get("policy_revision") or 0),
+                    payload_digest_value=digest)
+            except Exception:
+                pass
+            raise sc.CutoverPaused(
+                str(pause.get("message") or "cutover paused"),
+                pause=pause, code=str(pause.get("reason_code") or "cutover_paused"),
+                reasons=pause.get("blocking_reasons") or [])
+        detail = prepared.get("selected_route_detail") or {}
+        selected_ep = str(detail.get("endpoint") or "").rstrip("/")
+        selected_model = str(detail.get("model") or "")
+        selected_profile = str(detail.get("profile") or prepared.get("selected_route") or "")
+        current_url = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+        quote_model = str(getattr(quote, "model", "") or "")
+        # Verify the actually rendered wire route (body-addressed vs URL-addressed).
+        if "model" in payload:
+            # Body-addressed transports (OpenAI-compat, Anthropic, Responses):
+            # presence of the "model" key binds the wire model; empty/mismatched
+            # values still trigger rebind / fail closed.
+            wire_model_mismatch = bool(
+                selected_model
+                and str(payload.get("model") or "").strip() != selected_model
+            )
+        else:
+            # URL-addressed transports (native Gemini): verify rendered URL model
+            # when present, alongside quote_model below.
+            url_model = sc.extract_url_addressed_model(endpoint)
+            wire_model_mismatch = bool(
+                selected_model
+                and url_model
+                and url_model != sc._norm_url_model(selected_model)
+            )
+        norm_ep = str(endpoint or "").split("?", 1)[0].rstrip("/")
+        endpoint_mismatch = bool(
+            selected_ep
+            and norm_ep
+            and not (
+                norm_ep == selected_ep
+                or norm_ep.startswith(selected_ep + "/")
+                or norm_ep.startswith(selected_ep + ":")
+            )
+        )
+        needs_rebind = bool(
+            quote_model != selected_model
+            or wire_model_mismatch
+            or (selected_ep and current_url and current_url != selected_ep)
+            or endpoint_mismatch
+        )
+        if needs_rebind:
+            tried = getattr(self._request_local, "cutover_tried", None)
+            if not isinstance(tried, set):
+                tried = set()
+                self._request_local.cutover_tried = tried
+            token = (selected_profile, int(prepared.get("selected_stage")
+                                           or prepared.get("stage") or 0),
+                     selected_model, selected_ep)
+            if token in tried:
+                raise sc.CutoverStaleError(
+                    "cutover retarget loop detected",
+                    reasons=["retarget_loop"])
+            if len(tried) >= 8:
+                raise sc.CutoverStaleError(
+                    "cutover retarget bound exceeded",
+                    reasons=["retarget_bound"])
+            tried.add(token)
+            self._cutover_apply_route(selected_profile or str(prepared.get('selected_route') or ''))
+            return "retarget", prepared
+        self._request_local.cutover_prepared = {
+            "prepared": prepared, "quote": quote, "digest": digest,
+        }
+        return "ready", prepared
+
+    def _cutover_prepare_for_transport(self, *, payload, messages, max_tokens,
+                                       endpoint, cost_decision=None,
+                                       effort="") -> bool:
+        """Return True when the transport must re-render for a new route."""
+        action, _prepared = self._cutover_prepare_payload(
+            payload=payload, messages=messages, max_tokens=max_tokens,
+            endpoint=endpoint, cost_decision=cost_decision, effort=effort)
+        return action == "retarget"
+
+    def _cutover_validate_dispatch(self, payload, *, url: str = "") -> None:
+        permit = self._active_cutover_permit
+        if isinstance(permit, dict) and permit.get("permit_id"):
+            # Remember for the rest of this attempt that a cutover dispatch
+            # was engaged, even after the single-use permit is consumed below.
+            self._request_local.cutover_dispatch_consumed = True
+        if not isinstance(permit, dict) or not permit.get("permit_id"):
+            if self._cutover_is_active():
+                err = CutoverDispatchMissing(
+                    "cutover active but no single-use dispatch permit exists")
+                err.unbilled = True
+                raise err
+            return
+        from .. import session_cutover as sc
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            err = CutoverDispatchMissing(
+                "cutover active but durable ledger disappeared before egress")
+            err.unbilled = True
+            raise err
+        digest = sc.payload_digest(payload)
+        live_cfg = self.cfg
+        try:
+            sc.validate_dispatch(
+                ledger, live_cfg, permit, url=url,
+                payload_digest_value=digest)
+        except Exception as exc:
+            try:
+                setattr(exc, "unbilled", True)
+            except Exception:
+                pass
+            raise
+        self._active_cutover_permit = None
+
     def _reserve_rendered_attempt(
         self,
         *,
@@ -2536,48 +3468,132 @@ class LLMClient(
         self._active_reservation = None
 
         # 1. Durable cross-process ledger reservation (if bound).
+        self._active_cutover_permit = None
         if ledger is not None:
-            try:
-                res_id = ledger.reserve(quote)
-            except billing.StrictBudgetRefusal as e:
-                raise self._budget_refusal(str(e), e.reason_code) from e
-            self._active_ledger_reservation = res_id
+            cp = getattr(self._request_local, "cutover_prepared", None)
+            self._request_local.cutover_prepared = None
+            if cp and isinstance(cp, dict) and cp.get("prepared"):
+                from .. import session_cutover as sc
+                prep_quote = cp.get("quote")
+                if (prep_quote is not None
+                        and getattr(prep_quote, "bound_input_tokens", None)
+                        != getattr(quote, "bound_input_tokens", None)):
+                    raise sc.CutoverStaleError(
+                        "rendered payload changed after cutover prepare",
+                        reasons=["payload_changed"])
+                # Reserve strict RunBudget BEFORE committing the cutover
+                # stage/permit so a RunBudget refusal leaves routing
+                # untouched with zero egress (WP-9621 F05).
+                budget = self._run_budget()
+                budget_token = None
+                if budget is not None and budget.strict:
+                    from ..session_ctx import RunBudgetError
 
-        # 2. Session RunBudget reservation (if bound and strict).
-        budget = self._run_budget()
-        if budget is not None and budget.strict:
-            from ..session_ctx import RunBudgetError
-
-            prices = {
-                "input": quote.input_per_mtok,
-                "output": quote.output_per_mtok,
-                "cached": quote.cached_per_mtok,
-                "cache_write": quote.cache_write_per_mtok,
-            }
-            try:
-                token = budget.reserve_call(
-                    int(quote.estimated_input_tokens),
-                    int(quote.max_output_tokens),
-                    prices,
-                )
-            except RunBudgetError as e:
-                # Roll back durable ledger reservation if RunBudget refused
-                # before anything was sent.
-                if ledger is not None and self._active_ledger_reservation:
+                    prices = {
+                        "input": quote.input_per_mtok,
+                        "output": quote.output_per_mtok,
+                        "cached": quote.cached_per_mtok,
+                        "cache_write": quote.cache_write_per_mtok,
+                    }
                     try:
-                        ledger.release_unbilled(
-                            self._active_ledger_reservation,
-                            reason="run_budget_refused",
+                        budget_token = budget.reserve_call(
+                            int(quote.estimated_input_tokens),
+                            int(quote.max_output_tokens),
+                            prices,
                         )
-                    except Exception:
-                        pass
-                    self._active_ledger_reservation = None
-                raise self._budget_refusal(str(e), "strict_cost") from e
-            self._active_reservation = token
+                    except RunBudgetError as e:
+                        raise self._budget_refusal(
+                            str(e), "strict_cost") from e
+                def _refund_budget() -> None:
+                    if budget_token is not None:
+                        try:
+                            budget.settle_call(budget_token, 0.0)
+                        except Exception:
+                            pass
+
+                live_cfg = self.cfg
+                try:
+                    committed = sc.commit_attempt(
+                        ledger, live_cfg, quote, cp["prepared"],
+                        payload_digest_value=str(cp.get("digest") or ""),
+                        payload=payload)
+                except sc.CutoverPaused:
+                    _refund_budget()
+                    raise
+                except sc.CutoverRefused as e:
+                    _refund_budget()
+                    raise self._budget_refusal(str(e), e.code) from e
+                except sc.CutoverError:
+                    _refund_budget()
+                    raise
+                except Exception:
+                    _refund_budget()
+                    raise
+                self._active_ledger_reservation = str(committed["reservation_id"])
+                self._active_cutover_permit = dict(committed["permit"])
+                self._last_cutover_commit = committed
+                self._active_reservation = budget_token
+            elif self._cutover_is_active():
+                from .. import session_cutover as sc
+                raise sc.CutoverError(
+                    "cutover_missing_prepared_decision",
+                    "cutover dispatch requires a prepared attempt")
+            else:
+                try:
+                    res_id = ledger.reserve(quote)
+                except billing.StrictBudgetRefusal as e:
+                    raise self._budget_refusal(str(e), e.reason_code) from e
+                self._active_ledger_reservation = res_id
+
+        # 2. Session RunBudget reservation (if bound and strict; legacy path).
+        if self._active_reservation is None:
+            budget = self._run_budget()
+            if budget is not None and budget.strict:
+                from ..session_ctx import RunBudgetError
+
+                prices = {
+                    "input": quote.input_per_mtok,
+                    "output": quote.output_per_mtok,
+                    "cached": quote.cached_per_mtok,
+                    "cache_write": quote.cache_write_per_mtok,
+                }
+                try:
+                    token = budget.reserve_call(
+                        int(quote.estimated_input_tokens),
+                        int(quote.max_output_tokens),
+                        prices,
+                    )
+                except RunBudgetError as e:
+                    # Roll back durable ledger reservation if RunBudget refused
+                    # before anything was sent.
+                    if ledger is not None and self._active_ledger_reservation:
+                        try:
+                            ledger.release_unbilled(
+                                self._active_ledger_reservation,
+                                reason="run_budget_refused",
+                            )
+                        except Exception:
+                            pass
+                        self._active_ledger_reservation = None
+                        self._active_cutover_permit = None
+                    raise self._budget_refusal(str(e), "strict_cost") from e
+                self._active_reservation = token
         return quote
 
     def _mark_attempt_dispatched(self) -> None:
-        """Record that the reserved attempt is now leaving the process."""
+        """Record that the reserved attempt is now leaving the process.
+
+        WP-9621: when a cutover dispatch permit is active, durable dispatch
+        commitment happens atomically in ``validate_dispatch`` at the final
+        wire boundary; failure to establish it is fail-closed (not tolerated).
+        """
+        if isinstance(self._active_cutover_permit, dict):
+            if self._cutover_ledger() is None:
+                err = CutoverDispatchMissing(
+                    "cutover active but durable ledger unavailable before dispatch")
+                err.unbilled = True
+                raise err
+            return
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         if ledger is not None and res_id:
@@ -2593,6 +3609,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         if ledger is not None and res_id:
             try:
                 ledger.release_unbilled(
@@ -2618,6 +3635,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         quote = self._active_quote
         if ledger is not None and res_id:
             try:
@@ -2960,7 +3978,9 @@ class LLMClient(
             self.last_quote = quote
         # If actual reported prompt tokens crossed a long-context tier
         # threshold that the pre-send estimate missed, requote at actual tier!
-        reported_prompt_raw = int(usage.get("prompt_tokens") or 0)
+        _, _pt_val = billing.usage_component_field(
+            usage, "prompt_tokens", "input_tokens")
+        reported_prompt_raw = _pt_val if _pt_val is not None else 0
         if reported_prompt_raw > 0:
             actual_rates = billing.resolve_rates(
                 self.cfg,
@@ -2992,7 +4012,15 @@ class LLMClient(
         pt = attempt_cost.prompt_tokens
         ct = attempt_cost.completion_tokens
         reported_prompt = reported_prompt_raw
-        total = int(usage.get("total_tokens") or 0) or (pt + ct)
+        try:
+            total_raw = int(usage.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            total_raw = 0
+        # WP-9619 F05: malformed/negative totals can now propagate from the
+        # transport normalizers; legacy stats never book a negative total.
+        if total_raw < 0:
+            total_raw = 0
+        total = total_raw or (pt + ct)
         reasoning = attempt_cost.reasoning_tokens
         cached = attempt_cost.cached_tokens
         written = attempt_cost.cache_write_tokens
@@ -3040,6 +4068,22 @@ class LLMClient(
                     self._emit_event(kind, **fields))
         except Exception:
             pass
+        usage_status = str(
+            getattr(attempt_cost, "usage_status", "")
+            or ("complete" if attempt_cost.usage_reported else "missing")
+        )
+        usage_complete = bool(
+            getattr(attempt_cost, "usage_complete", attempt_cost.usage_reported)
+        )
+        missing_usage_components = list(
+            getattr(attempt_cost, "missing_usage_components", ()) or ()
+        )
+        prompt_tokens_estimated = bool(
+            getattr(attempt_cost, "prompt_tokens_estimated", False)
+        )
+        completion_tokens_estimated = bool(
+            getattr(attempt_cost, "completion_tokens_estimated", False)
+        )
         with self._stats_lock:      # summaries may run on several threads
             self.stats["prompt_tokens"] += pt
             self.stats["completion_tokens"] += ct
@@ -3047,8 +4091,27 @@ class LLMClient(
             self.stats["reasoning_tokens"] += reasoning
             self.stats["cached_tokens"] += cached
             self.stats["cache_write_tokens"] += written
+            # WP-9619: provider-reported totals stay distinct from derived
+            # component sums; a total-only response never fills components.
+            self.stats["provider_total_tokens"] += (
+                int(getattr(attempt_cost, "provider_total_tokens", 0) or 0))
             self.stats["seconds"] += seconds
             self.stats["cost"] += cost
+            if usage_status == "complete":
+                self.stats["usage_complete_calls"] = (
+                    int(self.stats.get("usage_complete_calls", 0)) + 1)
+            elif usage_status == "partial":
+                self.stats["usage_partial_calls"] = (
+                    int(self.stats.get("usage_partial_calls", 0)) + 1)
+            else:
+                self.stats["usage_missing_calls"] = (
+                    int(self.stats.get("usage_missing_calls", 0)) + 1)
+            if prompt_tokens_estimated:
+                self.stats["prompt_tokens_estimated"] = (
+                    int(self.stats.get("prompt_tokens_estimated", 0)) + 1)
+            if completion_tokens_estimated:
+                self.stats["completion_tokens_estimated"] = (
+                    int(self.stats.get("completion_tokens_estimated", 0)) + 1)
             # per-call telemetry for the footer/ribbon: the last call's
             # tokens and generation speed (estimates included, so a server
             # that reports no usage still moves the needle).
@@ -3082,6 +4145,11 @@ class LLMClient(
             _hosted_call = bool(_cfg_is_hosted(self.cfg))
         except Exception:
             _hosted_call = False
+        # WP-9619 F13: stream observation tracking (provisional vs
+        # duplicate final vs delta) for streamed replies; consumed once so
+        # buffered calls never inherit a stale stream view.
+        stream_tracking = getattr(self, "last_stream_usage_tracking", None)
+        self.last_stream_usage_tracking = None
         record = {"site": site, "prompt_tokens": pt, "completion_tokens": ct,
                   "total_tokens": total, "reasoning_tokens": reasoning,
                   "cached_tokens": cached, "cache_write_tokens": written,
@@ -3099,6 +4167,19 @@ class LLMClient(
                   "context_tier": quote.context_tier,
                   "usage_reported": attempt_cost.usage_reported,
                   "estimated": attempt_cost.is_estimated,
+                  "usage_complete": usage_complete,
+                  "usage_status": usage_status,
+                  "missing_usage_components": missing_usage_components,
+                  "prompt_tokens_estimated": prompt_tokens_estimated,
+                  "completion_tokens_estimated": completion_tokens_estimated,
+                  # WP-9619 evidence tracing: provider totals and the
+                  # normalized-evidence status stay visible on every record.
+                  "provider_total_tokens": (
+                      getattr(attempt_cost, "provider_total_tokens", None)),
+                  "usage_evidence_status": (
+                      (getattr(attempt_cost, "usage_evidence", None) or {})
+                      .get("status", "")),
+                  "stream_usage_tracking": stream_tracking,
                   "root_task_id": quote.root_task_id,
                   "child_id": quote.child_id,
                   "attempt_id": quote.attempt_id,
@@ -3109,7 +4190,8 @@ class LLMClient(
             from .. import prompt_inspect
             # Only a provider-reported input count is exact; the estimate
             # fallback above must stay labelled as an estimate.
-            prompt_inspect.note_exact_usage(reported_prompt)
+            if _pt_val is not None:
+                prompt_inspect.note_exact_usage(reported_prompt)
         except Exception:
             pass
         try:
@@ -3134,6 +4216,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         ledger_res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         ledger_err: Exception | None = None
         if ledger is not None and ledger_res_id:
             try:
@@ -3143,6 +4226,11 @@ class LLMClient(
                     seconds=seconds,
                     site=site,
                     finish_reason=self.last_finish_reason,
+                    # WP-9619 F07: persist the quote actually in force at
+                    # settlement (post-requote tier when the reported prompt
+                    # crossed a long-context threshold) instead of the stale
+                    # pre-send reservation quote.
+                    effective_quote=quote.to_dict(),
                 )
             except billing.StrictBudgetRefusal as e:
                 ledger_err = self._budget_refusal(str(e), e.reason_code)

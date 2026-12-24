@@ -1510,8 +1510,13 @@ def _term_clear(q, body):
 
 @post("/api/shutdown")
 def _shutdown(q, body):
-    threading.Thread(target=shutdown_server, daemon=True,
-                     name="pedacito-gui-shutdown").start()
+    from pedacito.gui import server as _server_mod
+
+    def _begin_shutdown():
+        threading.Thread(target=_server_mod.shutdown_server, daemon=True,
+                         name="pedacito-gui-shutdown").start()
+
+    _server_mod.defer_after_response(_begin_shutdown)
     return 200, {"ok": True}
 
 
@@ -1698,7 +1703,10 @@ def _runner_start(q, body):
                 found = processes._find(root, pname)
                 if found is None or found.get("status") != "running":
                     with _RUNNER_LOCK:
-                        entry["exit_code"] = (found or {}).get("returncode", 0)
+                        rc2 = (found or {}).get("returncode")
+                        if rc2 is None:
+                            rc2 = processes._cached_exit_code(pid)
+                        entry["exit_code"] = rc2 if rc2 is not None else -1
                         entry["running"] = False
                         entry["duration_ms"] = int(
                             (time.monotonic() - entry["started_at"]) * 1000)

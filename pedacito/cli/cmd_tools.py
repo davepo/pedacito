@@ -524,24 +524,53 @@ def _cmd_setup(args) -> int:
     config creation, auto-calibration, and optional smoke task. With --offline
     it verifies a bundle first and configures a zero-network profile."""
     from .. import setup_wizard
-    res = setup_wizard.run_setup(
-        non_interactive=bool(getattr(args, "non_interactive", False)),
-        runtime=str(getattr(args, "runtime", "") or ""),
-        model=str(getattr(args, "model", "") or ""),
-        skip_smoke=bool(getattr(args, "skip_smoke", False)),
-        yes=bool(getattr(args, "yes", False)),
-        dry_run=bool(getattr(args, "dry_run", False)),
-        config_path=Path(args.config) if getattr(args, "config", None) else None,
-        root=(Path(args.root).expanduser().resolve()
-              if getattr(args, "root", None) else None),
-        offline=(Path(args.offline).expanduser()
-                 if getattr(args, "offline", None) else None),
-        lan_consent=bool(getattr(args, "lan", False)),
-        lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
-        lan_urls=tuple(getattr(args, "lan_url", None) or ()),
-        manual=bool(getattr(args, "manual", False)),
-        practice=not bool(getattr(args, "no_practice", False)),
-    )
+    try:
+        res = setup_wizard.run_setup(
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            runtime=str(getattr(args, "runtime", "") or ""),
+            model=str(getattr(args, "model", "") or ""),
+            skip_smoke=bool(getattr(args, "skip_smoke", False)),
+            yes=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            config_path=Path(args.config) if getattr(args, "config", None) else None,
+            root=(Path(args.root).expanduser().resolve()
+                  if getattr(args, "root", None) else None),
+            offline=(Path(args.offline).expanduser()
+                     if getattr(args, "offline", None) else None),
+            lan_consent=bool(getattr(args, "lan", False)),
+            lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
+            lan_urls=tuple(getattr(args, "lan_url", None) or ()),
+            manual=bool(getattr(args, "manual", False)),
+            practice=not bool(getattr(args, "no_practice", False)),
+        )
+    except ConfigError as exc:
+        # Broken pre-existing config (invalid TOML) must stay a controlled
+        # failure with recovery guidance, never an uncaught traceback.
+        target = (Path(args.config) if getattr(args, "config", None)
+                  else Path(config.USER_CONFIG))
+        config_option = setup_wizard._config_option(target)
+        recovery = setup_wizard._config_write_recovery(
+            str(exc), target, config_option)
+        err = f"Config error: {exc}"
+        payload = {
+            "ok": False,
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "failure_kind": "setup",
+            "failed_stage": "config_write",
+            "error": err,
+            "recovery": recovery,
+            "next_action": recovery,
+            "config": {
+                "written": False,
+                "path": target.as_posix(),
+                "error": err,
+            },
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=1, default=str))
+        else:
+            print(f"Setup failed: {err}\n{recovery}", file=sys.stderr)
+        return 1
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))
     else:
@@ -2146,12 +2175,64 @@ def _build_submit_entry(results, meta, args, leaderboard):
                             "pedacito-core"))
 
 
+def _cmd_bench_economy(args) -> int:
+    """`pedacito bench economy`: the offline WP-9306 economy benchmark
+    readiness comparator (frozen manifest + seeded schedule + deterministic
+    simulated arms + wp9306.report.v1).
+
+    Strictly model-free: no config load, no model server, no live hosted run
+    and no paid probe. Simulated arm labels can never establish historical
+    results and simulated evidence always yields adoption_eligible=false."""
+    import json
+
+    from .. import economy_benchmark
+
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    try:
+        result = economy_benchmark.economy_readiness(
+            base_dir=Path(out_dir).expanduser() if out_dir else None,
+            candidate_sha=str(getattr(args, "candidate_sha", "") or ""),
+            baseline_identity=str(getattr(args, "baseline_identity", "") or ""),
+            seed=economy_benchmark.DEFAULT_SEED,
+            repetitions=economy_benchmark.DEFAULT_REPETITIONS,
+            cap_usd=str(getattr(args, "cap_usd", "0") or "0"))
+    except ValueError as exc:
+        print(f"Economy benchmark manifest error: {exc}", file=sys.stderr)
+        return 2
+    report = result["report"]
+    if getattr(args, "json", False):
+        print(json.dumps({"manifest": result["manifest"],
+                          "schedule_entries": result["schedule_entries"],
+                          "trials": result["trials"],
+                          "report": report,
+                          "grading_isolation": result["grading_isolation"],
+                          "exports": result["exports"]},
+                         indent=2, ensure_ascii=False, default=str))
+    else:
+        print(economy_benchmark.render_report(report))
+        print(f"\nschedule entries: {result['schedule_entries']}; "
+              f"trials: {result['trials']}")
+        for name, path in (result.get("exports") or {}).items():
+            print(f"export[{name}]: {path}")
+    print("\nOffline readiness only: simulated arms never establish "
+          "historical results or enable adoption; live hosted comparisons "
+          "remain unrun pending explicit authorization.", file=sys.stderr)
+    viability = str(report.get("viability") or "")
+    return 0 if viability in ("viable", "inconclusive") else 1
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
 
     from .. import benchmarks
 
+    # WP-9306 §5: `bench economy` is the offline economy benchmark-readiness
+    # comparator. It exits through a model-free path BEFORE any normal bench
+    # execution: no config load, no model server, no live runs. There is no
+    # live-run switch here without separate authorization.
+    if str(args.benchmark or "").strip() == "economy":
+        return _cmd_bench_economy(args)
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)
@@ -2899,6 +2980,7 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         s = c.stats or {}
         roles = dict(cur.roles or {})
         out = {
+            "pid": os.getpid(),
             "profile": cur.active_profile or "(none)",
             "model": cur.model,
             "tier": cur.active_tier,
@@ -3044,11 +3126,16 @@ def cmd_acp(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
 def _cmd_import(args) -> int:
     """Preview or explicitly apply a safe importer plan."""
     root = Path(args.project).expanduser().resolve()
+    allow_suspicious = bool(
+        getattr(args, "allow_suspicious_instructions", False))
     try:
-        plan = importers_mod.plan_import(root, args.source)
+        plan = importers_mod.plan_import(
+            root, args.source,
+            allow_suspicious_instructions=allow_suspicious)
         if args.apply:
             result = importers_mod.apply_import(
-                root, plan, overwrite=args.overwrite)
+                root, plan, overwrite=args.overwrite,
+                allow_suspicious_instructions=allow_suspicious)
             payload = {"dry_run": False, "plan": importers_mod.plan_to_dict(plan),
                        "result": result}
         else:
@@ -3954,6 +4041,12 @@ def _cmd_config(args, cfg) -> int:
     # --profile when one was given). It never walks cfg.profiles' other local
     # servers, so `--profile <hosted>` cannot wake a local daemon just to test
     # an unrelated profile.
+    from .. import deps as _deps_mod
+    _missing_deps = _deps_mod.missing_required_runtime_deps()
+    if _missing_deps:
+        print(_deps_mod.required_runtime_deps_message(_missing_deps),
+              file=sys.stderr)
+        return 2
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)
     try:

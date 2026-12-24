@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import difflib
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -52,7 +53,7 @@ from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
-                  "/ignore", "/bell", "/think-view", "/agents",
+                  "/ignore", "/bell", "/think-view", "/agents", "/cutover",
                   "/control", "/hunks", "/revise-hunk", "/steer", "/pause"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
@@ -66,6 +67,12 @@ Pedacito TUI commands
   /help                     this list and the keyboard shortcuts
   /keys                     detailed keybindings and mouse modes
   /status  /telemetry       full telemetry table and per-call-site tokens
+  /cost                     usage/cost evidence with the full status report
+  /cost session|tree [ID]   read-only session or task-tree usage drill-down
+  /cutover [status|refresh] owner-only cutover status (zero inference)
+  /cutover preview|save|edit JSON|@FILE
+                            preview consequences; confirm/cancel the draft
+  /cutover disable|resume   disable or resume with revision checks
   /new DIR PROMPT           scaffold a brand-new project in DIR and switch
                             this session into it before the build starts
                             (Complex scaffolding auto-detected from PROMPT)
@@ -296,6 +303,12 @@ Comandos de Pedacito TUI
   /help                     esta lista y los atajos de teclado
   /keys                     atajos de teclado y modos de ratón detallados
   /status  /telemetry       tabla de telemetría y tokens por etapa
+  /cost                     evidencia de uso/coste con el estado completo
+  /cost session|tree [ID]   detalle de uso de sesión o árbol (solo lectura)
+  /cutover [status|refresh] estado de cutover solo para el propietario (sin inferencia)
+  /cutover preview|save|edit JSON|@ARCHIVO
+                            vista previa; confirm/cancel borrador
+  /cutover disable|resume   desactivar o reanudar con control de revisión
   /new DIR PROMPT           crear un proyecto nuevo en DIR y cambiar a él
   /auto OBJETIVO            planificar OBJETIVO y ejecutar cada tarea en vivo
   /auto! OBJETIVO           forzar el ciclo multi-paso Auto sin sugerencia
@@ -1615,6 +1628,7 @@ class CommandsMixin:
             cfg = self.cfg
             bind_agent_attempt(agent, cfg)
             cfg._task_mutations = []
+            cfg._task_append_receipts = []
             run_id = f"ask_{user_turn_id or uuid.uuid4().hex}"
             label = f"Ask: {question[:200]}"
             pre = checkpoints_mod.acquire_pre_run_checkpoint(
@@ -2520,6 +2534,425 @@ class CommandsMixin:
         payload["file"] = path
         payload.setdefault("original", current)
 
+    # --- WP-9621 owner-only cutover journeys ------------------------------
+    def _cutover_text(self, key: str, fallback: str, **kw) -> str:
+        value = i18n.t(key, lang=self.lang, **kw)
+        if value == key:
+            try:
+                return fallback.format(**kw)
+            except (KeyError, ValueError):
+                return fallback
+        return value
+
+    def _cutover_authority(self, options: dict | None = None) -> dict:
+        from .. import instance_paths
+        from .. import rpc
+        try:
+            ident = str(instance_paths.current_identity().name or "")
+        except Exception:
+            ident = ""
+        params = dict(options or {})
+        params.setdefault("actor", "tui")
+        return rpc.cutover_authority(params, self.cfg, ident)
+
+    def _cutover_session_id(self) -> str:
+        cfg = self.cfg
+        stored = getattr(cfg, "_usage_lineage", None)
+        stored = stored if isinstance(stored, dict) else {}
+        for value in (
+            getattr(self, "_store_sid", ""),
+            getattr(cfg, "_usage_session_id", ""),
+            getattr(cfg, "_session_id", ""),
+            stored.get("session_id", ""),
+            getattr(self, "_usage_session_id", ""),
+            getattr(self, "_active_session_id", ""),
+        ):
+            sid = str(value or "").strip()
+            if sid and sid not in ("tui-current", "gui-default"):
+                return sid
+        return ""
+
+    def _cutover_open_ledger(self, *, mutate: bool, create: bool = False):
+        """Open only the active session's authorized ledger, never a sibling's.
+
+        Start-up sessions without a durable id retain the CLI's canonical
+        newest-ledger behavior.  Once a session id exists, a validated session
+        ref or matching ledger lineage is required; a fresh session therefore
+        cannot inherit an earlier session's chain.
+        """
+        from .. import billing, instance_paths, session_ctx, session_store
+        root = Path(self.root)
+        sid = self._cutover_session_id()
+        if not sid:
+            from .. import rpc
+            return rpc._cutover_open_ledger(root, mutate=mutate, create=create)
+        billing_dir = (instance_paths.project_state_dir(root) / "billing").resolve()
+
+        def open_path(path: Path):
+            real = path.resolve()
+            if (not real.is_relative_to(billing_dir) or real.suffix != ".json"
+                    or not real.is_file()):
+                raise ValueError("cutover ledger reference is outside authorized billing")
+            return (billing.BillingLedger(real) if mutate
+                    else session_ctx.read_only_ledger(real))
+
+        try:
+            with session_store.SessionStore(root, read_only=True) as store:
+                ref = store.load_cutover_ref(sid)
+        except Exception:
+            ref = None
+        if isinstance(ref, dict) and ref.get("ledger_path"):
+            return open_path(Path(str(ref["ledger_path"])))
+        candidates: list[tuple[int, Path]] = []
+        if billing_dir.is_dir():
+            for path in billing_dir.glob("*.json"):
+                try:
+                    real = path.resolve()
+                    if not real.is_relative_to(billing_dir) or not real.is_file():
+                        continue
+                    data = json.loads(real.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
+                    identities = {
+                        str(data.get("session_id") or ""),
+                        str(data.get("root_task_id") or ""),
+                    }
+                    for entry in data.get("entries") or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        identities.update(str(entry.get(key) or "") for key in (
+                            "session_id", "child_id", "root_task_id"))
+                    if sid in identities:
+                        candidates.append((real.stat().st_mtime_ns, real))
+                except (OSError, ValueError, TypeError):
+                    continue
+        if candidates:
+            return open_path(sorted(candidates)[-1][1])
+        if not (mutate and create):
+            return None
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:64] or "session"
+        ledger = billing.create_task_ledger(
+            "cutover_" + safe, workspace_root=root)
+        session_ctx.bind_usage_ledger(
+            self.cfg, ledger, root_task_id=ledger.root_task_id,
+            session_id=sid, actor="tui", role="coordinator", site="tui")
+        return ledger
+
+    def _cutover_remember_ref(self, ledger, payload: dict) -> None:
+        sid = self._cutover_session_id()
+        if ledger is None:
+            return
+        if not sid:
+            from .. import rpc
+            rpc._cutover_remember_project_ref(Path(self.root), ledger, payload)
+            return
+        from .. import session_store
+        with session_store.SessionStore(self.root) as store:
+            store.save_cutover_ref(sid, {
+                "ledger_path": str(ledger.ledger_path),
+                "root_task_id": str(getattr(ledger, "root_task_id", "") or ""),
+                "session_id": sid,
+                "policy_revision": payload.get("policy_revision") or 0,
+                "source_revision": payload.get("source_revision") or 0,
+            })
+
+    @staticmethod
+    def _cutover_no_chain() -> dict:
+        from .. import session_cutover as sc
+        return {
+            "schema": sc.STATUS_SCHEMA, "policy": None, "policy_revision": 0,
+            "stage": 0, "stage_revision": 0, "policy_enabled": False,
+            "no_chain_enabled": True, "active_route": "",
+            "active_route_fingerprint": "", "source_revision": 0,
+            "ledger_revision": 0, "last_decision": None, "pending_pause": None,
+            "next_trigger": None, "remaining_rules": [], "history_count": 0,
+            "read_only": False, "inference_calls": 0, "counters": {},
+            "independent_caps": {},
+        }
+
+    def _cutover_status(self, authority: dict, *, refresh: bool = False) -> dict:
+        from .. import session_cutover as sc
+        # Authority is checked on every cache hit as well as on a core read.
+        if authority.get("read_only"):
+            raise sc.CutoverAuthorizationError(
+                "read_only", "read-only handle cannot inspect cutover state")
+        if authority.get("delegated"):
+            raise sc.CutoverAuthorizationError(
+                "delegated_not_owner", "delegated workers cannot manage cutover policy")
+        if authority.get("project_controlled"):
+            raise sc.CutoverAuthorizationError(
+                "project_controlled_not_owner",
+                "project-controlled mutations cannot manage cutover policy")
+        if (not authority.get("owner")
+                or str(authority.get("actor") or "") == "delegated"):
+            raise sc.CutoverAuthorizationError(
+                "owner_required", "cutover operation is owner-only")
+        sid = self._cutover_session_id()
+        key = (str(self.root), sid, str(authority.get("actor") or ""))
+        now = time.monotonic()
+        cache = getattr(self, "_cutover_status_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._cutover_status_cache = cache
+        cached = cache.get(key)
+        if not refresh and isinstance(cached, tuple) and now - cached[0] < 2.0:
+            payload = copy.deepcopy(cached[1])
+            payload["cached"] = True
+            return payload
+        ledger = self._cutover_open_ledger(mutate=False)
+        if ledger is None:
+            payload = self._cutover_no_chain()
+        else:
+            payload = sc.get_status(ledger, self.cfg, authority=authority)
+            payload["independent_caps"] = {
+                "max_cost_usd": getattr(ledger, "max_cost_usd", None),
+                "daily_limit_usd": getattr(ledger, "daily_limit_usd", None),
+                "strict_cost_budget": bool(getattr(ledger, "strict", False)),
+            }
+        payload["session_id"] = sid
+        payload["cached"] = False
+        cache[key] = (now, copy.deepcopy(payload))
+        if len(cache) > 16:
+            self._cutover_status_cache = dict(list(cache.items())[-16:])
+        return payload
+
+    def _cutover_invalidate(self) -> None:
+        self._cutover_status_cache = {}
+        self._dirty = True
+
+    def _cutover_parse(self, arg: str) -> tuple[str, str, dict]:
+        raw = str(arg or "").strip()
+        action, _, rest = raw.partition(" ")
+        action = (action or "status").lower()
+        rest = rest.strip()
+        options: dict = {}
+        patterns = {
+            "expected_revision": r"--expected-revision",
+            "expected_stage_revision": r"--expected-stage-revision",
+            "stage": r"--stage",
+            "resume_stage": r"--resume-stage",
+        }
+        for name, flag in patterns.items():
+            match = re.search(rf"(?:^|\s){flag}\s+([^\s]+)", rest)
+            if match:
+                try:
+                    options[name] = int(match.group(1))
+                except ValueError as exc:
+                    raise ValueError(f"{flag} requires an integer") from exc
+                rest = (rest[:match.start()] + " " + rest[match.end():]).strip()
+        match = re.search(r"(?:^|\s)--actor\s+([^\s]+)", rest)
+        if match:
+            options["actor"] = match.group(1)
+            rest = (rest[:match.start()] + " " + rest[match.end():]).strip()
+        for name in ("delegated", "read_only", "project_controlled"):
+            flag = "--" + name.replace("_", "-")
+            if re.search(rf"(?:^|\s){re.escape(flag)}(?:\s|$)", rest):
+                options[name] = True
+                rest = re.sub(rf"(?:^|\s){re.escape(flag)}(?=\s|$)", " ", rest).strip()
+        rest = re.sub(r"(?:^|\s)--yes(?=\s|$)", " ", rest).strip()
+        return action, rest, options
+
+    def _cutover_load_policy(self, source: str) -> dict:
+        raw = str(source or "").strip()
+        if not raw:
+            raise ValueError("a policy JSON document or @FILE is required")
+        if raw.startswith("@"):
+            from .. import security
+            relative = raw[1:]
+            path = security.resolve_safe_path(Path(self.root), relative)
+            if security.is_sensitive_path(path):
+                raise ValueError("policy file is sensitive")
+            raw = path.read_text(encoding="utf-8")
+        try:
+            policy = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"policy is not valid JSON: {exc}") from exc
+        if not isinstance(policy, dict):
+            raise ValueError("policy must be a JSON object")
+        return policy
+
+    def _cutover_command(self, arg: str) -> None:
+        from .. import session_cutover as sc
+        try:
+            action, source, options = self._cutover_parse(arg)
+            if action in ("confirm", "disable", "resume") and self._reject_busy(
+                    f"/cutover {action}"):
+                return
+            authority = self._cutover_authority(options)
+            if action in ("", "status", "refresh"):
+                payload = self._cutover_status(
+                    authority, refresh=(action == "refresh"))
+                self._append(self._cutover_status_text(payload), "system")
+                return
+            if action in ("preview", "save", "edit"):
+                policy = self._cutover_load_policy(source)
+                preview = sc.preview_policy(
+                    self.cfg, policy, authority=authority)
+                status = self._cutover_status(authority)
+                expected = options.get("expected_revision")
+                if expected is None:
+                    expected = int(status.get("policy_revision") or 0)
+                if action == "edit" and (
+                        options.get("expected_revision") is None
+                        or options.get("stage") is None):
+                    raise sc.CutoverValidationError(
+                        "edit requires --expected-revision and --stage",
+                        reasons=["expected_revision_required", "resulting_stage_required"])
+                self._cutover_draft = {
+                    "action": action, "policy": policy, "preview": preview,
+                    "expected_revision": expected,
+                    "stage": options.get("stage"),
+                }
+                self._append(self._cutover_preview_text(preview), "system")
+                if preview.get("ok"):
+                    self._append(self._cutover_text(
+                        "tui.cutover.draft_ready",
+                        "Draft ready at expected revision {rev}; use /cutover confirm or /cutover cancel.",
+                        rev=expected), "system")
+                return
+            if action == "disable":
+                if options.get("expected_revision") is None:
+                    raise sc.CutoverValidationError(
+                        "disable requires --expected-revision",
+                        reasons=["expected_revision_required"])
+                status = self._cutover_status(authority)
+                self._cutover_draft = {
+                    "action": "disable",
+                    "expected_revision": options["expected_revision"],
+                    "policy": status.get("policy"),
+                }
+                self._append(self._cutover_status_text(status), "system")
+                self._append(self._cutover_text(
+                    "tui.cutover.disable_preview",
+                    "Disable preserves history, liability and independent caps. Confirm or cancel; nothing changed yet."),
+                    "system")
+                return
+            if action == "cancel":
+                self._cutover_draft = None
+                self._append(self._cutover_text(
+                    "cli.cutover.cancel.ok",
+                    "Cutover draft cancelled; no state changed and no inference was called."),
+                    "system")
+                return
+            if action == "confirm":
+                draft = getattr(self, "_cutover_draft", None)
+                if not isinstance(draft, dict):
+                    self._append(self._cutover_text(
+                        "tui.cutover.no_draft", "No cutover draft is pending."),
+                        "error")
+                    return
+                kind = draft.get("action")
+                ledger = self._cutover_open_ledger(
+                    mutate=True, create=(kind in ("preview", "save")))
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no cutover policy is configured",
+                        reasons=["no_chain_enabled"])
+                if kind in ("preview", "save", "edit"):
+                    policy = draft["policy"]
+                    preview = sc.preview_policy(
+                        self.cfg, policy, authority=authority)
+                    if not preview.get("ok"):
+                        self._append(self._cutover_preview_text(preview), "error")
+                        return
+                    if kind == "edit":
+                        payload = sc.edit_policy(
+                            ledger, self.cfg, policy,
+                            expected_revision=int(draft["expected_revision"]),
+                            resulting_stage=int(draft["stage"]),
+                            authority=authority)
+                        message = self._cutover_text(
+                            "cli.cutover.edit.ok",
+                            "Cutover policy edited: revision {rev}, resulting stage {stage} on route {route}.",
+                            rev=payload.get("policy_revision"),
+                            stage=payload.get("stage"),
+                            route=payload.get("active_route"))
+                    else:
+                        payload = sc.save_policy(
+                            ledger, self.cfg, policy,
+                            expected_revision=int(draft["expected_revision"]),
+                            explicit_stage=draft.get("stage"),
+                            authority=authority)
+                        message = self._cutover_text(
+                            "cli.cutover.save.ok",
+                            "Cutover policy saved: revision {rev}, stage {stage} on route {route}.",
+                            rev=payload.get("policy_revision"),
+                            stage=payload.get("stage"),
+                            route=payload.get("active_route"))
+                elif kind == "disable":
+                    payload = sc.disable_policy(
+                        ledger, self.cfg,
+                        expected_revision=int(draft["expected_revision"]),
+                        authority=authority)
+                    message = self._cutover_text(
+                        "cli.cutover.disable.ok",
+                        "Cutover chain disabled at revision {rev}; history, liability and hard caps are preserved.",
+                        rev=payload.get("policy_revision"))
+                else:
+                    raise sc.CutoverValidationError("unknown draft action")
+                self._cutover_remember_ref(ledger, payload)
+                self._cutover_draft = None
+                self._cutover_invalidate()
+                self._append(message, "receipt")
+                self._append(self._cutover_status_text(
+                    self._cutover_status(authority, refresh=True)), "system")
+                return
+            if action == "resume":
+                status = self._cutover_status(authority)
+                ledger = self._cutover_open_ledger(mutate=True, create=False)
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no cutover policy is configured",
+                        reasons=["no_chain_enabled"])
+                payload = sc.resume_cutover(
+                    ledger, self.cfg,
+                    expected_revision=options.get(
+                        "expected_revision", status.get("policy_revision")),
+                    expected_stage_revision=options.get(
+                        "expected_stage_revision", status.get("stage_revision")),
+                    resume_stage=options.get("resume_stage"),
+                    authority=authority)
+                self._cutover_remember_ref(ledger, payload)
+                self._cutover_invalidate()
+                if payload.get("ok") and payload.get("resumed"):
+                    self._append(self._cutover_text(
+                        "cli.cutover.resume.ok",
+                        "Cutover resumed: stage {stage} on route {route}.",
+                        stage=payload.get("stage"),
+                        route=payload.get("active_route")), "receipt")
+                else:
+                    self._append(self._cutover_text(
+                        "cli.cutover.resume.paused",
+                        "Resume did not complete; still paused: {message}",
+                        message=(payload.get("pending_pause") or {}).get(
+                            "message") or "blocked"), "error")
+                self._append(self._cutover_status_text(
+                    self._cutover_status(authority, refresh=True)), "system")
+                return
+            raise sc.CutoverValidationError(
+                f"unknown cutover action {action!r}", reasons=["unknown_action"])
+        except sc.CutoverError as exc:
+            self._cutover_draft = None if exc.code == "stale_decision" else getattr(
+                self, "_cutover_draft", None)
+            text = self._cutover_text(
+                "tui.cutover.error", "Cutover refused [{code}]: {message}",
+                code=exc.code, message=exc.message)
+            if exc.reasons:
+                text += "\n" + self._cutover_text(
+                    "tui.cutover.reasons", "Reasons: {reasons}",
+                    reasons=", ".join(exc.reasons))
+            pause = getattr(exc, "pause", None)
+            if isinstance(pause, dict) and pause:
+                text += "\n" + self._cutover_text(
+                    "tui.cutover.pause_reason", "Pause: {reason} (resumable: {resumable})",
+                    reason=pause.get("message") or pause.get("reason_code"),
+                    resumable=bool(pause.get("resumable")))
+            self._append(text, "error")
+        except (ValueError, OSError) as exc:
+            self._append(self._cutover_text(
+                "tui.cutover.error", "Cutover refused [{code}]: {message}",
+                code="invalid_request", message=str(exc)), "error")
+
     # --- dispatch ----------------------------------------------------------
     def handle_line(self, line: str) -> bool:
         """Handle one prompt line. Returns False when the session should end."""
@@ -2573,6 +3006,9 @@ class CommandsMixin:
             return
         if cmd == "ask":
             self.run_ask(arg)
+            return
+        if cmd == "cutover":
+            self._cutover_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 
@@ -2635,7 +3071,11 @@ class CommandsMixin:
             self._theme(arg)
             return
         if cmd == "cost":
-            self._append(self.status_report(), "system")
+            if not arg:
+                # Preserve the historical no-argument /cost behavior.
+                self._append(self.status_report(), "system")
+            else:
+                self._cost_command(arg)
             return
         if cmd == "steps":
             try:
@@ -2876,6 +3316,42 @@ class CommandsMixin:
         """Compatibility alias for callers that drive the session directly."""
         return self.handle_line(line)
 
+    def _cost_command(self, arg: str) -> None:
+        """Read-only `/cost session [ID]` and `/cost tree [ID]` reports."""
+        parts = str(arg or "").strip().split()
+        action = parts[0].lower() if parts else ""
+        aliases = {
+            "sesion": "session", "sesión": "session",
+            "arbol": "tree", "árbol": "tree",
+        }
+        action = aliases.get(action, action)
+        if action not in ("session", "tree") or len(parts) > 2:
+            self._append(self._usage_text(
+                "usage", "Usage: /cost session [ID] | /cost tree [ID]"),
+                "error")
+            return
+        ident = parts[1] if len(parts) == 2 else None
+        if action == "session":
+            report = self._usage_report(
+                scope="session",
+                session_id=ident,
+                root_task_id="" if ident is not None else None,
+                refresh=True,
+            )
+        else:
+            report = self._usage_report(
+                scope="tree",
+                session_id="",
+                root_task_id=ident,
+                refresh=True,
+            )
+        # Keep an explicit /cost report as the footer evidence when the TUI
+        # has no active session/root binding of its own.  A failed lookup
+        # clears the prior report so the footer fails closed to unknown.
+        self._usage_opened_report = report if isinstance(report, dict) else None
+        self._usage_opened_report_root = str(getattr(self, "root", "") or "")
+        self._append_usage_text(self._usage_report_text(report, detail=True))
+
     def status_report(self, *, route_prompt: str = "") -> str:
         if self._control_remote and not route_prompt:
             return self._control_report(self._control_snapshot or {})
@@ -3006,6 +3482,10 @@ class CommandsMixin:
             if (state["pending_approvals"] or state["blockers"] or state["paused"]
                     or state["pending"] or state["queued"]):
                 lines.extend(self._control_lines(state))
+        # Explicit status/cost refreshes use an authorized read-only ledger
+        # view. The summary stays separate from the live legacy telemetry.
+        report = self._usage_report(refresh=True)
+        lines.extend(["", self._usage_report_text(report, detail=False)])
         return "\n".join(lines)
 
     def _router_status_lines(self, tr, *, decision=None) -> list[str]:
@@ -4669,8 +5149,32 @@ class CommandsMixin:
         action = words[0].lower() if words else ""
         rest = words[1].strip() if len(words) > 1 else ""
         known = ("plan", "approve", "pause", "resume", "run", "steer",
-                 "reassign", "gate", "restore", "takeover", "list", "status")
+                 "reassign", "gate", "restore", "takeover", "list", "status",
+                 "rescue")
         try:
+            if action == "rescue":
+                import json as _json
+                parts = rest.split(None, 1)
+                step = parts[0].lower() if parts else ""
+                try:
+                    params = _json.loads(parts[1]) if len(parts) > 1 else {}
+                except ValueError:
+                    self._append("rescue: params must be valid JSON",
+                                 "error")
+                    return
+                if not isinstance(params, dict):
+                    self._append("rescue: params must be a JSON object",
+                                 "error")
+                    return
+                try:
+                    out = cockpit.rescue_action(self.root, self.cfg, step,
+                                                params)
+                except cockpit.CockpitError as exc:
+                    self._append(tr("error", detail=exc.detail), "error")
+                    return
+                self._append(_json.dumps(out, indent=2, sort_keys=True,
+                                         default=str), "system")
+                return
             if action == "plan":
                 if not rest:
                     self._append(tr("usage_plan"), "error")
@@ -4685,9 +5189,15 @@ class CommandsMixin:
                 if not rows:
                     self._append(tr("none_yet"), "system")
                     return
-                self._append("\n".join(
-                    f"{row['campaign_id']:<28} {row['status']:<10} "
-                    f"{row.get('goal', '')[:60]}" for row in rows), "system")
+                lines = []
+                for row in rows:
+                    verdict = row.get("verdict") or {}
+                    vstate = (f" [{verdict['state']}]"
+                              if verdict.get("state") else "")
+                    lines.append(
+                        f"{row['campaign_id']:<28} {row['status']:<10}"
+                        f"{vstate} {row.get('goal', '')[:60]}")
+                self._append("\n".join(lines), "system")
                 return
             if action in ("", "status") or action not in known:
                 target = rest if action in ("", "status") else arg.strip()
@@ -4697,8 +5207,17 @@ class CommandsMixin:
                     self._append(tr("none_yet"), "system")
                     return
                 detail = cockpit.detail_payload(self.root, cid)
-                self._append("\n".join(
-                    render_mod.campaign_dag_lines(detail, tr)), "system")
+                lines = list(render_mod.campaign_dag_lines(detail, tr))
+                # WP-9627: the same six-state verdict the CLI reports.
+                verdict = detail.get("verdict") or {}
+                if verdict.get("state"):
+                    lines.append(f"verdict: {verdict['state']} "
+                                 f"(exit {verdict.get('exit_code')}) "
+                                 f"-- {verdict.get('reason', '')}")
+                    for row in verdict.get("work_packages") or []:
+                        lines.append(f"  {row.get('wp_id', '?'):<14} "
+                                     f"{row.get('state', '?')}")
+                self._append("\n".join(lines), "system")
                 return
             parts = rest.split(None, 3)
             cid = parts[0] if parts else ""
@@ -4719,6 +5238,11 @@ class CommandsMixin:
                         f"Campaign {out.get('campaign_id') or cid}: "
                         f"{out.get('status') or 'done'} "
                         f"(applied {applied}, failed {failed})", "system")
+                    verdict = out.get("verdict") or {}
+                    if verdict.get("state"):
+                        self._append(
+                            f"verdict: {verdict['state']} "
+                            f"(exit {verdict.get('exit_code')})", "system")
                 # WP-9107: /campaign run executes the real agent on the
                 # cancellable worker thread (permission prompts answered inline).
                 self._run_heavy(work)

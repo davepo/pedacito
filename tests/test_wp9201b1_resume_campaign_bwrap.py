@@ -213,9 +213,14 @@ def test_cockpit_run_campaign_enforces_real_gate_hook(tmp_path, monkeypatch):
 
     root = tmp_path / "proj"
     root.mkdir()
+    test_cmd = (
+        "python -c \"import pathlib; p = pathlib.Path('a.txt'); "
+        "raise SystemExit(0 if p.is_file() and "
+        "p.read_text(encoding='utf-8').strip() == 'changed' else 1)\"")
     cid = cockpit.plan_campaign_action(
         root, "gate it", [{"wp_id": "WP-1", "title": "edit a",
-                           "target_files": ["a.txt"]}])["campaign_id"]
+                           "target_files": ["a.txt"],
+                           "test_command": test_cmd}])["campaign_id"]
     cockpit.approve_campaign(root, cid)
     cfg = Config()
     cfg.profiles = {"mock": {"base_url": "http://127.0.0.1:1/v1",
@@ -234,6 +239,7 @@ def test_cockpit_run_campaign_enforces_real_gate_hook(tmp_path, monkeypatch):
 
     out = cockpit.run_campaign(root, cid, cfg=cfg, wp_executor=executor)
     assert out["ok"] is True
+    assert out["verdict"]["state"] == "Verified"
     loaded = cjournal.load_campaign_journal(root, cid)
     rec = loaded.wp_records["WP-1"]
     assert rec["gate_decision"] and rec["gate_decision"]["verdict"] == "approved"
@@ -245,9 +251,14 @@ def test_restore_checkpoint_reopens_completed_campaign_for_resume(tmp_path):
     root.mkdir()
     target = root / "a.txt"
     target.write_text("v0\n", encoding="utf-8")
+    test_cmd = (
+        "python -c \"import pathlib; p = pathlib.Path('a.txt'); "
+        "raise SystemExit(0 if p.is_file() and "
+        "p.read_text(encoding='utf-8').strip() == 'v1' else 1)\"")
     cid = cockpit.plan_campaign_action(
         root, "restore me", [{"wp_id": "WP-1", "title": "edit",
-                              "target_files": ["a.txt"]}])["campaign_id"]
+                              "target_files": ["a.txt"],
+                              "test_command": test_cmd}])["campaign_id"]
     cockpit.approve_campaign(root, cid)
 
     def executor(wp, ctx):
@@ -256,6 +267,7 @@ def test_restore_checkpoint_reopens_completed_campaign_for_resume(tmp_path):
 
     first = cockpit.run_campaign(root, cid, wp_executor=executor)
     assert first["ok"] is True
+    assert first["verdict"]["state"] == "Verified"
     loaded = cjournal.load_campaign_journal(root, cid)
     assert loaded.status == "completed"
 
@@ -269,6 +281,7 @@ def test_restore_checkpoint_reopens_completed_campaign_for_resume(tmp_path):
     assert resumed["ok"] is True and resumed["status"] == "pending"
     second = cockpit.run_campaign(root, cid, wp_executor=executor)
     assert second["ok"] is True and second["applied"] == ["WP-1"]
+    assert second["verdict"]["state"] == "Verified"
     assert cjournal.load_campaign_journal(root, cid).status == "completed"
 
     # A truly completed campaign with no pending work is still refused.

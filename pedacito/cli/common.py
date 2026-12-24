@@ -241,7 +241,9 @@ def _config(args) -> Config:
                           profile=requested_profile,
                           require_hardware=(cmd not in ("config", "tui")
                                             and not offline_static),
-                          warn_budgets=not offline_static)
+                          warn_budgets=not offline_static,
+                          upgrade_user_config=not (
+                              cmd == "config" and getattr(args, "reference", False)))
     except ConfigError as exc:
         if (cmd == "tui" and not requested_profile
                 and not os.environ.get("PEDACITO_PROFILE")
@@ -571,6 +573,56 @@ def _refit_after_evict(args, cfg) -> object:
         return fresh
     except Exception:
         return cfg
+
+
+def _cli_task_context_preflight(args, cfg, client, task: str) -> tuple[bool, bool]:
+    """Fail before index summarisation when the task alone cannot fit.
+
+    Returns ``(proceed, summarise_ok)``: an impossible task raises ``LLMError``
+    from the same W057 preflight used by each phase (zero wire POSTs), while a
+    task that only fits with little/no headroom for the phase system/tools
+    prompt defers index summaries so the real phase preflight decides without
+    spending a summary POST first.
+    """
+    from ..loop.answer import preflight_context_budget
+
+    text = str(task or "").strip()
+    if not text:
+        return True, True
+    if int(getattr(cfg, "context_tokens", 0) or 0) <= 0:
+        return True, True
+    if not callable(getattr(client, "estimate_tokens", None)):
+        return True, True
+    if getattr(args, "cmd", "") == "auto":
+        phase = "planning"
+        requested = int(getattr(cfg, "max_tokens_plan", 0) or 0)
+    elif str(getattr(args, "execution_mode", "") or "") == "interleaved":
+        phase = "interleaved"
+        requested = int(getattr(cfg, "max_tokens_answer", 0) or 0)
+    elif bool(getattr(args, "creative", False)):
+        phase = "answer"
+        requested = int(getattr(cfg, "max_tokens_answer", 0) or 0)
+    elif str(getattr(args, "execution_mode", "") or "") == "two_phase":
+        phase = "gather"
+        requested = int(getattr(cfg, "max_tokens_step", 0) or 0)
+    else:
+        phase = "answer"
+        requested = int(getattr(cfg, "max_tokens_answer", 0) or 0)
+    if requested <= 0:
+        requested = 256
+    messages = [{"role": "user", "content": text}]
+    min_reply = min(max(1, requested), 256)
+    preflight_context_budget(
+        cfg, client, messages, requested, phase=phase, task=text,
+        min_reply_tokens=min_reply, allow_shrink_reply=False)
+    try:
+        preflight_context_budget(
+            cfg, client, messages, requested, phase=phase, task=text,
+            extra_tokens=512, min_reply_tokens=min_reply,
+            allow_shrink_reply=False)
+        return True, True
+    except LLMError:
+        return True, False
 
 
 def _get_index(args, cfg, client, rebuild: bool, summarise: bool = True):
@@ -1076,4 +1128,4 @@ def forward_handlers(namespace: dict, names: list[str]) -> None:
 
 
 
-__all__ = ['_load_cli_images', '_root', '_new_project_path', '_project_paths', '_matcher', '_fallback_profile_for_tui', '_config', '_light_config', '_refresh', '_evict_other_local_servers', '_refit_after_evict', '_get_index', '_tree_sitter_report', '_environment_report', '_allow_tool_names', '_clear_forced_tools', '_configure_stdio', '_preparse_lang', '_sync_cli_overrides', 'forward_handlers', '_scrub_cli_stdout', '_RedactingStdout', '_install_redacting_stdout', '_flush_redacting_stdout', '_clear_cli_grants', '_revalidate_cli_policy_and_grants']
+__all__ = ['_load_cli_images', '_root', '_new_project_path', '_project_paths', '_matcher', '_fallback_profile_for_tui', '_config', '_light_config', '_refresh', '_evict_other_local_servers', '_refit_after_evict', '_cli_task_context_preflight', '_get_index', '_tree_sitter_report', '_environment_report', '_allow_tool_names', '_clear_forced_tools', '_configure_stdio', '_preparse_lang', '_sync_cli_overrides', 'forward_handlers', '_scrub_cli_stdout', '_RedactingStdout', '_install_redacting_stdout', '_flush_redacting_stdout', '_clear_cli_grants', '_revalidate_cli_policy_and_grants']

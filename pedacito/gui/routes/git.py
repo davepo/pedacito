@@ -243,10 +243,11 @@ def _git_commit_stale(root: Path, stage_all: bool, detail: str):
 def _git_commit(q, body):
     """Draft a message (`draft_only`) or commit the staged change.
 
-    Approval is always bound to the canonical `(branch, staged_tree)` pair.
-    Under `stage_all`, `staged_tree` is the projected post-stage tree; the
-    commit revalidates both the working-tree projection and the current index
-    under a lock and refuses stale previews with 409 (W030)."""
+    Approval is always bound to the canonical `(branch, staged_tree)` pair,
+    for both individual and `stage_all` commits; an unbound or stale request
+    is refused with 409 and commits nothing. Under `stage_all`, `staged_tree`
+    is the projected post-stage tree; the commit revalidates both the
+    working-tree projection and the current index under a lock (W030)."""
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "No project is open."}
@@ -286,35 +287,31 @@ def _git_commit(q, body):
         try:
             expected_tree = body.get("staged_tree")
             expected_branch = body.get("branch")
-            has_binding = ("staged_tree" in body) or ("branch" in body)
-            require_binding = stage_all or has_binding
-            if require_binding and (
-                    expected_tree is None or expected_branch is None):
+            if expected_tree is None or expected_branch is None:
                 return _git_commit_stale(
                     root, stage_all,
                     "A fresh commit preview (branch and staged_tree) is "
                     "required; re-review before committing.")
-            if require_binding:
-                current_index = _git_write_tree(root)
-                current_branch = _git_current_branch(root)
-                if stage_all:
-                    preview = gitops.stage_all_preview(root)
-                    current_tree = preview["tree"]
-                else:
-                    current_tree = current_index
-                drifted = (
-                    str(expected_tree) != current_tree
-                    or str(expected_branch) != current_branch)
-                if stage_all and not drifted:
-                    remembered = _remembered_git_index(
-                        root, current_branch, current_tree)
-                    if remembered is not None and remembered != current_index:
-                        drifted = True
-                if drifted:
-                    return _git_commit_stale(
-                        root, stage_all,
-                        "The staged change drifted since the preview; "
-                        "re-review before committing.")
+            current_index = _git_write_tree(root)
+            current_branch = _git_current_branch(root)
+            if stage_all:
+                preview = gitops.stage_all_preview(root)
+                current_tree = preview["tree"]
+            else:
+                current_tree = current_index
+            drifted = (
+                str(expected_tree) != current_tree
+                or str(expected_branch) != current_branch)
+            if stage_all and not drifted:
+                remembered = _remembered_git_index(
+                    root, current_branch, current_tree)
+                if remembered is not None and remembered != current_index:
+                    drifted = True
+            if drifted:
+                return _git_commit_stale(
+                    root, stage_all,
+                    "The staged change drifted since the preview; "
+                    "re-review before committing.")
             if not message:
                 client, cfg = _git_draft_client()
                 message = gitops.draft_commit_message(
@@ -323,8 +320,8 @@ def _git_commit(q, body):
                 root, message,
                 stage_all=stage_all,
                 allow_secrets=bool(body.get("allow_secrets")),
-                expected_tree=(expected_tree if require_binding else None),
-                expected_branch=(expected_branch if require_binding else None))
+                expected_tree=expected_tree,
+                expected_branch=expected_branch)
             status = _git_status_payload(root, stage_all=stage_all)
             return 200, {**status, **result,
                          "findings": status["findings"],

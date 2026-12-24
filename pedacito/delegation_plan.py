@@ -747,6 +747,92 @@ def resolve_profile_ref(
     among ambiguous matches and never infers hosted-ness from a model name.
     """
     issues: list[ValidationIssue] = []
+    # WP-9618: when a model policy is configured, delegation goes through the
+    # same single resolver. A fixed-model pin / override forces every parent
+    # and worker (including retries and children) onto the one route; a
+    # consent/constraint denial becomes a validation issue BEFORE any work.
+    policy_res = None
+    policy_route = None
+    try:
+        from . import model_policy as mp
+        if mp.cfg_policy_mode(cfg):
+            policy_res = mp.resolve_cfg_route(cfg, profile_ref=ref)
+            decision = policy_res.decision
+            if decision is None or not decision.allowed:
+                reasons = (", ".join(decision.reasons) if decision
+                           else "denied")
+                issues.append(ValidationIssue(
+                    code=("consent_denied"
+                          if decision and decision.needs_consent
+                          else "model_policy_denied"),
+                    subject=ref or "worker",
+                    message=(f"model policy ({decision.mode if decision else ''}) "
+                             f"denied delegation: {reasons}"
+                             + (f" — {decision.explanation}"
+                                if decision and decision.explanation else "")),
+                ))
+                return None, issues
+            policy_route = policy_res.route
+            if policy_res.selected_profile:
+                ref = policy_res.selected_profile
+    except Exception as exc:
+        from . import model_policy as mp
+        if isinstance(exc, mp.ModelPolicyError):
+            issues.append(ValidationIssue(
+                code="model_policy_denied", subject=ref or "worker",
+                message=str(exc)))
+            return None, issues
+        raise
+    def _apply_policy_route(res):
+        if policy_route is None or res is None:
+            return res
+        is_hosted_route = not bool(policy_route.local)
+        if is_hosted_route:
+            # WP-9618 Repair 1: hosted credentials must come from the TARGET
+            # profile/route, never inherited from the parent (a local profile
+            # has_credentials=True must not survive a hosted policy switch).
+            target_name = ""
+            try:
+                target_name = str(policy_res.selected_profile or "")
+            except Exception:
+                target_name = ""
+            body: Mapping[str, Any] = {}
+            if target_name and isinstance(profiles.get(target_name), Mapping):
+                body = profiles.get(target_name)
+            else:
+                for pname, pbody in profiles.items():
+                    if not isinstance(pbody, Mapping):
+                        continue
+                    if (str(pbody.get("base_url") or "").rstrip("/")
+                            == str(policy_route.endpoint or "").rstrip("/")
+                            and str(pbody.get("model") or "")
+                            == str(policy_route.model or "")):
+                        body = pbody
+                        break
+            creds = bool(str(policy_route.credential_id or "").strip()) \
+                or _profile_has_credentials(cfg, body, is_hosted=True,
+                                            env=env)
+        else:
+            creds = True
+        return replace(
+            res,
+            model_id=policy_route.model or res.model_id,
+            base_url=policy_route.endpoint or res.base_url,
+            provider=policy_route.provider or res.provider,
+            is_hosted=is_hosted_route,
+            arch_family=(subagent_mod.model_family(policy_route.model)
+                         if policy_route.model else res.arch_family),
+            price_input_per_mtok=(
+                policy_route.price_input_per_mtok
+                if policy_route.price_input_per_mtok is not None
+                else res.price_input_per_mtok),
+            price_output_per_mtok=(
+                policy_route.price_output_per_mtok
+                if policy_route.price_output_per_mtok is not None
+                else res.price_output_per_mtok),
+            has_credentials=creds,
+        )
+
     profiles_raw = getattr(cfg, "profiles", None) or {}
     profiles: dict[str, Mapping[str, Any]] = (
         {str(k): v for k, v in profiles_raw.items() if isinstance(v, Mapping)}
@@ -791,7 +877,7 @@ def resolve_profile_ref(
                     cfg, {"base_url": base_url, "provider": provider},
                     base_url, hosted)[1],
             )
-            return res, issues
+            return _apply_policy_route(res), issues
 
     # Inline thinking suffix like "gemini_h:low"
     inline_effort = ""
@@ -982,7 +1068,7 @@ def resolve_profile_ref(
         device=device_res,
         gpu_device=gpu_device_res,
     )
-    return resolution, issues
+    return _apply_policy_route(resolution), issues
 
 
 # --------------------------------------------------------------------------- #

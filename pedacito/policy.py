@@ -272,6 +272,15 @@ def policy_active(cfg: Any, root: Path | str | None = None) -> bool:
     # default `ask`/`ask` permission/approval settings.
     if effective_sandbox_mode(cfg, root=root) == "read-only":
         return True
+    # A taint-quarantined turn must activate the engine even under the legacy
+    # `ask`/`ask` default: otherwise mutating capabilities bypass the
+    # quarantine entirely instead of prompting the broker / failing closed.
+    try:
+        from . import taint
+        if taint.current_tracker().quarantined:
+            return True
+    except Exception:
+        pass
     try:
         from .team_policy import managed_policy_path
         mp = managed_policy_path()

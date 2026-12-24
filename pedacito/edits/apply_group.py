@@ -78,6 +78,57 @@ def _replace_already_present(text: str, repl: str, start: int = -1,
     return False
 
 
+def _is_redundant_duplicate_replace(search: str, repl: str) -> bool:
+    """True when `repl` only repeats lines already present in `search`.
+
+    A small model that already appended a line during the gather phase can
+    re-emit an edit block whose SEARCH quotes the new file tail and whose
+    REPLACE copies that tail again (SEARCH = A + B, REPLACE = A + B + B).
+    Applying that block duplicates the appended content. Treat it as a no-op
+    duplicate rather than inserting the same lines a second time.
+    """
+    s_lines = _content_lines(search)
+    r_lines = _content_lines(repl)
+    while r_lines and not r_lines[-1].strip():
+        r_lines = r_lines[:-1]
+    if not s_lines or len(r_lines) <= len(s_lines):
+        return False
+    if r_lines[:len(s_lines)] != s_lines:
+        return False
+    extra = r_lines[len(s_lines):]
+    return bool(extra) and all(line in s_lines for line in extra)
+
+
+def _is_duplicate_tail_append(text: str, matched: str, repl: str) -> bool:
+    """True when `repl` is `matched` plus trailing lines that already sit at
+    the END of `text`.
+
+    A gather-phase append can land a new line at the tail before the answer
+    phase re-emits an append-style block anchored on earlier lines (SEARCH =
+    old head, REPLACE = old head + the line gather already appended). The
+    SEARCH still matches, and the already-appended line is not inside the
+    matched span, so the span-local guards above miss it. Treat it as already
+    applied instead of inserting the same tail content a second time.
+    """
+    s_lines = _content_lines(matched)
+    r_lines = _content_lines(repl)
+    while r_lines and not r_lines[-1].strip():
+        r_lines = r_lines[:-1]
+    while s_lines and not s_lines[-1].strip():
+        s_lines = s_lines[:-1]
+    if not s_lines or len(r_lines) <= len(s_lines):
+        return False
+    if r_lines[:len(s_lines)] != s_lines:
+        return False
+    extra = r_lines[len(s_lines):]
+    while extra and not extra[-1].strip():
+        extra = extra[:-1]
+    if not extra or not any(line.strip() for line in extra):
+        return False
+    hay = _content_lines(text)
+    return len(hay) >= len(extra) and hay[-len(extra):] == extra
+
+
 def duplicate_tail_refusal(rel: str, text: str, content: str) -> str | None:
     """Whether `content` already sits verbatim at the END of `text` -- a
     gather-phase `write`/`append` already landed it this task, so applying it
@@ -382,6 +433,18 @@ def apply_group(rel: str, path, group: list[Edit], original: str, style,
                     why += _closest_hint(text, e.search, cfg)
             return GroupOutcome(result=Result(
                 False, rel, f"block {k}: {why}"))
+        if not e.exact and (
+                _is_redundant_duplicate_replace(
+                    text[span.start:span.stop], e.replace)
+                or _is_duplicate_tail_append(
+                    text, text[span.start:span.stop], e.replace)):
+            # The block only repeats content already present in its own
+            # matched span, or appends tail content that is already at the
+            # end of the file (e.g. a gather append landed the line and the
+            # answer phase echoes it one more time). Skip the duplicate
+            # instead of appending the same content twice.
+            already.append(k)
+            continue
         if _replace_already_present(text, e.replace, span.start) \
                 and not e.exact:
             # The replacement already sits verbatim at the matched span:

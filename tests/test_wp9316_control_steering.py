@@ -1026,3 +1026,106 @@ def test_g1f8_take_hunk_revisions_fenced_after_cancel():
     assert plane.take_hunk_revisions() == []
     # ... while the append-only history stays intact
     assert len(plane.hunk_revisions("h1")) == 1
+
+# --------------------------------------------------------------------------- #
+# R03: consumed != delivered != applied for GUI/two-phase steering
+# --------------------------------------------------------------------------- #
+
+def test_r03_steer_survives_edit_commit_and_reaches_run_and_transcript(
+        gui, tmp_path):  # noqa: F811
+    """A steer queued during an active two-phase run must not be flipped to
+    ``applied`` by a non-model boundary (an edit commit / job end) and then
+    lost: it stays pending through the commit, reaches the next model call,
+    is published in the transcript, and an undelivered note is retired as
+    superseded rather than claimed applied."""
+    import queue
+    import types
+
+    from pedacito import index as index_mod
+    from pedacito.agent import Agent
+    from pedacito.config import Config
+    from pedacito.edits import Edit, apply_edits_atomic
+    from pedacito.gui import core, jobs
+
+    root = tmp_path / "r03-steer"
+    root.mkdir()
+    (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+    cfg = Config()
+    cfg.log_sessions = False
+    idx = index_mod.build([str(root)], cfg, client=None, summarise=False,
+                          root=root)
+
+    plane = steering.ControlPlane(root_task_id="r03")
+    plane.start_turn()                                  # active run, in flight
+    inbox = steering.ControlInbox(plane, queue.Queue(), threading.Event())
+    cfg._steer = inbox
+
+    note = "also create s4.txt"
+    queued = plane.submit(_cmd("steer", "r03-1", payload={"note": note}))
+    assert queued.status == "pending_boundary"           # consumed/queued only
+
+    # The edit commit calls ControlInbox.checkpoint() twice (finishing=True).
+    # That non-model boundary must leave the steer pending, not mark it applied.
+    apply_edits_atomic(root, [Edit("app.py", "x = 1", "x = 2")], cfg=cfg)
+    assert (root / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert plane.result("r03-1").status == "pending_boundary"
+    assert plane.take_steering() == []                   # not delivered yet
+
+    seen_prompts: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    class _Client:
+        stream_truncated = False
+        step_truncated = False
+        truncated_field = ""
+        last_finish_reason = ""
+        last_reasoning_chars = 0
+
+        def estimate_tokens(self, text):
+            return max(1, len(str(text)) // 4)
+
+        def chat(self, messages, max_tokens, schema=None, stream=False, **kw):
+            seen_prompts.append("\n".join(
+                str(m.get("content", "")) for m in messages))
+            return "No changes needed."
+
+        def chat_json(self, messages, schema, max_tokens=0, **kw):
+            return {"action": "done", "file": "", "pattern": "", "symbol": "",
+                    "start": 0, "end": 0, "content": "", "command": "",
+                    "to": "", "reasoning": "done"}
+
+    agent = Agent(idx, _Client(), cfg)
+    agent.events = types.SimpleNamespace(
+        emit=lambda kind, **fields: events.append((kind, dict(fields))))
+    agent.answer("do the thing", "source")
+
+    # Delivered to the next model call, only now marked applied.
+    assert any(note in prompt for prompt in seen_prompts)
+    assert plane.result("r03-1").status == "applied"
+    assert steering.drain(cfg._steer) == []
+    steer_events = [f for kind, f in events if kind == "steer"]
+    assert steer_events and steer_events[-1].get("note") == note
+
+    # GUI transcript publication: the delivered steer event lands as a
+    # delivered user/steer transcript message.
+    job = core.Job(1, "task", "steering")
+    core.STATE.job = job
+    try:
+        feed = jobs._Feed(None, job)
+        feed.event("steer", steer_events[-1])
+        rows = [m for m in core.STATE.messages
+                if m.get("role") == "user" and m.get("kind") == "steer"]
+        assert rows and rows[-1]["text"] == note
+        assert rows[-1].get("delivered") is True
+    finally:
+        core.STATE.job = None
+
+    # A steer that never reaches a safe step is not claimed as applied.
+    late_plane = steering.ControlPlane(root_task_id="r03-late")
+    late_plane.start_turn()
+    late = late_plane.submit(_cmd("steer", "r03-late",
+                                  payload={"note": "after the run"}))
+    assert late.status == "pending_boundary"
+    assert late_plane.finish_turn() == ["after the run"]
+    assert late_plane.result("r03-late").status == "superseded"
+    assert late_plane.take_steering() == []

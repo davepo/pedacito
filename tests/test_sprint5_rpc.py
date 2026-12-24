@@ -185,6 +185,31 @@ def test_ask_apply_locks_checkpoints_and_reports_changed():
     h.stop()
 
 
+def test_ask_reports_settled_gather_write_as_applied_and_changed():
+    """R09 TRAN-6: a gather-phase write lands on disk with settled=True but
+    applied=False on TaskResult; the RPC wire must still surface the real
+    changed path and applied=True to SDK consumers."""
+    def run(h, task, apply, refine, plan, r):
+        r.applied = False
+        r.settled = True
+        r.changed = ["app.py"]
+        r.results = []
+        r.reply = "written"
+        return r
+
+    h = Harness(run=run)
+    h.inp.feed({"id": 1, "method": "ask",
+                "params": {"task": "raise LIMIT", "apply": True}})
+    res = h.respond(1)
+    assert res["ok"]
+    assert res["result"]["applied"] is True
+    assert res["result"]["changed"] == ["app.py"]
+    frame = h.wait(lambda f: f["kind"] == "result" and f.get("id") == 1,
+                   "result frame")
+    assert frame["applied"] is True and frame["changed"] == ["app.py"]
+    h.stop()
+
+
 def test_ask_missing_task_refused_without_killing_session():
     h = Harness()
     h.inp.feed({"id": 1, "method": "ask", "params": {}})
@@ -311,6 +336,35 @@ def test_permission_timeout_denies_like_no_answer():
     h.wait(lambda f: f["kind"] == "permission_request", "perm")
     res = h.respond(1, timeout=10)
     assert res["ok"] and res["result"]["reply"] == "False"
+    h.stop()
+
+
+def test_cached_permission_timeout_reuses_explicit_timeout_message():
+    msgs: list[str] = []
+
+    def run(h, task, apply, refine, plan, r):
+        for _ in range(2):
+            allowed, msg = security.request_permission("shell", "x",
+                                                       detail="run x",
+                                                       key="x")
+            assert allowed is False
+            msgs.append(msg)
+        r.reply = "done"
+        return r
+
+    h = Harness(run=run, permission_timeout=1.0)
+    h.inp.feed({"id": 1, "method": "ask", "params": {"task": "gate"}})
+    h.wait(lambda f: f["kind"] == "permission_request", "perm")
+    res = h.respond(1, timeout=10)
+    assert res["ok"] and res["result"]["reply"] == "done"
+    assert len(msgs) == 2
+    assert msgs[0] == security.DENIED_MESSAGE
+    assert msgs[1].startswith("[PERMISSION TIMEOUT:") and "NOT allowed" in msgs[1]
+    reused = [f for f in h.frames()
+              if f["kind"] == "permission_decision"
+              and f.get("reused") is True]
+    assert reused and reused[-1]["reason"] == "timeout"
+    assert reused[-1]["timed_out"] is True
     h.stop()
 
 

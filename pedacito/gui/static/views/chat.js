@@ -10,6 +10,7 @@ import { securityPreflight } from './dialogs.js';
 import { composerControl, RunControls } from './controls.js';
 import { decide, reloadReview } from './review.js';
 import { openProject, refreshLiveAgents, startNewProject, startRun } from './workspace.js';
+import { UsageEvidence } from './usage.js';
 
 const MAX_COMPOSE_TEXT_CHARS = 60000;
 const MAX_GUI_BODY_BYTES = 60 * 1024 * 1024;
@@ -935,7 +936,9 @@ function SubagentTree({ items, liveAgents }) {
           const pillCls = 'itc-pill st-' + (st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' || st === 'review') ? 'error' : 'running');
           const files = sub.files_touched || sub.changed_files || [];
           const checks = Array.isArray(sub.checks) ? sub.checks : [];
-          const cost = Number(sub.cost_usd || 0);
+          const costText = sub.cost_display || (sub.cost_usd != null
+            ? '$' + Number(sub.cost_usd).toFixed(6) + ' [provisional]'
+            : 'unknown');
           const lastStep = (Array.isArray(sub.steps) && sub.steps.length) ? sub.steps[sub.steps.length - 1] : null;
           return html`<div key=${'sub:' + cid} class=${'ist-node st-' + st} data-child-id=${cid} data-status=${st} style="flex-wrap:wrap">
             <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
@@ -945,7 +948,7 @@ function SubagentTree({ items, liveAgents }) {
             <span class="small-text ellip grow">${sub.brief || sub.task || cid}</span>
             ${files.length ? html`<span class="muted small-text">${files.length} ${es ? 'arch.' : 'file(s)'}</span>` : null}
             ${checks.length ? html`<span class="muted small-text">${checks.filter((c) => c && c.ok).length}/${checks.length} ${es ? 'pruebas' : 'checks'}</span>` : null}
-            ${cost > 0 ? html`<span class="muted small-text">$${cost.toFixed(4)}</span>` : null}
+            <span class="muted small-text">${costText}</span>
             <span class=${pillCls}>${childStatusLabel(st)}</span>
             <button type="button" class="ghost small" onClick=${() => inspectChildDialog(sub)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
             ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(cid)}>${es ? 'Cancelar' : 'Cancel'}</button>` : null}
@@ -1139,6 +1142,14 @@ function AssistantMsg(props) {
   const showHandoff = !!(handoffSid && visibleText && (
     m.kind === 'explain' || m.resolved_route === 'ask' || !s.root
   ));
+  const stats = m.stats || {};
+  const usageEvidence = stats.usage_evidence || null;
+  const usageQuery = (usageEvidence?.identity?.query) || {};
+  const usageReportScope = String(usageQuery.scope || '').toLowerCase();
+  const usageScope = usageReportScope === 'tree' ? 'tree' : 'session';
+  const usageRoot = usageScope === 'tree'
+    ? String(stats.usage_root_task_id || usageQuery.root_task_id || '') : '';
+  const costDisplay = stats.cost_display || 'unknown';
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
       <div class="bubble">
@@ -1170,11 +1181,14 @@ function AssistantMsg(props) {
             <button class="small primary" onClick=${() => PDC.runPlan()}>Implement it now</button>
           </div>` : null}
         ${showHandoff ? HandoffButtons(handoffSid) : null}
-        ${(m.stats && m.stats.calls) ? html`
-          <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
-            + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
+        ${(m.stats && (m.stats.calls || m.stats.usage_evidence || m.stats.cost_display)) ? html`
+          <div class="footer">${Number(m.stats.calls || 0) + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
+            + ' \u00B7 ' + costDisplay
             + (m.stats.seconds ? ' \u00B7 ' + Math.round(m.stats.seconds) + 's' : '')}</div>` : null}
         <${BudgetSummary} m=${m} s=${s} />
+        ${usageEvidence ? html`<${UsageEvidence} report=${usageEvidence} compact=${true}
+          sessionId=${stats.usage_session_id || handoffSid}
+          scope=${usageScope} rootTaskId=${usageRoot} />` : null}
       </div>
     </div>`;
 }
@@ -2261,6 +2275,10 @@ async function submitComposer() {
   const j = job();
   let text = (S.drafts[S.mode] || '').trim();
   if (handleSideCommand(text)) return;
+  if (S.btw.open && text) {
+    await send();
+    return;
+  }
   const expandedSlash = await expandCustomSlashCommand(text);
   if (expandedSlash !== text) {
     text = expandedSlash;
@@ -2558,6 +2576,12 @@ function installKeyboardInsetHandlers() {
     const composer = document.getElementById('composer');
     if (composer) delete composer.dataset.keyboardInset;
   };
+}
+
+// Reverse tabbing can leave a partially visible button clipped by the
+// horizontal tool strip. Reveal it synchronously without moving focus.
+function revealComposerTool(event) {
+  event.target.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
 }
 
 function Composer() {
@@ -3031,7 +3055,7 @@ function Composer() {
                 }} />
       </div>
       <div id="composerBtns">
-        <div class="composer-tools">
+        <div class="composer-tools" onfocusin=${revealComposerTool}>
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>

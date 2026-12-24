@@ -48,8 +48,10 @@ You don't need a separate step for any of these. If the command isn't found
 `pip install -r requirements.txt` installs the same core set without installing
 Pedacito itself. Use it when you only want the dependencies.
 
-Optional features: `pip install -e ".[full]"` adds screenshots (Pillow) and the
-headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
+Optional features: `pip install -e ".[full]"` installs all six optional extras
+(`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`). If you only want
+screenshots (Pillow) and the headless browser (playwright), install
+`pip install -e ".[browser,vision]"` — or pick one: `pip install -e ".[vision]"` or
 `pip install -e ".[browser]"`. After installing the browser extra, run
 `python -m playwright install chromium`.
 
@@ -76,6 +78,12 @@ WebView runtime to install:
 
 Right-click Cut/Copy/Paste/Select All works natively in the desktop shell while
 keeping DevTools disabled.
+
+The Tier-1 native shell's embedded QtWebEngine storage and cache are app-managed
+per identity under that identity's `browser_data_dir` (`<cache_dir>/browser`,
+shown read-only by `pedacito instance status --json` and `inspect --json`). The
+Tier-2 system browser keeps its own user-owned profile; Pedacito does not read,
+move or delete it.
 
 <details>
 <summary>Install from source (development)</summary>

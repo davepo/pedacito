@@ -1139,7 +1139,16 @@ def answer_structured(question: str, cfg: Config | None = None,
     }
     if not use_model:
         return result
-    answer, error = _model_synthesis(question, matches, cfg or Config(),
+    synthesis_cfg = cfg or Config()
+    if lang:
+        # The CLI `--lang`/env language is resolved here, not copied into the
+        # Config by `config_from_args`; carry it into model synthesis so an
+        # explicit `how --lang es` also gets a Spanish reply directive.
+        try:
+            synthesis_cfg = replace(synthesis_cfg, language=lang)
+        except (TypeError, ValueError):
+            pass
+    answer, error = _model_synthesis(question, matches, synthesis_cfg,
                                      client=client)
     if answer:
         if _synthesis_follows_format(answer):

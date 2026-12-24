@@ -1678,6 +1678,9 @@ def wrap_child_argv(argv: list[str], *, root: Path | str | None = None,
     Raises :class:`IsolationUnsupportedError` when the active mode cannot be
     enforced for children.
     """
+    alias_refusal = protected_config_alias_refusal()
+    if alias_refusal:
+        raise IsolationError(alias_refusal)
     if _ACTIVE_ISO is not None:
         return list(argv), "isolated OS boundary already active (inherited)"
     paths = _dedupe_paths(protected_paths or _PROTECT_STATE.paths)
@@ -2012,6 +2015,100 @@ def protected_config_blocked(path) -> bool:
     return is_protected_config_path(path) and not in_owner_config_change()
 
 
+_PROTECTED_ALIAS_SCAN_LIMIT = 5000
+
+
+def _protected_config_files_for_alias_check() -> tuple[list[Path], str]:
+    """Collect protected config files for the pre-spawn hardlink check.
+
+    Only the configured protected files/dirs are inspected (never a broad
+    home/project scan).  Returns ``(paths, error)``; traversal failures and an
+    exceeded entry budget return an error so callers fail closed.
+    """
+    entries: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        try:
+            key = _path_key(path)
+        except (TypeError, ValueError):
+            key = str(path)
+        if key not in seen:
+            seen.add(key)
+            entries.append(path)
+
+    with _PROTECT_LOCK:
+        files = tuple(_PROTECT_STATE.files)
+        dirs = tuple(_PROTECT_STATE.dirs)
+    for path in files:
+        add(path)
+    for directory in dirs:
+        try:
+            lst = directory.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return ([], f"cannot inspect protected configuration directory "
+                         f"{directory}: {exc}")
+        if stat.S_ISLNK(lst.st_mode):
+            # configure_protect_config also records the resolved target; a
+            # raw symlinked spelling is not itself a regular protected file.
+            continue
+        if not stat.S_ISDIR(lst.st_mode):
+            add(directory)
+            continue
+        walk_errors: list[OSError] = []
+        count = 0
+        for base, _dirs, names in os.walk(
+                directory, followlinks=False, onerror=walk_errors.append):
+            for name in names:
+                count += 1
+                if count > _PROTECTED_ALIAS_SCAN_LIMIT:
+                    return ([], f"protected configuration directory "
+                                 f"{directory} has more than "
+                                 f"{_PROTECTED_ALIAS_SCAN_LIMIT} entries; "
+                                 "cannot verify hardlink aliases")
+                add(Path(base) / name)
+        if walk_errors:
+            return ([], f"cannot inspect protected configuration directory "
+                         f"{directory}: {walk_errors[0]}")
+    return entries, ""
+
+
+def protected_config_alias_refusal() -> str:
+    """Refusal when a protected config file has an extra hard link alias.
+
+    Landlock rules are path-based and additive.  A hardlink alias created
+    *after* activation inside a writable project root shares the protected
+    inode but sits under an allowed path, so a raw child/shell write through
+    the alias would mutate the protected configuration.  Pre-existing aliases
+    are refused at activation; this check runs immediately before every child
+    spawn so post-activation aliases are refused too.  It only stats the
+    protected files/dirs and fails closed when verification is impossible.
+    """
+    with _PROTECT_LOCK:
+        if not _PROTECT_STATE.active:
+            return ""
+    entries, error = _protected_config_files_for_alias_check()
+    if error:
+        return f"ERROR: refusing child process: {error}."
+    for path in entries:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return (f"ERROR: refusing child process: cannot verify hard links "
+                    f"for protected configuration {path}: {exc}.")
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            return (
+                f"ERROR: refusing child process: protected configuration "
+                f"{path} has {st.st_nlink} hard links (an alias was created "
+                "after --protect-config activation). Remove the extra alias "
+                "before running shell or child processes.")
+    return ""
+
+
 def protected_write_refusal(path, *, verb: str = "write") -> str:
     if not protected_config_blocked(path):
         return ""
@@ -2328,6 +2425,29 @@ def _apply_landlock_protect_config(protected_paths: tuple[Path, ...],
         raise IsolationBackendError(f"Landlock protect-config failed: {exc}") from exc
 
 
+def _refuse_protected_hardlinks(paths: tuple[Path, ...]) -> None:
+    """Refuse OS-enforced protect-config when a protected file has aliases.
+
+    A pre-existing hardlink inside a writable root shares the protected
+    inode while sitting under an allowed Landlock path, so a raw OS write via
+    that alias would mutate the protected configuration. Landlock starts as
+    deny-write in this process and cannot retroactively remove such an alias;
+    fail closed and require the owner to remove the extra link first. Aliases
+    created after activation are checked immediately before each child spawn
+    by :func:`protected_config_alias_refusal`.
+    """
+    for path in _denied_files(paths):
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            raise IsolationError(
+                f"protected configuration {path} has {st.st_nlink} hard links; "
+                "refusing OS-enforced --protect-config until extra aliases "
+                "are removed")
+
+
 def _harden_protected_settings(paths: tuple[Path, ...]) -> None:
     """Keep protected settings owner-only (0700 dirs / 0600 files)."""
     uid = _owner_uid()
@@ -2385,6 +2505,7 @@ def activate_protect_config(paths, *, apply_os: bool = False,
     info = {"active": True, "paths": [str(p) for p in protected],
             "backend": caps.backend, "os_enforced": False}
     if apply_os:
+        _refuse_protected_hardlinks(protected)
         _harden_protected_settings(protected)
     if not apply_os:
         return info
@@ -2499,6 +2620,9 @@ def begin_isolated_cli(argv=None, *, env=None,
         _CLI_CLEANED = False
         atexit.register(finish_cli_isolation)
         return existing
+    env_instance = str(env_map.get(instances.ENV_INSTANCE) or "")
+    if env_instance:
+        instances.validate_instance_name(env_instance)
     if instance_name:
         instances.validate_instance_name(instance_name)
         # Unknown names never silently fall back or get invented in isolated
@@ -2722,6 +2846,7 @@ __all__ = [
     "owner_action",
     "owner_config_change",
     "owner_write_bytes",
+    "protected_config_alias_refusal",
     "protected_config_blocked",
     "protected_config_paths",
     "protected_read_refusal",

@@ -1,7 +1,11 @@
 """Opt-in MCP client and tool dispatch."""
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -220,4 +224,80 @@ def test_mcp_close_all_reaps_every_session():
         assert mcp._SESSIONS == {}
         assert s.proc.poll() is not None           # the server did not outlive
     finally:
+        _reset()
+
+
+def test_forget_server_reaps_owned_cross_process_stdio_child(
+        tmp_path, monkeypatch):
+    """R11-F2: `mcp restart`/`remove` in a fresh process must reap the old
+    stdio child still owned by another live Pedacito process, without
+    touching unrelated processes."""
+    from pedacito import config as config_mod
+    from pedacito import workspace as workspace_mod
+
+    state = tmp_path / "xdg-state" / "pedacito"
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", state)
+    env = dict(os.environ)
+    env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    env["LOCALAPPDATA"] = str(tmp_path / "xdg-state")
+    env["HOME"] = str(tmp_path / "home")
+    env["PEDACITO_CHECK_FOR_UPDATES"] = "false"
+    env["PEDACITO_AUTO_REFRESH_MODEL_CATALOG"] = "false"
+    repo = Path(__file__).resolve().parents[1]
+    helper_code = (
+        "import json, sys, time\n"
+        f"sys.path.insert(0, {str(repo)!r})\n"
+        "from pedacito import mcp\n"
+        "from pedacito.config import Config\n"
+        "cfg = Config()\n"
+        "cfg.mcp_servers = {'crossproc': {\n"
+        "    'command': sys.executable,\n"
+        f"    'args': [{str(FAKE)!r}], 'trusted': True}}}}\n"
+        "tools = mcp.list_mcp_tools(cfg)\n"
+        "sess = next(iter(mcp._NAMED_SESSIONS.values()))\n"
+        "print(json.dumps({'pid': sess.proc.pid, "
+        "'tools': len(tools)}), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    helper = subprocess.Popen(
+        [sys.executable, "-c", helper_code],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", env=env)
+    decoy = None
+    child_pid = 0
+    try:
+        line = helper.stdout.readline()
+        assert line, helper.stderr.read()
+        info = json.loads(line)
+        child_pid = int(info["pid"])
+        assert info["tools"] == 1
+        assert workspace_mod._pid_alive(child_pid)
+
+        # An unrelated process must survive a server forget/restart.
+        decoy = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"])
+        assert workspace_mod._pid_alive(decoy.pid)
+
+        # Simulates `pdc mcp restart`/`remove` running in its own process.
+        mcp.forget_server("crossproc")
+        deadline = time.monotonic() + 3.0
+        while (time.monotonic() < deadline
+               and workspace_mod._pid_alive(child_pid)):
+            time.sleep(0.05)
+        assert not workspace_mod._pid_alive(child_pid), \
+            "old stdio child survived restart/remove"
+        assert helper.poll() is None
+        assert decoy.poll() is None and workspace_mod._pid_alive(decoy.pid)
+    finally:
+        if decoy is not None and decoy.poll() is None:
+            decoy.kill()
+            decoy.wait(timeout=5)
+        if helper.poll() is None:
+            helper.kill()
+        helper.wait(timeout=5)
+        if child_pid and workspace_mod._pid_alive(child_pid):
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
         _reset()

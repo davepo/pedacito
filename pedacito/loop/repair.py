@@ -1641,6 +1641,14 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # either way", never "green".
         _emit_two_phase_close(root, cfg, agent, results, None, collect)
         return results, reply, None, False
+    tests_required = False
+    try:
+        from .phases.verify import _task_requires_passing_tests
+        tests_required = _task_requires_passing_tests(
+            task, getattr(agent, "requirements", None)
+            if agent is not None else None)
+    except Exception:
+        tests_required = False
     from .. import verify as verify_mod
 
     def unresolved(kind: str, errors) -> None:
@@ -2368,6 +2376,18 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 unresolved_tests("error", diff, score, last_out)
                 break
             if test_cls.failure_class == "pre_existing_failure":
+                if tests_required:
+                    # The task itself requires tests to pass; a baseline-red
+                    # required suite is still an unsatisfied obligation.
+                    workspace.log_event(
+                        root,
+                        "failure_recovery_v2: required tests still red "
+                        f"({test_cls.reason[:120]}) -- baseline failure is "
+                        "not an exemption",
+                        "ERROR",
+                    )
+                    unresolved_tests("error", diff, score, last_out)
+                    break
                 preexisting_only = True
                 workspace.log_event(
                     root,
@@ -2413,6 +2433,21 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             print("  [tests: failure pre-dates this run (recorded command "
                   "history); not auto-repaired]", file=sys.stderr)
         if not should_repair:
+            if tests_required and not ok and not triage.unverified:
+                # The task/plan explicitly requires tests to pass, so a red
+                # final suite cannot be dismissed as unrelated baseline rot.
+                preexisting_only = False
+                print("  [tests: required tests remain RED after this task; "
+                      "a pre-existing baseline is not an exemption]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root,
+                    "required tests remain red after this task; baseline "
+                    "failure is not an exemption",
+                    "ERROR",
+                )
+                unresolved_tests("error", diff, score, last_out, triage)
+                break
             preexisting_only = not ok and not triage.unverified
             if triage.unverified:
                 print(f"  [tests: not repaired -- {triage.category}: "
@@ -2459,6 +2494,19 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             "tests still fail with runtime/semantic errors (a TypeError, a "
             "failed assertion, or a loop that never ends) after the repair "
             "rounds; the edits apply but the code does not work")
+    if tests_ok is True:
+        # A green impacted-test run covering a clause that asks to run/confirm
+        # tests (e.g. "Use run_test to run test_mathops.py and confirm it
+        # passes") satisfies that clause. Without this the tracker kept the
+        # verification clause outstanding forever and the two-phase close
+        # reported `outstanding` even though the final files/tests were green.
+        try:
+            from .phases.verify import _credit_verification_clauses
+            _credit_verification_clauses(
+                root, task, getattr(agent, "requirements", None),
+                tests_ok=True, check_cmd=desc, runner_output=last_out)
+        except Exception:
+            pass
     _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
     # WP06 (R05): the ladder's closing status is grounded in the tracker's
     # accepted requirements and the verification verdict -- never in the
@@ -2813,6 +2861,12 @@ def repair_from_findings(agent, task: str, reply: str, errors,
             agent.file = file
             agent.message = "check failed"
 
+    steer_notes = (agent._take_steering(phase="repair")
+                   if hasattr(agent, "_take_steering") else [])
+    if steer_notes:
+        task = (f"{task or ''}\n\n" + "\n\n".join(
+            f"[The USER says, mid-task: {note}  -- follow this over your "
+            "earlier plan.]" for note in steer_notes))
     files = [fileio.normalise_rel(f.file) for f in errors if f.file]
     src = agent._repair_source([_F(f) for f in dict.fromkeys(files)],
                               "") if files else ""
@@ -2984,10 +3038,14 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
     to max_read_lines, else what gather captured."""
     chunks = []
     seen: set[str] = set()
+    unknown = False
     for r in failures:
         rel = fileio.normalise_rel(r.file or "")
         low = rel.lower()
-        if not rel or low in seen:
+        if not rel or rel == "(unknown file)":
+            unknown = True
+            continue
+        if low in seen:
             continue
         seen.add(low)
         path = agent.index.root / rel
@@ -3047,8 +3105,20 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
         header = f"FILE: {rel} ({len(lines)} lines total; showing {start + 1}-{end})"
         chunks.append(header + "\n" + numbered[:8000])
     joined = "\n\n".join(chunks)
-    return joined or "(source unavailable -- the failed files are new; " \
-                     "output the FULL intended file contents in one block)"
+    if joined:
+        return joined[:8000]
+    gathered = str(getattr(agent, "gathered_source", "") or "").strip()
+    if gathered:
+        return ("SOURCE YOU ALREADY READ (use the exact FILE path shown in "
+                "the source below; do not create a new file unless the task "
+                "asks for one)\n\n" + gathered[:8000])
+    if unknown:
+        return ("(source unavailable -- the failed block had no valid "
+                "`--- FILE: relative/path.py` header; re-emit the edit with "
+                "the exact existing path from the project map and do not "
+                "create a new file unless the task asks for one)")
+    return "(source unavailable -- the failed files are new; " \
+           "output the FULL intended file contents in one block)"
 
 
 # ARCH-24: explicit LoopServices DI (replaces the scattered

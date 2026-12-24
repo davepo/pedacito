@@ -82,13 +82,8 @@ def _reset_gui_state(tmp_path: Path) -> None:
         core.STATE.bus.close()
     except Exception:
         pass
+    # A fresh State always owns one active thread (never threads={}/thread_id="").
     core.STATE.__init__()
-    with core.STATE.lock:
-        core.STATE.job = None
-        core.STATE.review = None
-        core.STATE.messages = []
-        core.STATE.threads = {}
-        core.STATE.thread_id = ""
 
 
 @pytest.fixture

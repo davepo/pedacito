@@ -470,7 +470,7 @@ def _cfg() -> Config:
 
 
 def test_eval_without_scorecard_keeps_the_legacy_report_shape(
-        monkeypatch, tmp_path):
+        monkeypatch, tmp_path, strict_grader):
     monkeypatch.setattr(evalrun, "TASKS",
                         [t for t in evalrun.TASKS
                          if t.id == "py-bulk-off-by-one"])

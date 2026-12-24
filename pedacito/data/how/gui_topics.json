@@ -3053,7 +3053,7 @@
       "Review: pdc review . --pr 17 --post (the comment is redacted; it never approves or merges)",
       "Failing CI: pdc fix-ci . --pr 17 --worktree",
       "Watch: pdc pr --watch --pr 17 --once; proposals land under .pedacito/pr_watch/<pr>/proposal_<id>.json",
-      "Recipes: copy docs/ci/github-actions/*.yml or docs/ci/gitlab-ci/pedacito-ci.yml; they never push"
+      "Safety: changes are staged as proposals and Pedacito never runs git push or force-push"
     ],
     "keywords": [
       "ci",

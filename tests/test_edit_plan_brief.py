@@ -230,7 +230,7 @@ def test_ordinary_plan_lines_are_not_no_ops():
 
 
 # ----------------------------------------------------- end to end through eval
-def test_eval_scores_a_plan_line_reply_as_a_clean_first_apply(tmp_path):
+def test_eval_scores_a_plan_line_reply_as_a_clean_first_apply(tmp_path, strict_grader):
     task = next(t for t in evalrun.TASKS if t.id == "py-bulk-off-by-one")
     reply = (PLAN.replace("pricing.py", "shop/pricing.py") + "\n\n"
              "--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n    if quantity > 10:\n"

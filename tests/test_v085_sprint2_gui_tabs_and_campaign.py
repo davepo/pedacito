@@ -56,6 +56,14 @@ def _write_two_profile_project(root: Path) -> None:
     )
 
 
+def _file_test_command(rel: str, expected: str) -> str:
+    return (
+        f"python -c \"import pathlib; p = pathlib.Path('{rel}'); "
+        f"raise SystemExit(0 if p.is_file() and "
+        f"p.read_text(encoding='utf-8').strip() == '{expected}' else 1)\""
+    )
+
+
 def _fake_executor_factory(on_wp=None):
     def factory(cfg, *, index=None, enforcer=None):
         def executor(wp, ctx):
@@ -194,19 +202,31 @@ def test_bug016_api_campaign_resume_clears_takeover_and_starts_async_runner(
     cid = cockpit.plan_campaign_action(
         root, "resume and run",
         [
-            {"wp_id": "WP-1", "title": "First", "target_files": ["wp-1.txt"]},
+            {"wp_id": "WP-1", "title": "First", "target_files": ["wp-1.txt"],
+             "test_command": _file_test_command("wp-1.txt", "WP-1")},
             {"wp_id": "WP-2", "title": "Second", "dependencies": ["WP-1"],
-             "target_files": ["wp-2.txt"]},
+             "target_files": ["wp-2.txt"],
+             "test_command": _file_test_command("wp-2.txt", "WP-2")},
         ],
         max_cost=5.0, max_minutes=10,
     )["campaign_id"]
     assert tabs.post("/api/campaign/approve", {"campaign_id": cid})[0] == 200
 
-    # Mark WP-1 applied, pause via takeover on WP-2.
+    # Run WP-1 for real so it carries observed acceptance evidence, then pause
+    # via takeover on WP-2.
     journal = load_campaign_journal(root, cid)
-    journal.plan.work_packages[0].status = "applied"
-    journal.record_wp(journal.plan.work_packages[0])
-    journal.save()
+    store = cockpit.verdict_store(root, cid)
+    runner = campaign_mod.CampaignRunner(
+        journal.plan, cfg=Config(),
+        wp_executor=_fake_executor_factory()(Config()),
+        journal_hook=make_journal_hook(journal),
+        event_callback=make_journal_event_callback(journal),
+        run_test_commands=True, verdict_store=store,
+    )
+    assert runner.execute_wp(journal.plan.work_packages[0])["ok"] is True
+    journal = load_campaign_journal(root, cid)
+    assert journal.plan.work_packages[0].status == "applied"
+    assert store.evaluate("WP-1")["state"] == "Verified"
     status, takeover = tabs.post("/api/campaign/takeover",
                                  {"campaign_id": cid, "wp_id": "WP-2"})
     assert status == 200 and takeover["takeover_wp_id"] == "WP-2"
@@ -247,6 +267,7 @@ def test_bug016_api_campaign_resume_clears_takeover_and_starts_async_runner(
     assert done_journal.takeover_wp_id == ""
     assert [w.status for w in done_journal.plan.work_packages] == [
         "applied", "applied"]
+    assert cockpit.campaign_verdict_payload(root, cid)["state"] == "Verified"
     assert (root / "wp-2.txt").is_file()
 
 
@@ -324,9 +345,11 @@ def test_bug017_api_campaign_run_pauses_before_wp2_and_resumes_to_completion(
     cid = cockpit.plan_campaign_action(
         root, "pause and resume live",
         [
-            {"wp_id": "WP-1", "title": "First", "target_files": ["wp-1.txt"]},
+            {"wp_id": "WP-1", "title": "First", "target_files": ["wp-1.txt"],
+             "test_command": _file_test_command("wp-1.txt", "WP-1")},
             {"wp_id": "WP-2", "title": "Second", "dependencies": ["WP-1"],
-             "target_files": ["wp-2.txt"]},
+             "target_files": ["wp-2.txt"],
+             "test_command": _file_test_command("wp-2.txt", "WP-2")},
         ],
         max_cost=5.0, max_minutes=10,
     )["campaign_id"]
@@ -341,6 +364,13 @@ def test_bug017_api_campaign_run_pauses_before_wp2_and_resumes_to_completion(
         if wp.wp_id == "WP-1":
             wp1_entered.set()
             assert wp1_release.wait(timeout=5)
+            # Pause already recorded the on-disk boundary; let this in-flight
+            # WP's observed acceptance command finish instead of aborting on
+            # the job's cancellation token.
+            job = core.STATE.job
+            event = getattr(job, "cancel_event", None) if job is not None else None
+            if event is not None:
+                event.clear()
 
     monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
                         _fake_executor_factory(on_wp=gated_on_wp))
@@ -382,4 +412,5 @@ def test_bug017_api_campaign_run_pauses_before_wp2_and_resumes_to_completion(
     assert done_journal.status == "completed"
     assert [w.status for w in done_journal.plan.work_packages] == [
         "applied", "applied"]
+    assert cockpit.campaign_verdict_payload(root, cid)["state"] == "Verified"
     assert (root / "wp-2.txt").is_file()

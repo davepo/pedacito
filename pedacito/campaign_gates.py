@@ -1128,8 +1128,19 @@ def _default_llm_caller(cfg: Any, profile: str = "") -> Callable[..., Any]:
             derived = roles_mod.derive_config(cfg, profile)
             if derived is not None:
                 client_cfg = derived
-        except Exception:
+        except Exception as exc:
+            from . import model_policy as mp
+            if isinstance(exc, mp.ModelPolicyError):
+                raise
             pass
+    # WP-9306 §3: gate calls inherit the root economy execution state (same
+    # root allowances; never a fresh budget). Opt-in: inert without
+    # cfg._economy_execution_state.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, client_cfg)
+    except Exception:
+        pass
     client = LLMClient(client_cfg)
     state: dict[str, Any] = {"usage": {}, "model": "", "provider": "",
                              "hosted": False}
@@ -1154,6 +1165,21 @@ def _default_llm_caller(cfg: Any, profile: str = "") -> Callable[..., Any]:
     def caller(messages: list[dict], max_tokens: int,
                schema: dict | None, tools: tuple) -> str:
         del tools
+        # WP-9306 §3: the gate's single-turn judge call is admitted against
+        # the root provider-attempt bound BEFORE it is sent (opt-in; a
+        # refusal fails the gate closed rather than spending over the bound).
+        try:
+            from .tools.navigation import economy_state
+            from .session_ctx import ECONOMY_ADMISSION_REQUEST
+            _eco = economy_state(client_cfg)
+            if _eco is not None and not _eco.admit(ECONOMY_ADMISSION_REQUEST):
+                raise RuntimeError(
+                    "economy execution bound reached: the provider-attempt "
+                    "limit for this root task is reached")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         # BUG-006: the gate judge is a structured-JSON call, so thinking is
         # disabled (matching WP-8105) to keep chain-of-thought out of the
         # verdict and the reasons.
@@ -1792,6 +1818,36 @@ class ProfilePolicyEnforcer:
         except Exception:
             return False
 
+    def scoped_rescue_context(self, root: Any = None):
+        """WP-9613: session factory bound to this enforcer's cfg/root.
+
+        Hosted work still requires explicit preview + one-use consent through
+        ``ScopedRescueSession``; this only exposes the bounded contract to the
+        campaign/gate layer.
+        """
+        if self.cfg is None:
+            raise GateError("scoped rescue requires a configured campaign")
+        from . import hybrid_routing as rescue
+        rescue.check_cfg_rescue_consent(self.cfg)
+        return rescue.rescue_session_from_cfg(self.cfg, root)
+
+    def resolve_policy(self, role: str, name: str = ""):
+        """WP-9618: resolve the configured model policy (None when unset)."""
+        if self.cfg is None:
+            return None
+        try:
+            from . import model_policy as mp
+            if not mp.cfg_policy_mode(self.cfg):
+                return None
+            return mp.resolve_cfg_route(
+                self.cfg, role=role,
+                profile_ref=str(name or self.resolve_role_name(role)))
+        except Exception as exc:
+            from . import model_policy as mp
+            if isinstance(exc, mp.ModelPolicyError):
+                raise
+            return None
+
     def enforce_local_profile(self, role: str, name: str = "") -> str:
         """Return the profile to dispatch to, or raise
         :class:`HostedRoutingBlockedError` when only a hosted one exists.
@@ -1802,6 +1858,19 @@ class ProfilePolicyEnforcer:
         local model. Only automatic routing (``auto_route_allow_hosted`` off)
         of a local-only campaign still falls back / refuses hosted."""
         resolved = str(name or self.resolve_role_name(role))
+        # WP-9618: policy resolution happens before any dispatch. A denial
+        # (hybrid consent missing/revoked, local-only, spend/deadline) raises
+        # instead of falling back; a fixed pin/override selects its profile.
+        policy_res = self.resolve_policy(role, resolved)
+        if policy_res is not None:
+            decision = policy_res.decision
+            if decision is None or not decision.allowed:
+                reasons = (", ".join(decision.reasons) if decision else "denied")
+                raise HostedRoutingBlockedError(
+                    f"model policy denied role {role!r}: {reasons}")
+            if policy_res.selected_profile:
+                resolved = policy_res.selected_profile
+                return resolved
         if not resolved:
             return ""
         if self.profile_hosted(resolved) and not self.allow_hosted():
@@ -1817,16 +1886,33 @@ class ProfilePolicyEnforcer:
 
     def resolve_profile(self, role: str) -> dict[str, Any]:
         name = self.resolve_role_name(role)
+        policy_res = self.resolve_policy(role, name)
+        policy_decision = None
+        if policy_res is not None:
+            if policy_res.decision is None or not policy_res.decision.allowed:
+                reasons = (", ".join(policy_res.decision.reasons)
+                           if policy_res.decision else "denied")
+                raise HostedRoutingBlockedError(
+                    f"model policy denied role {role!r}: {reasons}")
+            if policy_res.selected_profile:
+                name = policy_res.selected_profile
+            policy_decision = policy_res.decision
         hosted = self.profile_hosted(name)
         cost_route: Any = None
         if name and self.cfg is not None:
             try:
                 from . import cost_router
                 cost_route = cost_router.select_cost_route(self.cfg, role=role)
-            except Exception:
+            except Exception as exc:
+                from . import model_policy as mp
+                if isinstance(exc, mp.ModelPolicyError):
+                    raise
                 cost_route = None
-        return {"role": role, "profile": name, "hosted": hosted,
-                "cost_route": cost_route}
+        out = {"role": role, "profile": name, "hosted": hosted,
+               "cost_route": cost_route}
+        if policy_decision is not None:
+            out["model_policy"] = policy_decision.to_dict()
+        return out
 
     def enforce_transition(self, action: str, from_profile: str,
                            to_profile: str) -> Any:

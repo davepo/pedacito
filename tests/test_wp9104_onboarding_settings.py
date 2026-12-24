@@ -130,6 +130,12 @@ def _open_page(browser, base: str, errors: list[str]):
     )
     page.goto(base, wait_until="domcontentloaded", timeout=15000)
     page.wait_for_selector("#sendBtn", state="visible", timeout=15000)
+    # settings.js is lazy-loaded by app.js; wait for the runtime settings API
+    # before tests invoke PDC.openSettings under xdist load.
+    page.wait_for_function(
+        "() => window.PDC && typeof window.PDC.openSettings === 'function'",
+        timeout=15000,
+    )
     return page
 
 

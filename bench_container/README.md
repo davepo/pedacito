@@ -34,7 +34,7 @@ the host network.
 ## Run
 
 ```bash
-# all six benchmarks, JSON on stdout, strict exit code
+# all eight benchmarks, JSON on stdout, strict exit code
 docker run --rm -v "$PWD/results:/results" pedacito-bench
 
 # one benchmark

@@ -4,7 +4,6 @@ from __future__ import annotations
 import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
-from ..routing import _api_key
 from ..tokens import estimate_messages
 
 
@@ -76,11 +75,23 @@ class _GeminiTransportMixin:
             tools=openai_tools, tool_choice=openai_tool_choice, temperature=temp,
             response_mime_type=resp_mime, response_schema=resp_schema,
             effective_effort=effective_effort, thinking_level=thinking_level)
-        headers = transport_gemini.build_headers(_api_key(self.cfg))
+        headers = transport_gemini.build_headers(self._bound_api_key)
         url = transport_gemini.endpoint(
             self.cfg.base_url, self._routed_wire_model(cost_decision),
             stream=stream)
 
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(max_tokens or 0), endpoint=url,
+                cost_decision=cost_decision, effort=effective_effort):
+            # Return to the transport dispatcher so cross-transport cutovers
+            # (e.g. Gemini -> OpenAI-compatible) render for the new route.
+            return self._chat_once(
+                messages, max_tokens, schema=schema, stream=stream,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema, cancel_event=cancel_event,
+                on_stream=on_stream, _count_call=_count_call,
+                trip_circuit=trip_circuit, tools=tools, tool_choice=tool_choice)
         # WP-9208: reserve AFTER complete payload rendering.
         self._reserve_rendered_attempt(
             payload=payload,

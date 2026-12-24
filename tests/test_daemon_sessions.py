@@ -167,6 +167,52 @@ def test_sessions_are_isolated_and_replay_events(server, tmp_path):
     assert "editor-2" in attached["attached_clients"]
 
 
+def test_sse_last_event_id_replays_blackboard_events_non_empty(server, tmp_path):
+    """R09 TRAN-1: Last-Event-ID replay (JSON once and streaming SSE) returns
+    the ordered, non-empty frames after the cursor for real blackboard events."""
+    import urllib.request
+    srv, info, _state = server
+    root = tmp_path / "sse-replay"
+    root.mkdir()
+    token = info["token"]
+    code, created = _request(info, "POST", "/v1/sessions",
+                             {"root": str(root)}, token=token)
+    assert code == 201
+    sid = created["session_id"]
+    ws = srv.get_session(sid)
+    cursor = ws.ctx.event_bus.seq
+    for i in range(3):
+        code, published = _request(
+            info, "POST", "/v1/blackboard/publish",
+            {"scope": "global", "topic": "sse-test", "payload": {"i": i}},
+            token=token)
+        assert code == 200 and published.get("ok") is True
+
+    def get_events(path):
+        req = urllib.request.Request(
+            str(info["url"]).rstrip("/") + path,
+            headers={"X-Pedacito-Token": token,
+                     "Last-Event-ID": str(cursor)})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5.0) as resp:
+            return int(getattr(resp, "status", 200) or 200), resp.read().decode()
+
+    status, raw = get_events(f"/v1/sessions/{sid}/events?once=1")
+    assert status == 200
+    payload = json.loads(raw)
+    seqs = [e["seq"] for e in payload["events"]]
+    assert len(seqs) == 3 and seqs == sorted(seqs)
+    assert all(seq > cursor for seq in seqs)
+    assert all(e["kind"] == "blackboard_message" for e in payload["events"])
+
+    status, body = get_events(f"/v1/sessions/{sid}/events?timeout=0.25")
+    assert status == 200
+    frames = [line for line in body.splitlines() if line.startswith("id:")]
+    ids = [int(line.split(":", 1)[1].strip()) for line in frames]
+    assert ids == seqs
+    assert all(seq > cursor for seq in ids)
+
+
 def test_worktree_session_and_resource_teardown(server, tmp_path):
     srv, info, _state = server
     root = tmp_path / "repo"
@@ -466,3 +512,293 @@ def test_rpc_hello_and_status_include_protocol_version():
     status = srv.dispatch({"id": 2, "method": "status"})
     assert status["result"]["protocol_version"] == "0.5.2"
     assert "capabilities" in status["result"]
+
+
+def test_non_ascii_bearer_and_token_headers_return_401(server):
+    srv, info, _state = server
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for headers in ({"X-Pedacito-Token": "caf\u00e9-token"},
+                    {"Authorization": "Bearer caf\u00e9-token"}):
+        req = urllib.request.Request(
+            str(info["url"]).rstrip("/") + "/v1/health",
+            headers={"Accept": "application/json", **headers},
+            method="GET")
+        try:
+            with opener.open(req, timeout=4.0) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                payload = json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            payload = json.loads(exc.read().decode("utf-8") or "{}")
+        assert status == 401, (headers, status, payload)
+        assert payload.get("error") == "unauthorized"
+
+
+def test_daemon_steer_visible_in_control_and_diff_has_fallback_sample(
+        server, tmp_path):
+    """R09 TRAN-2: a queued steer is visible in the control snapshot/events,
+    and GET /diff returns a non-empty unified sample even without git."""
+    srv, info, _state = server
+    root = tmp_path / "ops"
+    root.mkdir()
+    token = info["token"]
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(ctx, task, apply_):
+        started.set()
+        release.wait(5)
+        (Path(ctx.root) / "app.py").write_text("LIMIT = 35\n", encoding="utf-8")
+        return {"reply": "done", "changed_files": ["app.py"]}
+
+    srv._runner = runner
+    code, created = _request(info, "POST", "/v1/sessions",
+                             {"root": str(root)}, token=token)
+    assert code == 201
+    sid = created["session_id"]
+    code, prompt = _request(
+        info, "POST", f"/v1/sessions/{sid}/prompt",
+        {"task": "edit app.py", "background": True}, token=token)
+    assert code == 202
+    assert started.wait(3)
+
+    code, steer = _request(
+        info, "POST", f"/v1/sessions/{sid}/steer",
+        {"message": "keep LIMIT focused"}, token=token)
+    assert code == 200 and steer["queued"] is True
+
+    code, snapshot = _request(
+        info, "GET", f"/v1/sessions/{sid}/control", token=token)
+    assert code == 200
+    control = snapshot["control"]
+    assert "keep LIMIT focused" in control["queued_steering"]
+    assert control["pending_steering_count"] >= 1
+    assert control["steering"]["pending"] >= 1
+
+    code, events = _request(
+        info, "GET", f"/v1/sessions/{sid}/events?after=0&once=1",
+        token=token)
+    assert code == 200
+    assert any(e.get("kind") == "steer_queued"
+               and "keep LIMIT focused" in str(e.get("note") or "")
+               for e in events["events"])
+
+    release.set()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if srv.get_session(sid).state == "done":
+            break
+        time.sleep(0.02)
+    assert srv.get_session(sid).state == "done"
+
+    code, diff_body = _request(
+        info, "GET", f"/v1/sessions/{sid}/diff", token=token)
+    assert code == 200
+    assert diff_body["changed_files"] == ["app.py"]
+    assert diff_body["diff"].strip()
+    assert "app.py" in diff_body["diff"]
+    assert "+LIMIT = 35" in diff_body["diff"]
+
+
+def test_daemon_sessions_survive_restart_with_history_and_reviews(
+        tmp_path, capsys):
+    """R13/R15 F1+F2: daemon sessions survive stop/restart in history and
+    staged reviews recover as pending, revalidated proposals (never an
+    auto-applied grant or resurrected terminal decision)."""
+    from pedacito import session_store
+
+    state = tmp_path / "state"
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def runner(ctx, task, apply_):
+        calls.append(str(task))
+        return {
+            "reply": "history reply",
+            "changed_files": [],
+            "tokens": {"prompt": 12, "completion": 5},
+        }
+
+    srv = daemon.DaemonServer(state_dir=state, runner=runner)
+    info = srv.start()
+    token = info["token"]
+    try:
+        code, created = _request(
+            info, "POST", "/v1/sessions", {"root": str(root)}, token=token)
+        assert code == 201, created
+        sid = created["session_id"]
+        code, second = _request(
+            info, "POST", "/v1/sessions", {"root": str(root)}, token=token)
+        assert code == 201, second
+        sid2 = second["session_id"]
+        code, prompt = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "record history", "background": True}, token=token)
+        assert code == 202, prompt
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if srv.get_session(sid).state == "done":
+                break
+            time.sleep(0.02)
+        assert srv.get_session(sid).state == "done"
+        ws = srv.get_session(sid)
+        rows, added, removed, hunks = review_mod.build_diff(
+            "x = 1\n", "x = 2\n")
+        fd = review_mod.FileDiff(
+            "a.py", rows, added, removed, review_mod._sha("x = 1\n"),
+            "x = 2\n", "edit", hunks=hunks, before_text="x = 1\n")
+        staged = ws.ctx.review_queue.stage(
+            task="staged change", diffs=[fd],
+            writer=lambda: review_mod.write_files(root, [fd], None))
+        rejected = ws.ctx.review_queue.stage(
+            task="rejected change", diffs=[fd],
+            writer=lambda: review_mod.write_files(root, [fd], None))
+        ok, _detail = ws.ctx.review_queue.decide(
+            rejected.review_id, "reject")
+        assert ok
+        srv.stop()
+    finally:
+        try:
+            srv.stop(drain_timeout_s=0.2)
+        except Exception:
+            pass
+
+    # A fresh daemon process on the same state dir restores both sessions.
+    srv2 = daemon.DaemonServer(state_dir=state, runner=runner)
+    info2 = srv2.start()
+    token2 = info2["token"]
+    try:
+        code, listed = _request(info2, "GET", "/v1/sessions", token=token2)
+        assert code == 200
+        ids = {s["session_id"] for s in listed["sessions"]}
+        assert {sid, sid2} <= ids
+        code, meta = _request(
+            info2, "GET", f"/v1/sessions/{sid}", token=token2)
+        assert code == 200, meta
+        assert meta["task"] == "record history"
+        assert meta["tokens"]["prompt"] == 12
+        assert meta["tokens"]["completion"] == 5
+        code, meta2 = _request(
+            info2, "GET", f"/v1/sessions/{sid2}", token=token2)
+        assert code == 200, meta2
+        # Project history (SessionStore + `pdc history --json`) survives.
+        with session_store.SessionStore(root, read_only=True) as store:
+            record = store.get_session(sid)
+            assert record is not None and record.mode == "daemon"
+            turns = [t.content for t in store.lineage(sid)]
+            assert "record history" in turns
+            assert "history reply" in turns
+        capsys.readouterr()
+        assert cli.main(["history", root.as_posix(), "--json"]) == 0
+        history = json.loads(capsys.readouterr().out)
+        assert any(row.get("kind") == "session"
+                   and row.get("id") == sid
+                   for row in history["timeline"])
+        # The pending staged review is recoverable via the SAME session id,
+        # while the rejected decision is not resurrected and nothing was
+        # written before an explicit apply.
+        assert (root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert meta["pending_review_ids"] == [staged.review_id]
+        assert rejected.review_id not in meta["pending_review_ids"]
+        code, snap = _request(
+            info2, "GET", f"/v1/sessions/{sid}/control", token=token2)
+        assert code == 200
+        assert snap["control"]["pending_review_ids"] == [staged.review_id]
+        code, applied = _request(
+            info2, "POST", f"/v1/sessions/{sid}/review",
+            {"review_id": staged.review_id, "action": "apply"},
+            token=token2)
+        assert code == 200 and applied["ok"] is True, applied
+        assert (root / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+        # A fresh stage after restart gets a fresh id (no collision with the
+        # recovered/terminal durable history) and remains a pending proposal.
+        rows2, added2, removed2, hunks2 = review_mod.build_diff(
+            "x = 2\n", "x = 3\n")
+        fd2 = review_mod.FileDiff(
+            "a.py", rows2, added2, removed2, review_mod._sha("x = 2\n"),
+            "x = 3\n", "edit", hunks=hunks2, before_text="x = 2\n")
+        fresh = srv2.get_session(sid).ctx.review_queue.stage(
+            task="fresh after restart", diffs=[fd2],
+            writer=lambda: review_mod.write_files(root, [fd2], None))
+        assert fresh.review_id not in {
+            staged.review_id, rejected.review_id}
+        with session_store.SessionStore(root, read_only=True) as store:
+            row = store.get_staged_review(sid, fresh.review_id)
+        assert row is not None and row["status"] == "pending"
+    finally:
+        srv2.stop()
+
+
+def test_idle_state_not_visible_before_finished_worker_is_pruned(
+        tmp_path, monkeypatch):
+    """A prompt immediately after state=idle must never get 409 busy.
+
+    Regression: the worker exposed idle/done before its finally block pruned
+    the finished thread from ws.workers, so admission saw state=idle while a
+    worker was still listed and returned 409 "session is busy".
+    """
+    state = tmp_path / "state"
+    root = tmp_path / "p"
+    root.mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    armed = threading.Event()
+
+    def runner(ctx, task, apply_):
+        return {"reply": "done"}
+
+    srv = daemon.DaemonServer(state_dir=state, runner=runner)
+    original = srv._persist_durable_session
+
+    def slow_terminal_persist(ws):
+        if (armed.is_set()
+                and str(getattr(ws, "state", "") or "") in
+                ("idle", "done", "failed", "cancelled")
+                and not entered.is_set()):
+            entered.set()
+            release.wait(5)
+        original(ws)
+
+    monkeypatch.setattr(srv, "_persist_durable_session",
+                        slow_terminal_persist)
+    info = srv.start()
+    result: dict = {}
+    try:
+        code, created = _request(info, "POST", "/v1/sessions",
+                                 {"root": str(root)}, token=info["token"])
+        assert code == 201, created
+        sid = created["session_id"]
+        armed.set()
+        code, reply = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "first"}, token=info["token"])
+        assert code == 202, reply
+        assert entered.wait(5), "terminal persist did not start"
+
+        def follow_up():
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                status, snap = _request(
+                    info, "GET", f"/v1/sessions/{sid}", token=info["token"])
+                if status == 200 and snap.get("state") == "idle":
+                    result["prompt"] = _request(
+                        info, "POST", f"/v1/sessions/{sid}/prompt",
+                        {"task": "second"}, token=info["token"])
+                    return
+                time.sleep(0.01)
+            result["timeout"] = True
+
+        follower = threading.Thread(target=follow_up, daemon=True)
+        follower.start()
+        time.sleep(0.15)
+        release.set()
+        follower.join(timeout=5)
+        assert not follower.is_alive()
+        assert "timeout" not in result, result
+        code, reply = result["prompt"]
+        assert code == 202, reply
+    finally:
+        release.set()
+        srv.stop()

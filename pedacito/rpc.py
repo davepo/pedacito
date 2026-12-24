@@ -63,6 +63,7 @@ from __future__ import annotations
 import contextvars
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -89,6 +90,11 @@ CAPABILITIES = {
     # method and frame below. Older 0.4.0 clients keep working unchanged
     # because only this capability key was added; no envelope or method changed.
     "sdk_conformance": True,
+    # WP-9621 workstream B adds owner-only session cutover methods
+    # (`cutover_status`/`cutover_preview`/`cutover_save`/`cutover_edit`/
+    # `cutover_disable`/`cutover_resume`), advertised through `describe()`'s
+    # method docs. No new capability key: the pinned v0.5.2 conformance
+    # fixture must enumerate every advertised capability and stays untouched.
 }
 
 # How long a worker waits for a permission decision before the request is
@@ -221,6 +227,29 @@ class _RpcRunBudget:
             self._ctx.__enter__()
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
+            try:
+                from . import session_ctx as _sctx
+                sess = _sctx.current_session()
+                sid = str(params.get("session_id") or
+                          getattr(cfg, "_session_id", "") or
+                          (sess.session_id if sess is not None else "") or
+                          params.get("root_task_id") or params.get("task_id") or "")
+                _sctx.bind_usage_ledger(
+                    cfg, self.ledger,
+                    root_task_id=self.root_task_id,
+                    session_id=sid,
+                    parent_task_id=str(getattr(cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(params.get("campaign_id") or
+                                    getattr(cfg, "_campaign_id", "") or ""),
+                    actor="rpc",
+                    role="coordinator",
+                    scheduled_task_id=str(getattr(cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(cfg, "_retry_of", "") or ""),
+                    attempt_index=int(getattr(cfg, "_attempt_id", 1) or 1),
+                    model_version=str(getattr(cfg, "model_version", "") or ""),
+                )
+            except Exception:
+                pass
         explicit = params.get("receipt")
         if not explicit and args is not None:
             explicit = getattr(args, "receipt", None)
@@ -251,7 +280,7 @@ class _RpcRunBudget:
             snapshot = self.ledger.snapshot()
         except Exception:
             snapshot = {}
-        return {
+        meta = {
             "budget_mode": self.mode,
             "budget_label": _rpc_budget_label(self.mode, self.max_cost),
             "receipt_path": (str(self.receipt_path)
@@ -260,6 +289,28 @@ class _RpcRunBudget:
             "snapshot": snapshot,
             "root_task_id": self.root_task_id,
         }
+        try:
+            from . import usage_reporting as _ur
+            rep = _ur.project_usage(self.ledger,
+                                    _ur.UsageQuery(scope="project"))
+            meta["usage_evidence"] = {
+                "contract": rep.get("contract"),
+                "schema_version": rep.get("schema_version"),
+                "identity": {
+                    "ledger_revision": (rep.get("identity") or {}).get(
+                        "ledger_revision"),
+                    "freshness": (rep.get("identity") or {}).get("freshness"),
+                },
+                "coverage": dict(rep.get("coverage") or {}),
+                "known_cost": (rep.get("summary") or {}).get("known_cost"),
+                "pending_maximum_liability": (
+                    rep.get("summary") or {}).get("pending_maximum_liability"),
+                "rule_counters": rep.get("rule_counters"),
+                "headroom": rep.get("headroom"),
+            }
+        except Exception:
+            pass
+        return meta
 
     def close(self) -> None:
         if self.ledger is not None and not self._exported:
@@ -337,6 +388,9 @@ def _attach_rpc_budget(payload: dict, meta: dict) -> dict:
     cost["max_cost_usd"] = float(snapshot.get("max_cost_usd") or 0.0)
     cost["committed_usd"] = float(snapshot.get("committed_usd") or 0.0)
     cost["remaining_usd"] = snapshot.get("remaining_usd")
+    if isinstance(meta.get("usage_evidence"), dict):
+        payload["usage_evidence"] = meta["usage_evidence"]
+        cost["usage_evidence"] = meta["usage_evidence"]
     payload["cost"] = cost
     payload["metered_api_usd"] = float(totals.get("metered_api_usd") or 0.0)
     payload["flat_rate_quota_calls"] = int(
@@ -392,7 +446,11 @@ def _external_write_covered(allowed, key: str) -> bool:
 
 _METHODS = _TASK_METHODS + ("steer", "permission_reply", "cancel",
                             "consolidate", "switch_profile", "status",
-                            "hello")
+                            "usage", "hello",
+                            # WP-9621 workstream B machine surface
+                            "cutover_status", "cutover_preview",
+                            "cutover_save", "cutover_edit",
+                            "cutover_disable", "cutover_resume")
 
 #: Per-method documentation for `pedacito rpc --describe`. Kept next to the
 #: dispatcher so a machine client can discover the wire without scraping help.
@@ -429,11 +487,88 @@ _METHOD_DOCS: dict[str, dict] = {
         "params": {"profile": "string (required)", "kind": "main|scout"},
         "result": "profile, kind",
     },
-    "status": {"params": {}, "result": "profile, model, tier, scout, steps, "
-                                       "writes, index, session, cache_hit, "
-                                       "context_utilization_pct, budget_mode, "
-                                       "max_cost, busy, protocol_version, "
-                                       "capabilities, instance"},
+    "status": {"params": {}, "result": "pid, profile, model, tier, scout, "
+                                       "steps, writes, index, session, "
+                                       "cache_hit, context_utilization_pct, "
+                                       "budget_mode, max_cost, busy, "
+                                       "protocol_version, capabilities, "
+                                       "instance"},
+    "usage": {
+        "params": {"scope": "session|tree|project|campaign|day",
+                   "session_id": "string (authorized session only)",
+                   "root_task_id": "string (or tree alias)",
+                   "project_id": "string",
+                   "campaign_id": "string",
+                   "day": "YYYY-MM-DD",
+                   "timezone": "IANA timezone (default UTC)",
+                   "breakdowns": "string[]"},
+        "result": "versioned wp9619.usage-report.v1 read-only projection "
+                  "(schema_version, contract, identity, coverage, summary, "
+                  "detail, rule_counters, headroom, statement_comparison, "
+                  "warnings); never mutates the ledger or calls a model",
+    },
+    "cutover_status": {
+        "params": {"actor": "string (authenticated actor id, optional)",
+                   "authority": "object (optional caller-declared posture; "
+                                "delegated/read_only/project_controlled flags "
+                                "are honored and never downgraded; an "
+                                "explicit owner:false fails closed)",
+                   "session_id": "string (optional; resolve only this "
+                                 "session's own canonical ledger/ref - a "
+                                 "fresh session never inherits another "
+                                 "session's chain)"},
+        "result": "versioned wp9621.status.v1 read-only projection (stage, "
+                  "policy_revision, stage_revision, active route, exact "
+                  "counters with evidence, next trigger, pending pause, "
+                  "independent caps); zero inference, zero mutation",
+    },
+    "cutover_preview": {
+        "params": {"policy": "object (required; wp9621.policy.v1 document)",
+                   "actor": "string", "authority": "object"},
+        "result": "versioned wp9621.preview.v1 (ok, errors, destinations with "
+                  "credential readiness/prices/context, consequences); "
+                  "owner-only dry run; zero inference",
+    },
+    "cutover_save": {
+        "params": {"policy": "object (required)",
+                   "expected_revision": "int (required; compare-and-swap)",
+                   "explicit_stage": "int|null (optional explicit stage)",
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; the only action allowed "
+                                 "to create a ledger - it creates/opens this "
+                                 "session's own canonical ledger, never "
+                                 "another session's)"},
+        "result": "wp9621.status.v1-shaped save receipt; owner-only; invalid "
+                  "edits leave the previous policy untouched",
+    },
+    "cutover_edit": {
+        "params": {"policy": "object (required)",
+                   "expected_revision": "int (required)",
+                   "resulting_stage": "int (required; explicit owner stage)",
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
+        "result": "wp9621.status.v1-shaped edit receipt with consequences",
+    },
+    "cutover_disable": {
+        "params": {"expected_revision": "int (required)",
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
+        "result": "disable receipt preserving history, liability and hard caps",
+    },
+    "cutover_resume": {
+        "params": {"expected_revision": "int|null",
+                   "expected_stage_revision": "int|null",
+                   "resume_stage": "int|null (monotonic; may only advance)",
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
+        "result": "resume receipt or a structured resumable pause; owner-only",
+    },
     "hello": {"params": {}, "result": "protocol_version, capabilities, "
                                       "instance"},
 }
@@ -470,7 +605,9 @@ def describe() -> dict:
                 "req_id": "string", "turn_id": "int|null",
                 "category": "string", "key": "string",
                 "decision_vocabulary": list(_DECISIONS),
-                "timeout_seconds": "float"},
+                "timeout_seconds": "float",
+                "deadline": "unix epoch seconds",
+                "expires_at": "unix epoch seconds"},
         },
         "events": {"flag": "--events on|off (default on)",
                    "per_request": "params.events = false disables the "
@@ -519,6 +656,801 @@ def _turn_id(value: Any) -> Optional[int]:
         return int(s)
     except (TypeError, ValueError):
         return None
+
+
+
+def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
+    """Authorized read-only UsageReport for an RPC/ACP usage request.
+
+    WP-9619 F08: arbitrary paths are refused; explicit session/project/tree/
+    campaign scopes are checked against the authorized context identity;
+    default session scope is pinned to the authorized session (never the
+    whole ledger); outputs are the redacted allowlisted projection.
+    """
+    from . import billing, session_ctx as _sctx, usage_reporting as ur
+    ctx = context or {}
+    cfg = ctx.get("cfg")
+    root = ctx.get("root")
+    if root is None and cfg is not None:
+        raw_root = getattr(cfg, "_root", None)
+        if raw_root:
+            root = Path(str(raw_root)).expanduser()
+    if root is None:
+        raise ur.UsageAuthorizationError(
+            "usage requires an authorized project root")
+    root_path = Path(str(root)).expanduser().resolve()
+    if not root_path.is_dir():
+        raise ur.UsageAuthorizationError("authorized project root not found")
+    for key in ("ledger_path", "path", "receipt_path"):
+        if str(params.get(key) or "").strip():
+            raise ur.UsageAuthorizationError(
+                f"arbitrary {key} is not authorized")
+    scope = str(params.get("scope") or "session").strip().lower()
+    if scope not in ("session", "tree", "project", "campaign", "day"):
+        raise ur.UsageReportError(f"invalid usage scope: {scope!r}")
+
+    def _ident(name: str) -> str:
+        val = str(params.get(name) or "").strip()
+        if not val:
+            return ""
+        if ("/" in val or "\\" in val or "\x00" in val
+                or val.startswith(".") or ".." in val):
+            raise ur.UsageAuthorizationError(f"unsafe {name} identifier")
+        return val
+
+    project_id = _ident("project_id") or _ident("project")
+    root_task_id = _ident("root_task_id") or _ident("tree")
+    campaign_id = _ident("campaign_id") or _ident("campaign")
+    session_id = _ident("session_id") or _ident("session")
+    sess = None
+    try:
+        sess = _sctx.current_session()
+    except Exception:
+        sess = None
+    lineage = _sctx.usage_lineage_identity(cfg) if cfg is not None else {}
+    authorized_sid = str(getattr(cfg, "_session_id", "") or "") \
+        if cfg is not None else ""
+    if not authorized_sid and sess is not None:
+        authorized_sid = str(getattr(sess, "session_id", "") or "")
+    if not authorized_sid:
+        authorized_sid = str(lineage.get("session_id") or "")
+    if session_id and authorized_sid and session_id != authorized_sid:
+        raise ur.UsageAuthorizationError(
+            "requested session is not authorized for this context")
+    authorized_roots: set[str] = set()
+    for value in (authorized_sid,
+                  lineage.get("root_task_id", ""),
+                  getattr(cfg, "_root_task_id", "") if cfg is not None else ""):
+        text = str(value or "").strip()
+        if text:
+            authorized_roots.add(text)
+    authorized_campaigns: set[str] = set()
+    for value in (lineage.get("campaign_id", ""),
+                  getattr(cfg, "_campaign_id", "") if cfg is not None else ""):
+        text = str(value or "").strip()
+        if text:
+            authorized_campaigns.add(text)
+    authorized_projects: set[str] = set()
+
+    def _absorb_info(info: dict[str, Any]) -> None:
+        nonlocal authorized_sid
+        top_root = str(info.get("top_root") or "").strip()
+        top_session = str(info.get("top_session") or "").strip()
+        if not authorized_sid and top_session:
+            authorized_sid = top_session
+        top_associated = bool(
+            (authorized_sid and top_session == authorized_sid)
+            or (top_root and top_root in authorized_roots)
+            or (not authorized_sid and not authorized_roots
+                and not authorized_campaigns))
+        if top_associated:
+            if top_root:
+                authorized_roots.add(top_root)
+            authorized_projects.update(
+                str(p) for p in (info.get("top_projects") or ()) if str(p))
+            authorized_campaigns.update(
+                str(c) for c in (info.get("top_campaigns") or ()) if str(c))
+        for ent in info.get("entries") or ():
+            if not isinstance(ent, dict):
+                continue
+            if not _sctx.usage_entry_owned(
+                    ent, session_id=authorized_sid,
+                    root_ids=authorized_roots | authorized_campaigns):
+                continue
+            for value, bucket in (
+                (ent.get("project_id"), authorized_projects),
+                (ent.get("campaign_id"), authorized_campaigns),
+                (ent.get("root_task_id"), authorized_roots),
+            ):
+                text = str(value or "").strip()
+                if text:
+                    bucket.add(text)
+
+    timezone = str(params.get("timezone") or "UTC").strip()
+    ur._tz(timezone)
+    day = str(params.get("day") or "").strip() or None
+    raw_breakdowns = params.get("breakdowns") or params.get("breakdown") or []
+    if isinstance(raw_breakdowns, str):
+        raw_breakdowns = [raw_breakdowns]
+    breakdowns: list[str] = []
+    for item in raw_breakdowns if isinstance(raw_breakdowns, (list, tuple)) else []:
+        name = str(item or "").strip()
+        if name and name not in breakdowns:
+            breakdowns.append(name)
+
+    # Locate the authorized base ledger (bound or resolved from the
+    # authorized session/root lineage) before validating explicit scopes.
+    base_ledger = None
+    if cfg is not None:
+        try:
+            bound = billing.current_ledger(cfg)
+            if isinstance(bound, billing.BillingLedger):
+                auth_dir = _sctx.authorized_billing_dir(root_path)
+                cand = Path(bound.ledger_path).resolve()
+                if cand.is_relative_to(auth_dir):
+                    base_ledger = bound
+        except Exception:
+            base_ledger = None
+    if base_ledger is None and authorized_sid:
+        for rid in (str(lineage.get("root_task_id") or ""), authorized_sid):
+            if not rid:
+                continue
+            try:
+                base_ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=rid)
+                break
+            except ur.UsageAuthorizationError:
+                continue
+        if base_ledger is None:
+            try:
+                base_ledger = _rpc_find_usage_ledger(
+                    root_path, "session_id", authorized_sid)
+            except ur.UsageAuthorizationError:
+                base_ledger = None
+    auth_ctx_present = bool(
+        authorized_sid or authorized_roots or authorized_campaigns)
+    if base_ledger is not None:
+        _absorb_info(_sctx.usage_ledger_authorization_info(base_ledger))
+
+    # Validate caller-selected scopes before narrowing to a target ledger.
+    allowed_tree_roots = authorized_roots | authorized_campaigns
+    if root_task_id and auth_ctx_present \
+            and root_task_id not in allowed_tree_roots:
+        raise ur.UsageAuthorizationError(
+            "requested tree/root is not authorized for this context")
+    if campaign_id and auth_ctx_present \
+            and campaign_id not in authorized_campaigns:
+        raise ur.UsageAuthorizationError(
+            "requested campaign is not authorized for this context")
+    if project_id and auth_ctx_present \
+            and project_id not in authorized_projects:
+        raise ur.UsageAuthorizationError(
+            "requested project is not authorized for this context")
+
+    ledger = base_ledger if not (
+        project_id or root_task_id or campaign_id or session_id) else None
+    if ledger is None:
+        if project_id:
+            try:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, project_id=project_id)
+            except ur.UsageAuthorizationError:
+                if base_ledger is not None and project_id in authorized_projects:
+                    ledger = base_ledger
+                else:
+                    raise
+        elif root_task_id:
+            ledger = _sctx.resolve_read_only_ledger(
+                root_path, root_task_id=root_task_id)
+        elif campaign_id:
+            try:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=campaign_id)
+            except ur.UsageAuthorizationError:
+                ledger = _rpc_find_usage_ledger(
+                    root_path, "campaign_id", campaign_id)
+        elif session_id:
+            try:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=session_id)
+            except ur.UsageAuthorizationError:
+                ledger = _rpc_find_usage_ledger(
+                    root_path, "session_id", session_id)
+        else:
+            ledger = _rpc_latest_usage_ledger(root_path)
+    ledger_info = _sctx.usage_ledger_authorization_info(ledger)
+    if ledger is not base_ledger:
+        _absorb_info(ledger_info)
+
+    if scope == "session":
+        if not session_id:
+            session_id = authorized_sid
+        if not session_id:
+            sids = sorted({
+                str(ent.get("session_id") or "")
+                for ent in ledger_info.get("entries") or ()
+                if isinstance(ent, dict) and str(ent.get("session_id") or "")
+            })
+            if len(sids) == 1:
+                session_id = sids[0]
+            elif len(sids) > 1:
+                raise ur.UsageAuthorizationError(
+                    "session scope requires an authorized session id")
+            else:
+                session_id = str(ledger_info.get("top_session") or "")
+    if scope == "tree" and not root_task_id:
+        candidate = (str(lineage.get("root_task_id") or "")
+                     or (str(ledger_info.get("top_root") or "")
+                         if ledger_info.get("top_session") == authorized_sid
+                         or not auth_ctx_present else "")
+                     or authorized_sid)
+        root_task_id = candidate
+    query = ur.UsageQuery(
+        project_id=project_id,
+        root_task_id=root_task_id,
+        session_id=session_id,
+        campaign_id=campaign_id,
+        scope=scope,
+        timezone=timezone,
+        day=day,
+        breakdowns=tuple(breakdowns),
+    )
+    report = ur.project_usage(ledger, query)
+    if auth_ctx_present and scope not in ("session", "tree"):
+        allowed_roots = authorized_roots | authorized_campaigns
+        for row in (report.get("detail") or {}).get("attempts") or ():
+            if not _sctx.usage_entry_owned(
+                    row, session_id=authorized_sid or session_id,
+                    root_ids=allowed_roots):
+                raise ur.UsageAuthorizationError(
+                    "usage scope includes rows not authorized for this "
+                    "session")
+    safe_report = json.loads(ur.export_usage_json(report, indent=None))
+    return _sctx.scrub_usage_payload(safe_report)
+
+
+def _rpc_billing_dir(root: Path):
+    from . import session_ctx
+    return session_ctx.authorized_billing_dir(root)
+
+
+def _rpc_latest_usage_ledger(root: Path):
+    from . import usage_reporting as ur
+    bdir = _rpc_billing_dir(root)
+    rows = []
+    for path in bdir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if real.is_relative_to(bdir) and real.is_file():
+                rows.append((real.stat().st_mtime, real))
+        except OSError:
+            continue
+    if not rows:
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    rows.sort()
+    return _sctx_read_only_ledger(rows[-1][1])
+
+
+def _sctx_read_only_ledger(path: Path):
+    from . import session_ctx as _sctx
+    return _sctx.read_only_ledger(path)
+
+
+def _rpc_find_usage_ledger(root: Path, field: str, ident: str):
+    from . import usage_reporting as ur
+    bdir = _rpc_billing_dir(root)
+    for path in sorted(bdir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(bdir) or not real.is_file():
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("entries") or []
+        if str(data.get(field) or "") == ident or any(
+                isinstance(e, dict) and str(e.get(field) or "") == ident
+                for e in entries):
+            return _sctx_read_only_ledger(real)
+    raise ur.UsageAuthorizationError(
+        "no authorized ledger found for the requested scope")
+
+
+# --------------------------------------------------------------------------
+# WP-9621 workstream B: owner-only session cutover machine surface.
+#
+# Authority is fail closed.  Caller-declared delegated/read_only/
+# project_controlled postures are always honored and never downgraded, and a
+# lineage identity marking a descendant or worker context (subagent child,
+# scheduled task, campaign worker, retry, parented session) is presented as
+# delegated so the frozen core refuses every policy write and inspection from
+# it.  Trusted session/root lineage identity still propagates through the
+# existing WP-9619 bindings; it never grants policy-write rights.
+# --------------------------------------------------------------------------
+
+_CUTOVER_DESCENDANT_ENV_KEYS = (
+    "PEDACITO_USAGE_CHILD_ID",
+    "PEDACITO_USAGE_ROLE",
+    "PEDACITO_USAGE_SITE",
+    "PEDACITO_USAGE_SCHEDULED_TASK_ID",
+    "PEDACITO_USAGE_ACTOR",
+    "PEDACITO_USAGE_PARENT_TASK_ID",
+)
+_CUTOVER_DESCENDANT_ROLES = frozenset({
+    "subagent", "scheduled", "scheduler", "campaign_worker", "campaign",
+    "worker", "child",
+})
+_CUTOVER_DESCENDANT_SITES = frozenset({
+    "subagent", "scheduler", "campaign", "child",
+})
+
+#: The WP-9621 machine-surface methods (owner-only policy management plus
+#: zero-inference reads).
+_CUTOVER_METHODS = frozenset({
+    "cutover_status", "cutover_preview", "cutover_save", "cutover_edit",
+    "cutover_disable", "cutover_resume",
+})
+
+
+def cutover_lineage_posture(cfg=None, env=None):
+    """Return ``(delegated, reasons, lineage_identity)`` for this context.
+
+    ``reasons`` names every descendant marker found (environment lineage,
+    cfg lineage identity fields or an explicit ``_cutover_delegated``
+    posture).  Any reason makes the context delegated: the frozen core then
+    refuses cutover policy writes (and inspection) with a structured
+    ``wp9621.error.v1`` authorization error.
+    """
+    import os
+    env = os.environ if env is None else env
+    reasons: list[str] = []
+    for key in _CUTOVER_DESCENDANT_ENV_KEYS:
+        if str(env.get(key, "") or "").strip():
+            reasons.append(f"lineage_env:{key}")
+    ident: dict = {}
+    try:
+        from . import session_ctx as _sctx
+        if cfg is not None:
+            ident = dict(_sctx.usage_lineage_identity(cfg) or {})
+    except Exception:
+        ident = {}
+    if bool(getattr(cfg, "_cutover_delegated", False)):
+        reasons.append("cutover_delegated_posture")
+    if str(ident.get("child_id") or "").strip():
+        reasons.append("lineage_child")
+    if str(ident.get("parent_task_id") or "").strip():
+        reasons.append("lineage_parent")
+    role = str(ident.get("role") or "").strip().lower()
+    site = str(ident.get("site") or "").strip().lower()
+    if role in _CUTOVER_DESCENDANT_ROLES:
+        reasons.append(f"lineage_role:{role}")
+    if site in _CUTOVER_DESCENDANT_SITES:
+        reasons.append(f"lineage_site:{site}")
+    if str(ident.get("scheduled_task_id") or "").strip():
+        reasons.append("lineage_scheduled")
+    if str(ident.get("retry_of") or "").strip():
+        reasons.append("lineage_retry")
+    return bool(reasons), reasons, ident
+
+
+def cutover_authority(params: dict | None = None, cfg=None,
+                      ident_name: str = "") -> dict:
+    """Build the WP-9621 authority payload for one machine-surface call.
+
+    Local owner surfaces (CLI, warm RPC process) act with owner authority
+    under an authenticated actor id (explicit ``actor`` param, the instance
+    identity name or ``"owner"``).  Declared non-owner postures and descendant
+    lineage always win, so delegated/read-only/project-controlled callers are
+    rejected by :mod:`pedacito.session_cutover` instead of being trusted.
+
+    WP9621-F08: an explicit non-owner declaration fails closed.  When the
+    declared ``authority`` object (or the flat params) carries ``owner`` with
+    a false value, the payload reports ``owner: False`` - never an upgrade to
+    owner - so the frozen core refuses the call with a structured
+    ``owner_required`` error.
+    """
+    params = params if isinstance(params, dict) else {}
+    declared = params.get("authority")
+    if not isinstance(declared, dict):
+        declared = {}
+    delegated_ctx, reasons, _ident = cutover_lineage_posture(cfg)
+    delegated = (delegated_ctx
+                 or bool(declared.get("delegated"))
+                 or bool(params.get("delegated")))
+    read_only = bool(declared.get("read_only")) or bool(params.get("read_only"))
+    project_controlled = (bool(declared.get("project_controlled"))
+                          or bool(params.get("project_controlled")))
+    # Fail closed on an explicit owner denial in either the declared authority
+    # object or the flat params (WP9621-F08): ``{"owner": False}`` (or any
+    # present-but-false value) is a non-owner declaration, never ignored.
+    owner_denied = (("owner" in declared and not declared.get("owner"))
+                    or ("owner" in params and not params.get("owner")))
+    actor = str(params.get("actor") or declared.get("actor") or "").strip()
+    if not actor:
+        actor = str(ident_name or "").strip() or "owner"
+    return {
+        "owner": not (delegated or read_only or project_controlled
+                      or owner_denied),
+        "actor": actor,
+        "delegated": delegated,
+        "project_controlled": project_controlled,
+        "read_only": read_only,
+        "lineage_reasons": reasons,
+    }
+
+
+def _cutover_require_owner(authority: dict) -> None:
+    """Fail closed on every non-owner posture before any ledger work, with
+    the same structured codes the frozen core raises (WP9621-F08)."""
+    from . import session_cutover as sc
+    if authority.get("read_only"):
+        raise sc.CutoverAuthorizationError(
+            "read_only",
+            "read-only handle cannot mutate or inspect cutover state")
+    if authority.get("delegated"):
+        raise sc.CutoverAuthorizationError(
+            "delegated_not_owner",
+            "delegated workers cannot manage cutover policy")
+    if authority.get("project_controlled"):
+        raise sc.CutoverAuthorizationError(
+            "project_controlled_not_owner",
+            "project-controlled mutations cannot manage cutover policy")
+    if (not authority.get("owner")
+            or str(authority.get("actor") or "") == "delegated"):
+        raise sc.CutoverAuthorizationError(
+            "owner_required", "cutover operation is owner-only")
+
+
+def _cutover_error_payload(exc) -> dict:
+    """Structured ``wp9621.error.v1`` payload, including a pause record."""
+    payload = exc.to_dict()
+    pause = getattr(exc, "pause", None)
+    if isinstance(pause, dict) and pause:
+        payload["pause"] = dict(pause)
+    return payload
+
+
+def _cutover_billing_dir(root: Path) -> Path:
+    return _rpc_billing_dir(root)
+
+
+_CUTOVER_PROJECT_REF_SCHEMA = "wp9621.project-ref.v1"
+
+
+def _cutover_billing_root(root: Path) -> tuple[Path, Path]:
+    from . import instance_paths
+    state_dir = instance_paths.project_state_dir(Path(root))
+    return state_dir, state_dir / "billing"
+
+
+def _cutover_project_ref_path(root: Path) -> Path:
+    """Durable project-level reference for the default cutover chain ledger."""
+    state_dir, _bdir = _cutover_billing_root(root)
+    return state_dir / "cutover_ref.json"
+
+
+def _cutover_load_project_ref(root: Path) -> Path | None:
+    """Resolve the durable project-level cutover ledger reference.
+
+    The reference records the ledger that owns the project's default cutover
+    chain, so resolution never depends on whichever billing ledger happens
+    to have the newest mtime.  Any target outside the authorized billing
+    directory (or a malformed/missing target) is ignored, never trusted.
+    """
+    _state_dir, bdir = _cutover_billing_root(root)
+    ref_path = _cutover_project_ref_path(root)
+    try:
+        if not ref_path.is_file():
+            return None
+        data = json.loads(ref_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") not in (None, _CUTOVER_PROJECT_REF_SCHEMA):
+        return None
+    raw = str(data.get("ledger_path") or "").strip()
+    if not raw:
+        return None
+    try:
+        real_bdir = bdir.resolve()
+        real = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    if (not bdir.is_dir() or not real.is_relative_to(real_bdir)
+            or real.suffix != ".json" or not real.is_file()):
+        return None
+    return real
+
+
+def _cutover_remember_project_ref(root: Path, ledger: Any,
+                                  payload: Any = None) -> None:
+    """Persist the project-level reference to ``ledger`` after a successful
+    default (non-session-scoped) chain mutation.  Best-effort: the policy is
+    already committed on the canonical ledger."""
+    from . import billing
+    path = getattr(ledger, "ledger_path", None)
+    if path is None:
+        return
+    try:
+        _state_dir, bdir = _cutover_billing_root(root)
+        if not bdir.is_dir():
+            return
+        real_bdir = bdir.resolve()
+        real = Path(path).expanduser().resolve()
+        if not real.is_relative_to(real_bdir) or real.suffix != ".json":
+            return
+        info = payload if isinstance(payload, dict) else {}
+        ref = {
+            "schema": _CUTOVER_PROJECT_REF_SCHEMA,
+            "ledger_path": str(real),
+            "root_task_id": str(getattr(ledger, "root_task_id", "") or ""),
+            "policy_revision": int(info.get("policy_revision") or 0),
+            "source_revision": int(info.get("source_revision") or 0),
+        }
+        billing._atomic_write_json(_cutover_project_ref_path(root), ref)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def _cutover_ledger_has_policy(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    routing = data.get("routing")
+    if not isinstance(routing, dict):
+        return False
+    if isinstance(routing.get("policy"), dict):
+        return True
+    try:
+        return int(routing.get("policy_revision") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _cutover_policy_ledger_paths(root: Path) -> list[Path]:
+    """Every authorized billing ledger that holds a cutover policy document."""
+    _state_dir, bdir = _cutover_billing_root(root)
+    if not bdir.is_dir():
+        return []
+    try:
+        real_bdir = bdir.resolve()
+    except OSError:
+        return []
+    found: dict[str, Path] = {}
+    for path in bdir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if not real.is_relative_to(real_bdir) or not real.is_file():
+                continue
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if _cutover_ledger_has_policy(data):
+            found[str(real)] = real
+    return sorted(found.values())
+
+
+def _cutover_ledger_path(root: Path) -> Path | None:
+    """Resolve the canonical default cutover ledger without trusting mtime.
+
+    Resolution order: durable project reference, then legacy migration from
+    the unique policy-bearing ledger (or the CLI's canonical
+    ``cutover_session.json`` if several policies exist and it is present).
+    ``None`` when no chain exists yet.  Ambiguous legacy migrations raise a
+    structured error instead of silently picking a ledger.
+    """
+    from . import session_cutover as sc
+    ref = _cutover_load_project_ref(root)
+    if ref is not None:
+        return ref
+    candidates = _cutover_policy_ledger_paths(root)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        canonical = [p for p in candidates
+                     if p.name == "cutover_session.json"]
+        if len(canonical) == 1:
+            return canonical[0]
+        raise sc.CutoverError(
+            "ambiguous_ledger",
+            "multiple cutover policy ledgers exist; use --session to select "
+            "one explicitly",
+            reasons=["ambiguous_policy_ledger"],
+            details={"candidates": [p.name for p in candidates]})
+    return None
+
+
+def _cutover_open_ledger(root: Path, *, mutate: bool,
+                         create: bool = False):
+    """Open the canonical ledger writer/read-only (or create it on first
+    owner authorization).  Returns ``None`` when nothing exists and creation
+    is not allowed."""
+    from . import billing
+    path = _cutover_ledger_path(root)
+    if path is None:
+        if not create:
+            return None
+        _state_dir, bdir = _cutover_billing_root(root)
+        ledger = billing.create_task_ledger(
+            "cutover_session", budget_dir=bdir)
+        return ledger
+    if mutate:
+        # Reopen through the durable path: persisted root/project identities
+        # and caps survive; nothing is reset.
+        return billing.BillingLedger(path)
+    return _sctx_read_only_ledger(path)
+
+
+#: Session ids the machine cutover surface accepts (same shape the GUI/TUI
+#: validate before touching a session-scoped ledger; the 64-char bound keeps
+#: the sanitized ledger filename identical to the id so lineage matching is
+#: exact).
+_CUTOVER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _cutover_session_billing_dir(root: Path):
+    """The authorized billing directory for session-scoped resolution.
+
+    ``None`` when the billing directory does not exist yet (a fresh project:
+    no session can have a chain there).  A directory that resolves outside
+    the authorized project state raises a structured authorization error
+    instead of being trusted.
+    """
+    from . import instance_paths, session_ctx
+    from .usage_reporting import UsageAuthorizationError
+    billing_dir = instance_paths.project_state_dir(root) / "billing"
+    if not billing_dir.is_dir():
+        return None
+    try:
+        return session_ctx.authorized_billing_dir(root)
+    except UsageAuthorizationError as exc:
+        from . import session_cutover as sc
+        raise sc.CutoverAuthorizationError(
+            "owner_required", str(exc),
+            reasons=["billing_dir_unauthorized"]) from exc
+
+
+def _cutover_ledger_identities(data: dict) -> set:
+    """Every session/root identity a ledger JSON claims (top-level and
+    per-entry), used for lineage matching (WP9621-F08)."""
+    identities = {
+        str(data.get("session_id") or ""),
+        str(data.get("root_task_id") or ""),
+    }
+    for entry in data.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        identities.update(str(entry.get(key) or "") for key in (
+            "session_id", "child_id", "root_task_id"))
+    identities.discard("")
+    return identities
+
+
+def _cutover_open_session_ledger(root: Path, session_id: str, *,
+                                 mutate: bool, create: bool = False):
+    """Open only the requested session's own canonical ledger (WP9621-F08).
+
+    Resolution mirrors the GUI/TUI isolation semantics:
+
+    1. the durable ``SessionStore.load_cutover_ref`` reference for this
+       session, validated against the authorized billing directory AND the
+       referenced ledger's own lineage (a ref for another session, a
+       sibling ledger or an unauthorized path is refused with a structured
+       error, never opened);
+    2. a ledger lineage match (top-level ``session_id``/``root_task_id`` or
+       per-entry ``session_id``/``child_id``/``root_task_id`` identities);
+    3. fresh-session behavior: reads see no chain (``None``), and only an
+       authorized ``save`` (``mutate and create``) makes a brand-new ledger
+       named for this session that inherits no other session's chain.
+
+    An empty ``session_id`` keeps the legacy newest-ledger behavior of
+    :func:`_cutover_open_ledger`.  A fresh session therefore never inherits
+    another session's chain, and an explicit session selects only its own
+    ledger/ref.
+    """
+    from . import billing, session_cutover as sc, session_store
+    sid = str(session_id or "").strip()
+    if not sid:
+        return _cutover_open_ledger(root, mutate=mutate, create=create)
+    if not _CUTOVER_SESSION_ID_RE.fullmatch(sid) or ".." in sid:
+        raise sc.CutoverValidationError(
+            "invalid session id", reasons=["invalid_session"])
+    billing_dir = _cutover_session_billing_dir(root)
+
+    def open_real(real: Path):
+        return (billing.BillingLedger(real) if mutate
+                else _sctx_read_only_ledger(real))
+
+    # 1. Validated durable cutover ref (written by the GUI/TUI surfaces).
+    ref = None
+    try:
+        with session_store.SessionStore(root, read_only=True) as store:
+            ref = store.load_cutover_ref(sid)
+    except Exception:
+        ref = None
+    if isinstance(ref, dict):
+        ref_sid = str(ref.get("session_id") or "").strip()
+        if ref_sid and ref_sid != sid:
+            raise sc.CutoverAuthorizationError(
+                "owner_required",
+                "durable cutover reference belongs to another session",
+                reasons=["session_ref_foreign"],
+                details={"session_id": sid})
+        ref_path = str(ref.get("ledger_path") or "").strip()
+        if ref_path:
+            try:
+                real = Path(ref_path).expanduser().resolve()
+            except OSError as exc:
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference is not authorized",
+                    reasons=["ledger_ref_unauthorized"],
+                    details={"session_id": sid}) from exc
+            if (billing_dir is None
+                    or not real.is_relative_to(billing_dir)
+                    or real.suffix != ".json" or not real.is_file()):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference is not authorized",
+                    reasons=["ledger_ref_unauthorized"],
+                    details={"session_id": sid})
+            # Cross-check the reference against the ledger's own lineage:
+            # only this session's ledger (or a GUI/TUI ``cutover_<sid>``
+            # ledger for it) may be opened through the ref.
+            try:
+                data = json.loads(real.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError) as exc:
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference could not be validated",
+                    reasons=["ledger_ref_unvalidated"],
+                    details={"session_id": sid}) from exc
+            if not isinstance(data, dict):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference could not be validated",
+                    reasons=["ledger_ref_unvalidated"],
+                    details={"session_id": sid})
+            if (sid not in _cutover_ledger_identities(data)
+                    and str(data.get("root_task_id") or "") != "cutover_" + sid):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference does not belong to this session",
+                    reasons=["ledger_ref_foreign"],
+                    details={"session_id": sid})
+            return open_real(real)
+        # A ref without a ledger path falls through to lineage matching
+        # (same semantics as the GUI/TUI resolution order).
+
+    # 2. Lineage match: never a sibling ledger.
+    candidates: list[tuple[int, Path]] = []
+    if billing_dir is not None and billing_dir.is_dir():
+        for path in billing_dir.glob("*.json"):
+            try:
+                real = path.resolve()
+                if not real.is_relative_to(billing_dir) or not real.is_file():
+                    continue
+                data = json.loads(real.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if sid in _cutover_ledger_identities(data):
+                    candidates.append((real.stat().st_mtime_ns, real))
+            except (OSError, ValueError, TypeError):
+                continue
+    if candidates:
+        return open_real(sorted(candidates)[-1][1])
+
+    # 3. Fresh-session behavior: nothing to inherit.  Reads stay empty; only
+    # an authorized save creates this session's own canonical ledger.
+    if not (mutate and create):
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:64] or "session"
+    return billing.create_task_ledger(safe, workspace_root=root)
 
 
 class RpcOut:
@@ -696,6 +1628,9 @@ class RpcServer:
         # stdin thread fills it from permission_reply
         self._perm: dict[str, dict] = {}
         self._perm_seq = 0
+        # R15-F3: deadline/timeout supervision for headless JSONL/ACP clients.
+        self._perm_timed_out: dict[str, dict] = {}
+        self._perm_timeouts: list[dict] = []
         self._allowed: set = set()          # (category, key) -> session-allowed
         # WP-9009: run-scoped grants (`allow_run`) live apart from session-scoped
         # ones so a new run clears only the run grants, never `allow_session`.
@@ -840,6 +1775,21 @@ class RpcServer:
             return self._frame(req_id, method,
                                result={"profile": name, "kind": kind})
 
+        if method == "usage":
+            try:
+                payload = _usage_report_for_context(params, _RPC_RUN_CONTEXT.get())
+            except Exception as exc:
+                from . import usage_reporting as _ur
+                if isinstance(exc, (_ur.UsageAuthorizationError,
+                                    _ur.UsageReportError,
+                                    ValueError, OSError)):
+                    return self._frame(req_id, method, error=str(exc))
+                return self._frame(req_id, method, error=str(exc))
+            return self._frame(req_id, method, result=payload)
+
+        if method in _CUTOVER_METHODS:
+            return self._cutover_dispatch(req_id, method, params)
+
         if method == "status":
             try:
                 payload = dict(self._status())
@@ -952,6 +1902,147 @@ class RpcServer:
                                  f"{list(_METHODS)}")
 
     # ------------------------------------------------------------------ #
+    # WP-9621 workstream B: owner-only session cutover machine surface
+    # ------------------------------------------------------------------ #
+    def _cutover_dispatch(self, req_id: Any, method: str,
+                          params: dict) -> dict:
+        """Serve one cutover request with structured ``wp9621.error.v1``
+        payloads.  Every branch is zero inference: no model, no provider call,
+        no network.  Failures carry the typed core error next to the standard
+        ``error`` string so SDKs can branch on ``code``/``reasons``/``pause``.
+        """
+        from . import session_cutover as sc
+        ctx = _RPC_RUN_CONTEXT.get() or {}
+        cfg = ctx.get("cfg")
+        root = ctx.get("root")
+        if root is None and cfg is not None:
+            root = getattr(cfg, "_root", None) or getattr(cfg, "root", None)
+        if root is None:
+            return self._frame(req_id, method,
+                               error="cutover requires a bound project root")
+        try:
+            root = Path(str(root)).expanduser().resolve()
+        except OSError as exc:
+            return self._frame(req_id, method, error=str(exc))
+        ident_name = ""
+        try:
+            from . import instance_paths as _ip
+            ident_name = str(_ip.current_identity().name or "")
+        except Exception:
+            ident_name = ""
+        authority = cutover_authority(params, cfg, ident_name)
+        # WP9621-F08: an explicit session_id (or the ``session`` alias) scopes
+        # every ledger resolution to that session's own canonical ledger;
+        # without it the legacy newest-ledger behavior is preserved.
+        session_id = str(params.get("session_id")
+                         or params.get("session") or "").strip()
+        try:
+            _cutover_require_owner(authority)
+            if method == "cutover_status":
+                ledger = _cutover_open_session_ledger(
+                    root, session_id, mutate=False)
+                if ledger is None:
+                    # No chain has ever been authorized here: the legacy
+                    # dispatch path stays in charge.  Read-only, zero calls.
+                    result = {
+                        "schema": sc.STATUS_SCHEMA, "policy": None,
+                        "policy_revision": 0, "stage": 0, "stage_revision": 0,
+                        "policy_enabled": False, "no_chain_enabled": True,
+                        "active_route": "", "active_route_fingerprint": "",
+                        "source_revision": 0, "ledger_revision": 0,
+                        "last_decision": None, "pending_pause": None,
+                        "next_trigger": None, "remaining_rules": [],
+                        "history_count": 0, "read_only": False,
+                        "inference_calls": 0,
+                    }
+                else:
+                    result = sc.get_status(ledger, cfg, authority=authority)
+                if session_id:
+                    # Observability: the client sees which session this
+                    # status was resolved for (never another session's chain).
+                    result["session_id"] = session_id
+            elif method == "cutover_preview":
+                policy = params.get("policy")
+                if not isinstance(policy, dict):
+                    return self._frame(
+                        req_id, method,
+                        error="missing params.policy (wp9621.policy.v1 object)")
+                if cfg is None:
+                    return self._frame(
+                        req_id, method,
+                        error="cutover preview requires a bound config")
+                result = sc.preview_policy(cfg, policy, authority=authority)
+            elif method in ("cutover_save", "cutover_edit",
+                            "cutover_disable", "cutover_resume"):
+                if cfg is None:
+                    return self._frame(
+                        req_id, method,
+                        error="cutover mutation requires a bound config")
+                ledger = _cutover_open_session_ledger(
+                    root, session_id, mutate=True,
+                    create=(method == "cutover_save"))
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no canonical cutover ledger exists yet; save a "
+                        "policy first",
+                        details={"no_ledger": True,
+                                 **({"session_id": session_id}
+                                    if session_id else {})})
+                if method == "cutover_save":
+                    policy = params.get("policy")
+                    if not isinstance(policy, dict):
+                        return self._frame(
+                            req_id, method,
+                            error="missing params.policy (wp9621.policy.v1 "
+                                  "object)")
+                    result = sc.save_policy(
+                        ledger, cfg, policy,
+                        expected_revision=params.get("expected_revision"),
+                        explicit_stage=params.get("explicit_stage"),
+                        authority=authority)
+                elif method == "cutover_edit":
+                    policy = params.get("policy")
+                    if not isinstance(policy, dict):
+                        return self._frame(
+                            req_id, method,
+                            error="missing params.policy (wp9621.policy.v1 "
+                                  "object)")
+                    result = sc.edit_policy(
+                        ledger, cfg, policy,
+                        expected_revision=params.get("expected_revision"),
+                        resulting_stage=params.get("resulting_stage"),
+                        authority=authority)
+                elif method == "cutover_disable":
+                    result = sc.disable_policy(
+                        ledger, cfg,
+                        expected_revision=params.get("expected_revision"),
+                        authority=authority)
+                else:  # cutover_resume
+                    result = sc.resume_cutover(
+                        ledger, cfg,
+                        expected_revision=params.get("expected_revision"),
+                        expected_stage_revision=params.get(
+                            "expected_stage_revision"),
+                        resume_stage=params.get("resume_stage"),
+                        authority=authority)
+                if not session_id:
+                    _cutover_remember_project_ref(root, ledger, result)
+            else:  # pragma: no cover - guarded by _CUTOVER_METHODS
+                return self._frame(req_id, method, error=f"unknown {method}")
+        except sc.CutoverError as exc:
+            frame = self._frame(req_id, method, error=str(exc))
+            frame["cutover_error"] = _cutover_error_payload(exc)
+            return frame
+        except (TypeError, ValueError, OSError) as exc:
+            frame = self._frame(req_id, method, error=str(exc))
+            frame["cutover_error"] = {
+                "schema": sc.ERROR_SCHEMA, "code": "request_invalid",
+                "message": str(exc), "reasons": [], "details": {},
+            }
+            return frame
+        return self._frame(req_id, method, result=result)
+
+    # ------------------------------------------------------------------ #
     # task worker
     # ------------------------------------------------------------------ #
     def _start_task(self, req_id: Any, method: str, params: dict) -> Optional[dict]:
@@ -977,6 +2068,8 @@ class RpcServer:
             # WP-9009: a new run clears only the run-scoped `allow_run` grants;
             # `allow_session`/`allow_always` grants survive across turns.
             self._run_allowed = set()
+            self._perm_timed_out = {}
+            self._perm_timeouts = []
         # A previous cancel sets the shared client's own `_cancel` flag;
         # clear it so a warm server does not abort the next ask before its
         # transport starts (R9-2-13 / R9-3-11).
@@ -1036,6 +2129,15 @@ class RpcServer:
             res = self._run(task, apply=apply_, refine=refine, plan=plan)
             cancelled = self._cancel.is_set()
             payload = self._summary(res)
+            with self._mu:
+                timeouts = list(self._perm_timeouts)
+            if timeouts:
+                last_timeout = timeouts[-1]
+                payload.setdefault("permission_timeout", last_timeout)
+                if not payload.get("error"):
+                    payload["error"] = str(
+                        last_timeout.get("message")
+                        or "permission request timed out")
             meta = budget.meta()
             payload = _attach_rpc_budget(payload, meta)
             if meta:
@@ -1097,17 +2199,32 @@ class RpcServer:
     @staticmethod
     def _summary(res: Any) -> dict:
         stats = getattr(res, "stats", None) or {}
-        applied = bool(getattr(res, "applied", False))
+        applied_flag = bool(getattr(res, "applied", False))
+        settled = bool(getattr(res, "settled", False))
         results = getattr(res, "results", None) or []
         # `edits.Result` spells the fields `file`/`ok`; test doubles and
         # other result shapes use `path`/`applied`. Accept both so a real
         # apply reports its changed files instead of an empty list.
-        changed = sorted({
+        result_changed = {
             str(getattr(r, "file", "") or getattr(r, "path", ""))
             for r in results
             if getattr(r, "ok", getattr(r, "applied", False))
             and (getattr(r, "file", "") or getattr(r, "path", ""))
-        }) if applied else []
+        }
+        res_changed = {
+            str(f) for f in (getattr(res, "changed", None) or [])
+            if str(f).strip()
+        }
+        # WP-8103 splits TaskResult.applied (edit blocks) from settled
+        # (gather-phase writes / tool edits / external effects). The RPC/SDK
+        # consumer only has `applied` and `changed`: surface every path that
+        # actually landed and report applied=True when work settled so a
+        # gather-phase write is not invisible on the wire.
+        if applied_flag or settled or res_changed:
+            changed = sorted(result_changed | res_changed)
+        else:
+            changed = []
+        applied = bool(applied_flag or settled or changed)
         # Gate findings the run ended on: the edits landed, so `applied` is
         # honestly true, but "applied" alone let one RPC `ask` answer a
         # feature whose module graph could not link. A caller that only reads
@@ -1219,6 +2336,25 @@ class RpcServer:
             and 1 <= int(p) <= 65535
         )
         with self._mu:
+            cached_timeout = self._perm_timed_out.get(key)
+        if cached_timeout is not None:
+            deadline_cached = float(cached_timeout.get("deadline") or 0.0)
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": self._tag_for(None),
+                "request_id": str(
+                    cached_timeout.get("request_id") or ""),
+                "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "timed_out": True, "reused": True,
+                "deadline": deadline_cached,
+                "expires_at": deadline_cached,
+                "timeout_seconds": self._perm_timeout,
+            })
+            return False, str(
+                cached_timeout.get("message") or security.DENIED_MESSAGE)
+        with self._mu:
             granted = self._allowed | self._run_allowed
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
@@ -1251,6 +2387,7 @@ class RpcServer:
             ev = threading.Event()
             self._perm[rid] = {"event": ev, "decision": "", "info": info}
         req_id = self._tag_for(None)
+        wall_deadline = time.time() + max(0.0, float(self._perm_timeout))
         self.out.emit({
             "kind": "permission_request",
             "id": self._id_for(None),
@@ -1269,16 +2406,72 @@ class RpcServer:
             "service_cli": service_cli,
             "decision_vocabulary": list(_DECISIONS),
             "timeout_seconds": self._perm_timeout,
+            "deadline": wall_deadline,
+            "expires_at": wall_deadline,
         })
         deadline = time.monotonic() + self._perm_timeout
+        timed_out = False
         # 0.5s beats keep the wait interruptible by cancel, same rhythm as
         # the GUI's broker.
         while not ev.wait(0.5):
-            if time.monotonic() > deadline or self._cancel.is_set():
+            if self._cancel.is_set():
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
                 break
         with self._mu:
             slot = self._perm.pop(rid, None)
         decision = (slot or {}).get("decision") or ""
+        if not decision and not self._cancel.is_set():
+            timed_out = True
+        timeout_message = (
+            "[PERMISSION TIMEOUT: no decision for "
+            f"`{info.get('action_summary') or info.get('detail') or category}` "
+            f"(request {rid}) timed out before the deadline ({wall_deadline:.3f}, "
+            f"{self._perm_timeout:.0f}s). The action was NOT allowed. Approve "
+            "pending permissions before their deadline; do not retry this "
+            "action.]") if timed_out else ""
+        if timed_out:
+            record = {
+                "request_id": rid, "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+                "action_summary": str(info.get("action_summary") or ""),
+                "message": timeout_message,
+            }
+            with self._mu:
+                self._perm_timed_out[key] = record
+                self._perm_timeouts.append(record)
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": req_id,
+                "request_id": rid, "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "timed_out": True,
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+                "action_summary": str(info.get("action_summary") or ""),
+            })
+        elif decision:
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": req_id,
+                "request_id": rid, "category": category, "key": key,
+                "decision": decision, "reason": "user",
+                "action_summary": str(info.get("action_summary") or ""),
+                "detail": str(info.get("detail") or ""),
+                "diff_preview": diff_preview,
+                "target_path": target_path,
+                "always_allow_blocked": always_allow_blocked,
+                "always_allow_block_reason": always_allow_block_reason,
+                "service_ports": list(service_ports),
+                "service_cli": service_cli,
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+            })
         if decision == "allow_once":
             if category == security.CAT_LOCAL_SERVICE:
                 self._record_local_service_ports(service_ports)

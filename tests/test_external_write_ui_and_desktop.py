@@ -466,6 +466,78 @@ def test_rpc_external_write_and_local_service(tmp_path, monkeypatch):
     assert always_calls == []
 
 
+def test_rpc_permission_decision_echoes_request_context(tmp_path, monkeypatch):
+    """Regression: the permission_decision event must retain the request's
+    diff/target/service context so clients inspecting the latest frame still
+    see what was approved."""
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "user_state")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    target = ext / "cfg.toml"
+    emitted: list[dict] = []
+
+    class _FakeOut:
+        def emit(self, obj):
+            emitted.append(obj)
+
+        def close(self):
+            return None
+
+    srv = rpc.RpcServer(
+        run=lambda *a, **k: SimpleNamespace(ok=True),
+        explain=lambda *a, **k: "",
+        status=lambda: {},
+        switch=lambda *a, **k: {},
+        input_stream=io.StringIO(""),
+        output=_FakeOut(),
+    )
+
+    def answer_later(decision: str):
+        deadline = time.monotonic() + 5.0
+        while not srv._perm and time.monotonic() < deadline:
+            time.sleep(0.01)
+        rid = next(iter(srv._perm))
+        with srv._mu:
+            srv._perm[rid]["decision"] = decision
+            srv._perm[rid]["event"].set()
+
+    t = threading.Thread(target=answer_later, args=("allow_once",))
+    t.start()
+    allowed, _ = srv._permission_request({
+        "category": security.CAT_EXTERNAL_WRITE,
+        "key": str(ext),
+        "project_root": str(proj),
+        "diff_preview": "-a=1\n+a=2\n",
+        "target_path": str(target),
+        "always_allow_blocked": False,
+        "always_allow_block_reason": "",
+    })
+    t.join(5.0)
+    assert allowed is True
+    assert emitted[-1]["kind"] == "permission_decision"
+    assert emitted[-1]["diff_preview"] == "-a=1\n+a=2\n"
+    assert emitted[-1]["target_path"] == str(target)
+
+    emitted.clear()
+    t2 = threading.Thread(target=answer_later, args=("allow_session",))
+    t2.start()
+    allowed2, _ = srv._permission_request({
+        "category": security.CAT_LOCAL_SERVICE,
+        "key": "local_service:lemonade:13305",
+        "detail": "lemonade status",
+        "project_root": str(proj),
+        "service_ports": (13305,),
+        "service_cli": "lemonade",
+    })
+    t2.join(5.0)
+    assert allowed2 is True
+    assert emitted[-1]["kind"] == "permission_decision"
+    assert emitted[-1]["service_ports"] == [13305]
+    assert emitted[-1]["service_cli"] == "lemonade"
+
+
 # -------------------------- 4b. Security active grant provider wiring ---
 
 def test_gui_session_grants_visible_via_security_and_cleared(tmp_path, monkeypatch):

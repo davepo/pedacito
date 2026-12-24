@@ -829,6 +829,270 @@ def _sessions_export(sid: str, query):
     return 200, {"ok": True, "session_id": sess.session_id, "format": fmt,
                  "filename": f"session-{sid}.{fmt}", "content": content}
 
+def _usage_daemon_report(sid: str, query) -> tuple[int, dict]:
+    """Use the daemon's own authenticated session authorization."""
+    scope = _q1(query, "scope", "session").strip().lower() or "session"
+    if scope != "session":
+        return 403, {"ok": False,
+                     "detail": "daemon usage export is limited to its authorized session scope"}
+    timezone = _q1(query, "timezone", "UTC") or "UTC"
+    code, res = _agent_call(
+        "GET", f"/v1/sessions/{quote(sid, safe='')}/usage"
+        f"?scope=session&timezone={quote(timezone, safe='')}")
+    if code is None:
+        return 503, res
+    if code != 200:
+        return code or 503, {"ok": False,
+                             "detail": (res or {}).get("error")
+                             or (res or {}).get("detail") or f"status {code}"}
+    report = {k: v for k, v in (res or {}).items() if k != "ok"}
+    return 200, report
+
+
+def _usage_authorized_sessions(root, sid: str) -> set[str]:
+    """Active GUI thread plus its durable descendants; never sibling tabs."""
+    from .. import session_store, usage_reporting as ur
+    with STATE.lock:
+        if STATE.root != root:
+            raise ur.UsageAuthorizationError("requested project is not active")
+        active = STATE.threads.get(STATE.thread_id) or {}
+        owner = str(active.get("session_store_id") or STATE.session_id or "")
+    with session_store.SessionStore(root, read_only=True) as store:
+        records = store.list_sessions(limit=10000, include_archived=True)
+        if store.get_session(sid) is None:
+            raise LookupError("no such session")
+    parents = {}
+    for rec in records:
+        meta = getattr(rec, "metadata", None) or {}
+        parents[str(rec.session_id)] = str(
+            meta.get("parent_store_id") or meta.get("parent_session_id") or "")
+    authorized = {owner} if owner else set()
+    changed = True
+    while changed:
+        changed = False
+        for child, parent in parents.items():
+            if parent in authorized and child not in authorized:
+                authorized.add(child)
+                changed = True
+    if sid not in authorized:
+        raise ur.UsageAuthorizationError(
+            "requested session is not the active thread or its descendant")
+    return authorized
+
+
+def _usage_local_report(sid: str, query) -> tuple[int, dict]:
+    """Authorize a SessionStore session, then project its own ledger rows."""
+    from .. import instance_paths, session_store, usage_reporting as ur
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project first."}
+    scope = _q1(query, "scope", "session").strip().lower() or "session"
+    if scope in ("project", "campaign"):
+        return 403, {"ok": False,
+                     "detail": f"{scope} scope is not authorized for this session"}
+    if scope not in ("session", "tree"):
+        return 400, {"ok": False, "detail": "scope must be session or tree"}
+    timezone = _q1(query, "timezone", "UTC") or "UTC"
+    tree = _q1(query, "tree", "").strip()
+    try:
+        authorized = _usage_authorized_sessions(root, sid)
+        with session_store.SessionStore(root, read_only=True) as store:
+            store_session_ids = {
+                str(rec.session_id)
+                for rec in store.list_sessions(limit=10000, include_archived=True)
+            }
+        foreign_store_ids = store_session_ids - authorized
+        billing_dir = (instance_paths.project_state_dir(root) / "billing").resolve()
+        if not billing_dir.is_dir():
+            return 404, {"ok": False, "detail": "no authorized usage ledger"}
+        candidates = []
+        for path in sorted(billing_dir.glob("*.json")):
+            try:
+                real = path.resolve()
+                if not real.is_relative_to(billing_dir) or not real.is_file():
+                    continue
+                data = json.loads(real.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+            root_id = str(data.get("root_task_id") or "")
+            owned = (root_id == sid or str(data.get("session_id") or "") == sid
+                     or any(sid in (str(e.get("session_id") or ""),
+                                    str(e.get("child_id") or ""),
+                                    str(e.get("root_task_id") or ""))
+                            for e in entries))
+            if owned:
+                # SessionStore contains GUI threads, not SessionContext
+                # subagents.  Authorize the latter only through durable
+                # root/parent/retry lineage rooted at an authorized thread.
+                # The fixed point also covers grandchildren and retries.
+                active_entry = next((entry for entry in entries if sid in {
+                    str(entry.get("session_id") or ""),
+                    str(entry.get("child_id") or ""),
+                }), None)
+                active_project = str(
+                    data.get("project_id")
+                    or (active_entry or {}).get("project_id") or "")
+                active_campaign = str(
+                    data.get("campaign_id")
+                    or (active_entry or {}).get("campaign_id") or "")
+                lineage_nodes = set(authorized) | {sid}
+                lineage_roots: set[str] = set()
+                authorized_entries: set[int] = set()
+                changed = True
+                while changed:
+                    changed = False
+                    for index, entry in enumerate(entries):
+                        direct = {
+                            str(entry.get(key) or "")
+                            for key in ("session_id", "child_id")
+                        } - {""}
+                        entry_root = str(entry.get("root_task_id") or root_id)
+                        parent = str(entry.get("parent_task_id") or "")
+                        retry = str(entry.get("retry_of") or "")
+                        project = str(entry.get("project_id") or "")
+                        campaign = str(entry.get("campaign_id") or "")
+                        scope_ok = (
+                            (not active_project or not project
+                             or project == active_project)
+                            and (not active_campaign or not campaign
+                                 or campaign == active_campaign)
+                        )
+                        foreign_store = bool(direct & foreign_store_ids)
+                        direct_ok = (scope_ok and not foreign_store
+                                     and bool(direct & lineage_nodes))
+                        descendant_ok = (scope_ok and not foreign_store
+                                         and bool(direct) and (
+                            entry_root in lineage_nodes
+                            or parent in lineage_nodes
+                            or retry in lineage_nodes
+                            or parent in lineage_roots
+                            or retry in lineage_roots
+                        ))
+                        # Pre-dispatch refusals and other anonymous/root-owned
+                        # rows carry no direct session/child identifier, so
+                        # they cannot expose another session's totals.  They
+                        # belong to the same root/project/campaign and are
+                        # allowed for both session and tree scopes.  Rows with
+                        # direct foreign ids or foreign store sessions are
+                        # still refused by direct_ok/descendant_ok above.
+                        anonymous_ok = (
+                            not direct and scope_ok
+                            and entry_root in (root_id, sid)
+                            and entry_root in (lineage_nodes | lineage_roots)
+                        )
+                        if not (direct_ok or descendant_ok or anonymous_ok):
+                            continue
+                        if index not in authorized_entries:
+                            authorized_entries.add(index)
+                            changed = True
+                        new_nodes = direct - lineage_nodes
+                        if new_nodes:
+                            lineage_nodes.update(new_nodes)
+                            changed = True
+                        # A root becomes a parent-lineage anchor only when an
+                        # authorized direct row establishes that relationship;
+                        # a foreign row merely sharing the root is not enough.
+                        if direct_ok and entry_root and entry_root not in lineage_roots:
+                            lineage_roots.add(entry_root)
+                            changed = True
+                if len(authorized_entries) != len(entries):
+                    raise ur.UsageAuthorizationError(
+                        "shared ledger contains unauthorized session totals; "
+                        "use an authorized tree export")
+                candidates.append((real.stat().st_mtime, real, root_id))
+        if not candidates:
+            return 404, {"ok": False,
+                         "detail": "no authorized usage ledger for this session"}
+        _mtime, ledger_path, root_id = sorted(candidates)[-1]
+        root_id = root_id or sid
+        if scope == "tree":
+            selected = tree or root_id
+            # A tree report can contain descendants/siblings.  Never allow a
+            # caller to select a root merely because it appears in the ledger.
+            if selected not in (sid, root_id):
+                return 403, {"ok": False,
+                             "detail": "requested tree is not authorized for this session"}
+            root_id = selected
+        ledger = session_ctx.read_only_ledger(ledger_path)
+        report = ur.project_usage(
+            ledger,
+            ur.UsageQuery(
+                session_id=sid if scope == "session" else "",
+                root_task_id=root_id,
+                scope=scope,
+                timezone=timezone,
+            ))
+        # Defense in depth: detail/export is the allowlisted public projection,
+        # never the raw ledger (which can contain prompts and private paths).
+        return 200, json.loads(ur.export_usage_json(report))
+    except LookupError:
+        return 404, {"ok": False, "detail": "no such session"}
+    except ur.UsageAuthorizationError as exc:
+        return 403, {"ok": False, "detail": str(exc)}
+    except (ur.UsageReportError, ValueError, OSError) as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+
+
+def _sessions_usage(sid: str, query, *, export: bool = False):
+    """Authorized read-only UsageReport detail and JSON/CSV export."""
+    from .. import usage_reporting as ur
+    if not _agent_sid_ok(sid):
+        return 400, {"ok": False, "detail": "bad session id"}
+    for key in ("root", "path", "ledger_path", "receipt_path",
+                "project_id", "campaign_id"):
+        if _q1(query, key, "").strip():
+            return 403, {"ok": False,
+                         "detail": f"arbitrary {key} is not authorized"}
+    # Detail/export is an explicit user action, so always reproject the
+    # requested scope/timezone.  Routine state polls use only their compact
+    # cache and never call this route implicitly.
+    code, report = _usage_local_report(sid, query)
+    if code == 404 and str(report.get("detail") or "") == "no such session":
+        code, report = _usage_daemon_report(sid, query)
+    if code != 200:
+        return code, report
+    report = json.loads(ur.export_usage_json(report))
+    if not export:
+        return 200, {"ok": True, "session_id": sid, "report": report}
+    fmt = _q1(query, "format", "json").strip().lower() or "json"
+    if fmt not in ("json", "csv"):
+        return 400, {"ok": False, "detail": "format must be json or csv"}
+    content = (ur.export_usage_json(report) if fmt == "json"
+               else ur.export_usage_csv(report))
+    return 200, {"ok": True, "session_id": sid, "format": fmt,
+                 "filename": f"usage-{sid}.{fmt}", "content": content}
+
+
+def _sessions_cutover(sid: str, query, body, method: str):
+    """Active-owner cutover status and draft/confirm journeys (WP-9621)."""
+    from .. import session_cutover as sc
+    params = dict(body or {})
+    for key in ("actor", "delegated", "read_only", "project_controlled"):
+        values = (query or {}).get(key) or []
+        if values:
+            raw = str(values[0]).strip().lower()
+            params[key] = (raw in ("1", "true", "yes", "on")
+                           if key != "actor" else str(values[0]))
+    try:
+        if method == "GET":
+            refresh = str((query or {}).get("refresh", ["0"])[0]).lower() in (
+                "1", "true", "yes", "on")
+            status = jobs.cutover_status(
+                STATE, sid, params, refresh=refresh)
+            return 200, {"ok": True, "action": "status", "status": status,
+                         "inference_calls": 0}
+        result = jobs.cutover_action(STATE, sid, params)
+        return 200, result
+    except sc.CutoverError as exc:
+        return jobs.cutover_error_response(exc)
+    except (ValueError, OSError) as exc:
+        error = sc.CutoverValidationError(str(exc))
+        return jobs.cutover_error_response(error)
+
+
 def _sessions_route(method: str, path: str, query, body):
     """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
@@ -837,6 +1101,13 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_tree(query, body)
         if len(parts) == 3 and parts[2] == "search":
             return _sessions_search(query, body)
+        if len(parts) == 4 and parts[3] == "cutover":
+            return _sessions_cutover(parts[2], query, None, "GET")
+        if len(parts) == 4 and parts[3] == "usage":
+            return _sessions_usage(parts[2], query)
+        if (len(parts) == 5 and parts[3] == "usage"
+                and parts[4] == "export"):
+            return _sessions_usage(parts[2], query, export=True)
         if len(parts) == 4 and parts[3] == "queue":
             return _sessions_queue_get(parts[2])
         if len(parts) == 4 and parts[3] == "export":
@@ -850,6 +1121,8 @@ def _sessions_route(method: str, path: str, query, body):
             sid, sub = parts[2], parts[3]
             if sub == "handoff":
                 return _sessions_handoff(sid, body or {})
+            if sub == "cutover":
+                return _sessions_cutover(sid, query, body or {}, "POST")
             if sub == "rename":
                 return _sessions_rename(sid, body or {})
             if sub == "pin":

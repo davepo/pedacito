@@ -379,6 +379,18 @@ def test_five_clause_three_file_run_is_not_all_to_all():
 # "Change nothing else" became an unaddressed edit requirement and could seed
 # a pointless R4 follow-up.
 
+def test_scope_reminder_and_test_prohibition_do_not_seed_follow_up():
+    task = ("Fix add in math_ops.py to return the sum of a and b. "
+            "Change only that file. Do not modify tests.")
+    cleaned = verify.clean_task_for_coverage(task)
+    for text in (task, cleaned):
+        ledger = verify.requirement_ledger(text)
+        assert len(ledger) == 1 and "math_ops.py" in ledger[0][0]
+    concrete = "Change only that file to return 42."
+    assert verify.requirement_ledger(concrete)
+    assert "tests.py" in verify.clean_task_for_coverage("Fix add. Do not modify tests.py.")
+
+
 def test_negative_constraint_is_not_a_coverage_requirement():
     task = "Fix the offset in theory.js. Change nothing else."
     reqs = verify._requirements_from_task(task)

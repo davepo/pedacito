@@ -34,6 +34,9 @@ def _workflow_repo(tmp_path: Path, ci_text: str | None = None) -> Path:
         encoding="utf-8")
     (wf_dir / "ci.yml").write_text(
         ci_text if ci_text is not None else source, encoding="utf-8")
+    release_source = (REPO / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8")
+    (wf_dir / "release.yml").write_text(release_source, encoding="utf-8")
     tests = root / "tests"
     tests.mkdir()
     for rel in ci_preflight.SERIAL_ONLY_TESTS:

@@ -49,6 +49,7 @@ def _reset_desktop_globals():
     desktop_mod._QT_LOOP_RUNNING = False
     desktop_mod._ACTIVE_BRIDGE = None
     desktop_mod._ACTIVE_CAPABILITIES = None
+    desktop_mod._ACTIVE_BROWSER_PROFILE = None
     desktop_mod._cancel_pending_main_thread_tasks()
 
 
@@ -149,6 +150,7 @@ def test_real_pyside6_context_menu_strict_enum_and_wayland_parenting(monkeypatch
 
 @requires_pyside6
 def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch):
+    from pedacito import instance_ui
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWebEngineCore import QWebEnginePage
@@ -201,7 +203,7 @@ def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch
             QUrl("http://127.0.0.1:8765/preview/index.html"), nav_click, True) is False
         assert len(desktop_mod._WINDOWS) == 1
         pop1 = desktop_mod._WINDOWS[0]
-        assert pop1.windowTitle() == "Pedacito · Preview"
+        assert pop1.windowTitle() == f"Pedacito · Preview — {instance_ui.label()}"
         pop1.close()
         app.processEvents()
         assert desktop_mod._WINDOWS == []
@@ -213,7 +215,7 @@ def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch
             nav_click, True) is False
         assert len(desktop_mod._WINDOWS) == 1
         pop2 = desktop_mod._WINDOWS[0]
-        assert pop2.windowTitle() == "Pedacito · App Preview"
+        assert pop2.windowTitle() == f"Pedacito · App Preview — {instance_ui.label()}"
         pop2.close()
         app.processEvents()
         assert desktop_mod._WINDOWS == []
@@ -682,3 +684,51 @@ def test_sessions_js_uses_non_blocking_pdc_dialogs():
     assert "window.confirm" not in src
     assert "PDC.prompt(" in src
     assert "PDC.confirm(" in src
+
+# --------------------------------------------------------------------------- #
+# 9. Per-identity embedded browser profile (I01 browser-data namespace)
+# --------------------------------------------------------------------------- #
+
+@requires_pyside6
+def test_identity_browser_profile_is_persistent_and_identity_scoped(
+        tmp_path, monkeypatch):
+    from pedacito import instances
+
+    app = _qt_app()
+    _reset_desktop_globals()
+    root = tmp_path / "instances"
+    instances.create_instance("work", instances_dir=root)
+    monkeypatch.setenv(instances.ENV_INSTANCES_DIR, str(root))
+    monkeypatch.setenv(instances.ENV_INSTANCE, "work")
+    instances.reset_instance_identity()
+    page = None
+    profile = None
+    try:
+        identity = instances.freeze_instance(
+            "work", env={instances.ENV_INSTANCES_DIR: str(root)})
+        profile, browser_dir = desktop_mod._create_identity_browser_profile(app)
+        assert browser_dir == identity.browser_data_dir
+        assert browser_dir.is_dir()
+        assert (browser_dir / "storage").is_dir()
+        assert (browser_dir / "cache").is_dir()
+        assert profile.isOffTheRecord() is False
+        assert profile.persistentStoragePath() == str(browser_dir / "storage")
+        assert profile.cachePath() == str(browser_dir / "cache")
+        page_cls = desktop_mod._desktop_page_class(
+            False, expected_port=8765, profile=profile)
+        page = page_cls(None)
+        assert page.profile() is profile
+        assert profile.persistentStoragePath() == str(browser_dir / "storage")
+    finally:
+        if page is not None:
+            from PySide6.QtCore import QCoreApplication, QEvent
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(
+                None, QEvent.Type.DeferredDelete)
+            app.processEvents()
+            page = None
+        if profile is not None:
+            profile.deleteLater()
+            app.processEvents()
+        _reset_desktop_globals()
+        instances.reset_instance_identity()

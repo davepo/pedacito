@@ -838,8 +838,12 @@ def test_models_subdispatch_uses_monkeypatched_handler(monkeypatch):
     monkeypatch.setattr(cli, "_cmd_models_scan", lambda args: 13)
     assert dispatch.main(["models", "scan"]) == 13
     # BUG-001: `models list` stays an alias of `show`
-    monkeypatch.setattr(cli, "_cmd_models_show", lambda args: 17)
-    assert dispatch.main(["models", "list"]) == 17
+    # Restore an absent package attribute as absent. setattr would persist
+    # the lazy __getattr__ wrapper and overwrite later module-local patches.
+    with monkeypatch.context() as patch:
+        patch.setitem(vars(cli), "_cmd_models_show", lambda args: 17)
+        assert dispatch.main(["models", "list"]) == 17
+    dispatch._sync_runtime_overrides()
 
 
 def test_guarded_early_config_error_exits_2(monkeypatch, capsys):

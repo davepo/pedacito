@@ -370,6 +370,21 @@ def _cli_project(tmp_path, main_body: str):
     return root, idx, cfg
 
 
+def test_cli_prose_placeholder_commands_are_not_executed(tmp_path):
+    from pedacito.loop.answer import (_cli_commands_from_task,
+                                      validate_requested_cli_behavior)
+    root, idx, cfg = _cli_project(tmp_path, "    print('Hi, ' + a.name)")
+    task = ("Create cli.py. When run as python cli.py FILE, print each row. "
+            "Support add TEXT and done ID.")
+    assert _cli_commands_from_task(task) == []
+    assert _cli_commands_from_task("Run `python cli.py FILE_PATH`") == []
+    assert _cli_commands_from_task("Run `./cli.py FILE`") == []
+    parsed = _cli_commands_from_task("Run `python cli.py --name Ada`")
+    assert parsed and parsed[0][1] == "cli.py"
+    assert validate_requested_cli_behavior(
+        root, task, ["cli.py"], cfg=cfg) == []
+
+
 def test_incremental_validates_requested_cli_behavior_and_repairs(tmp_path):
     root, idx, cfg = _cli_project(
         tmp_path, "    print('Hi, ' + a.name)")
@@ -677,3 +692,24 @@ def test_line_numbered_edit_reply_recovered_on_fix_task(tmp_path):
     assert "4 |" not in text
     assert "self.assertTrue(cfgcheck.valid(\"x=y\"))" in text
     assert tr.applied is True
+
+
+def test_numbered_mixed_replace_preserves_existing_line_and_appends(tmp_path):
+    """FUNC-2: a numbered SEARCH with a mixed numbered+new REPLACE must strip
+    the read prefix from BOTH sides, preserving the existing line byte-exact."""
+    from pedacito.edits import apply_edits, parse_edits
+    from pedacito.loop.phases.verify import _normalize_numbered_edit_reply
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.txt").write_text("PRE_EXISTING_DIRT_A\n", encoding="utf-8")
+    reply = (
+        "--- FILE: a.txt\n<<<<<<< SEARCH\n"
+        "1 | PRE_EXISTING_DIRT_A\n=======\n"
+        "1 | PRE_EXISTING_DIRT_A\nSTOP_MARKER_51C9\n>>>>>>> REPLACE\n")
+    fixed = _normalize_numbered_edit_reply(reply)
+    edits = parse_edits(fixed)
+    assert len(edits) == 1
+    results = apply_edits(root, edits, backup=False, dry_run=False)
+    assert [r.ok for r in results] == [True], [r.message for r in results]
+    assert (root / "a.txt").read_text(encoding="utf-8") == (
+        "PRE_EXISTING_DIRT_A\nSTOP_MARKER_51C9\n")

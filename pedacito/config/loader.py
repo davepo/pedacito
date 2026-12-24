@@ -370,6 +370,24 @@ def _coerce(name: str, value, path: Path | None = None):
                        else '["a", "b"]')
             raise ConfigError(f"{where}{name} must be a list, e.g. {example}")
         return tuple(str(v) for v in value)
+    if name == "model_policy_rules":
+        # WP-9618 Repair 1: custom policy rules are a list[dict]; validate the
+        # shape here (the same shape the GUI settings route enforces) instead
+        # of letting arbitrary junk reach the policy resolver.
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ConfigError(
+                f"{where}{name} must be a list of rule mappings, e.g. "
+                '[{ when = { ... }, profile = "name" }]')
+        for item in value:
+            if not isinstance(item, dict):
+                raise ConfigError(
+                    f"{where}{name} entries must be mappings")
+            if not isinstance(item.get("when"), dict):
+                raise ConfigError(
+                    f"{where}{name} rules need a 'when' mapping")
+        return value
     if name in _TABLE_FIELDS:
         if not isinstance(value, dict):
             raise ConfigError(
@@ -605,6 +623,10 @@ def _drop_user_only(path: Path, settings: dict, root,
     a project config can NEVER set -- not even one trusted via `pedacito
     trust`. One warning per file per process."""
     bad = [k for k in settings if k in USER_ONLY_FIELDS]
+    # A project may narrow delegation to local models. Only the owner can
+    # opt into sending work to a hosted provider, including via a profile.
+    if settings.get("auto_route_allow_hosted", False) is not False:
+        bad.append("auto_route_allow_hosted")
     if not bad:
         return settings
     key = str(path)
@@ -616,7 +638,7 @@ def _drop_user_only(path: Path, settings: dict, root,
             "even one you have trusted. Set them in your user config "
             "(or --config) instead.",
             file=sys.stderr)
-    return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
+    return {k: v for k, v in settings.items() if k not in bad}
 
 
 _missing_credential_warned: set[str] = set()

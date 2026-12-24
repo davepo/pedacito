@@ -56,6 +56,9 @@ def test_personal_identity_matches_legacy_paths(tmp_path, monkeypatch):
     assert ident.state_dir == config._user_state_dir()
     assert ident.user_config == config._user_config_dir() / "config.toml"
     assert ident.themes_file == config._user_config_dir() / "themes.json"
+    assert ident.browser_data_dir == ident.cache_dir / "browser"
+    assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+            == ident.browser_data_dir.as_posix())
     assert ident.keyring_service == "pedacito"
     assert ident.project_state_dir(tmp_path) == tmp_path / ".pedacito"
     assert ident.project_cache_dir(tmp_path) == tmp_path / ".pedacito"
@@ -80,6 +83,9 @@ def test_named_layout_and_project_isolation(tmp_path):
     assert ident.logs_dir == inst_root / "logs"
     assert ident.user_config == inst_root / "config" / "config.toml"
     assert ident.themes_file == inst_root / "config" / "themes.json"
+    assert ident.browser_data_dir == inst_root / "cache" / "browser"
+    assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+            == ident.browser_data_dir.as_posix())
     assert ident.manifest_path == inst_root / instances.MANIFEST_NAME
     assert ident.keyring_service == "pedacito.instance.work-1"
     assert ident.project_state_dir(tmp_path) == (
@@ -95,6 +101,79 @@ def test_named_layout_and_project_isolation(tmp_path):
     assert manifest["schema_version"] == instances.SCHEMA_VERSION
     assert manifest["id"] == info.instance_id
     assert manifest["generation"] == 1
+
+
+def test_browser_data_dir_isolated_across_identity_kinds(tmp_path, monkeypatch):
+    if os.name == "nt":
+        monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.delenv(instances.ENV_INSTANCE, raising=False)
+    monkeypatch.delenv(instances.ENV_INSTANCES_DIR, raising=False)
+    root = tmp_path / "instances"
+    personal = instances.personal_identity()
+    named = instances.create_instance("work", instances_dir=root).identity
+    temporary = instances.create_instance(
+        "tmp-web", temporary=True, instances_dir=root).identity
+    dirs = [personal.browser_data_dir, named.browser_data_dir,
+            temporary.browser_data_dir]
+    assert len({str(path) for path in dirs}) == 3
+    assert personal.browser_data_dir == personal.cache_dir / "browser"
+    assert named.browser_data_dir == named.cache_dir / "browser"
+    assert temporary.browser_data_dir == temporary.cache_dir / "browser"
+    # Named/temporary creation prepares the per-instance browser directory;
+    # personal stays lazy and read-only path lookup exposes the same path.
+    assert not personal.browser_data_dir.exists()
+    assert named.browser_data_dir.is_dir()
+    assert temporary.browser_data_dir.is_dir()
+    for ident in (personal, named, temporary):
+        assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+                == ident.browser_data_dir.as_posix())
+    # Creation is explicit, idempotent and fail-closed against symlinks/non-dirs.
+    created = named.ensure_browser_data_dir()
+    assert created == named.browser_data_dir and created.is_dir()
+    outside = tmp_path / "outside-browser"
+    outside.mkdir()
+    link = personal.browser_data_dir
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(instances.InstanceInvalidError):
+            personal.ensure_browser_data_dir()
+        assert not (outside / "storage").exists()
+    not_dir = temporary.browser_data_dir
+    not_dir.rmdir()
+    not_dir.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(instances.InstanceInvalidError):
+        temporary.ensure_browser_data_dir()
+    assert not_dir.read_text(encoding="utf-8") == "not a dir"
+
+
+def test_status_json_exposes_read_only_browser_data_dir(tmp_path, monkeypatch,
+                                                       capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv(instances.ENV_INSTANCES_DIR, str(tmp_path / "instances"))
+    monkeypatch.delenv(instances.ENV_INSTANCE, raising=False)
+    instances.reset_instance_identity()
+    from types import SimpleNamespace
+
+    from pedacito.cli import cmd_ops
+
+    args = SimpleNamespace(action="status", name=None, temporary=False,
+                           json=True)
+    assert cmd_ops._cmd_instance(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    active = payload["active"]
+    expected = Path(active["cache_dir"]) / "browser"
+    assert (Path(active["browser_data_dir"]).as_posix()
+            == expected.as_posix())
+    assert not expected.exists()
 
 
 def test_name_validation_and_reserved_names():
@@ -476,7 +555,7 @@ def test_symlinked_instance_is_refused_and_outside_data_kept(tmp_path):
 
 def test_path_surface_inventory_is_complete():
     assert set(instances.PATH_SURFACES) == {
-        "config_paths", "cli_dispatch", "settings", "state",
+        "config_paths", "cli_dispatch", "settings", "browser_data", "state",
         "project_caches", "credentials", "locks", "sockets", "workers",
     }
     for name, entry in instances.PATH_SURFACES.items():

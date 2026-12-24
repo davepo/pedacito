@@ -612,7 +612,8 @@ def test_tui_pending_decision_not_starved_at_80x24(tmp_path):
         session.close()
 
 
-def test_tui_fullscreen_bg_painting_nested_resets_exit_and_inherited_fallback(tmp_path):
+def test_tui_fullscreen_bg_painting_nested_resets_exit_and_inherited_fallback(tmp_path, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
     out = _TtyOut()
     session = TuiSession(
         tmp_path, _cfg(), client=_FakeClient(), headless=False,
@@ -662,6 +663,7 @@ def test_tui_fullscreen_bg_painting_nested_resets_exit_and_inherited_fallback(tm
 
 
 def test_tui_semantic_diff_markdown_ansi256_collapse_no_color_and_sr(tmp_path, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
     # No hardcoded legacy 31m/32m/36m escapes in diff.py or render.py markdown.
     sample_diff = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-old\n+new"
     for name in ("slate", "light", "daylight", "jazz_solo", "high_contrast_light", "high_contrast_dark"):

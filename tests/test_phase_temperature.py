@@ -307,7 +307,7 @@ SHOP_GOOD = ("--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n    if quantity > 10:\n
 READ_SHOP = [{"action": "read", "file": "shop/pricing.py", "start": 1, "end": 30}]
 
 
-def test_eval_rows_count_search_mismatches_and_repair_calls(tmp_path):
+def test_eval_rows_count_search_mismatches_and_repair_calls(tmp_path, strict_grader):
     task = _bulk_task()
     client = SiteModel([SHOP_MISS, SHOP_GOOD], READ_SHOP)
     row = evalrun.run_task(task, client, _eval_cfg(), tmp_path)

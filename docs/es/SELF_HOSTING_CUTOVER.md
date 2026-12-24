@@ -78,9 +78,8 @@ Esta lista operativa es el plan de corte para compilar Pedacito **v0.9.0 y poste
   python scripts/dogfood_smoke.py --all
   ```
 
-  Los recorridos se especifican en `tests/dogfood/DOGFOOD_JOURNEYS.md`
-  (Nivel A `DJ-01`–`DJ-08`, Nivel C `DJ-09`–`DJ-10`; el Nivel B `DJ-11`–`DJ-15`
-  son los recorridos de fricción con modelos reales para humanos/agentes).
+  El Nivel A cubre `DJ-01`–`DJ-08`, el Nivel C cubre `DJ-09`–`DJ-10` y el Nivel B
+  (`DJ-11`–`DJ-15`) es el cuaderno de fricción con modelos reales para humanos/agentes.
 - [ ] Ejecuta `python -m pytest tests/test_doc_sync.py -x -q` y `python -m pytest tests/test_i18n_and_docs_integrity.py -x -q`. Verifica los enlaces, espejos y la integridad documental EN/ES.
 - [ ] Ejecuta toda la suite con el ejecutor paralelo aprobado por el proyecto:
 

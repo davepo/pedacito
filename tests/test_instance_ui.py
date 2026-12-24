@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -29,10 +30,19 @@ def cli(*args, code=0):
 
 
 def test_management_and_refusals(monkeypatch):
-    assert cli("status")["active"]["cleanup_protected"]
+    status = cli("status")
+    assert status["active"]["cleanup_protected"]
+    assert Path(status["active"]["browser_data_dir"]).name == "browser"
+    assert Path(status["active"]["browser_data_dir"]).parent == Path(
+        status["active"]["cache_dir"])
     created = cli("create", "alpha")["instance"]
+    assert Path(created["browser_data_dir"]) == (
+        Path(created["cache_dir"]) / "browser")
     listed, = cli("list")["instances"]
     assert listed["instance_id"] == created["instance_id"]
+    assert listed["browser_data_dir"] == created["browser_data_dir"]
+    assert cli("inspect", "alpha")["instance"]["browser_data_dir"] == (
+        created["browser_data_dir"])
     assert not listed["owner_alive"]
     assert cli("restart", "alpha")["instance"]["generation"] == 2
     assert "--yes" in cli("cleanup", "alpha", code=2)["error"]

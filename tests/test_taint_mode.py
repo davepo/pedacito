@@ -209,3 +209,47 @@ def test_policy_denied_routes_taint_quarantine_through_broker():
 def test_taint_mode_config_default_is_warn():
     assert Config().taint_mode == "warn"
     assert taint.taint_mode(Config()) == "warn"
+
+
+def test_interleaved_quarantined_edit_requires_human_approval(tmp_path):
+    """A strict-taint interactive turn must route the edit through the human
+    permission broker (or fail closed) instead of silently applying it."""
+    from pedacito import security
+    from pedacito.interleaved import _Gates, _ToolRunner
+    from pedacito.workspace_overlay import VirtualWorkspace
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "app.py").write_text("LIMIT = 10\n", encoding="utf-8")
+    cfg = Config()
+    cfg.taint_mode = "strict"
+    cfg.permission_mode = "ask"
+    cfg.approval_policy = "ask"
+    cfg.allow_write = True
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg._root = str(root)
+    seen = []
+
+    def hook(info):
+        seen.append(info)
+        return False, "denied by test"
+
+    security.install_permission_hook(hook)
+    try:
+        with session_ctx.use_session(_session(cfg)):
+            taint.mark_tainted("mcp_call", "inject")
+            ws = VirtualWorkspace(root, apply=True, cfg=cfg)
+            gates = _Gates(ws, cfg)
+            agent = type("A", (), {"cfg": cfg, "index": None, "client": None})()
+            runner = _ToolRunner(agent, ws, [], lambda *a, **k: None, gates)
+            out = runner._t_edit_file({
+                "file": "app.py", "search": "LIMIT = 10",
+                "replace": "LIMIT = 25"})
+            assert not out.ok
+            assert seen and seen[0].get("risk_level") == "high"
+            assert "taint" in str(seen[0].get("detail", "")).lower()
+            assert "denied" in out.text.lower()
+            assert "LIMIT = 25" not in (root / "app.py").read_text(encoding="utf-8")
+    finally:
+        security.install_permission_hook(None)

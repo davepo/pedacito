@@ -1333,3 +1333,279 @@ def _credentials_test(q, body):
         return 200, settings_api.test_credential(body or {})
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
+
+
+def _model_policy_payload(cfg, *, task_type: str = "implementation") -> dict:
+    from pedacito import model_policy as mp
+    out = {
+        "mode": str(getattr(cfg, "model_policy_mode", "") or ""),
+        "pin": str(getattr(cfg, "model_policy_pin", "") or ""),
+        "override": str(getattr(cfg, "model_policy_override", "") or ""),
+        "rules": list(getattr(cfg, "model_policy_rules", []) or []),
+        "hybrid_consent": bool(getattr(cfg, "hybrid_consent", False)),
+        "hybrid_consent_revoked": bool(
+            getattr(cfg, "hybrid_consent_revoked", False)),
+        "hybrid_consent_provider": str(
+            getattr(cfg, "hybrid_consent_provider", "") or ""),
+        "modes": mp.mode_matrix(),
+        "policy_modes": list(mp.POLICY_MODES),
+        "resolved": None,
+        "recommendation": None,
+    }
+    consent = mp.consent_from_cfg(cfg)
+    out["hybrid_consent_status"] = (
+        consent.status() if consent is not None else "missing")
+    res_route = None
+    try:
+        if out["mode"]:
+            res = mp.resolve_cfg_route(cfg)
+            decision = res.decision
+            res_route = res.route
+            resolved = {
+                "allowed": bool(decision and decision.allowed),
+                "decision": decision.to_dict() if decision else None,
+                "profile": res.selected_profile,
+                "stale_cards": list(res.stale_cards),
+            }
+            if res_route is not None:
+                resolved["route"] = {
+                    "key": res_route.key,
+                    "model": res_route.model,
+                    "endpoint": res_route.endpoint,
+                    "provider": res_route.provider,
+                    "local": bool(res_route.local),
+                    "price_known": bool(res_route.price_known),
+                    "capability_stale": list(res_route.capability_stale),
+                }
+            out["resolved"] = resolved
+    except Exception as exc:
+        out["resolved"] = {"allowed": False, "error": str(exc)}
+    try:
+        if out["mode"] and res_route is not None:
+            store = mp._cfg_store(cfg, None)
+            card = (store.card_for(res_route.endpoint, res_route.model)
+                    if store is not None else None)
+            rec = mp.recommend_settings(
+                card, task_type or "implementation", mode=out["mode"],
+                price_version=res_route.price_version,
+                model_version=res_route.model_version)
+            out["recommendation"] = rec.to_dict()
+    except Exception as exc:
+        out["recommendation"] = {"error": str(exc)}
+    return out
+
+
+@get("/api/settings/policy")
+def _settings_policy_get(q, body=None):
+    """Active WP-9618 model policy, six-mode matrix and resolved route.
+
+    Read-only: never runs inference/calibration or network probes."""
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is None:
+        try:
+            cfg = STATE.global_config()
+        except Exception:
+            cfg = None
+    if cfg is None:
+        from pedacito.config import Config
+        cfg = Config()
+    task_type = str(((q or {}).get("task") or ["implementation"])[0]
+                    or "implementation")
+    return 200, {"ok": True, **_model_policy_payload(cfg,
+                                                      task_type=task_type)}
+
+
+def _strict_policy_bool(value, key: str) -> bool:
+    """Parse a strict boolean for policy flags (WP-9618 Repair 1).
+
+    ``bool("false")`` is ``True`` -- the old coercion persisted
+    ``hybrid_consent=True`` from the string ``"false"``/``"0"``, which allowed
+    hosted hybrid dispatch against an explicit refusal. Accept only real
+    booleans, 0/1 and their string spellings; anything else is a ConfigError.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    raise ConfigError(
+        f"{key} must be a boolean (true/false or 1/0), got {value!r}")
+
+
+_POLICY_KEYS = frozenset({
+    "model_policy_mode", "model_policy_pin", "model_policy_override",
+    "model_policy_rules", "hybrid_consent", "hybrid_consent_revoked",
+    "hybrid_consent_provider",
+})
+_POLICY_DEFAULTS = {
+    "model_policy_mode": "", "model_policy_pin": "",
+    "model_policy_override": "", "model_policy_rules": [],
+    "hybrid_consent": False, "hybrid_consent_revoked": False,
+    "hybrid_consent_provider": "",
+}
+
+
+def _parse_policy_changes(body: dict | None,
+                          ) -> tuple[dict, list[str]]:
+    body = dict(body or {})
+    removes = [k for k in (body.pop("remove", None) or [])
+               if k in _POLICY_KEYS]
+    changes = {}
+    from pedacito import model_policy as mp
+    for key, value in body.items():
+        if key not in _POLICY_KEYS:
+            continue
+        if key == "model_policy_mode":
+            mode = str(value or "").strip().lower()
+            if mode:
+                mp.explain_mode(mode)
+            changes[key] = mode
+        elif key == "model_policy_rules":
+            if value is None:
+                value = []
+            if not isinstance(value, list):
+                raise ConfigError("model_policy_rules must be a list")
+            for rule in value:
+                if not isinstance(rule, dict) or not isinstance(
+                        rule.get("when"), dict):
+                    raise ConfigError(
+                        "each model policy rule needs a 'when' mapping")
+            changes[key] = value
+        elif key in ("hybrid_consent", "hybrid_consent_revoked"):
+            changes[key] = _strict_policy_bool(value, key)
+        else:
+            changes[key] = str(value or "")
+    return changes, removes
+
+
+def _policy_base_cfg():
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is None:
+        try:
+            cfg = STATE.global_config()
+        except Exception:
+            cfg = None
+    if cfg is None:
+        from pedacito.config import Config
+        cfg = Config()
+    return cfg
+
+
+@post("/api/settings/policy/preview")
+def _settings_policy_preview(q, body):
+    """Dry-run a draft policy: validate and resolve without persisting.
+
+    Read-only like GET: no config write, no inference, no calibration and no
+    network probes. Invalid drafts return 400 and never touch the file."""
+    body = dict(body or {})
+    try:
+        changes, removes = _parse_policy_changes(body)
+        import copy
+        draft = copy.copy(_policy_base_cfg())
+        for key, value in changes.items():
+            setattr(draft, key, value)
+        for key in removes:
+            setattr(draft, key, _POLICY_DEFAULTS.get(key))
+        task_type = str(body.get("task_type") or "implementation")
+        payload = _model_policy_payload(draft, task_type=task_type)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    except Exception as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, {"ok": True, "preview": True, **payload}
+
+
+@post("/api/settings/policy")
+def _settings_policy_post(q, body):
+    """Persist the user's model policy selection (mode/pin/override/rules/
+    hybrid consent). Validation only; no model calls or probes."""
+    body = dict(body or {})
+    exp_rev = _expected_rev(body)
+    saved_data = None
+    try:
+        changes, removes = _parse_policy_changes(body)
+        if not changes and not removes:
+            with STATE.lock:
+                cfg = STATE.cfg or STATE.global_config()
+            return 200, {"ok": True, **_model_policy_payload(cfg)}
+        if exp_rev is not None:
+            saved_data = settings_api.apply_changes(
+                "user", None, changes, removes, expected_revision=exp_rev)
+        else:
+            saved_data = settings_api.apply_changes(
+                "user", None, changes, removes)
+    except settings_api.RawConfigConflictError as e:
+        return _conflict_reply(e)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    except Exception as e:
+        return 400, {"ok": False, "detail": str(e)}
+    # apply_changes persists to the user config; mirror the policy fields onto
+    # the open session's config so the very next dispatch sees the new choice.
+    # WP-9618 Repair 1 & 2: bump the policy revision, invalidate ALL cached
+    # client snapshots (_role_clients, _scout_clients, _specialist_clients,
+    # _architect_clients) and refresh the session client, so policy/consent/pin
+    # changes never reuse stale cached clients.
+    with STATE.lock:
+        if STATE.cfg is not None:
+            defaults = {"model_policy_mode": "", "model_policy_pin": "",
+                        "model_policy_override": "", "model_policy_rules": [],
+                        "hybrid_consent": False,
+                        "hybrid_consent_revoked": False,
+                        "hybrid_consent_provider": ""}
+            for key, value in changes.items():
+                setattr(STATE.cfg, key, value)
+            for key in removes:
+                setattr(STATE.cfg, key, defaults.get(key))
+            STATE.cfg._policy_revision = (
+                int(getattr(STATE.cfg, "_policy_revision", 0) or 0) + 1)
+            for cache_name in ("_role_clients", "_scout_clients",
+                               "_specialist_clients", "_architect_clients"):
+                try:
+                    stale_cache = STATE.cfg.__dict__.get(cache_name)
+                    if isinstance(stale_cache, dict):
+                        stale_cache.clear()
+                    STATE.cfg.__dict__.pop(f"{cache_name}_policy_token", None)
+                except Exception:
+                    pass
+        cfg = STATE.cfg
+        session_client = getattr(STATE, "client", None)
+    if session_client is not None:
+        try:
+            session_client.refresh_policy()
+        except Exception:
+            # WP-9618 Repair 4: never swallow a failed refresh and leave the
+            # session client bound to the old hosted endpoint/credential.
+            # Scrub the binding fail-closed; the next dispatch still retries
+            # policy resolution and blocks while the policy denies.
+            invalidate = getattr(session_client,
+                                 "invalidate_policy_binding", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                try:
+                    session_client.headers = {"Content-Type": "application/json"}
+                    session_client.cfg = None
+                except Exception:
+                    pass
+    if cfg is None:
+        try:
+            cfg = STATE.global_config()
+        except Exception:
+            cfg = None
+    if cfg is None:
+        from pedacito.config import Config
+        cfg = Config()
+    out = _model_policy_payload(cfg)
+    if isinstance(saved_data, dict):
+        user_rev = ((saved_data.get("user") or {}).get("revision") or "")
+        if user_rev:
+            out["user_revision"] = user_rev
+    return 200, {"ok": True, **out}

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import json
 import re
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -23,6 +25,41 @@ _RENDER_LOCK_INIT = threading.Lock()
 _EMPTY_GIT_STATE = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
 _ANSI_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 _ANSI_TOKEN_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_USAGE_CACHE_TTL_S = 1.5
+_USAGE_EVIDENCE_KEYS = {
+    "unknown": "unknown",
+    "missing": "unknown",
+    "unavailable": "unknown",
+    "exact": "confirmed",
+    "confirmed": "confirmed",
+    "defensible_upper_bound": "at_least",
+    "at_least": "at_least",
+    "estimated": "provisional",
+    "partial": "provisional",
+    "provisional": "provisional",
+    "usage_estimated": "provisional",
+    "pending": "pending",
+    "calculated": "calculated",
+    "calculated_from_reported_usage": "calculated",
+    "reported": "reported",
+    "provider_reported": "reported",
+    "provider_corrected": "provider_corrected",
+    "provider-corrected": "provider_corrected",
+    "invoice_matched": "invoice_matched",
+    "invoice-matched": "invoice_matched",
+    "flat_rate": "flat_rate",
+    "flat-rate": "flat_rate",
+    "token_plan": "flat_rate",
+    "subscription": "flat_rate",
+    "flat_rate_quota": "flat_rate",
+    "local": "local",
+    "local_gpu": "local",
+    "confirmed_zero": "confirmed_zero",
+    "confirmed zero": "confirmed_zero",
+    "legacy_unverified": "legacy_unverified",
+    "legacy_journal_unverified": "legacy_unverified",
+    "legacy/unverified": "legacy_unverified",
+}
 
 
 def _split_clusters(text: str) -> list[tuple[str, int, int, int]]:
@@ -282,6 +319,558 @@ class RenderMixin:
             return default.format(**kw) if kw else default
         return val
 
+    # --- WP-9619 read-only usage projection -------------------------------
+    def _usage_text(self, key: str, fallback: str, **kw) -> str:
+        """Translate a TUI usage label, reusing the CLI catalog when useful."""
+        lang = getattr(self, "lang", "en")
+        tui_key = f"tui.usage.{key}"
+        value = i18n.t(tui_key, lang=lang, **kw)
+        if value == tui_key:
+            cli_key = f"cli.usage.{key}"
+            value = i18n.t(cli_key, lang=lang, **kw)
+            if value == cli_key:
+                try:
+                    return fallback.format(**kw)
+                except (KeyError, ValueError):
+                    return fallback
+        return value
+
+    # --- WP-9621 accessible cutover rendering -----------------------------
+    def _cutover_wrap_text(self, text: str, width: int | None = None) -> str:
+        """Wrap plain cutover evidence without ANSI or box-drawing characters."""
+        if width is None:
+            try:
+                width = int(self._size()[0])
+            except (AttributeError, TypeError, ValueError):
+                width = 120
+        width = max(20, int(width or 120))
+        lines: list[str] = []
+        for raw in str(text or "").splitlines() or [""]:
+            wrapped = textwrap.wrap(
+                raw, width=width, subsequent_indent="  ",
+                break_long_words=True, break_on_hyphens=False,
+                replace_whitespace=False, drop_whitespace=True)
+            lines.extend(wrapped or [""])
+        return "\n".join(lines)
+
+    def _cutover_status_text(self, payload: dict, *, width: int | None = None) -> str:
+        """Render stage, exact counters/confidence, trigger, reasons and caps."""
+        lines = [self._tt("tui.cutover.title", "Session cutover")]
+        if payload.get("no_chain_enabled"):
+            lines.append(self._tt(
+                "cli.cutover.status.no_chain",
+                "No session cutover chain is enabled; the legacy dispatch path "
+                "is in charge (zero inference)."))
+            lines.append(self._tt(
+                "cli.cutover.status.inference",
+                "Inference calls: {n} (viewing/refresh is zero inference)",
+                n=payload.get("inference_calls", 0)))
+            return self._cutover_wrap_text("\n".join(lines), width)
+        policy = payload.get("policy") or {}
+        state = ("enabled" if payload.get("policy_enabled") else "disabled")
+        lines.append(self._tt(
+            "cli.cutover.status.header",
+            "Session cutover chain: {state} (policy revision {rev}, stage "
+            "{stage}/{stage_rev})", state=state,
+            rev=payload.get("policy_revision"), stage=payload.get("stage"),
+            stage_rev=payload.get("stage_revision")))
+        lines.append(self._tt(
+            "tui.cutover.current_stage",
+            "Current stage: {stage} (stage revision {stage_rev}); active route: {route}",
+            stage=payload.get("stage"), stage_rev=payload.get("stage_revision"),
+            route=payload.get("active_route") or "-"))
+        if policy.get("initial_route"):
+            lines.append(self._tt(
+                "cli.cutover.status.initial", "Initial route: {route}",
+                route=policy.get("initial_route")))
+        counters = payload.get("counters") or {}
+        if counters:
+            lines.append(self._tt("cli.cutover.status.counters", "Counters:"))
+            for name, item in counters.items():
+                if not isinstance(item, dict):
+                    continue
+                value = item.get("value")
+                shown = (self._usage_money(value)
+                         if item.get("unit") == "micro_usd" and value is not None
+                         else self._usage_number(value))
+                evidence = str(item.get("evidence") or "unknown")
+                reasons = item.get("blocking_reasons") or []
+                suffix = f"; reasons={','.join(map(str, reasons))}" if reasons else ""
+                lines.append(
+                    f"  {name}: {shown} [evidence={evidence}; "
+                    f"confidence={evidence}{suffix}]")
+        trigger = payload.get("next_trigger")
+        remaining = payload.get("remaining_rules") or []
+        upcoming = trigger or (remaining[0] if remaining else None)
+        if isinstance(upcoming, dict):
+            lines.append(self._tt(
+                "cli.cutover.status.next_trigger",
+                "Next trigger: rule {rule} on {metric} {op} {threshold} -> "
+                "{dest} (current {current}, evidence {evidence})",
+                rule=upcoming.get("rule_id"), metric=upcoming.get("metric"),
+                op=upcoming.get("operator"), threshold=upcoming.get("threshold"),
+                dest=upcoming.get("destination"),
+                current=upcoming.get("current_value"),
+                evidence=upcoming.get("evidence")))
+            lines.append(self._tt(
+                "tui.cutover.trigger_eligible", "Trigger eligible now: {eligible}",
+                eligible=bool(upcoming.get("eligible"))))
+        else:
+            lines.append(self._tt(
+                "cli.cutover.status.no_trigger", "Next trigger: none eligible yet."))
+        pause = payload.get("pending_pause")
+        decision = payload.get("last_decision")
+        if isinstance(pause, dict) and pause:
+            lines.append(self._tt(
+                "cli.cutover.status.pause",
+                "Paused: {reason} — {message} (resumable: {resumable})",
+                reason=pause.get("reason_code"), message=pause.get("message"),
+                resumable=bool(pause.get("resumable"))))
+            blocking = pause.get("blocking_reasons") or []
+            if blocking:
+                lines.append(self._tt(
+                    "tui.cutover.reason", "Reason: {reason}",
+                    reason=", ".join(map(str, blocking))))
+        elif isinstance(decision, dict) and decision:
+            lines.append(self._tt(
+                "cli.cutover.status.last_decision",
+                "Last decision: {code} ({src} -> {dst}, max liability {liab})",
+                code=decision.get("reason_code"),
+                src=decision.get("source_route"),
+                dst=decision.get("destination_route"),
+                liab=self._usage_money(decision.get("maximum_liability_micro_usd"))))
+        caps = payload.get("independent_caps") or {}
+        lines.append(self._tt(
+            "cli.cutover.status.caps",
+            "Independent caps (always enforced, even after cutover):"))
+        if caps:
+            for name, value in sorted(caps.items()):
+                if name.endswith("_usd"):
+                    try:
+                        shown = self._usage_money(int(float(value or 0) * 1_000_000))
+                    except (TypeError, ValueError, OverflowError):
+                        shown = self._usage_label("unknown")
+                else:
+                    shown = str(value)
+                lines.append(f"  {name}: {shown}")
+        else:
+            lines.append("  " + self._usage_label("unknown"))
+        lines.append(self._tt(
+            "cli.cutover.status.inference",
+            "Inference calls: {n} (viewing/refresh is zero inference)",
+            n=payload.get("inference_calls", 0)))
+        return self._cutover_wrap_text("\n".join(lines), width)
+
+    def _cutover_preview_text(self, payload: dict, *, width: int | None = None) -> str:
+        """Render permitted data, readiness, context/prices and handoff cost."""
+        lines = [self._tt("tui.cutover.title", "Session cutover")]
+        lines.append(self._tt(
+            "cli.cutover.preview.ok" if payload.get("ok")
+            else "cli.cutover.preview.invalid",
+            "Policy preview: valid. Consequences:" if payload.get("ok")
+            else "Policy preview: INVALID — no state was changed."))
+        for error in payload.get("errors") or []:
+            lines.append(f"  [{error.get('code')}]: {error.get('message')}")
+            for reason in error.get("reasons") or []:
+                lines.append(f"    reason: {reason}")
+        lines.append(self._tt(
+            "tui.cutover.permitted_data",
+            "Permitted data: only the approved wp9621.handoff.v1 allowlisted projection; "
+            "credentials, private reasoning and provider response/cache/continuation IDs "
+            "are excluded; authority_granted=false."))
+        consequences = payload.get("consequences") or {}
+        if consequences:
+            lines.append(self._tt(
+                "cli.cutover.preview.stages",
+                "Initial stage {stage} on route {route}; rules advance stages monotonically:",
+                stage=consequences.get("initial_stage"),
+                route=consequences.get("initial_route")))
+            for rule in consequences.get("rules") or []:
+                lines.append(
+                    f"  stage {rule.get('stage')}: {rule.get('metric')} "
+                    f"{rule.get('operator')} {rule.get('threshold')}"
+                    f"{(' (' + str(rule.get('mode')) + ')') if rule.get('mode') else ''}"
+                    f" -> {rule.get('destination')}")
+        for dest in payload.get("destinations") or []:
+            prices = dest.get("prices") or {}
+            lines.append(self._tt(
+                "cli.cutover.preview.destination",
+                "Destination {route}: {provider}/{model} @ {endpoint} "
+                "(local: {local}, credential ready: {ready}, in ${pin}/Mtok, "
+                "out ${pout}/Mtok, context {ctx}, max output {maxout})",
+                route=dest.get("route"), provider=dest.get("provider"),
+                model=dest.get("model"), endpoint=dest.get("endpoint"),
+                local=dest.get("local"), ready=dest.get("credential_ready"),
+                pin=prices.get("input_per_mtok"),
+                pout=prices.get("output_per_mtok"),
+                ctx=dest.get("context_tokens"),
+                maxout=dest.get("max_output_tokens")))
+            lines.append(self._tt(
+                "tui.cutover.handoff_cost",
+                "Handoff cost for {route}: unknown until the approved projection is "
+                "assembled at dispatch; input price ${price}/Mtok, context {context} "
+                "tokens; preview sends no payload and calls no model.",
+                route=dest.get("route"), price=prices.get("input_per_mtok"),
+                context=dest.get("context_tokens")))
+        if consequences.get("previously_incurred_spend_preserved"):
+            lines.append(self._tt(
+                "cli.cutover.preview.spend_preserved",
+                "Previously incurred spend and liability are preserved."))
+        if consequences.get("hard_caps_preserved"):
+            lines.append(self._tt(
+                "cli.cutover.preview.caps_preserved",
+                "Independent hard caps remain enforced on every destination."))
+        lines.append(self._tt(
+            "cli.cutover.preview.inference",
+            "Inference calls: {n} (preview is zero inference)",
+            n=payload.get("inference_calls", 0)))
+        return self._cutover_wrap_text("\n".join(lines), width)
+
+    def _usage_label(self, value: str) -> str:
+        """Translate a canonical evidence key, never its localized display text."""
+        raw = str(value or "unknown").strip().lower()
+        key = _USAGE_EVIDENCE_KEYS.get(raw, "unknown")
+        fallbacks = {
+            "unknown": "unknown",
+            "at_least": "at least",
+            "provisional": "provisional",
+            "pending": "pending",
+            "calculated": "calculated",
+            "reported": "reported",
+            "provider_corrected": "provider-corrected",
+            "invoice_matched": "invoice-matched",
+            "flat_rate": "flat-rate",
+            "local": "local",
+            "confirmed_zero": "confirmed zero",
+            "confirmed": "confirmed",
+            "legacy_unverified": "legacy/unverified",
+        }
+        return self._tt(f"usage.evidence.{key}", fallbacks[key])
+
+    def _usage_money(self, micro) -> str:
+        if micro is None:
+            return self._usage_label("unknown")
+        try:
+            from decimal import Decimal
+            amount = Decimal(int(micro)) / Decimal(1_000_000)
+            return f"${amount:.6f}"
+        except (TypeError, ValueError, ArithmeticError):
+            return self._usage_label("unknown")
+
+    def _usage_usd(self, value) -> str:
+        """Format an optional USD value without turning absence into zero."""
+        if value is None:
+            return self._usage_label("unknown")
+        try:
+            from decimal import Decimal
+            return f"${Decimal(str(value)):.6f}"
+        except (TypeError, ValueError, ArithmeticError):
+            return self._usage_label("unknown")
+
+    def _usage_number(self, value) -> str:
+        if value is None:
+            return self._usage_label("unknown")
+        try:
+            return f"{int(value):,}"
+        except (TypeError, ValueError, OverflowError):
+            return self._usage_label("unknown")
+
+    def _usage_field(self, mapping, key: str) -> str:
+        if not isinstance(mapping, dict) or key not in mapping:
+            return self._usage_label("unknown")
+        return self._usage_number(mapping.get(key))
+
+    def _usage_current_session_id(self) -> str:
+        cfg = getattr(self, "cfg", None)
+        stored = getattr(cfg, "_usage_lineage", None)
+        stored = stored if isinstance(stored, dict) else {}
+        candidates = (
+            getattr(self, "_store_sid", ""),
+            getattr(cfg, "_usage_session_id", ""),
+            getattr(cfg, "_session_id", ""),
+            stored.get("session_id", ""),
+            getattr(self, "_usage_session_id", ""),
+        )
+        for value in candidates:
+            text = str(value or "").strip()
+            if text:
+                return text
+        active = str(getattr(self, "_active_session_id", "") or "").strip()
+        if active and active != "tui-current":
+            return active
+        return ""
+
+    def _usage_current_root_id(self) -> str:
+        cfg = getattr(self, "cfg", None)
+        stored = getattr(cfg, "_usage_lineage", None)
+        stored = stored if isinstance(stored, dict) else {}
+        budget = getattr(self, "last_budget", None)
+        budget = budget if isinstance(budget, dict) else {}
+        for value in (
+            getattr(self, "_usage_root_task_id", ""),
+            budget.get("root_task_id", ""),
+            getattr(cfg, "_root_task_id", ""),
+            stored.get("root_task_id", ""),
+        ):
+            text = str(value or "").strip()
+            if text:
+                return text
+        return ""
+
+    def _usage_ledger_candidates(self, *, root_task_id: str = "",
+                                 session_id: str = "") -> list:
+        """Open only authorized, read-only ledgers inside this project state."""
+        from .. import instance_paths
+        from .. import session_ctx
+        from .. import usage_reporting as ur
+
+        root = getattr(self, "root", None)
+        if root is None:
+            raise ur.UsageAuthorizationError("usage ledger unavailable")
+        if not root_task_id and not session_id:
+            raise ur.UsageAuthorizationError(
+                "no active session or root binding for usage report")
+        if root_task_id:
+            return [session_ctx.resolve_read_only_ledger(
+                root, root_task_id=root_task_id)]
+        if session_id and ("/" in session_id or "\\" in session_id
+                           or "\x00" in session_id or session_id.startswith(".")
+                           or ".." in session_id):
+            raise ur.UsageAuthorizationError("unsafe session identifier")
+        billing_dir = instance_paths.project_state_dir(Path(root)) / "billing"
+        if not billing_dir.is_dir():
+            raise ur.UsageAuthorizationError("no authorized billing ledger found")
+        real_dir = billing_dir.resolve()
+        candidates: list[tuple[int, Path]] = []
+        for path in billing_dir.glob("*.json"):
+            try:
+                real = path.resolve()
+                if not real.is_relative_to(real_dir) or not real.is_file():
+                    continue
+                if session_id:
+                    data = json.loads(real.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        continue
+                    entries = data.get("entries") or []
+                    matched = str(data.get("session_id") or "") == session_id
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        if session_id in tuple(str(entry.get(key) or "") for key in (
+                                "session_id", "child_id", "root_task_id")):
+                            matched = True
+                            break
+                    if not matched:
+                        continue
+                candidates.append((int(real.stat().st_mtime_ns), real))
+            except (OSError, ValueError, TypeError):
+                continue
+        if not candidates:
+            raise ur.UsageAuthorizationError(
+                "no authorized ledger found for the requested scope")
+        candidates.sort(key=lambda item: (item[0], str(item[1])))
+        return [session_ctx.read_only_ledger(path) for _mtime, path in candidates]
+
+    def _usage_sanitize(self, value):
+        """Scrub dynamic UsageReport strings with the shared export rules."""
+        from .. import usage_reporting as ur
+        return ur.scrub_usage_report(value)
+
+    def _usage_report(self, *, scope: str = "session",
+                      session_id: str | None = None,
+                      root_task_id: str | None = None,
+                      refresh: bool = False) -> dict | None:
+        """Return a cached UsageReport; explicit refreshes stay read-only.
+
+        No client, config loader, index or model is constructed here. Session
+        drill-down selects the latest authorized ledger containing that session,
+        matching the CLI, so all displayed totals share one coherent revision.
+        Unbound default reports never select an arbitrary latest/sibling
+        ledger: they reuse the explicitly opened /cost report or fail closed.
+        """
+        from .. import instance_paths
+        from .. import usage_reporting as ur
+
+        scope = str(scope or "session").strip().lower()
+        if scope not in ("session", "tree"):
+            self._usage_last_error = f"unsupported usage scope: {scope}"
+            return None
+        explicit_session = session_id is not None
+        explicit_root = root_task_id is not None
+        actual_session = (
+            self._usage_current_session_id() if session_id is None
+            else str(session_id or "").strip())
+        actual_root = (
+            self._usage_current_root_id() if root_task_id is None
+            else str(root_task_id or "").strip())
+        if scope == "tree":
+            actual_session = ""
+        # A current root selects the active run's ledger for a default session
+        # report. Explicit session drill-down passes root_task_id="" instead.
+        selector_root = actual_root if scope == "tree" or root_task_id is None else ""
+        query_root = actual_root if scope == "tree" else ""
+        query_session = actual_session if scope == "session" else ""
+        root_name = str(getattr(self, "root", "") or "")
+        cache_key = (root_name, scope, query_session, query_root, selector_root)
+        now = time.monotonic()
+        cache = getattr(self, "_usage_report_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._usage_report_cache = cache
+        unbound = not actual_session and not actual_root
+        if unbound:
+            # No active session/root binding: never silently choose one ledger
+            # (for example the newest sibling).  A default report may reuse the
+            # explicit /cost report the user just opened; otherwise fail closed.
+            default_call = not explicit_session and not explicit_root
+            opened = getattr(self, "_usage_opened_report", None)
+            opened_root = str(getattr(self, "_usage_opened_report_root", "") or "")
+            if (default_call and isinstance(opened, dict)
+                    and opened_root == root_name):
+                self._usage_last_error = ""
+                self._usage_unbound_fail_closed = False
+                return self._usage_sanitize(opened)
+            ledger_present = False
+            root_obj = getattr(self, "root", None)
+            if root_obj is not None:
+                try:
+                    billing_dir = (
+                        instance_paths.project_state_dir(Path(root_obj))
+                        / "billing")
+                    ledger_present = (
+                        billing_dir.is_dir() and bool(list(billing_dir.glob("*.json"))))
+                except Exception:
+                    ledger_present = False
+            error = ("no active session or root binding for usage report"
+                     if ledger_present else "no authorized billing ledger found")
+            cache[cache_key] = (now, None, error)
+            self._usage_last_error = error
+            self._usage_unbound_fail_closed = ledger_present
+            return None
+        self._usage_unbound_fail_closed = False
+        cached = cache.get(cache_key)
+        if not refresh and isinstance(cached, tuple) and len(cached) == 3:
+            fetched, report, error = cached
+            if now - float(fetched) < _USAGE_CACHE_TTL_S:
+                self._usage_last_error = str(error or "")
+                return report if isinstance(report, dict) else None
+        report = None
+        error = ""
+        try:
+            ledgers = self._usage_ledger_candidates(
+                root_task_id=selector_root, session_id=actual_session)
+            query = ur.UsageQuery(
+                scope=scope,
+                session_id=query_session,
+                root_task_id=query_root,
+                timezone="UTC",
+            )
+            # Keep one publication revision and one authoritative summary.
+            # This mirrors the CLI's latest-authorized-ledger session lookup;
+            # never combine a primary summary with rows from other ledgers.
+            report = self._usage_sanitize(ur.project_usage(ledgers[-1], query))
+        except Exception as exc:  # visible uncertainty, never a zero report
+            error = ur.scrub_usage_text(str(exc) or type(exc).__name__)
+        cache[cache_key] = (now, report, error)
+        self._usage_last_error = error
+        return report
+
+    def _usage_cost_text(self, report: dict) -> str:
+        """Evidence-aware known-cost text aligned with the CLI human format."""
+        summary = report.get("summary") if isinstance(report, dict) else None
+        summary = summary if isinstance(summary, dict) else {}
+        known = summary.get("known_cost")
+        known = known if isinstance(known, dict) else {}
+        coverage = report.get("coverage")
+        coverage = coverage if isinstance(coverage, dict) else {}
+        unknown = self._usage_label("unknown")
+        micro = known.get("amount_micro_usd")
+        if micro is None:
+            return f"{unknown} [{unknown}]"
+        try:
+            amount = int(micro)
+            settled = int(known.get("settled_attempts") or 0)
+            missing = int(coverage.get("missing") or 0)
+            partial = int(coverage.get("partial") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return f"{unknown} [{unknown}]"
+        if min(settled, missing, partial) < 0:
+            return f"{unknown} [{unknown}]"
+        source = str(known.get("amount_source")
+                     or known.get("source") or "unknown")
+        source_label = self._usage_label(source)
+        incomplete = missing > 0 or partial > 0
+        if incomplete:
+            if settled == 0 and amount == 0:
+                return (f"{unknown} (no settled attempts; incomplete coverage; "
+                        f"pending exposure below)")
+            return (f"{self._usage_money(amount)} [{source_label}] "
+                    f"[{self._usage_label('at_least')}]")
+        if amount == 0 and settled == 0:
+            return f"{unknown} [{unknown}]"
+        if amount == 0:
+            return f"{self._usage_money(0)} [{self._usage_label('confirmed_zero')}]"
+        return f"{self._usage_money(amount)} [{source_label}]"
+
+    def _usage_evidence_fields(self, report: dict | None,
+                               error: str = "") -> dict:
+        """Add evidence without removing or reinterpreting legacy fields."""
+        if not isinstance(report, dict):
+            return {
+                "available": False,
+                "error": str(error or self._usage_label("unknown")),
+                "cost_evidence": "unknown",
+                "token_evidence": "unknown",
+                "usage_status": "unavailable",
+                "coverage": {},
+                "summary": {},
+                "headroom": {},
+            }
+        report = self._usage_sanitize(report)
+        identity = report.get("identity") or {}
+        summary = report.get("summary") or {}
+        coverage = report.get("coverage") or {}
+        cumulative = (summary.get("cumulative") or {})
+        known = (summary.get("known_cost") or {})
+        dispatched = int(coverage.get("dispatched_attempts") or 0)
+        partial = int(coverage.get("partial") or 0)
+        missing = int(coverage.get("missing") or 0)
+        status = ("unknown" if not dispatched else
+                  "missing" if missing else
+                  "partial" if partial else "complete")
+        return {
+            "available": True,
+            "contract": report.get("contract"),
+            "schema_version": report.get("schema_version"),
+            "revision": identity.get("ledger_revision"),
+            "revision_vector": identity.get("revision_vector"),
+            "freshness": identity.get("freshness", "unknown"),
+            "scope": (identity.get("query") or {}).get("scope", "unknown"),
+            "coverage": dict(coverage),
+            "summary": dict(summary),
+            "detail": dict(report.get("detail") or {}),
+            "headroom": dict(report.get("headroom") or {}),
+            "known_cost": dict(known),
+            "pending_maximum_liability": dict(
+                summary.get("pending_maximum_liability") or {}),
+            "cost_evidence": str(known.get("amount_source")
+                                 or known.get("source") or "unknown"),
+            "token_evidence": str(cumulative.get("evidence") or "unknown"),
+            "usage_status": status,
+            "error": "",
+        }
+
+    def _usage_telemetry_key(self, snapshot: dict) -> tuple:
+        """Revision/evidence changes also invalidate the painted footer."""
+        return (
+            snapshot.get("usage_revision"),
+            snapshot.get("usage_freshness"),
+            snapshot.get("usage_status"),
+            snapshot.get("cost_evidence"),
+            snapshot.get("token_evidence"),
+            snapshot.get("usage_missing_receipts"),
+        )
+
     def _truecolor_on(self) -> bool:
         val = getattr(self, "truecolor", None)
         if val is not None:
@@ -498,7 +1087,7 @@ class RenderMixin:
         decode = _as_float(raw.get("decode_tok_per_sec"))
         cache_write = _as_int(stats.get("cache_write_tokens"))
 
-        return {
+        result = {
             "last_prompt_tokens": prompt,
             "last_completion_tokens": completion,
             "context_tokens": context,
@@ -517,6 +1106,526 @@ class RenderMixin:
             "cache_write_tokens": cache_write,
             "stats": stats,
         }
+        # WP-9619: legacy numeric fields remain untouched for compatibility;
+        # authoritative receipt evidence travels beside them explicitly.
+        report = self._usage_report()
+        evidence = self._usage_evidence_fields(
+            report, getattr(self, "_usage_last_error", ""))
+        identity = (report or {}).get("identity") or {}
+        summary = (report or {}).get("summary") or {}
+        result.update({
+            "usage_report": report,
+            "usage_evidence": evidence,
+            "usage_revision": identity.get("ledger_revision"),
+            "usage_freshness": identity.get("freshness", "unknown"),
+            "usage_coverage": evidence.get("coverage") or {},
+            "usage_known_cost": evidence.get("known_cost") or {},
+            "usage_pending_maximum_liability": evidence.get(
+                "pending_maximum_liability") or {},
+            "usage_missing_receipts": summary.get("missing_receipts"),
+            "usage_headroom": evidence.get("headroom") or {},
+            "usage_status": evidence.get("usage_status", "unavailable"),
+            "usage_error": evidence.get("error", ""),
+            "usage_fail_closed": bool(
+                getattr(self, "_usage_unbound_fail_closed", False)),
+            "cost_evidence": evidence.get("cost_evidence", "unknown"),
+            "token_evidence": evidence.get("token_evidence", "unknown"),
+        })
+        return result
+
+    def _usage_token_text(self, tokens: dict, evidence: str,
+                          missing_components=()) -> str:
+        label = self._usage_label(evidence)
+        if not isinstance(tokens, dict) or not tokens:
+            return f"{self._usage_label('unknown')} [{label}]"
+        prompt = tokens.get("prompt")
+        completion = tokens.get("completion")
+        total = tokens.get("total")
+        if total is None:
+            total = tokens.get("provider_total")
+        if total is None and prompt is not None and completion is not None:
+            try:
+                total = int(prompt) + int(completion)
+            except (TypeError, ValueError, OverflowError):
+                total = None
+        if evidence in ("unknown", "legacy_unverified"):
+            # Numeric legacy subtotals may be useful, but are not confirmed
+            # counts and must never be presented as an explicit zero.
+            if any(isinstance(tokens.get(key), (int, float)) and tokens.get(key)
+                   for key in ("prompt", "completion", "cached", "cache_write",
+                               "reasoning", "provider_total")):
+                subtotal = (f"{self._usage_number(prompt)} in / "
+                            f"{self._usage_number(completion)} out")
+                text = f"{self._usage_label('unknown')} (reported subtotal {subtotal})"
+            else:
+                text = self._usage_label("unknown")
+        else:
+            prefix = (self._usage_label("defensible_upper_bound") + " "
+                      if evidence in ("estimated", "defensible_upper_bound") else "")
+            text = (
+                f"{prefix}{self._usage_number(prompt)} in / "
+                f"{self._usage_number(completion)} out / "
+                f"{self._usage_number(total)} total / "
+                f"{self._usage_number(tokens.get('cached'))} cached / "
+                f"{self._usage_number(tokens.get('cache_write'))} cache-write / "
+                f"{self._usage_number(tokens.get('reasoning'))} reasoning"
+            )
+        missing = [str(item) for item in (missing_components or ()) if item]
+        if missing:
+            text += "; missing=" + ", ".join(missing)
+        return f"{text} [{label}]"
+
+    def _usage_pending_text(self, report: dict) -> str:
+        summary = report.get("summary") or {}
+        pending = summary.get("pending_maximum_liability")
+        if not isinstance(pending, dict):
+            return self._usage_label("unknown")
+        micro = pending.get("amount_micro_usd")
+        if micro is None:
+            return self._usage_label("unknown")
+        try:
+            amount = int(micro)
+        except (TypeError, ValueError, OverflowError):
+            return self._usage_label("unknown")
+        coverage = report.get("coverage") or {}
+        incomplete = bool(summary.get("missing_receipts")
+                          or coverage.get("missing"))
+        reserved = pending.get("reserved_outstanding_micro_usd")
+        try:
+            reserved_amount = int(reserved or 0)
+        except (TypeError, ValueError, OverflowError):
+            reserved_amount = 0
+        if amount == 0 and reserved_amount > 0:
+            # Active holds are not settled charges. Never advertise their
+            # absence as confirmed zero, and never add them to covered cost.
+            return (f"{self._usage_money(reserved_amount)} "
+                    f"[{self._usage_label('pending')}] "
+                    f"(reserved outstanding; covered charges are separate)")
+        if amount == 0:
+            if incomplete:
+                return self._usage_label("unknown")
+            return f"{self._usage_money(0)} [{self._usage_label('confirmed_zero')}]"
+        suffix = ""
+        if reserved is not None:
+            suffix = (f"; reserved outstanding {self._usage_money(reserved)} "
+                      f"[{self._usage_label('pending')}]")
+        return f"{self._usage_money(amount)} [{self._usage_label('pending')}]{suffix}"
+
+    def _usage_protected_lines(self, report: dict) -> list[str]:
+        summary = report.get("summary") or {}
+        headroom = report.get("headroom") or {}
+        protected = summary.get("protected_allocations")
+        if not isinstance(protected, dict) or not protected:
+            protected = headroom.get("protected_allocations")
+        categories = protected.get("categories") if isinstance(protected, dict) else None
+        if not isinstance(categories, dict) or not categories:
+            categories = protected if isinstance(protected, dict) else {}
+        label = self._usage_text("protected", "Protected allocations")
+        if not categories:
+            return [f"{label}: {self._usage_label('unknown')} "
+                    f"[{self._usage_label('unknown')}]"]
+        lines = []
+        for name, raw in sorted(categories.items()):
+            if isinstance(raw, dict):
+                value = raw.get("remaining_usd")
+                is_protected = bool(raw.get("protected", True))
+            else:
+                value = raw
+                is_protected = True
+            suffix = " [protected]" if is_protected else ""
+            lines.append(f"  {name}: {self._usage_usd(value)}{suffix}")
+        if isinstance(protected, dict) and protected.get("note"):
+            lines.append(f"  {protected['note']}")
+        return [label + ":", *lines]
+
+    def _usage_report_text(self, report: dict | None, *,
+                           detail: bool = True) -> str:
+        """Render a UsageReport with explicit evidence and no zero defaults."""
+        if not isinstance(report, dict):
+            error = str(getattr(self, "_usage_last_error", "") or
+                        self._usage_label("unknown"))
+            error = self._usage_sanitize(error)
+            message = self._usage_text(
+                "error", "Usage evidence unavailable: {error}", error=error)
+            return (f"{self._usage_text('title', 'Usage report')}: "
+                    f"{self._usage_label('unknown')} [{self._usage_label('unknown')}]\n"
+                    f"{message}")
+        report = self._usage_sanitize(report)
+        identity = report.get("identity") or {}
+        query = identity.get("query") or {}
+        revision = identity.get("ledger_revision")
+        if revision is None and identity.get("revision_vector"):
+            revision = "vector"
+        revision_text = (str(revision) if revision == "vector"
+                         else self._usage_number(revision))
+        lines = [self._usage_text(
+            "header",
+            "Usage report [{contract}] revision {revision} scope={scope} "
+            "timezone={tz} freshness={freshness}",
+            contract=report.get("contract") or self._usage_label("unknown"),
+            revision=revision_text,
+            scope=query.get("scope") or self._usage_label("unknown"),
+            tz=identity.get("timezone_reporting") or "UTC",
+            freshness=identity.get("freshness") or self._usage_label("unknown"))]
+        lines.append(self._usage_text("summary", "Summary"))
+        coverage = report.get("coverage") or {}
+        detail_block = report.get("detail") or {}
+        unattributed = detail_block.get("unattributed")
+        unattributed_text = (self._usage_number(len(unattributed))
+                             if isinstance(unattributed, list)
+                             else self._usage_label("unknown"))
+        lines.append(self._usage_text(
+            "coverage",
+            "Coverage: dispatched={dispatched} complete={complete} "
+            "partial={partial} missing={missing} unattributed={unattributed} "
+            "pre_dispatch_refusals_excluded={excluded}",
+            dispatched=self._usage_field(coverage, "dispatched_attempts"),
+            complete=self._usage_field(coverage, "complete"),
+            partial=self._usage_field(coverage, "partial"),
+            missing=self._usage_field(coverage, "missing"),
+            unattributed=unattributed_text,
+            excluded=self._usage_field(
+                coverage, "pre_dispatch_refusals_excluded")))
+        summary = report.get("summary") or {}
+        context = summary.get("context") or {}
+        occupancy = context.get("occupancy_tokens")
+        occupancy_text = (self._usage_label("unknown") if occupancy is None else
+                          f"{self._usage_number(occupancy)} "
+                          f"[{self._usage_label(context.get('occupancy_evidence'))}]")
+        capacity = context.get("capacity_tokens")
+        capacity_text = (self._usage_label("unknown") if capacity is None else
+                         self._usage_number(capacity))
+        lines.append(f"{self._usage_text('context', 'Context occupancy')}: "
+                     f"{occupancy_text}; capacity={capacity_text}; "
+                     f"source={context.get('source') or self._usage_label('unknown')}")
+        cumulative = summary.get("cumulative") or {}
+        cumulative_evidence = self._usage_label(
+            str(cumulative.get("evidence") or "unknown"))
+        lines.append(
+            f"{self._usage_text('cumulative', 'Cumulative tokens')}: "
+            f"{self._usage_number(cumulative.get('prompt_tokens'))} in / "
+            f"{self._usage_number(cumulative.get('completion_tokens'))} out / "
+            f"{self._usage_number(cumulative.get('cached_tokens'))} cached / "
+            f"{self._usage_number(cumulative.get('cache_write_tokens'))} cache-write "
+            f"[{cumulative_evidence}]")
+        lines.append(f"{self._usage_text('cost', 'Known cost')}: "
+                     f"{self._usage_cost_text(report)}")
+        lines.append(f"{self._usage_text('pending', 'Pending maximum liability')}: "
+                     f"{self._usage_pending_text(report)}")
+        provisional = summary.get("provisional")
+        if isinstance(provisional, dict):
+            provisional_text = (
+                f"{self._usage_field(provisional, 'partial_usage_attempts')} "
+                f"partial attempt(s) [{self._usage_label('provisional')}]")
+        else:
+            provisional_text = (f"{self._usage_label('unknown')} "
+                                f"[{self._usage_label('provisional')}]")
+        lines.append(f"{self._usage_text('provisional', 'Provisional')}: "
+                     f"{provisional_text}")
+        flat = summary.get("flat_rate_quota")
+        if isinstance(flat, dict):
+            flat_text = (f"{self._usage_field(flat, 'calls')} calls / "
+                         f"{self._usage_field(flat, 'tokens')} tokens "
+                         f"[{self._usage_label('flat-rate')}]")
+        else:
+            flat_text = (f"{self._usage_label('unknown')} "
+                         f"[{self._usage_label('flat-rate')}]")
+        lines.append(f"{self._usage_text('flat_rate', 'Flat-rate quota')}: {flat_text}")
+        local = summary.get("local_usage")
+        if isinstance(local, dict):
+            local_text = (f"{self._usage_field(local, 'calls')} calls / "
+                          f"{self._usage_number(local.get('seconds'))} seconds "
+                          f"[{self._usage_label('local')}]")
+        else:
+            local_text = (f"{self._usage_label('unknown')} "
+                          f"[{self._usage_label('local')}]")
+        lines.append(f"{self._usage_text('local', 'Local usage')}: {local_text}")
+        electricity = summary.get("electricity_estimate")
+        if isinstance(electricity, dict):
+            electricity_text = (
+                f"{self._usage_number(electricity.get('kwh'))} kWh / "
+                f"{self._usage_usd(electricity.get('usd'))} "
+                f"[{self._usage_label('provisional')}]")
+        else:
+            electricity_text = (f"{self._usage_label('unknown')} "
+                                f"[{self._usage_label('provisional')}]")
+        lines.append(f"{self._usage_text('electricity', 'Electricity estimate')}: "
+                     f"{electricity_text}")
+        if "missing_receipts" in summary:
+            missing_receipts = summary.get("missing_receipts")
+            receipt_text = self._usage_number(missing_receipts)
+            try:
+                if int(missing_receipts or 0) > 0:
+                    receipt_text += f" [{self._usage_label('pending')}]"
+            except (TypeError, ValueError):
+                pass
+        else:
+            receipt_text = self._usage_label("unknown")
+        lines.append(f"{self._usage_text('missing_receipts', 'Missing receipts')}: "
+                     f"{receipt_text}")
+        lines.extend(self._usage_protected_lines(report))
+        headroom = report.get("headroom") or {}
+        hr_status = str(headroom.get("status") or self._usage_label("unknown"))
+        hr_amount = headroom.get("amount_micro_usd")
+        if hr_amount is not None:
+            if "guarantee" in headroom:
+                hr_label = self._usage_label(
+                    "confirmed" if bool(headroom.get("guarantee")) else "estimated")
+            else:
+                hr_label = self._usage_label("unknown")
+            hr_text = f"{self._usage_money(hr_amount)} [{hr_label}]"
+        else:
+            hr_text = (f"{self._usage_label('unknown')} "
+                       f"[{self._usage_label('unknown')}]")
+        lines.append(
+            f"{self._usage_text('headroom', 'Headroom')}: {hr_status} {hr_text}; "
+            f"enforcement={headroom.get('enforcement') or self._usage_label('unknown')}; "
+            f"guarantee={headroom.get('guarantee') if 'guarantee' in headroom else self._usage_label('unknown')}"
+            + (f"; reason={headroom['reason']}" if headroom.get("reason") else ""))
+        adjustments = detail_block.get("adjustments")
+        correction_count = (self._usage_number(len(adjustments))
+                            if isinstance(adjustments, list)
+                            else self._usage_label("unknown"))
+        lines.append(self._usage_text(
+            "corrections", "Corrections: {count}", count=correction_count))
+        known = summary.get("known_cost") or {}
+        money_evidence = str(known.get("amount_source")
+                             or known.get("source") or "unknown")
+        lines.append(
+            f"{self._usage_text('evidence', 'Evidence')}: "
+            f"tokens={self._usage_label(str((summary.get('cumulative') or {}).get('evidence') or 'unknown'))}; "
+            f"money={self._usage_label(money_evidence)}; "
+            f"revision={revision if revision is not None else self._usage_label('unknown')}; "
+            f"freshness={identity.get('freshness') or self._usage_label('unknown')}")
+        updated = summary.get("last_update", identity.get("last_sync"))
+        if updated is None:
+            updated_text = self._usage_label("unknown")
+        else:
+            try:
+                updated_text = time.strftime(
+                    "%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(updated)))
+            except (TypeError, ValueError, OverflowError, OSError):
+                updated_text = self._usage_label("unknown")
+        lines.append(f"{self._usage_text('last_update', 'Last update')}: {updated_text}")
+        for warning in report.get("warnings") or []:
+            lines.append(f"{self._usage_text('warning', 'Warning')}: {warning}")
+        if detail:
+            lines.extend(self._usage_detail_lines(report))
+        return "\n".join(lines)
+
+    def _usage_attempt_cost_text(self, row: dict) -> str:
+        mode = str(row.get("billing_mode") or "")
+        cost = row.get("cost") or {}
+        money = row.get("money_evidence") or {}
+        source = str(cost.get("amount_source")
+                     or money.get("amount_source") or "")
+        if mode in ("flat_rate_quota", "token_plan", "subscription"):
+            return self._usage_label("flat-rate") + f" [{self._usage_label('flat-rate')}]"
+        if mode == "local_gpu":
+            return self._usage_label("local") + f" [{self._usage_label('local')}]"
+        actual = cost.get("actual_micro_usd")
+        if actual is not None:
+            try:
+                if int(actual) == 0:
+                    return (f"{self._usage_money(0)} "
+                            f"[{self._usage_label('confirmed_zero')}] "
+                            f"[{self._usage_label(source)}]")
+            except (TypeError, ValueError):
+                return self._usage_label("unknown")
+            return f"{self._usage_money(actual)} [{self._usage_label(source)}]"
+        retained = cost.get("retained_liability_micro_usd")
+        if retained is not None:
+            try:
+                if int(retained) > 0:
+                    return (f"{self._usage_money(retained)} "
+                            f"[{self._usage_label('pending')}]")
+            except (TypeError, ValueError):
+                return self._usage_label("unknown")
+        estimated = cost.get("estimated_usd")
+        if estimated is not None:
+            return (f"{self._usage_label('defensible_upper_bound')} "
+                    f"{self._usage_usd(estimated)} "
+                    f"[{self._usage_label('usage_estimated')}] "
+                    f"[{self._usage_label('provisional')}]")
+        return self._usage_label("unknown")
+
+    def _usage_detail_lines(self, report: dict) -> list[str]:
+        report = self._usage_sanitize(report)
+        detail = report.get("detail") or {}
+        lines = [self._usage_text("detail", "Detail")]
+        attempts = detail.get("attempts")
+        if not isinstance(attempts, list):
+            lines.append(f"{self._usage_text('attempts', 'Attempts')}: "
+                         f"{self._usage_label('unknown')}")
+            attempts = []
+        else:
+            lines.append(self._usage_text(
+                "attempts", "Attempts: {count}", count=len(attempts)))
+        for row in attempts:
+            if not isinstance(row, dict):
+                lines.append(f"  {self._usage_label('unknown')}")
+                continue
+            tokens = row.get("tokens") or {}
+            cost = row.get("cost") or {}
+            money = row.get("money_evidence") or {}
+            source = str(cost.get("amount_source")
+                         or money.get("amount_source") or "unknown")
+            mode = str(row.get("billing_mode") or "unknown")
+            mode_label = (self._usage_label("flat-rate") if mode in (
+                "flat_rate_quota", "token_plan", "subscription") else
+                self._usage_label("local") if mode == "local_gpu" else
+                self._usage_label("calculated") if mode == "metered_api" else
+                self._usage_label("unknown"))
+            lines.append(
+                f"  - attempt={row.get('attempt_id') or '-'} "
+                f"entry={row.get('entry_id') or '-'} "
+                f"status={row.get('status') or '-'} mode={mode_label}")
+            lines.append(
+                "    lineage: "
+                f"root={row.get('root_task_id') or '-'} "
+                f"child={row.get('child_id') or '-'} "
+                f"parent={row.get('parent_task_id') or '-'} "
+                f"session={row.get('session_id') or '-'} "
+                f"campaign={row.get('campaign_id') or '-'} "
+                f"actor={row.get('actor') or '-'} "
+                f"role={row.get('role') or '-'} site={row.get('site') or '-'}")
+            lines.append(
+                f"    model={row.get('model') or '-'} "
+                f"version={row.get('model_version') or '-'} "
+                f"provider={row.get('provider') or '-'} "
+                f"upstream={row.get('upstream') or '-'}")
+            lines.append(
+                "    tokens: " + self._usage_token_text(
+                    tokens, str(row.get("token_evidence") or "unknown"),
+                    row.get("missing_usage_components") or ()))
+            lines.append(f"    cost: {self._usage_attempt_cost_text(row)}")
+            lines.append(
+                f"    evidence: tokens={self._usage_label(str(row.get('token_evidence') or 'unknown'))}; "
+                f"money={self._usage_label(source)}; "
+                f"usage_status={row.get('usage_status') or self._usage_label('unknown')}; "
+                f"price_status={row.get('price_status') or self._usage_label('unknown')}")
+            corrections = row.get("corrections")
+            if isinstance(corrections, list) and corrections:
+                lines.append("    corrections: " + ", ".join(
+                    str(item) for item in corrections))
+        own = detail.get("own") or {}
+        inclusive = detail.get("inclusive") or {}
+        lines.append(
+            f"{self._usage_text('own', 'Own')}: "
+            f"attempts={self._usage_field(own, 'attempts')} "
+            f"settled={self._usage_money(own.get('settled_micro_usd'))} "
+            f"[{self._usage_label('calculated')}]; "
+            f"{self._usage_text('inclusive', 'Inclusive')}: "
+            f"attempts={self._usage_field(inclusive, 'attempts')} "
+            f"settled={self._usage_money(inclusive.get('settled_micro_usd'))} "
+            f"[{self._usage_label('calculated')}]")
+        unattributed = detail.get("unattributed")
+        lines.append(f"{self._usage_text('unattributed', 'Unattributed')}: "
+                     + (", ".join(str(item) for item in unattributed)
+                        if isinstance(unattributed, list) and unattributed else
+                        "0" if isinstance(unattributed, list) else
+                        self._usage_label("unknown")))
+        lineage = detail.get("lineage") or {}
+        if lineage:
+            lines.append(
+                f"{self._usage_text('lineage', 'Lineage')}: "
+                f"descendants={self._usage_number(len(lineage.get('descendant_children') or []))} "
+                f"grandchildren={self._usage_number(len(lineage.get('grandchildren') or []))} "
+                f"cycles={self._usage_number(len(lineage.get('cycles') or []))} "
+                f"orphans={self._usage_number(len(lineage.get('orphans') or []))} "
+                f"unavailable={self._usage_number(len(lineage.get('unavailable_evidence') or []))}")
+        lines.extend(self._usage_rollup_lines(report))
+        adjustments = detail.get("adjustments")
+        if isinstance(adjustments, list):
+            for adjustment in adjustments:
+                if not isinstance(adjustment, dict):
+                    continue
+                lines.append(
+                    f"  correction={adjustment.get('adjustment_id') or '-'} "
+                    f"source={adjustment.get('source_id') or '-'} "
+                    f"sequence={adjustment.get('sequence') if adjustment.get('sequence') is not None else self._usage_label('unknown')} "
+                    f"version={adjustment.get('version') if adjustment.get('version') is not None else self._usage_label('unknown')} "
+                    f"target={adjustment.get('target_entry_id') or adjustment.get('reservation_id') or '-'} "
+                    f"[{self._usage_label('reported')}]")
+        comparison = report.get("statement_comparison")
+        if isinstance(comparison, dict):
+            lines.append(self._usage_text("statement", "Statement comparison"))
+            for key in ("matched", "differing", "unmatched_ledger", "account_only"):
+                values = comparison.get(key)
+                count = (len(values) if isinstance(values, list)
+                         else self._usage_label("unknown"))
+                label = (self._usage_label("invoice-matched") if key == "matched"
+                         else self._usage_label("pending") if key == "differing"
+                         else self._usage_label("unknown"))
+                lines.append(f"  {key}: {count} [{label}]")
+            if comparison.get("note"):
+                lines.append(f"  {comparison['note']}")
+        return lines
+
+    def _usage_rollup_lines(self, report: dict) -> list[str]:
+        detail = report.get("detail") or {}
+        rollups = detail.get("rollups")
+        lines = []
+        if not isinstance(rollups, dict):
+            return [f"{self._usage_text('rollups', 'Rollups')}: "
+                    f"{self._usage_label('unknown')}"]
+        for key in sorted(rollups):
+            buckets = rollups.get(key)
+            lines.append(f"{key}:")
+            if not isinstance(buckets, dict):
+                lines.append(f"  {self._usage_label('unknown')}")
+                continue
+            if not buckets:
+                lines.append("  (none)")
+                continue
+            for name, row in sorted(buckets.items()):
+                row = row if isinstance(row, dict) else {}
+                lines.append(
+                    f"  {name}: attempts={self._usage_field(row, 'attempts')} "
+                    f"complete={self._usage_field(row, 'complete')} "
+                    f"partial={self._usage_field(row, 'partial')} "
+                    f"missing={self._usage_field(row, 'missing')} "
+                    f"settled={self._usage_money(row.get('settled_micro_usd'))} "
+                    f"[{self._usage_label('calculated')}] "
+                    f"pending={self._usage_money(row.get('retained_liability_micro_usd'))} "
+                    f"[{self._usage_label('pending')}]")
+        # The shared schema groups by model; add the model-version drill-down
+        # from the same canonical attempt rows without inventing another total.
+        attempts = detail.get("attempts") or []
+        versions: dict[str, dict[str, int]] = {}
+        for row in attempts:
+            if not isinstance(row, dict):
+                continue
+            name = (f"{row.get('model') or 'unknown'}@"
+                    f"{row.get('model_version') or 'unknown'}")
+            bucket = versions.setdefault(name, {
+                "attempts": 0, "settled": 0, "pending": 0})
+            bucket["attempts"] += 1
+            cost = row.get("cost") or {}
+            bucket["settled"] += int(cost.get("actual_micro_usd") or 0)
+            bucket["pending"] += int(cost.get("retained_liability_micro_usd") or 0)
+        if versions:
+            lines.append("by_model_version:")
+            for name, row in sorted(versions.items()):
+                lines.append(
+                    f"  {name}: attempts={row['attempts']} "
+                    f"settled={self._usage_money(row['settled'])} "
+                    f"[{self._usage_label('calculated')}] "
+                    f"pending={self._usage_money(row['pending'])} "
+                    f"[{self._usage_label('pending')}]")
+        return lines
+
+    def _append_usage_text(self, text: str) -> None:
+        """Append bounded transcript entries without cutting evidence away."""
+        remaining = str(text or "")
+        while len(remaining) > 8000:
+            cut = remaining.rfind("\n", 0, 8000)
+            if cut < 4000:
+                cut = 8000
+            self._append(remaining[:cut], "usage")
+            remaining = remaining[cut:].lstrip("\n")
+        if remaining:
+            self._append(remaining, "usage")
 
     def context_bar(self, pct: float | None = None, width: int = 16) -> str:
         """The plain `[████░░░░]` meter, useful to tests and callers."""
@@ -529,6 +1638,30 @@ class RenderMixin:
         if int(h) < 15 or getattr(self, "interactive", False):
             return 1
         return 2
+
+    def _usage_telemetry_cost(self, telemetry: dict) -> str:
+        report = telemetry.get("usage_report")
+        if isinstance(report, dict):
+            return self._usage_cost_text(report)
+        if telemetry.get("usage_fail_closed"):
+            return self._usage_label("unknown")
+        stats = telemetry.get("stats")
+        stats = stats if isinstance(stats, dict) else {}
+        cost = _as_float(telemetry.get("cost"))
+        missing = bool(stats.get("usage_missing_calls")) or str(
+            stats.get("usage_status") or "") in ("missing", "partial")
+        if stats.get("usage_reported") is False:
+            missing = True
+        if missing:
+            if cost > 0 and stats.get("estimated"):
+                return (f"{self._usage_label('defensible_upper_bound')} ${cost:.4f} "
+                        f"[{self._usage_label('provisional')}]")
+            return f"cost {self._usage_label('unknown')}"
+        if cost == 0 and stats.get("usage_complete_calls"):
+            return f"$0.0000 [{self._usage_label('confirmed_zero')}]"
+        if cost or stats.get("usage_complete_calls"):
+            return f"${cost:.4f}"
+        return ""
 
     def telemetry_lines(self, width: int | None = None,
                         height: int | None = None) -> list[str]:
@@ -562,8 +1695,9 @@ class RenderMixin:
         folds = t["folds"]
         active = _active_label(t["active_model_role"])
         cost = t["cost"]
-        if cost and not getattr(self, "interactive", False):
-            active += f" (${cost:.4f})"
+        cost_text = self._usage_telemetry_cost(t)
+        if cost_text and not getattr(self, "interactive", False):
+            active += f" ({cost_text})"
         state_note = (self._style(" !HIGH", "danger", bold=True)
                       if state == "high" else
                       self._style(" !WARN", "warning", bold=True)
@@ -589,9 +1723,10 @@ class RenderMixin:
                 status = "APPROVAL"
             left = self._tt("gui.tele.left", "left")
             remaining = f"{100 - pct:.1f}% {left}" if context else "—"
-            fixed = f"{ctx_label} {remaining}{state_note} | ${cost:.4f} | {status} | "
+            shown_cost = cost_text or f"${cost:.4f}"
+            fixed = f"{ctx_label} {remaining}{state_note} | {shown_cost} | {status} | "
             if width - _display_width(fixed) < 17:
-                fixed = f"{remaining}{state_note} ${cost:.4f} {status} "
+                fixed = f"{remaining}{state_note} {shown_cost} {status} "
             more = "  /status"
             room = width - _display_width(fixed + more)
             identity = self.profile
@@ -1445,6 +2580,7 @@ class RenderMixin:
             "system": "  ",
             "activity": "  ",
             "receipt": "  ",
+            "usage": "  ",
             "success": "  ",
             "warn": "! ",
             "diff": "  ",
@@ -1469,7 +2605,8 @@ class RenderMixin:
         in_diff_fence = False
         in_code_fence = False
         role_used = False
-        for raw in body.splitlines() or [""]:
+        raw_lines = body.splitlines() or [""]
+        for raw_idx, raw in enumerate(raw_lines):
             stripped_raw = raw.strip()
             if not fence_char:
                 opened = _fence_open(raw)
@@ -1546,7 +2683,21 @@ class RenderMixin:
             rest = raw[lead:]
             marker = re.match(r"(?:[-*+]\s+|\d+[.)]\s+|>\s+)", rest)
             extra = len(marker.group(0)) if marker else 0
-            cont_indent = gutter + " " * (lead + extra)
+            hang_col = lead + extra
+            if not marker and lead == 2:
+                # Two-column help/keys rows: wrap beneath the description
+                # column rather than at the outer gutter. A command row whose
+                # description starts on the next explicitly-indented line uses
+                # that continuation column.
+                gap = re.search(r"(?<=\S)( {2,})(?=\S)", raw)
+                if gap:
+                    hang_col = gap.end(1)
+                elif rest.startswith("/") and raw_idx + 1 < len(raw_lines):
+                    nxt = raw_lines[raw_idx + 1]
+                    nlead = len(nxt) - len(nxt.lstrip(" "))
+                    if nlead > lead and not nxt.lstrip().startswith("/"):
+                        hang_col = nlead
+            cont_indent = gutter + " " * hang_col
             styled_raw = self._markdown_inline(raw)
             start_idx = len(chunks)
             wrapped = _wrap_ansi_text(

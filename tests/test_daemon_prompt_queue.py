@@ -234,6 +234,50 @@ def test_auto_drain_fires_next_queued_prompt(server, tmp_path):
     assert code == 200 and body["queue"] == []
 
 
+@pytest.mark.parametrize("change", ["edit", "release", "remove", "enqueue"])
+def test_idle_draft_changes_do_not_join_finished_turn(server, tmp_path, monkeypatch, change):
+    srv, info, _ = server
+    tasks = []
+
+    def runner(ctx, task, apply_):
+        tasks.append(task)
+        return {"reply": "done"}
+
+    sid = _make_session(info, srv, tmp_path, runner=runner)
+    ws = srv.get_session(sid)
+    if change != "enqueue":
+        first = ws.enqueue_prompt("first")
+        first.held = change in ("release", "remove")
+        ws.enqueue_prompt("second")
+    persist = srv._persist_durable_session
+    settling = threading.Event()
+    release = threading.Event()
+
+    def pause(session, *args, **kwargs):
+        if tasks and session is ws and ws.state == "idle":
+            settling.set()
+            release.wait(10)
+        return persist(session, *args, **kwargs)
+
+    monkeypatch.setattr(srv, "_persist_durable_session", pause)
+    try:
+        code, _ = _request(info, "POST", f"/v1/sessions/{sid}/prompt",
+                           {"task": "run"}, token=info["token"])
+        assert code == 202 and settling.wait(5)
+        worker, = ws.workers
+        if change == "enqueue":
+            ws.enqueue_prompt("draft")
+        elif change == "remove":
+            assert ws.cancel_queued_prompt(first.item_id)
+        else:
+            assert ws.edit_queued_prompt(first.item_id, "draft")
+    finally:
+        release.set()
+    worker.join(5)
+    assert not worker.is_alive() and tasks == ["run"]
+    assert ws.prompt_queue[0].text == ("second" if change == "remove" else "draft")
+
+
 def test_cancel_pauses_auto_drain_and_keeps_queue(server, tmp_path):
     srv, info, _state = server
     root = tmp_path / "cancel"

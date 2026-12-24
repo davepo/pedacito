@@ -12,6 +12,7 @@ answered in the chat, and reviews are signed off in the page.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 import re
@@ -117,20 +118,26 @@ class _JobBudgetScope:
         self._closed = False
         self._refused = False
         self._exported = None
+        self.usage_report = None
+        self.usage_error = ""
+        self.session_id = ""
 
     def __enter__(self):
         from .. import billing
         self.billing = billing
         self.strict, self.max_cost, self.mode = _budget_settings(self.cfg)
+        # ``active`` describes enforcement, not capture.  Uncapped GUI runs
+        # also need a durable ledger so their later evidence report is real.
         self.active = bool(self.strict or self.max_cost > 0.0)
-        if not self.active:
-            return self
         try:
+            from .. import instance_paths
             self.ledger = billing.create_task_ledger(
                 None,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
                 workspace_root=self.root,
+                budget_dir=(instance_paths.user_state_dir() / "billing"
+                            if self.root is None else None),
             )
         except OSError:
             if self.strict:
@@ -141,12 +148,21 @@ class _JobBudgetScope:
             self._ctx.__enter__()
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
+            self.session_id = self._usage_session_id()
+            session_ctx.bind_usage_ledger(
+                self.cfg, self.ledger,
+                root_task_id=self.root_task_id,
+                session_id=self.session_id,
+                parent_task_id=str(getattr(self.cfg, "_parent_task_id", "") or ""),
+                campaign_id=str(getattr(self.cfg, "_campaign_id", "") or ""),
+                actor="gui", role="coordinator", site="gui")
             if self.root is not None and self.root_task_id:
                 from .. import instance_paths
                 self.receipt_path = (
                     instance_paths.project_state_dir(self.root) / "receipts"
                     / f"{self.root_task_id}.json")
             self.preflight_error = self._preflight_strict_unknown_pricing()
+            self.refresh_usage_report()
         if self.job is not None:
             try:
                 self.job._budget_scope = self
@@ -158,6 +174,69 @@ class _JobBudgetScope:
             except (AttributeError, TypeError, ValueError):
                 pass
         return self
+
+    def _usage_session_id(self) -> str:
+        """Durable GUI thread identity, falling back to the tab identity."""
+        stored = str(getattr(self.cfg, "_usage_session_id", "")
+                     or getattr(self.cfg, "_session_id", "") or "")
+        if stored:
+            return stored
+        state = getattr(self.job, "_state", None) if self.job is not None else None
+        if state is not None:
+            try:
+                with state.lock:
+                    rec = state.threads.get(state.thread_id) or {}
+                    return str(rec.get("session_store_id") or state.session_id or "")
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        sess = session_ctx.current_session()
+        return str(getattr(sess, "session_id", "") or "")
+
+    def refresh_usage_report(self) -> dict | None:
+        """Refresh the cached shared projection outside state-poll paths."""
+        if self.ledger is None:
+            return None
+        from .. import usage_reporting as ur
+        from .core import usage_summary_projection
+        # Tree scope keeps own/inclusive attempt rows aligned with the
+        # ledger-backed summary; session-only drilldown is an explicit route.
+        query = ur.UsageQuery(root_task_id=self.root_task_id, scope="tree")
+        try:
+            report = ur.project_usage(self.ledger, query)
+            self.usage_report = report
+            self.usage_error = ""
+        except Exception as exc:  # noqa: BLE001 - visible uncertainty, never zero
+            self.usage_report = None
+            self.usage_error = f"{type(exc).__name__}: {exc}"
+            report = None
+        projected = usage_summary_projection(report)
+        try:
+            self.cfg._wp9619_usage_report = projected
+        except Exception:
+            pass
+        if self.job is not None:
+            try:
+                self.job._usage_report = projected
+                self.job._usage_report_error = self.usage_error
+                self.job._usage_session_id = self.session_id
+                self.job._usage_root = str(self.root) if self.root else ""
+                self.job._usage_root_task_id = self.root_task_id
+                client = getattr(self.job, "client", None)
+                if client is not None:
+                    client._wp9619_usage_report = projected
+                state = getattr(self.job, "_state", None)
+                # A detached older worker must never overwrite a newer tab's
+                # cache.  Job-local evidence remains available to its own card.
+                if state is not None and _owns_state(state, self.job):
+                    with state.lock:
+                        state._usage_report = projected
+                        state._usage_report_error = self.usage_error
+                        state._usage_report_session_id = self.session_id
+                        state._usage_report_root = str(self.root) if self.root else ""
+                        state._usage_report_root_task_id = self.root_task_id
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        return report
 
     def _preflight_strict_unknown_pricing(self) -> str:
         billing = self.billing
@@ -262,6 +341,18 @@ class _JobBudgetScope:
                 return (
                     "Strict cost cap: output token bound is unknown or "
                     "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "max_reservation_exceeded":
+                msg = str(entry.get("message") or "").strip()
+                if msg:
+                    return msg
+                bound = float(getattr(
+                    self.ledger, "max_reservation_usd",
+                    self.billing.MAX_LIABILITY_RESERVATION_USD)
+                    or self.billing.MAX_LIABILITY_RESERVATION_USD)
+                return (
+                    "Strict cost cap: maximum liability reservation exceeds "
+                    f"per-call bound ${bound:.4f} (hard per-call safety "
+                    "ceiling; --max-cost does not raise it).")
             if reason == "cap_exceeded":
                 return (
                     "Strict cost cap: reserving this call would exceed the "
@@ -301,6 +392,7 @@ class _JobBudgetScope:
         self._closed = True
         try:
             self.export()
+            self.refresh_usage_report()
         finally:
             if self._ctx is not None:
                 try:
@@ -607,6 +699,368 @@ def _owns_state(target_state, job: Job | None) -> bool:
         return False
     with target_state.lock:
         return getattr(target_state, "job", None) is job
+
+
+# --- WP-9621 owner-only, zero-inference cutover projection -------------------
+_CUTOVER_CACHE_TTL_S = 5.0
+_CUTOVER_SID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+
+
+def _cutover_no_chain() -> dict:
+    from .. import session_cutover as sc
+    return {
+        "schema": sc.STATUS_SCHEMA, "policy": None, "policy_revision": 0,
+        "stage": 0, "stage_revision": 0, "policy_enabled": False,
+        "no_chain_enabled": True, "active_route": "",
+        "active_route_fingerprint": "", "source_revision": 0,
+        "ledger_revision": 0, "last_decision": None, "pending_pause": None,
+        "next_trigger": None, "remaining_rules": [], "history_count": 0,
+        "read_only": False, "inference_calls": 0, "counters": {},
+        "independent_caps": {},
+    }
+
+
+def _cutover_authority(state, cfg, params: dict | None = None) -> dict:
+    from .. import instance_paths, rpc
+    try:
+        ident = str(instance_paths.current_identity().name or "")
+    except Exception:
+        ident = ""
+    supplied = dict(params or {})
+    supplied.setdefault("actor", "gui")
+    return rpc.cutover_authority(supplied, cfg, ident)
+
+
+def _cutover_require_authority(authority: dict) -> None:
+    """Fail closed even when a previous owner's cached projection exists."""
+    from .. import session_cutover as sc
+    if authority.get("read_only"):
+        raise sc.CutoverAuthorizationError(
+            "read_only", "read-only handle cannot inspect cutover state")
+    if authority.get("delegated"):
+        raise sc.CutoverAuthorizationError(
+            "delegated_not_owner", "delegated workers cannot manage cutover policy")
+    if authority.get("project_controlled"):
+        raise sc.CutoverAuthorizationError(
+            "project_controlled_not_owner",
+            "project-controlled mutations cannot manage cutover policy")
+    if (not authority.get("owner")
+            or str(authority.get("actor") or "") == "delegated"):
+        raise sc.CutoverAuthorizationError(
+            "owner_required", "cutover operation is owner-only")
+
+
+def _cutover_scope(state, sid: str, params: dict | None = None):
+    """Return root/cfg/authority for the active owner session only."""
+    from .. import session_cutover as sc
+    sid = str(sid or "").strip()
+    if not _CUTOVER_SID_RE.fullmatch(sid) or ".." in sid:
+        raise sc.CutoverValidationError("invalid session id", reasons=["invalid_session"])
+    with state.lock:
+        root = state.root
+        cfg = state.cfg
+        active = state.threads.get(state.thread_id) or {}
+        active_sid = str(active.get("session_store_id") or state.session_id or "")
+    if root is None:
+        raise sc.CutoverValidationError("open a project first", reasons=["root_required"])
+    if not active_sid or sid != active_sid:
+        raise sc.CutoverAuthorizationError(
+            "owner_required", "cutover is limited to the active owner session",
+            reasons=["session_not_owner"], details={"session_id": sid})
+    if cfg is None:
+        cfg = state.global_config()
+    authority = _cutover_authority(state, cfg, params)
+    _cutover_require_authority(authority)
+    durable_sid = "" if sid in ("gui-default", "tui-current") else sid
+    return root, cfg, authority, durable_sid
+
+
+def _cutover_open_ledger(root, cfg, durable_sid: str, *, mutate: bool,
+                         create: bool = False, actor: str = "gui"):
+    """Open a validated session ref/lineage match, never a sibling ledger."""
+    from .. import billing, instance_paths, session_ctx, session_store
+    root = Path(root)
+    if not durable_sid:
+        from .. import rpc
+        return rpc._cutover_open_ledger(root, mutate=mutate, create=create)
+    billing_dir = (instance_paths.project_state_dir(root) / "billing").resolve()
+
+    def open_path(path: Path):
+        from .. import session_cutover as sc
+        real = path.resolve()
+        if (not real.is_relative_to(billing_dir) or real.suffix != ".json"
+                or not real.is_file()):
+            raise sc.CutoverAuthorizationError(
+                "owner_required", "cutover ledger reference is not authorized",
+                reasons=["ledger_ref_unauthorized"])
+        return (billing.BillingLedger(real) if mutate
+                else session_ctx.read_only_ledger(real))
+
+    try:
+        with session_store.SessionStore(root, read_only=True) as store:
+            ref = store.load_cutover_ref(durable_sid)
+    except Exception:
+        ref = None
+    if isinstance(ref, dict) and ref.get("ledger_path"):
+        return open_path(Path(str(ref["ledger_path"])))
+    candidates: list[tuple[int, Path]] = []
+    if billing_dir.is_dir():
+        for path in billing_dir.glob("*.json"):
+            try:
+                real = path.resolve()
+                if not real.is_relative_to(billing_dir) or not real.is_file():
+                    continue
+                data = json.loads(real.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                identities = {
+                    str(data.get("session_id") or ""),
+                    str(data.get("root_task_id") or ""),
+                }
+                for entry in data.get("entries") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    identities.update(str(entry.get(key) or "") for key in (
+                        "session_id", "child_id", "root_task_id"))
+                if durable_sid in identities:
+                    candidates.append((real.stat().st_mtime_ns, real))
+            except (OSError, ValueError, TypeError):
+                continue
+    if candidates:
+        return open_path(sorted(candidates)[-1][1])
+    if not (mutate and create):
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", durable_sid)[:64] or "session"
+    ledger = billing.create_task_ledger("cutover_" + safe, workspace_root=root)
+    session_ctx.bind_usage_ledger(
+        cfg, ledger, root_task_id=ledger.root_task_id,
+        session_id=durable_sid, actor=actor, role="coordinator", site="gui")
+    return ledger
+
+
+def _cutover_remember_ref(root, durable_sid: str, ledger, payload: dict) -> None:
+    if ledger is None:
+        return
+    if not durable_sid:
+        from .. import rpc
+        rpc._cutover_remember_project_ref(Path(root), ledger, payload)
+        return
+    from .. import session_store
+    with session_store.SessionStore(root) as store:
+        store.save_cutover_ref(durable_sid, {
+            "ledger_path": str(ledger.ledger_path),
+            "root_task_id": str(getattr(ledger, "root_task_id", "") or ""),
+            "session_id": durable_sid,
+            "policy_revision": payload.get("policy_revision") or 0,
+            "source_revision": payload.get("source_revision") or 0,
+        })
+
+
+def _cutover_cache_key(root, sid: str, authority: dict) -> tuple:
+    return (str(root), sid, str(authority.get("actor") or ""))
+
+
+def cutover_status(state, sid: str, params: dict | None = None, *,
+                   refresh: bool = False) -> dict:
+    """Owner-scoped cached status; no client construction and no inference."""
+    from .. import session_cutover as sc
+    root, cfg, authority, durable_sid = _cutover_scope(state, sid, params)
+    key = _cutover_cache_key(root, sid, authority)
+    now = time.monotonic()
+    cache = getattr(state, "_cutover_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        state._cutover_cache = cache
+    cached = cache.get(key)
+    if not refresh and isinstance(cached, tuple) and now - cached[0] < _CUTOVER_CACHE_TTL_S:
+        payload = copy.deepcopy(cached[1])
+        payload["cached"] = True
+        return payload
+    ledger = _cutover_open_ledger(root, cfg, durable_sid, mutate=False)
+    if ledger is None:
+        payload = _cutover_no_chain()
+    else:
+        payload = sc.get_status(ledger, cfg, authority=authority)
+        payload["independent_caps"] = {
+            "max_cost_usd": getattr(ledger, "max_cost_usd", None),
+            "daily_limit_usd": getattr(ledger, "daily_limit_usd", None),
+            "strict_cost_budget": bool(getattr(ledger, "strict", False)),
+        }
+    payload["session_id"] = sid
+    payload["cached"] = False
+    cache[key] = (now, copy.deepcopy(payload))
+    if len(cache) > 16:
+        state._cutover_cache = dict(list(cache.items())[-16:])
+    return payload
+
+
+def _cutover_invalidate(state, root, sid: str) -> None:
+    cache = getattr(state, "_cutover_cache", None)
+    if isinstance(cache, dict):
+        for key in list(cache):
+            if isinstance(key, tuple) and len(key) >= 2 and key[:2] == (str(root), sid):
+                cache.pop(key, None)
+
+
+def _cutover_draft_key(root, sid: str) -> tuple:
+    return (str(root), sid)
+
+
+def cutover_action(state, sid: str, params: dict) -> dict:
+    """Preview/confirm/cancel/edit/disable/resume using the frozen core API."""
+    from .. import session_cutover as sc
+    params = dict(params or {})
+    action = str(params.get("action") or "status").strip().lower()
+    root, cfg, authority, durable_sid = _cutover_scope(state, sid, params)
+    if action == "status":
+        return {"action": "status", "status": cutover_status(
+            state, sid, params, refresh=bool(params.get("refresh")))}
+    drafts = getattr(state, "_cutover_drafts", None)
+    if not isinstance(drafts, dict):
+        drafts = {}
+        state._cutover_drafts = drafts
+    draft_key = _cutover_draft_key(root, sid)
+    if action in ("preview", "save", "edit"):
+        policy = params.get("policy")
+        if not isinstance(policy, dict):
+            raise sc.CutoverValidationError(
+                "policy must be a JSON object", reasons=["invalid_policy"])
+        preview = sc.preview_policy(cfg, policy, authority=authority)
+        status = cutover_status(state, sid, params)
+        expected = params.get("expected_revision")
+        if expected is None:
+            expected = int(status.get("policy_revision") or 0)
+        try:
+            expected = int(expected)
+        except (TypeError, ValueError) as exc:
+            raise sc.CutoverValidationError(
+                "expected_revision must be an integer",
+                reasons=["invalid_expected_revision"]) from exc
+        stage = params.get("resulting_stage", params.get("stage"))
+        if action == "edit" and (
+                params.get("expected_revision") is None or stage is None):
+            raise sc.CutoverValidationError(
+                "edit requires expected_revision and resulting_stage",
+                reasons=["expected_revision_required", "resulting_stage_required"])
+        if not preview.get("ok"):
+            drafts.pop(draft_key, None)
+            return {"action": action, "ok": False, "preview": preview,
+                    "status": status, "state_changed": False}
+        drafts[draft_key] = {
+            "action": action, "policy": copy.deepcopy(policy),
+            "expected_revision": expected, "stage": stage,
+        }
+        return {
+            "action": action, "ok": True, "preview": preview, "status": status,
+            "draft": {"action": action, "expected_revision": expected,
+                      "stage": stage},
+            "needs_confirmation": True, "state_changed": False,
+            "inference_calls": 0,
+        }
+    if action == "disable":
+        if params.get("expected_revision") is None:
+            raise sc.CutoverValidationError(
+                "disable requires expected_revision",
+                reasons=["expected_revision_required"])
+        status = cutover_status(state, sid, params)
+        expected = int(params["expected_revision"])
+        drafts[draft_key] = {"action": "disable", "expected_revision": expected}
+        preview = {
+            "schema": sc.PREVIEW_SCHEMA, "ok": True, "errors": [],
+            "consequences": {"previously_incurred_spend_preserved": True,
+                             "hard_caps_preserved": True},
+            "destinations": [], "inference_calls": 0,
+        }
+        return {"action": "disable", "ok": True, "preview": preview,
+                "status": status, "draft": drafts[draft_key],
+                "needs_confirmation": True, "state_changed": False}
+    if action == "cancel":
+        drafts.pop(draft_key, None)
+        return {"action": "cancel", "ok": True, "cancelled": True,
+                "state_changed": False, "inference_calls": 0}
+    if action == "confirm":
+        draft = drafts.get(draft_key)
+        if not isinstance(draft, dict):
+            raise sc.CutoverValidationError(
+                "no cutover draft is pending", reasons=["draft_required"])
+        kind = str(draft.get("action") or "")
+        ledger = _cutover_open_ledger(
+            root, cfg, durable_sid, mutate=True,
+            create=(kind in ("preview", "save")),
+            actor=str(authority.get("actor") or "gui"))
+        if ledger is None:
+            raise sc.CutoverStaleError(
+                "no cutover policy is configured", reasons=["no_chain_enabled"])
+        if kind in ("preview", "save", "edit"):
+            policy = draft["policy"]
+            preview = sc.preview_policy(cfg, policy, authority=authority)
+            if not preview.get("ok"):
+                drafts.pop(draft_key, None)
+                return {"action": "confirm", "ok": False, "preview": preview,
+                        "state_changed": False}
+            if kind == "edit":
+                result = sc.edit_policy(
+                    ledger, cfg, policy,
+                    expected_revision=int(draft["expected_revision"]),
+                    resulting_stage=int(draft["stage"]), authority=authority)
+            else:
+                result = sc.save_policy(
+                    ledger, cfg, policy,
+                    expected_revision=int(draft["expected_revision"]),
+                    explicit_stage=draft.get("stage"), authority=authority)
+        elif kind == "disable":
+            result = sc.disable_policy(
+                ledger, cfg, expected_revision=int(draft["expected_revision"]),
+                authority=authority)
+        else:
+            raise sc.CutoverValidationError("unknown draft action")
+        _cutover_remember_ref(root, durable_sid, ledger, result)
+        drafts.pop(draft_key, None)
+        _cutover_invalidate(state, root, sid)
+        status = cutover_status(state, sid, params, refresh=True)
+        return {"action": "confirm", "ok": True, "result": result,
+                "status": status, "state_changed": True, "inference_calls": 0}
+    if action == "resume":
+        status = cutover_status(state, sid, params)
+        ledger = _cutover_open_ledger(
+            root, cfg, durable_sid, mutate=True, create=False,
+            actor=str(authority.get("actor") or "gui"))
+        if ledger is None:
+            raise sc.CutoverStaleError(
+                "no cutover policy is configured", reasons=["no_chain_enabled"])
+        result = sc.resume_cutover(
+            ledger, cfg,
+            expected_revision=params.get(
+                "expected_revision", status.get("policy_revision")),
+            expected_stage_revision=params.get(
+                "expected_stage_revision", status.get("stage_revision")),
+            resume_stage=params.get("resume_stage"), authority=authority)
+        _cutover_remember_ref(root, durable_sid, ledger, result)
+        _cutover_invalidate(state, root, sid)
+        fresh = cutover_status(state, sid, params, refresh=True)
+        return {"action": "resume", "ok": bool(result.get("ok")),
+                "result": result, "status": fresh,
+                "state_changed": bool(result.get("resumed")),
+                "inference_calls": 0}
+    raise sc.CutoverValidationError(
+        f"unknown cutover action {action!r}", reasons=["unknown_action"])
+
+
+def cutover_error_response(exc) -> tuple[int, dict]:
+    """Map frozen errors to GUI HTTP semantics without losing pause details."""
+    from .. import session_cutover as sc
+    payload = exc.to_dict()
+    pause = getattr(exc, "pause", None)
+    if isinstance(pause, dict) and pause:
+        payload["pause"] = dict(pause)
+    if isinstance(exc, sc.CutoverAuthorizationError):
+        code = 403
+    elif isinstance(exc, (sc.CutoverStaleError, sc.CutoverPaused)):
+        code = 409
+    else:
+        code = 400
+    payload.update({"ok": False, "detail": exc.message})
+    return code, payload
 
 
 # --- running jobs -------------------------------------------------------------
@@ -1059,7 +1513,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
-            job.control.end_atomic()
+            job.control.finish_turn()
             job.telemetry = _uninterruptible(events_mod.end_run)
             # One canonical terminal outcome (W089): a nonzero Auto exit was
             # already stored on `job.terminal_status` by run_auto; here the
@@ -2131,6 +2585,27 @@ class _Feed:
         elif kind == "recovery":
             self.activity(f"recovery: {f.get('signal', '')}")
         elif kind == "steer":
+            note = str(f.get("note") or f.get("text") or "").strip()
+            if note and _owns_state(STATE, self.job):
+                # R03: steering accepted on the control plane used to be
+                # consumed without ever reaching the transcript. Publish the
+                # delivered note as a user/steer message (or mark the queued
+                # /api/steer entry delivered) so consumed != delivered is
+                # visible in the chat.
+                existing = None
+                with STATE.lock:
+                    for m in reversed(STATE.messages):
+                        if (m.get("role") == "user"
+                                and m.get("kind") == "steer"
+                                and str(m.get("text") or "").strip() == note[:4000]
+                                and not m.get("delivered")):
+                            existing = m["id"]
+                            break
+                if existing is not None:
+                    STATE.set_message(existing, delivered=True)
+                else:
+                    STATE.add_message("user", note[:4000], kind="steer",
+                                      delivered=True, job=self.job.id)
             self.activity("your note was delivered to the model")
         elif kind == "fold":
             self.activity("context folded to stay inside the window")
@@ -2246,6 +2721,22 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     # WP-8102: isolate the shared client per job so concurrent tabs never
     # clobber each other's cancel_event / cfg / stream_callback.
     client = _isolated_client(client, cfg)
+    if client is None:
+        # A project root adopted before `open_project`'s config validation
+        # (e.g. `pedacito gui --project` with missing vram_gb) has no loaded
+        # cfg/client. Surface the loader's actionable ConfigError, never a raw
+        # AttributeError on `client.stream_callback`.
+        if cfg is None and root is not None:
+            detail = _project_config_error(
+                root, getattr(p, "args", None),
+                getattr(target_state, "profile_request", ""))
+        elif cfg is None:
+            detail = "No model configuration is loaded. Open a project first."
+        else:
+            detail = ("No model client is loaded for this job. Fix the model "
+                      "configuration (or run `pedacito config --setup`) and "
+                      "reopen the project.")
+        raise ConfigError(detail)
     p.client = client
     sess = session_ctx.current_session()
     if sess is not None:
@@ -2525,6 +3016,28 @@ def _isolated_client(client, cfg=None):
         return c
 
 
+def _project_config_error(root, args=None, profile: str = "") -> str:
+    """Actionable ConfigError text for a project root whose cfg never loaded.
+
+    Prefer the failure `open_project` already recorded; otherwise re-run the
+    same CLI config load so a stale root still reports the real diagnostics
+    (for example the mandatory `vram_gb` requirement)."""
+    with STATE.lock:
+        recorded = str(getattr(STATE, "_config_error", "") or "")
+    if recorded:
+        return recorded
+    probe_args = args if args is not None else args_for(
+        str(root), str(profile or "") or None)
+    try:
+        cli_mod._config(probe_args)
+    except ConfigError as exc:
+        return str(exc)
+    except _GUI_JOB_ERRORS as exc:
+        return f"Could not load the project configuration: {exc}"
+    return ("The project configuration is not loaded. Fix the configuration "
+            "error (or run `pedacito config --setup`) and reopen the project.")
+
+
 def _project(need_index: bool = True) -> SimpleNamespace:
     """A snapshot of the open project's pieces for a worker to use unlocked.
 
@@ -2534,17 +3047,26 @@ def _project(need_index: bool = True) -> SimpleNamespace:
     with STATE.lock:
         if STATE.root is None:
             raise ConfigError("Open a project first.")
-        if need_index and STATE.agent is None:
-            raise ConfigError("This project has no index yet -- build it "
-                              "first (the banner in the chat has a button).")
-        cfg = session_ctx.clone_config(STATE.cfg)
-        override = getattr(STATE, "thinking_override", None)
-        if override is not None:
-            apply_thinking_override(cfg, override)
-        return SimpleNamespace(root=STATE.root, args=STATE.args,
-                               cfg=cfg,
-                               client=STATE.client, idx=STATE.idx,
-                               agent=STATE.agent)
+        root, args = STATE.root, STATE.args
+        profile = str(getattr(STATE, "profile_request", "") or "")
+        raw_cfg, raw_client = STATE.cfg, STATE.client
+        config_error = str(getattr(STATE, "_config_error", "") or "")
+        if raw_cfg is not None and not config_error:
+            if need_index and STATE.agent is None:
+                raise ConfigError("This project has no index yet -- build it "
+                                  "first (the banner in the chat has a button).")
+            cfg = session_ctx.clone_config(raw_cfg)
+            override = getattr(STATE, "thinking_override", None)
+            if override is not None:
+                apply_thinking_override(cfg, override)
+            return SimpleNamespace(root=root, args=args,
+                                   cfg=cfg,
+                                   client=raw_client, idx=STATE.idx,
+                                   agent=STATE.agent)
+    # Root was adopted but open_project's config load failed: re-propagate the
+    # actionable ConfigError instead of handing a None cfg/client downstream
+    # (R03: raw NoneType.stream_callback AttributeError in index build).
+    raise ConfigError(_project_config_error(root, args, profile))
 
 
 def _global_project(profile: str = "") -> SimpleNamespace:
@@ -2935,7 +3457,16 @@ def open_project(path: str, profile: str, announce: bool = True,
                 restored = ""
     active_profile = requested or restored
     args = args_for(str(p), active_profile)
-    cfg = cli_mod._config(args)
+    try:
+        cfg = cli_mod._config(args)
+    except ConfigError as exc:
+        # Keep the loader's actionable diagnostics for any later GUI job on
+        # this root (index build, model check) while no cfg/client is loaded.
+        with STATE.lock:
+            STATE._config_error = str(exc)
+        raise
+    with STATE.lock:
+        STATE._config_error = ""
     root = cli_mod._root(args)
     with STATE.lock:
         active_job = job if job is not None else (
@@ -3511,6 +4042,26 @@ def check_model(job: Job):
     return report
 
 
+def _profile_is_image_model(cfg, *, probe_server: bool = False) -> bool:
+    """Call `imagegen.profile_is_image_model` while tolerating legacy
+    single-argument test doubles/fakes that predate the `probe_server` kwarg.
+    The real classifier still gets the opt-in live metadata probe."""
+    from .. import imagegen
+    fn = imagegen.profile_is_image_model
+    accepts_probe = False
+    if probe_server:
+        try:
+            params = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        accepts_probe = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "probe_server"
+            for p in params)
+    if accepts_probe:
+        return fn(cfg, probe_server=True)
+    return fn(cfg)
+
+
 def run_calibrate(job: Job, opts: dict) -> None:
     """`pedacito calibrate` for one profile: run the scripted mini-suite
     against its model and save the measured card. The suite's progress prints
@@ -3518,7 +4069,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
     lands in the chat when it finishes. Hosted profiles are refused (the
     endpoint checks too; this keeps a direct job call honest)."""
     from .. import config as config_mod
-    from .. import imagegen, modelcard
+    from .. import modelcard
     from . import settings_api
     name = str(opts.get("profile") or "").strip()
     quick = str(opts.get("mode") or "quick") != "full"
@@ -3530,7 +4081,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
     cfg = config_mod.load(root=root, profile=name or None,
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
-    if imagegen.profile_is_image_model(cfg):
+    if _profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
         cfg._cancel_event = job.cancel_event
         STATE.add_message(
@@ -3595,7 +4146,6 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     (polling /api/state) can show live progress, and the `calibration` map
     marks each profile done."""
     from .. import config as config_mod
-    from .. import imagegen
     from .. import modelcard, roles
     quick = str(opts.get("mode") or "quick") != "full"
     recalibrate = bool(opts.get("recalibrate"))
@@ -3642,7 +4192,7 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
         for idx, (n, cfg) in enumerate(todo):
             if job.cancelled:
                 break
-            if imagegen.profile_is_image_model(cfg):
+            if _profile_is_image_model(cfg, probe_server=True):
                 with STATE.lock:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")
@@ -4536,15 +5086,73 @@ def _note_plan_dir(root: Path, since: float) -> None:
 
 
 def _usage_stats(client) -> dict:
-    s = client.stats
-    out = {"calls": s["calls"], "tokens_out": s["completion_tokens"],
-           "tokens_in": s.get("prompt_tokens", 0),
-           "cost": s.get("cost", 0.0), "seconds": s.get("seconds", 0.0)}
-    # While a run is open, its aggregate (this job's calls only, with
-    # provider/model and generation speed) rides along on the result card.
+    """Result-card statistics plus the frozen WP-9619 evidence projection.
+
+    This completion path may refresh the current ledger once.  Routine state
+    polls only read the compact cached object installed here and by the scope.
+    """
+    stats_lock = getattr(client, "_stats_lock", None) or threading.RLock()
+    with stats_lock:
+        s = dict(getattr(client, "stats", None) or {}) if client is not None else {}
+    out = {"calls": int(s.get("calls") or 0),
+           "tokens_out": int(s.get("completion_tokens") or 0),
+           "tokens_in": int(s.get("prompt_tokens") or 0),
+           "cost": float(s.get("cost") or 0.0),
+           "seconds": float(s.get("seconds") or 0.0)}
     run = events_mod.current_run()
     if run is not None and run.calls:
         out.update(run.summary())
+    report = getattr(client, "_wp9619_usage_report", None) if client is not None else None
+    root_id = ""
+    sid = ""
+    try:
+        from .. import billing, usage_reporting as ur
+        sess = session_ctx.current_session()
+        cfg = (getattr(client, "cfg", None) if client is not None else None) \
+            or getattr(sess, "cfg", None)
+        ident = session_ctx.usage_lineage_identity(cfg) \
+            if cfg is not None else {}
+        sid = str(ident.get("session_id") or "")
+        root_id = str(ident.get("root_task_id") or "")
+        ledger = billing.current_ledger(cfg) if cfg is not None else None
+        if ledger is not None:
+            report = ur.project_usage(
+                ledger, ur.UsageQuery(root_task_id=root_id, scope="tree"))
+    except Exception as exc:  # noqa: BLE001 - retain visible uncertainty
+        if client is not None:
+            client._wp9619_usage_error = f"{type(exc).__name__}: {exc}"
+    from .core import _legacy_cost_display, usage_summary_projection
+    projected = usage_summary_projection(report)
+    if client is not None:
+        client._wp9619_usage_report = projected
+    out["usage_evidence"] = projected
+    out["usage_evidence_error"] = str(
+        getattr(client, "_wp9619_usage_error", "") or "")
+    out["usage_session_id"] = sid
+    out["usage_root_task_id"] = root_id
+    out["usage_ledger_revision"] = ((projected or {}).get("identity") or {}).get(
+        "ledger_revision")
+    known = ((report or {}).get("summary") or {}).get("known_cost") or {}
+    out["cost_micro_usd"] = known.get("amount_micro_usd")
+    coverage = (report or {}).get("coverage") or {}
+    incomplete = bool(coverage.get("missing") or coverage.get("partial"))
+    settled = int(known.get("settled_attempts") or 0)
+    complete = int(coverage.get("complete") or 0)
+    if isinstance(known, dict) and known.get("amount_micro_usd") is not None:
+        micro = int(known.get("amount_micro_usd") or 0)
+        if micro == 0 and settled > 0 and complete > 0 and not incomplete:
+            out["cost_display"] = "$0.000000 [confirmed zero]"
+        elif micro == 0 and settled == 0:
+            out["cost_display"] = "unknown"
+        else:
+            source = str(known.get("source") or "calculated")
+            label = "calculated" if "calculated" in source else "reported"
+            out["cost_display"] = (
+                f"{'at least ' if incomplete or not complete else ''}"
+                f"${micro / 1_000_000:.6f} [{label}]")
+    else:
+        out["cost_display"] = _legacy_cost_display(
+            float(out.get("cost") or 0.0), s)
     return out
 
 
@@ -5163,7 +5771,12 @@ def run_new(job: Job, opts: dict) -> None:
         STATE.apply_index(idx)
     spec = scaffold.load_spec(prompt=spec_text, max_chars=cfg.max_spec_chars)
     p = SimpleNamespace(cfg=cfg, client=client, root=target)
-    with session(p, job, interactive=False, lock=False) as feed:
+    # Preview uses the per-user capture directory; a real build uses its new
+    # project.  Neither path may fall back to the process CWD.
+    budget_root = None if mode == "preview" else target
+    with session(p, job, interactive=False, lock=False) as feed, \
+            _JobBudgetScope(job, cfg, budget_root) as budget:
+        budget.guard()
         client = p.client          # per-job client installed by session()
         client.warmup()
         if images:

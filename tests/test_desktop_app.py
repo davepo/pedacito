@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -686,3 +688,148 @@ def test_desktop_extra_spec_is_pyside6():
     assert deps._EXTRA_MODULES["desktop"] == (
         "PySide6", "PySide6.QtWebEngineWidgets")
     assert deps._EXTRA_VERSION_DIST["desktop"] == "PySide6"
+
+# --- per-identity embedded browser profile -------------------------------------
+
+def test_embedded_browser_profile_uses_identity_scoped_paths(tmp_path, monkeypatch):
+    from pedacito import instances
+    from pedacito.gui import desktop
+
+    root = tmp_path / "instances"
+    instances.create_instance("work", instances_dir=root)
+    monkeypatch.setenv(instances.ENV_INSTANCES_DIR, str(root))
+    monkeypatch.setenv(instances.ENV_INSTANCE, "work")
+    instances.reset_instance_identity()
+    try:
+        identity = instances.freeze_instance(
+            "work", env={instances.ENV_INSTANCES_DIR: str(root)})
+        captured: dict[str, str] = {}
+
+        class _FakeProfile:
+            def setPersistentStoragePath(self, value):  # noqa: N802
+                captured["storage"] = value
+
+            def setCachePath(self, value):  # noqa: N802
+                captured["cache"] = value
+
+        profile = _FakeProfile()
+        storage, cache = desktop._configure_browser_profile(
+            profile, identity.browser_data_dir)
+        expected = identity.browser_data_dir
+        assert captured["storage"] == str(expected / "storage")
+        assert captured["cache"] == str(expected / "cache")
+        assert storage == expected / "storage" == Path(captured["storage"])
+        assert cache == expected / "cache" == Path(captured["cache"])
+        assert expected.is_dir() and storage.is_dir() and cache.is_dir()
+    finally:
+        instances.reset_instance_identity()
+
+
+def test_browser_profile_fails_closed_on_unsafe_data_dir(tmp_path):
+    from pedacito.gui import desktop
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / "browser"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(RuntimeError, match="not a safe directory"):
+        desktop._prepare_browser_data_dirs(link)
+    assert not (outside / "storage").exists()
+    assert not (outside / "cache").exists()
+
+    not_dir = tmp_path / "not-a-dir"
+    not_dir.write_text("x", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not a safe directory"):
+        desktop._prepare_browser_data_dirs(not_dir)
+    assert not_dir.read_text(encoding="utf-8") == "x"
+
+
+def test_install_desktop_page_forwards_browser_profile(monkeypatch):
+    from pedacito.gui import desktop
+
+    seen: dict[str, object] = {}
+
+    class _FakePage:
+        def __init__(self, parent=None):
+            self.parent = parent
+
+    class _FakeView:
+        def __init__(self):
+            self.page = None
+
+        def setPage(self, page):  # noqa: N802
+            self.page = page
+
+    def fake_page_class(debug, *, expected_port=None, bridge=None,
+                        profile=None):
+        seen["profile"] = profile
+        return _FakePage
+
+    monkeypatch.setattr(desktop, "_desktop_page_class", fake_page_class)
+    profile = object()
+    view = _FakeView()
+    page = desktop._install_desktop_page(view, profile=profile)
+    assert isinstance(page, _FakePage)
+    assert view.page is page
+    assert seen["profile"] is profile
+
+def test_release_embedded_browser_destroys_children_before_profile(monkeypatch):
+    from pedacito.gui import desktop
+
+    order: list[tuple[str, object]] = []
+
+    class _Obj:
+        def __init__(self, name):
+            self.name = name
+            self.deleted = False
+
+        def stop(self):
+            order.append(("stop", self.name))
+
+        def deleteLater(self):  # noqa: N802
+            order.append(("deleteLater", self.name))
+            self.deleted = True
+
+    class _Event:
+        class Type:
+            DeferredDelete = "DeferredDelete"
+
+    class _Core:
+        @staticmethod
+        def sendPostedEvents(obj, event_type):  # noqa: N802
+            order.append(("sendPostedEvents", event_type))
+
+    class _App:
+        def processEvents(self):  # noqa: N802
+            order.append(("processEvents", None))
+
+    monkeypatch.setitem(sys.modules, "PySide6", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore",
+                        SimpleNamespace(QCoreApplication=_Core, QEvent=_Event))
+    monkeypatch.setitem(
+        sys.modules, "PySide6.QtWidgets",
+        SimpleNamespace(QApplication=SimpleNamespace(instance=lambda: _App())))
+    monkeypatch.setattr(
+        desktop, "_is_qobject_valid",
+        lambda obj: obj is not None and not getattr(obj, "deleted", False))
+
+    page, view, window, profile = (
+        _Obj("page"), _Obj("view"), _Obj("window"), _Obj("profile"))
+    desktop._release_embedded_browser(profile, page, view, window)
+
+    stops = [name for kind, name in order if kind == "stop"]
+    deletes = [name for kind, name in order if kind == "deleteLater"]
+    assert stops == ["page", "view", "window"]
+    assert deletes == ["page", "view", "window", "profile"]
+    profile_delete_at = max(
+        index for index, item in enumerate(order)
+        if item == ("deleteLater", "profile"))
+    child_deletes = [
+        index for index, item in enumerate(order)
+        if item[0] == "deleteLater" and item[1] != "profile"]
+    assert max(child_deletes) < profile_delete_at
+    assert any(item[0] == "sendPostedEvents"
+               for item in order[:profile_delete_at])

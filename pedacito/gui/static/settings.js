@@ -13,6 +13,7 @@ import {
 import {
   MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
 } from './views/settings_mcp.js';
+import { policyPanel, resetPolicy } from './views/settings_policy.js';
 (function () {
   'use strict';
   var PDC = window.PDC, h = PDC.h;
@@ -186,7 +187,7 @@ import {
   PDC.openSettings = function (opts) {
     opts = opts || {};
     closeExistingSettingsModal();
-    resetMcp();
+    resetMcp(); resetPolicy();
     if (settingsLoadAbort) {
       try { settingsLoadAbort.abort(); } catch (e) {}
       settingsLoadAbort = null;
@@ -762,11 +763,8 @@ import {
       h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
         hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
       h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),
-      h('button', {
-        class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'),
-        title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'),
-        onclick: function () { if (PDC.skillsDialog) PDC.skillsDialog(); },
-      })));
+      h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'), title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'), onclick: function () { if (PDC.skillsDialog) PDC.skillsDialog(); } }),
+      h('button', { id: 'policyPreviewJumpBtn', type: 'button', class: 'ghost small', 'data-setting': 'model_policy_mode', text: t('settings.policy_preview', null, 'Model policy preview'), title: t('settings.policy_preview_title', null, 'Open the six-mode model policy preview panel'), onclick: function () { if (X.tab !== 'discovery') { X.tab = 'discovery'; X.pending = {}; render(); } } })));
     if (X.tab === 'discovery') body.appendChild(discoveryTab());
     else if (X.tab === 'profiles') body.appendChild(profilesTab());
     else if (X.tab === 'all') body.appendChild(allTab());
@@ -968,6 +966,7 @@ import {
       h('button', { class: 'small', text: t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026'), onclick: calibrateAll,
         title: t('settings.profile.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)') }),
       h('span', { class: 'muted small-text grow', text: t('settings.profile.calibrate_hint', null, 'Calibrating takes about a minute and streams to the Output tab.') })));
+    box.appendChild(policyPanel({ render: render, revision: function () { return fileRevision('user'); }, applyData: function (d) { setSettingsData(d); }, syncRevision: function (rev) { if (rev) { if (!X.revisions) X.revisions = {}; X.revisions.user = rev; } } }));
     return box;
   }
   function scanner() {

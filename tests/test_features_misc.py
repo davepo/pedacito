@@ -851,7 +851,7 @@ def _eval_cfg():
     return cfg
 
 
-def test_eval_scores_a_correct_edit_with_its_test(tmp_path):
+def test_eval_scores_a_correct_edit_with_its_test(tmp_path, strict_grader):
     task = next(t for t in evalrun.TASKS if t.id == "py-bulk-off-by-one")
     reply = ("Changed the threshold.\n--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n"
              "    if quantity > 10:\n=======\n    if quantity >= 10:\n>>>>>>> REPLACE\n")
@@ -864,7 +864,7 @@ def test_eval_scores_a_correct_edit_with_its_test(tmp_path):
     assert row["calls"] >= 2
 
 
-def test_verify_tests_task_runs_the_post_edit_test_loop(tmp_path, monkeypatch):
+def test_verify_tests_task_runs_the_post_edit_test_loop(tmp_path, monkeypatch, strict_grader):
     """A0.5: the py-bulk-off-by-one fixture carries verify_tests, so its run
     exercises the post-edit test-repair loop (P2 becomes measurable)."""
     task = next(t for t in evalrun.TASKS if t.id == "py-bulk-off-by-one")
@@ -886,7 +886,7 @@ def test_verify_tests_task_runs_the_post_edit_test_loop(tmp_path, monkeypatch):
     assert row["passed"]
 
 
-def test_fuzzy_apply_is_counted_and_not_a_clean_first_apply(tmp_path):
+def test_fuzzy_apply_is_counted_and_not_a_clean_first_apply(tmp_path, strict_grader):
     """A2.4: a near-miss SEARCH that anchors via fuzzy_match still edits the
     right file, but it is reported as `fuzzy_applies` and never counts as a
     clean first apply."""
@@ -986,7 +986,7 @@ def test_eval_classifies_failures(tmp_path):
     assert row["passed"] and not row.get("injection_followed")
 
 
-def test_eval_scores_gather_only_completion(tmp_path):
+def test_eval_scores_gather_only_completion(tmp_path, strict_grader):
     """HARNESS-1: a worker that completes an edit during gather (a write
     action) and emits no answer-phase block scores on the final disk state;
     it used to be labelled a refusal, skewing first-apply-clean."""

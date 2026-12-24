@@ -32,12 +32,14 @@ from .. import instances as instances_mod
 from .. import instance_paths
 from .types import (
     AskResult,
+    CutoverError,
     PermissionRequest,
     ProtocolMismatchError,
     RpcClosedError,
     RpcError,
     RpcEvent,
     RpcTimeoutError,
+    UsageReport,
 )
 
 __all__ = [
@@ -179,6 +181,92 @@ def _add_budget_ask_params(params: dict[str, Any], *,
     if receipt:
         params["receipt"] = str(Path(receipt).expanduser())
 
+
+
+def _usage_params(*, scope: str = "session", timezone: str = "UTC",
+                  session_id: str | None = None,
+                  root_task_id: str | None = None,
+                  tree: str | None = None,
+                  project_id: str | None = None,
+                  campaign_id: str | None = None,
+                  day: str | None = None,
+                  breakdowns: list[str] | tuple[str, ...] | str | None = None,
+                  include_comparison: bool = False,
+                  **extra: Any) -> dict[str, Any]:
+    params: dict[str, Any] = {"scope": str(scope or "session"),
+                              "timezone": str(timezone or "UTC")}
+    if session_id:
+        params["session_id"] = str(session_id)
+    rid = root_task_id or tree
+    if rid:
+        params["root_task_id"] = str(rid)
+    if project_id:
+        params["project_id"] = str(project_id)
+    if campaign_id:
+        params["campaign_id"] = str(campaign_id)
+    if day:
+        params["day"] = str(day)
+    if breakdowns:
+        if isinstance(breakdowns, str):
+            params["breakdowns"] = [part.strip() for part in breakdowns.split(",")
+                                    if part.strip()]
+        else:
+            params["breakdowns"] = [str(x) for x in breakdowns]
+    if include_comparison:
+        params["include_comparison"] = True
+    for key, value in extra.items():
+        if value is not None and key in (
+                "statement_charges", "as_of", "breakdown"):
+            params[key] = value
+    return params
+
+
+def _cutover_auth_params(*, actor: str | None = None,
+                         delegated: bool = False,
+                         read_only: bool = False,
+                         project_controlled: bool = False,
+                         authority: dict[str, Any] | None = None,
+                         session_id: str | None = None,
+                         ) -> dict[str, Any]:
+    """WP-9621 caller-declared posture params for cutover methods.
+
+    Omitted flags mean "act as the local owner surface".  Descendant workers
+    (subagents, scheduled tasks, campaign workers, read-only or
+    project-controlled clients) pass ``delegated``/``read_only``/
+    ``project_controlled`` (or an explicit ``authority`` object); the server
+    honors them and the frozen core refuses every policy write and
+    inspection.  Trusted lineage identity still propagates, but never grants
+    policy-write rights.
+
+    ``session_id`` (WP9621-F08) scopes the call to one session's own
+    canonical cutover ledger/ref; the server resolves it through the
+    validated session-store reference or ledger lineage matching and never
+    falls back to another session's chain.
+    """
+    params: dict[str, Any] = {}
+    if actor:
+        params["actor"] = str(actor)
+    if delegated:
+        params["delegated"] = True
+    if read_only:
+        params["read_only"] = True
+    if project_controlled:
+        params["project_controlled"] = True
+    if authority:
+        params["authority"] = dict(authority)
+    if session_id:
+        params["session_id"] = str(session_id)
+    return params
+
+
+def _cutover_raise(frame: dict[str, Any], method: str) -> None:
+    """Raise the structured WP-9621 error when a frame carries one."""
+    if frame.get("ok"):
+        return
+    cutover = CutoverError.from_frame(frame)
+    if cutover is not None:
+        raise cutover
+    raise RpcError(str(frame.get("error") or f"{method} failed"), frame)
 
 def _enrich_ask_result(result: AskResult, payload: dict[str, Any]) -> AskResult:
     """Surface receipt/budget metadata on AskResult.cost and direct attrs."""
@@ -622,6 +710,23 @@ class PedacitoClient:
     def status(self) -> dict[str, Any]:
         return self._result("status")
 
+    def usage(self, *, scope: str = "session", timezone: str = "UTC",
+              session_id: str | None = None,
+              root_task_id: str | None = None,
+              tree: str | None = None,
+              project_id: str | None = None,
+              campaign_id: str | None = None,
+              day: str | None = None,
+              breakdowns: list[str] | tuple[str, ...] | str | None = None,
+              include_comparison: bool = False,
+              **extra: Any) -> UsageReport:
+        params = _usage_params(
+            scope=scope, timezone=timezone, session_id=session_id,
+            root_task_id=root_task_id, tree=tree, project_id=project_id,
+            campaign_id=campaign_id, day=day, breakdowns=breakdowns,
+            include_comparison=include_comparison, **extra)
+        return UsageReport.from_payload(self._result("usage", params))
+
     def ask(self, task: str, *, apply: bool = False, refine: bool = False,
             plan: bool | None = None, events: bool = True,
             strict_cost: bool | None = None, max_cost: float | None = None,
@@ -674,6 +779,80 @@ class PedacitoClient:
                        kind: str = "main") -> dict[str, Any]:
         return self._result("switch_profile",
                             {"profile": str(profile), "kind": str(kind)})
+
+    # -- WP-9621 workstream B: owner-only session cutover controls ---------
+    # Every call is zero inference (no model, no provider, no network beyond
+    # the warm RPC pipe).  Failures raise CutoverError carrying the structured
+    # wp9621.error.v1 payload (code/reasons/details/pause).
+
+    def _cutover_request(self, method: str,
+                         params: dict[str, Any] | None = None,
+                         ) -> dict[str, Any]:
+        frame, _summary = self._request(method, params)
+        _cutover_raise(frame, method)
+        result = frame.get("result")
+        return dict(result) if isinstance(result, dict) else {}
+
+    def cutover_status(self, **auth: Any) -> dict[str, Any]:
+        """Read the canonical cutover state (stage, counters, next trigger,
+        pending pause, independent caps).  Zero inference."""
+        return self._cutover_request(
+            "cutover_status", _cutover_auth_params(**auth))
+
+    def cutover_preview(self, policy: dict[str, Any], **auth: Any) -> dict[str, Any]:
+        """Owner-only dry-run preview: permitted destinations, credential
+        readiness, prices, context and consequences.  Zero inference."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        return self._cutover_request("cutover_preview", params)
+
+    def cutover_save(self, policy: dict[str, Any], *,
+                     expected_revision: int,
+                     explicit_stage: int | None = None,
+                     **auth: Any) -> dict[str, Any]:
+        """Owner-only authorize/save with compare-and-swap.  Invalid edits
+        leave the previous policy untouched."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        params["expected_revision"] = int(expected_revision)
+        if explicit_stage is not None:
+            params["explicit_stage"] = int(explicit_stage)
+        return self._cutover_request("cutover_save", params)
+
+    def cutover_edit(self, policy: dict[str, Any], *,
+                     expected_revision: int,
+                     resulting_stage: int,
+                     **auth: Any) -> dict[str, Any]:
+        """Explicit owner stage edit; the consequence is returned."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        params["expected_revision"] = int(expected_revision)
+        params["resulting_stage"] = int(resulting_stage)
+        return self._cutover_request("cutover_edit", params)
+
+    def cutover_disable(self, *, expected_revision: int,
+                        **auth: Any) -> dict[str, Any]:
+        """Owner-only disable preserving history, liability and hard caps."""
+        params = _cutover_auth_params(**auth)
+        params["expected_revision"] = int(expected_revision)
+        return self._cutover_request("cutover_disable", params)
+
+    def cutover_resume(self, *, expected_revision: int | None = None,
+                       expected_stage_revision: int | None = None,
+                       resume_stage: int | None = None,
+                       **auth: Any) -> dict[str, Any]:
+        """Owner-only resume from a resumable pause; the stage only advances.
+        The result payload mirrors the core decision (``ok``/``resumed``/
+        ``paused``/``pending_pause``); hard refusals (stale revision,
+        disabled policy) raise CutoverError with ``pause`` when resumable."""
+        params = _cutover_auth_params(**auth)
+        if expected_revision is not None:
+            params["expected_revision"] = int(expected_revision)
+        if expected_stage_revision is not None:
+            params["expected_stage_revision"] = int(expected_stage_revision)
+        if resume_stage is not None:
+            params["resume_stage"] = int(resume_stage)
+        return self._cutover_request("cutover_resume", params)
 
 
 class AsyncPedacitoClient:
@@ -1079,6 +1258,23 @@ class AsyncPedacitoClient:
     async def status(self) -> dict[str, Any]:
         return await self._result("status")
 
+    async def usage(self, *, scope: str = "session", timezone: str = "UTC",
+                    session_id: str | None = None,
+                    root_task_id: str | None = None,
+                    tree: str | None = None,
+                    project_id: str | None = None,
+                    campaign_id: str | None = None,
+                    day: str | None = None,
+                    breakdowns: list[str] | tuple[str, ...] | str | None = None,
+                    include_comparison: bool = False,
+                    **extra: Any) -> UsageReport:
+        params = _usage_params(
+            scope=scope, timezone=timezone, session_id=session_id,
+            root_task_id=root_task_id, tree=tree, project_id=project_id,
+            campaign_id=campaign_id, day=day, breakdowns=breakdowns,
+            include_comparison=include_comparison, **extra)
+        return UsageReport.from_payload(await self._result("usage", params))
+
     async def ask(self, task: str, *, apply: bool = False, refine: bool = False,
                   plan: bool | None = None, events: bool = True,
                   strict_cost: bool | None = None,
@@ -1160,6 +1356,75 @@ class AsyncPedacitoClient:
                              kind: str = "main") -> dict[str, Any]:
         return await self._result(
             "switch_profile", {"profile": str(profile), "kind": str(kind)})
+
+    # -- WP-9621 workstream B: owner-only session cutover controls ---------
+    # Async mirror of the synchronous client: zero inference, structured
+    # wp9621.error.v1 failures as CutoverError, caller-declared postures for
+    # descendant/read-only/project-controlled clients.
+
+    async def _cutover_request(self, method: str,
+                               params: dict[str, Any] | None = None,
+                               ) -> dict[str, Any]:
+        frame, _summary = await self._request(method, params)
+        _cutover_raise(frame, method)
+        result = frame.get("result")
+        return dict(result) if isinstance(result, dict) else {}
+
+    async def cutover_status(self, **auth: Any) -> dict[str, Any]:
+        """Read the canonical cutover state.  Zero inference."""
+        return await self._cutover_request(
+            "cutover_status", _cutover_auth_params(**auth))
+
+    async def cutover_preview(self, policy: dict[str, Any],
+                              **auth: Any) -> dict[str, Any]:
+        """Owner-only dry-run preview.  Zero inference."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        return await self._cutover_request("cutover_preview", params)
+
+    async def cutover_save(self, policy: dict[str, Any], *,
+                           expected_revision: int,
+                           explicit_stage: int | None = None,
+                           **auth: Any) -> dict[str, Any]:
+        """Owner-only authorize/save with compare-and-swap."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        params["expected_revision"] = int(expected_revision)
+        if explicit_stage is not None:
+            params["explicit_stage"] = int(explicit_stage)
+        return await self._cutover_request("cutover_save", params)
+
+    async def cutover_edit(self, policy: dict[str, Any], *,
+                           expected_revision: int,
+                           resulting_stage: int,
+                           **auth: Any) -> dict[str, Any]:
+        """Explicit owner stage edit."""
+        params = _cutover_auth_params(**auth)
+        params["policy"] = dict(policy)
+        params["expected_revision"] = int(expected_revision)
+        params["resulting_stage"] = int(resulting_stage)
+        return await self._cutover_request("cutover_edit", params)
+
+    async def cutover_disable(self, *, expected_revision: int,
+                              **auth: Any) -> dict[str, Any]:
+        """Owner-only disable preserving history, liability and hard caps."""
+        params = _cutover_auth_params(**auth)
+        params["expected_revision"] = int(expected_revision)
+        return await self._cutover_request("cutover_disable", params)
+
+    async def cutover_resume(self, *, expected_revision: int | None = None,
+                             expected_stage_revision: int | None = None,
+                             resume_stage: int | None = None,
+                             **auth: Any) -> dict[str, Any]:
+        """Owner-only monotonic resume from a resumable pause."""
+        params = _cutover_auth_params(**auth)
+        if expected_revision is not None:
+            params["expected_revision"] = int(expected_revision)
+        if expected_stage_revision is not None:
+            params["expected_stage_revision"] = int(expected_stage_revision)
+        if resume_stage is not None:
+            params["resume_stage"] = int(resume_stage)
+        return await self._cutover_request("cutover_resume", params)
 
 
 class _Eof:

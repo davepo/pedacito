@@ -406,7 +406,7 @@ _SR_BOX_RE = re.compile(r"[\u2500-\u257f\u2580-\u259f]")
 _SR_SPINNER_RE = re.compile(r"[\u2800-\u28ff]")
 
 _SR_KIND_TAGS = {"tool_card": "TOOL", "diff": "DIFF", "error": "ERROR",
-                 "assistant": "ANSWER"}
+                 "assistant": "ANSWER", "usage": "USAGE"}
 
 
 def screen_reader_requested(cfg=None, environ=None) -> bool:

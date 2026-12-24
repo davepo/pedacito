@@ -758,6 +758,11 @@ _CONSTRAINT_KEEP_MARK_RE = re.compile(
 
 def _is_constraint_clause(clause: str) -> bool:
     t = clause or ""
+    # A standalone scope reminder adds no second implementation obligation.
+    # Keep concrete requests such as "change only that file to return 42".
+    if re.fullmatch(r"(?:change|edit|modify|touch) only (?:this|that) file",
+                    t.strip(" ."), re.IGNORECASE):
+        return True
     if _CONSTRAINT_HEAD_RE.search(t) or _CONSTRAINT_PHRASE_RE.search(t):
         return True
     if _CONSTRAINT_KEEP_RE.search(t):
@@ -805,6 +810,7 @@ _META_INSTRUCTION_RE = re.compile(
     # below so the full phrase is removed, not just the verb.
     r"|do\s+not\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else|any\s+other\s+file)"
     r"|never\s+(?:modify|change|touch|edit)\s+(?:any\s+other\s+files?|any\s+existing\s+files?|anything\s+else|everything\s+else)"
+    r"|(?:do\s+not|never)\s+(?:modify|change|touch|edit)\s+(?:the\s+)?tests(?=\s*(?:$|[;,!]|\.(?:\s|$)))"
     r"|do\s+not\s+(?:modify|change|touch|edit)"
     r"|never\s+(?:modify|change|touch|edit)"
     r")\b", re.IGNORECASE)

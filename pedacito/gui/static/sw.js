@@ -5,7 +5,7 @@
  * or the /events stream: those are sensitive and volatile, and must always
  * come from the network.
  */
-const PED_VERSION = '0.9.5';
+const PED_VERSION = '0.9.6';
 const CACHE_PREFIX = 'pedacito-shell-';
 const CACHE = `${CACHE_PREFIX}${PED_VERSION}`;
 const SHELL = [
@@ -36,6 +36,7 @@ const SHELL = [
   '/views/campaign.js',
   '/views/chat.js',
   '/views/controls.js',
+  '/views/cutover.js',
   '/views/dialogs.js',
   '/views/diagnostics.js',
   '/views/file_viewer.js',
@@ -50,16 +51,19 @@ const SHELL = [
   '/views/security.js',
   '/views/sessions.js',
   '/views/settings_mcp.js',
+  '/views/settings_policy.js',
   '/views/settings_providers.js',
   '/views/themes.js',
   '/views/trace.js',
   '/views/workspace.js',
+  '/views/usage.js',
   '/static/views/agents.js',
   '/static/views/artifacts.js',
   '/static/views/benchmarks.js',
   '/static/views/campaign.js',
   '/static/views/chat.js',
   '/static/views/controls.js',
+  '/static/views/cutover.js',
   '/static/views/dialogs.js',
   '/static/views/diagnostics.js',
   '/static/views/file_viewer.js',
@@ -74,10 +78,12 @@ const SHELL = [
   '/static/views/security.js',
   '/static/views/sessions.js',
   '/static/views/settings_mcp.js',
+  '/static/views/settings_policy.js',
   '/static/views/settings_providers.js',
   '/static/views/themes.js',
   '/static/views/trace.js',
   '/static/views/workspace.js',
+  '/static/views/usage.js',
 ];
 
 // Populate the shell cache incrementally (two attempts per entry) so one

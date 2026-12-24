@@ -269,6 +269,61 @@ def _cmd_models_update_catalog(args) -> int:
     return 0
 
 
+def _economy_settings_presence(cfg) -> tuple[bool, str]:
+    """``(present, validation-error)`` for the WP-9306 economy settings.
+
+    WP-9306 Repair 1 (F10): resolves BOTH the programmatic
+    ``cfg.economy_settings`` table and the documented profile-level
+    ``[profiles.NAME.economy]`` table through the frozen
+    ``model_policy.economy_settings_from_cfg`` validation. Never raises:
+    an invalid table is reported safely as absent together with its error
+    text."""
+    try:
+        from .. import model_policy as mp
+        settings = mp.economy_settings_from_cfg(cfg)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    return settings is not None, ""
+
+
+def _economy_offline_view(cfg) -> dict:
+    """The WP-9306 economy explanation from local config only (no network,
+    no model calls, no metadata fetch). Counters are objective observations,
+    never savings claims."""
+    settings_present, settings_error = _economy_settings_presence(cfg)
+    view = {
+        "policy_mode": str(getattr(cfg, "model_policy_mode", "") or ""),
+        "cost_optimization": str(getattr(cfg, "cost_optimization", "") or ""),
+        "economy_settings_present": settings_present,
+        "evidence_present": bool(getattr(cfg, "_economy_evidence", None)),
+        "counters_are_observations": True,
+        "savings_claimed": False,
+        "notes": [],
+    }
+    if settings_error:
+        view["notes"].append(
+            "economy settings failed validation and are treated as absent "
+            f"until fixed ({settings_error}); the legacy WP-9618 price "
+            "ranking stays untouched")
+    if view["policy_mode"] == "economy":
+        view["notes"].append(
+            "economy mode ranks eligible hosted routes by expected completion "
+            "cost; any other mode keeps the legacy WP-9618 price ranking")
+    if view["cost_optimization"].lower() == "off":
+        view["notes"].append(
+            "cost_optimization=off explicitly disables WP-9306 optimization "
+            "behavior")
+    if view["policy_mode"] == "economy" and not view["evidence_present"]:
+        view["notes"].append(
+            "no observed completion evidence yet: the ranking conservatively "
+            "retains the eligible configured route and exposes uncertainty")
+    if view["policy_mode"] != "economy":
+        view["notes"].append(
+            "WP-9306 economy routing is opt-in: set model_policy_mode="
+            "'economy' (and validated economy settings) to activate it")
+    return view
+
+
 def _cmd_models_show(args) -> int:
     """`pedacito models list` / `show`: tuned numbers for the active profile.
     `list` is an accepted alias (BUG-001): the command surface uses the
@@ -281,11 +336,84 @@ def _cmd_models_show(args) -> int:
         return 2
     if getattr(args, "model", None):
         cfg.model = str(args.model)
-    report = profiler.build_report(cfg, fetch_metadata=True)
+    # WP-9306 §6: `models show --offline` is the genuinely offline
+    # explanation path -- no metadata fetch, no network; the WP-9306 economy
+    # posture comes from the local config only.
+    offline = bool(getattr(args, "offline", False))
+    report = profiler.build_report(cfg, fetch_metadata=not offline)
+    economy_view = _economy_offline_view(cfg)
+    if offline or economy_view.get("policy_mode") == "economy":
+        report["economy"] = economy_view
+    policy_view = None
+    try:
+        from .. import model_policy as mp
+        if mp.cfg_policy_mode(cfg):
+            res = mp.resolve_cfg_route(
+                cfg, expected_input_tokens=0,
+                expected_output_tokens=getattr(cfg, "max_tokens_answer", None))
+            decision = res.decision
+            policy_view = {
+                "mode": decision.mode if decision else "",
+                "allowed": bool(decision and decision.allowed),
+                "route": decision.route.key if decision and decision.route else None,
+                "profile": res.selected_profile,
+                "reasons": list(decision.reasons) if decision else [],
+                "explanation": decision.explanation if decision else "",
+                "optimization_hints": (list(decision.optimization_hints)
+                                       if decision else []),
+                "stale_cards": list(res.stale_cards),
+                "modes": list(mp.POLICY_MODES),
+            }
+            store = mp._cfg_store(cfg, None)
+            card = (store.card_for(res.route.endpoint, res.route.model)
+                    if store is not None and res.route is not None else None)
+            # WP-9618 Repair 1: pass the route's bound price/model versions so
+            # a stale card mismatch reports stale instead of a populated
+            # recommendation built on superseded evidence.
+            rec = mp.recommend_settings(
+                card, "implementation",
+                mode=decision.mode if decision else "balanced",
+                price_version=(res.route.price_version
+                               if res.route is not None else ""),
+                model_version=(res.route.model_version
+                               if res.route is not None else ""))
+            policy_view["recommendation"] = rec.to_dict()
+    except Exception as exc:
+        policy_view = {"error": str(exc)}
+    if policy_view is not None:
+        report["model_policy"] = policy_view
     if getattr(args, "json", False):
         print(json.dumps(report, indent=1, default=str))
         return 0
     print(profiler.format_profile_report(report))
+    if policy_view is not None:
+        print("\nModel policy")
+        if "error" in policy_view:
+            print(f"  error: {policy_view['error']}")
+        else:
+            print(f"  mode: {policy_view['mode']}  allowed: "
+                  f"{policy_view['allowed']}  route: "
+                  f"{policy_view['route'] or '-'}")
+            if policy_view.get("explanation"):
+                print(f"  {policy_view['explanation']}")
+            if policy_view.get("optimization_hints"):
+                print("  optimizations: "
+                      + ", ".join(policy_view["optimization_hints"]))
+            if policy_view.get("stale_cards"):
+                print("  stale cards: " + "; ".join(policy_view["stale_cards"]))
+            rec = policy_view.get("recommendation") or {}
+            if rec:
+                print(f"  recommendation confidence: {rec.get('confidence')} "
+                      f"(stale={rec.get('stale')})")
+    economy_view = report.get("economy")
+    if economy_view is not None:
+        print("\nEconomy (offline explanation)")
+        print(f"  policy mode: {economy_view.get('policy_mode') or '-'}  "
+              f"cost optimization: "
+              f"{economy_view.get('cost_optimization') or '-'}")
+        for note in economy_view.get("notes") or []:
+            print(f"  - {note}")
+        print("  counters are objective observations, never savings claims")
     if cfg.profiles:
         print("\nProfiles")
         for name in sorted(cfg.profiles):
@@ -507,7 +635,7 @@ def _cmd_calibrate(args, cfg) -> int:
         print(modelcard.render(existing))
         print("\nA fresh card exists; pass --recalibrate to measure again.")
         return 0
-    if imagegen.profile_is_image_model(cfg):
+    if imagegen.profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
         card = modelcard.calibrate_image_model(cfg, verbose=True)
         with _isolation.owner_config_change():
@@ -580,7 +708,7 @@ def _calibrate_all(args) -> int:
     failed: list[str] = []
     try:
         for n, cfg in todo:
-            if imagegen.profile_is_image_model(cfg):
+            if imagegen.profile_is_image_model(cfg, probe_server=True):
                 print(f"\n=== probing image profile '{n}' ({cfg.model}) [image] ===",
                       file=sys.stderr)
                 try:
@@ -856,7 +984,7 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
     from .. import isolation as _isolation, leases
     try:
         for cfg in todo:
-            if imagegen.profile_is_image_model(cfg):
+            if imagegen.profile_is_image_model(cfg, probe_server=True):
                 card = modelcard.calibrate_image_model(cfg, verbose=True)
                 with _isolation.owner_config_change():
                     modelcard.save_card(card)

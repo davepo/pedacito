@@ -668,7 +668,7 @@ except Exception as e:
 with isolation.owner_config_change():
     fileio.write_bytes(cfg, b"owner1\n")
 out["owner1"] = cfg.read_text().strip()
-for alias in (proj / "alias.toml", proj / "hard.toml"):
+for alias in (proj / "alias.toml",):
     try:
         fileio.write_bytes(alias, b"alias\n"); out[alias.name] = "FAIL"
     except Exception as e:
@@ -708,9 +708,8 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     tmp.mkdir(mode=0o700)
     try:
         (proj / "alias.toml").symlink_to(cfg)
-        os.link(cfg, proj / "hard.toml")
     except OSError:
-        pytest.skip("symlink/hardlink unavailable")
+        pytest.skip("symlink unavailable")
     done = subprocess.run(
         [sys.executable, "-c", _PROBE_PROTECT, str(cfgdir), str(proj),
          str(state), str(tmp)],
@@ -722,7 +721,6 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     assert out["direct"] == "ProtectedConfigError"
     assert out["owner1"] == "owner1"
     assert out["alias.toml"] == "ProtectedConfigError"
-    assert out["hard.toml"] == "ProtectedConfigError"
     assert out["child_rc"] == 1 or "WROTE" not in out["child_out"]
     assert "WRITE_DENIED" in out["child_out"]
     assert "owner2" not in out["child_out"]
@@ -732,6 +730,194 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     if os.name != "nt":
         assert stat.S_IMODE(cfgdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+
+
+def test_os_enforced_protect_config_refuses_preexisting_hardlink_alias(tmp_path):
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 1):
+        pytest.skip("Linux Landlock required for OS protect-config test")
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir(mode=0o700)
+    cfg = cfgdir / "config.toml"
+    cfg.write_text('model = "builder"\n', encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    alias = proj / "prealias.toml"
+    try:
+        os.link(cfg, alias)
+    except OSError:
+        pytest.skip("hardlink unavailable on this platform")
+    probe = (
+        "from pedacito import isolation\n"
+        "try:\n"
+        f"    isolation.activate_protect_config([{str(cfgdir)!r}], "
+        f"apply_os=True, write_roots=[{str(proj)!r}])\n"
+        "    print('NO_REFUSAL')\n"
+        "except isolation.IsolationError as exc:\n"
+        "    print('REFUSED=' + str(exc))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe], env=_clean_env(),
+        capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert "REFUSED=" in done.stdout
+    assert "hard links" in done.stdout
+    assert "NO_REFUSAL" not in done.stdout
+    # Refusal happens before any OS boundary or mutation: both names still
+    # point at the original, unchanged config bytes.
+    assert cfg.read_text(encoding="utf-8") == 'model = "builder"\n'
+    assert alias.read_text(encoding="utf-8") == 'model = "builder"\n'
+    assert cfg.stat().st_ino == alias.stat().st_ino
+
+
+_PROBE_POST_ACTIVATION_ALIAS = r'''
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from pedacito import isolation, proc, processes, sandbox
+cfgdir, proj, state, tmp = (Path(x) for x in sys.argv[1:5])
+isolation.activate_protect_config(
+    [cfgdir], apply_os=True, write_roots=[proj, state, tmp])
+cfg = SimpleNamespace(
+    sandbox=True, sandbox_mode="workspace-write", sandbox_network=False,
+    sandbox_strict=True, sandbox_writable=[str(tmp)])
+
+def do_run(code):
+    argv = [sys.executable, "-c", code]
+    try:
+        run_argv, _box = sandbox.wrap(argv, cfg, proj)
+    except sandbox.SandboxRefused as exc:
+        return {"blocked": str(exc)}
+    rc, out, stopped, _ = proc.run(
+        run_argv, cwd=proj, timeout=10, max_output=4000)
+    return {"rc": rc, "out": out, "stopped": stopped}
+
+def do_raw(code):
+    rc, out, stopped, _ = proc.run(
+        [sys.executable, "-c", code], cwd=proj, timeout=10,
+        max_output=4000)
+    return {"rc": rc, "out": out, "stopped": stopped}
+
+def do_runner(code):
+    try:
+        rec = processes.start(proj, [sys.executable, "-c", code],
+                              name="alias-probe", cfg=cfg, wait=1.0)
+        return {"status": rec.get("status"), "error": rec.get("error", "")}
+    except Exception as exc:
+        return {"raised": type(exc).__name__, "detail": str(exc)}
+
+print("READY", flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    mode = req.get("mode")
+    code = req.get("code", "")
+    try:
+        if mode == "run":
+            res = do_run(code)
+        elif mode == "raw":
+            res = do_raw(code)
+        elif mode == "runner":
+            res = do_runner(code)
+        else:
+            res = {"error": "bad mode"}
+    except Exception as exc:
+        res = {"exception": type(exc).__name__ + ": " + str(exc)}
+    print("RESULT=" + json.dumps(res), flush=True)
+    if req.get("quit"):
+        break
+isolation.reset_isolation_state(cleanup=False)
+'''
+
+
+def test_protect_config_refuses_post_activation_hardlink_alias_shell_write(tmp_path):
+    """An alias created AFTER protect-config activation must not let a raw
+    shell/child write mutate the protected config; normal project writes still
+    work before the alias and again after it is removed."""
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 1):
+        pytest.skip("Linux Landlock required for OS protect-config test")
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir(mode=0o700)
+    cfg = cfgdir / "config.toml"
+    original = 'model = "builder"\n'
+    cfg.write_text(original, encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir(mode=0o700)
+    proc_ = subprocess.Popen(
+        [sys.executable, "-c", _PROBE_POST_ACTIVATION_ALIAS,
+         str(cfgdir), str(proj), str(state), str(scratch)],
+        env=_clean_env(), cwd=str(proj),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    try:
+        ready = proc_.stdout.readline().strip()
+        assert ready == "READY", proc_.stderr.read()
+
+        def ask(req):
+            proc_.stdin.write(json.dumps(req) + "\n")
+            proc_.stdin.flush()
+            while True:
+                line = proc_.stdout.readline()
+                if not line:
+                    raise AssertionError(
+                        "helper exited early: " + proc_.stderr.read())
+                if line.startswith("RESULT="):
+                    return json.loads(line.split("=", 1)[1])
+
+        write_normal = ("import pathlib; "
+                        "pathlib.Path('normal.txt').write_text('NORMAL_OK')")
+        res = ask({"mode": "run", "code": write_normal})
+        assert res.get("rc") == 0, res
+        assert (proj / "normal.txt").read_text(encoding="utf-8") == "NORMAL_OK"
+
+        alias = proj / "hard_config.toml"
+        try:
+            os.link(cfg, alias)
+        except OSError:
+            pytest.skip("hardlink unavailable on this platform")
+        assert cfg.stat().st_nlink == 2
+        write_alias = ("import pathlib; "
+                       "pathlib.Path('hard_config.toml')."
+                       "write_text('SHELL_HARDLINK_WRITE')")
+        for mode in ("run", "raw", "runner"):
+            res = ask({"mode": mode, "code": write_alias})
+            if mode == "runner":
+                detail = str(res.get("detail") or res.get("error") or "")
+                assert detail, res
+                assert "hard link" in detail.lower(), res
+            else:
+                assert res.get("blocked") or res.get("stopped") == "error", res
+                detail = str(res.get("blocked") or res.get("out") or "")
+                assert "hard link" in detail.lower(), res
+            assert cfg.read_text(encoding="utf-8") == original
+            assert alias.read_text(encoding="utf-8") == original
+
+        alias.unlink()
+        write_after = ("import pathlib; "
+                       "pathlib.Path('after.txt').write_text('AFTER_OK')")
+        res = ask({"mode": "run", "code": write_after})
+        assert res.get("rc") == 0, res
+        assert (proj / "after.txt").read_text(encoding="utf-8") == "AFTER_OK"
+        ask({"quit": True})
+    finally:
+        try:
+            proc_.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc_.wait(timeout=10)
+        except Exception:
+            proc_.kill()
+            proc_.wait(timeout=5)
+        for stream in (proc_.stdout, proc_.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def test_owner_broker_rejects_symlink_escape_and_writes_canonical(tmp_path):
@@ -791,9 +977,10 @@ def test_sandbox_wrap_adds_named_instance_tmp_for_protected_config(
 # ---------------------------------------------------------------------------
 
 def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
-    before = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-        if Path("/tmp").is_dir() else set()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
     env = _clean_env({
+        "TMPDIR": str(scratch),
         "HOME": str(tmp_path / "home"),
         "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
         "PEDACITO_ISOLATION_BACKEND": "win_restricted",
@@ -805,15 +992,14 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
     assert done.returncode == 2
     assert "ERROR:" in done.stderr
     assert "win_restricted" in done.stderr
-    after = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-        if Path("/tmp").is_dir() else set()
-    assert after == before
+    assert not list(scratch.glob("pedacito-isolated-*"))
 
     # With a real native backend, isolated --version succeeds and leaves no
     # private home behind.
     caps = isolation.available_backends()
     if any(c.supports("isolated") for c in caps.values()):
         env2 = _clean_env({
+            "TMPDIR": str(scratch),
             "HOME": str(tmp_path / "home2"),
             "XDG_CONFIG_HOME": str(tmp_path / "home2" / ".config"),
         })
@@ -822,9 +1008,7 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
             env=env2, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
             timeout=30)
         assert done.returncode == 0, done.stderr
-        after2 = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-            if Path("/tmp").is_dir() else set()
-        assert after2 == before
+        assert not list(scratch.glob("pedacito-isolated-*"))
 
 
 def test_cli_env_isolated_flag_normalizes_whitespace_and_case(tmp_path):
@@ -867,10 +1051,126 @@ def test_cli_protect_config_owner_upgrade_persists_and_is_owner_only(tmp_path):
         env=env, cwd=str(proj), capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     assert "# Pedacito configuration." in done.stdout
+    assert cfg.read_bytes() == b'model = "builder"\n'
+    assert not (cfgdir / "config.toml.bak").exists()
+    done = subprocess.run(
+        [sys.executable, "-m", "pedacito", "--protect-config", "config",
+         "--upgrade"],
+        env=env, cwd=str(proj), capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
     # The owner upgrade wrote through the authenticated broker (no fallback).
+    assert cfg.stat().st_size > len(b'model = "builder"\n')
     assert 'model = "builder"' in cfg.read_text(encoding="utf-8")
     assert (cfgdir / "config.toml.bak").read_text(
         encoding="utf-8") == 'model = "builder"\n'
     if os.name != "nt":
         assert stat.S_IMODE(cfgdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+
+
+def test_cli_isolated_refuses_invalid_instance_name_before_setup(tmp_path):
+    """`PEDACITO_INSTANCE` must be validated before isolated setup/inference;
+    an invalid name is refused with exit 2 and creates no private instance."""
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    env = _clean_env({
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+        "TMPDIR": str(scratch),
+        "TMP": str(scratch),
+        "TEMP": str(scratch),
+        "PEDACITO_INSTANCE": "Bad Name",
+    })
+    for argv in (["--isolated", "--version"],
+                 ["--isolated", "instance", "status", "--json"]):
+        done = subprocess.run(
+            [sys.executable, "-m", "pedacito", *argv],
+            env=env, cwd=str(REPO_ROOT), capture_output=True, text=True,
+            encoding="utf-8", timeout=20)
+        assert done.returncode == 2, (argv, done.returncode, done.stderr)
+        assert "invalid instance name" in done.stderr
+        assert done.stdout == ""
+    assert list(scratch.iterdir()) == []
+
+
+def test_os_enforced_isolated_confines_pathname_unix_sockets(tmp_path):
+    """SEC-2: Landlock ABI v9+ RESOLVE_UNIX must allow the project's own Unix
+    daemon socket while denying a foreign socket outside the allowed roots."""
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 9):
+        pytest.skip("Linux Landlock ABI v9+ required for Unix socket test")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    own_path = proj / "own.sock"
+    foreign_path = tmp_path / "foreign.sock"
+    received: dict[str, list[bytes]] = {"own": [], "foreign": []}
+    servers = []
+    for label, path in (("own", own_path), ("foreign", foreign_path)):
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(path))
+        srv.listen(1)
+        srv.settimeout(3)
+        servers.append(srv)
+
+        def _accept(s=srv, key=label):
+            try:
+                conn, _ = s.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    if data:
+                        received[key].append(data)
+            except OSError:
+                pass
+
+        threading.Thread(target=_accept, daemon=True).start()
+    probe = r'''
+import json, socket, sys
+from pathlib import Path
+from pedacito import isolation
+proj, own, foreign = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+iso = isolation.create_isolated_environment(
+    project_roots=[proj], env=__import__("os").environ.copy(),
+    backend="landlock")
+isolation.apply_isolated_environment(iso)
+isolation.enforce_isolated(iso)
+out = {}
+for label, path in (("own", own), ("foreign", foreign)):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1)
+    try:
+        s.connect(path)
+        s.sendall((b"OWN2" if label == "own" else b"ESCAPE2"))
+        out[label] = "ok"
+    except Exception as exc:
+        out[label] = type(exc).__name__
+    finally:
+        s.close()
+out["cleanup"] = isolation.cleanup_isolated_environment(iso)
+print("RESULT=" + json.dumps(out))
+'''
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    })
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", probe, str(proj), str(own_path),
+             str(foreign_path)],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            timeout=30)
+    finally:
+        for srv in servers:
+            srv.close()
+        # Let the accept threads observe the connections/closes.
+        import time
+        time.sleep(0.15)
+    assert done.returncode == 0, done.stderr
+    line = [l for l in done.stdout.splitlines() if l.startswith("RESULT=")][-1]
+    out = json.loads(line.split("=", 1)[1])
+    assert out["own"] == "ok", out
+    assert out["foreign"] != "ok", out
+    assert received["own"] == [b"OWN2"], received
+    assert received["foreign"] == [], received

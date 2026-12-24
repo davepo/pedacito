@@ -1819,39 +1819,60 @@ def _t_thinking(client, cfg) -> tuple[bool, bool, list[str]]:
 def _t_capabilities(client, cfg) -> dict:
     caps: dict = {"native_tools": None, "images": None, "embeddings": None}
     import requests
-    base = cfg.base_url.rstrip("/")
-    headers = {"Content-Type": "application/json"}
-    key = _api_key(cfg)          # api_key_env beats api_key, as everywhere else
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+    # WP-9618 Repair 4: the raw chat probes must respect policy/local_only too.
+    probe_cfg = cfg
+    skip_raw = False
     try:
-        r = requests.post(base + "/chat/completions", headers=headers, timeout=60,
-                          json={"model": cfg.model, "max_tokens": 60,
-                                "messages": [{"role": "user", "content":
-                                              "Call the tool get_time."}],
-                                "tools": [{"type": "function", "function": {
-                                    "name": "get_time", "description":
-                                    "current time", "parameters": {
-                                        "type": "object", "properties": {}}}}]})
-        if r.status_code == 200:
-            msg = (r.json().get("choices") or [{}])[0].get("message") or {}
-            caps["native_tools"] = bool(msg.get("tool_calls"))
+        from . import model_policy as mp
+        res = mp.resolve_cfg_route(cfg)
+        if res.configured:
+            if res.decision is None or not res.decision.allowed:
+                skip_raw = True
+            elif res.route is not None:
+                probe_cfg = mp.apply_route_to_cfg(
+                    cfg, res.route, selected_profile=res.selected_profile)
         else:
-            caps["native_tools"] = False
+            from .llm.routing import _is_local_server
+            if ((bool(getattr(cfg, "local_only", False))
+                 or bool(getattr(cfg, "offline", False)))
+                    and not _is_local_server(cfg)):
+                skip_raw = True
     except Exception:
-        pass
-    png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/"
-           "q842iQAAAABJRU5ErkJggg==")
-    try:
-        r = requests.post(base + "/chat/completions", headers=headers, timeout=60,
-                          json={"model": cfg.model, "max_tokens": 10,
-                                "messages": [{"role": "user", "content": [
-                                    {"type": "text", "text": "Describe."},
-                                    {"type": "image_url", "image_url": {
-                                        "url": "data:image/png;base64," + png}}]}]})
-        caps["images"] = r.status_code == 200
-    except Exception:
-        pass
+        skip_raw = True
+    if not skip_raw:
+        base = probe_cfg.base_url.rstrip("/")
+        headers = {"Content-Type": "application/json"}
+        key = _api_key(probe_cfg)   # api_key_env beats api_key, as everywhere else
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            r = requests.post(base + "/chat/completions", headers=headers, timeout=60,
+                              json={"model": probe_cfg.model, "max_tokens": 60,
+                                    "messages": [{"role": "user", "content":
+                                                  "Call the tool get_time."}],
+                                    "tools": [{"type": "function", "function": {
+                                        "name": "get_time", "description":
+                                        "current time", "parameters": {
+                                            "type": "object", "properties": {}}}}]})
+            if r.status_code == 200:
+                msg = (r.json().get("choices") or [{}])[0].get("message") or {}
+                caps["native_tools"] = bool(msg.get("tool_calls"))
+            else:
+                caps["native_tools"] = False
+        except Exception:
+            pass
+        png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/"
+               "q842iQAAAABJRU5ErkJggg==")
+        try:
+            r = requests.post(base + "/chat/completions", headers=headers, timeout=60,
+                              json={"model": probe_cfg.model, "max_tokens": 10,
+                                    "messages": [{"role": "user", "content": [
+                                        {"type": "text", "text": "Describe."},
+                                        {"type": "image_url", "image_url": {
+                                            "url": "data:image/png;base64," + png}}]}]})
+            caps["images"] = r.status_code == 200
+        except Exception:
+            pass
     try:
         client.embed(["probe"])
         caps["embeddings"] = True
@@ -3110,6 +3131,13 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         recipe = pbody.get("recipe")
     labels = _clean_labels(labels)
     recipe = str(recipe or "").strip() or None
+    # Authoritative chat/text metadata outranks an image-looking model name:
+    # never send an image probe or save an image card for a text model.
+    if imagegen.metadata_modality(labels=labels, recipe=recipe) == "text":
+        raise imagegen.ImageGenError(
+            f"'{getattr(cfg, 'model', '')}' reports chat/text server metadata "
+            f"(labels={labels or []}, recipe={recipe or ''}); refusing the "
+            "image probe because this is not an image generator")
     vision = metadata.get("vision") if isinstance(metadata.get("vision"), bool) \
         else None
     if vision is None and isinstance(pbody.get("vision"), bool):
@@ -3196,11 +3224,16 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
 
     cancel_event = (cancel_event if cancel_event is not None
                     else getattr(client, "cancel_event", None))
+    hosted = is_hosted(cfg) and not _endpoint_is_local(
+        str(getattr(cfg, "base_url", "") or ""),
+        str(getattr(cfg, "provider", "") or ""))
 
     # An image-generator profile has no chat/edit surface: run the image probe
-    # instead of the text-LLM suite (the `client` is never used).
+    # instead of the text-LLM suite (the `client` is never used). Local
+    # calibration consults live server metadata so a chat-only model with an
+    # image-looking name is never misclassified (R10-F05).
     from . import imagegen
-    if imagegen.profile_is_image_model(cfg):
+    if imagegen.profile_is_image_model(cfg, probe_server=not hosted):
         return calibrate_image_model(cfg, verbose=verbose,
                                      cancel_event=cancel_event)
 
@@ -3251,9 +3284,6 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         info = client.model_info() or {}
     except Exception:
         info = {}
-    hosted = is_hosted(cfg) and not _endpoint_is_local(
-        str(getattr(cfg, "base_url", "") or ""),
-        str(getattr(cfg, "provider", "") or ""))
     calibration_meta = _calibration_server_metadata(
         cfg, info, fetch=not hosted, timeout=0.5)
     # The base-architecture recommendation applies to LOCAL models only; a

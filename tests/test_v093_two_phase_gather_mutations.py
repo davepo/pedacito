@@ -227,5 +227,5 @@ def test_zero_gather_mutations_and_no_edits_still_nothing_applied(
     assert (proj / "a.py").read_text(encoding="utf-8") == "A = 0\n"
 
 
-def test_billing_rate_version_is_v093():
-    assert billing.RATE_VERSION == "v0.9.3"
+def test_billing_rate_version_is_v094():
+    assert billing.RATE_VERSION == "v0.9.4"

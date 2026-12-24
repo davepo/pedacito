@@ -34,6 +34,10 @@ def test_constants_and_no_eager_gui_imports(monkeypatch):
 
 
 def test_find_spec_probe_does_not_import(monkeypatch):
+    # Isolate from any GUI toolkit modules already imported by sibling tests
+    # on the same worker; this test verifies the probe adds neither module.
+    for mod in ("PySide6", "webview"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
     seen: list[str] = []
 
     def fake_find_spec(name: str):
@@ -46,6 +50,21 @@ def test_find_spec_probe_does_not_import(monkeypatch):
     assert seen == ["PySide6.QtWebEngineWidgets"]
     for mod in ("PySide6", "webview"):
         assert mod not in sys.modules
+
+
+def test_desktop_probe_ignores_preimported_toolkit_modules(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PySide6", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace())
+    seen: list[str] = []
+
+    def fake_find_spec(name: str):
+        seen.append(name)
+        return SimpleNamespace(name=name) if name == "PySide6.QtWebEngineWidgets" else None
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    ok, reason = desktop_mod.desktop_available()
+    assert ok is True and reason == ""
+    assert seen == ["PySide6.QtWebEngineWidgets"]
 
 
 def test_desktop_available_missing_pyside6(monkeypatch):
@@ -297,3 +316,43 @@ def test_linux_desktop_entry_is_valid_and_idempotent(tmp_path, monkeypatch):
 
 def test_linux_identity_returns_false_without_icon(monkeypatch):
     assert desktop_mod._prepare_desktop_app_identity(None, platform="linux") is False
+
+
+def test_missing_display_falls_back_before_qt_can_abort(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    class App:
+        @staticmethod
+        def instance():
+            return None
+
+        def __init__(self, argv):
+            raise AssertionError("Qt must not start without a display")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", SimpleNamespace(QApplication=App))
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+        monkeypatch.delenv(key, raising=False)
+    import pytest
+    with pytest.raises(RuntimeError, match="No display"):
+        desktop._ensure_qapplication()
+    for plugins in ("wayland;xcb", "xcb;wayland", "wayland-egl; xcb:foo"):
+        monkeypatch.setenv("QT_QPA_PLATFORM", plugins)
+        with pytest.raises(RuntimeError, match="No display"):
+            desktop._ensure_qapplication()
+    monkeypatch.setattr(desktop, "desktop_available", lambda: (True, ""))
+    monkeypatch.setattr(desktop, "_prepare_desktop_app_identity", lambda *a: None)
+    monkeypatch.setattr(desktop, "_configure_qtwebengine_env", lambda: None)
+    for module, name in (("QtCore", "QUrl"), ("QtGui", "QIcon"),
+                         ("QtWebEngineWidgets", "QWebEngineView")):
+        monkeypatch.setitem(sys.modules, "PySide6." + module, SimpleNamespace(**{name: object}))
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets",
+                        SimpleNamespace(QApplication=App, QMainWindow=object))
+    result = desktop.launch_desktop(object(), "http://127.0.0.1:3210/")
+    assert result["tier"] == 2 and not result["blocking"]
+    assert "No display" in result["reason"]
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb;offscreen")
+    with pytest.raises(AssertionError, match="Qt must not start"):
+        desktop._ensure_qapplication()

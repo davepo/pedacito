@@ -369,8 +369,9 @@ TEMPLATE = '''\
 # auto_route_specialties = false
 # Hosted profiles are excluded from that delegation by default: an
 # --auto-delegate run stays on your local models even when a cloud profile
-# carries the matching tag. Set auto_route_allow_hosted = true to include them
-# (and their cost). The old --auto-route / --no-auto-route flags remain
+# carries the matching tag. Set auto_route_allow_hosted = true in your user
+# config or --config to include them (and their cost). A project may only
+# turn this off. The old --auto-route / --no-auto-route flags remain
 # compatibility aliases.
 # auto_route_allow_hosted = false
 
@@ -787,6 +788,19 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # need. Section names are organizational; any valid field is accepted under any
 # section, and a profile may override any universal/indexing/agent field.
 #
+# --- Example: long prompts and a separate spending cap ---------------------
+# Copy the lines after "| " above any tables in your user config. Replace
+# "economy" with your cheaper profile name. Configure pricing and an output
+# bound for both profiles. The thresholds below mean over 50,000 input tokens
+# or at least $10 spent. The separate strict cap is $15.
+# | model_policy_mode = "custom"
+# | model_policy_rules = [
+# |   { when = { min_input_tokens = 50001 }, profile = "economy" },
+# |   { when = { min_cumulative_spend_usd = 10 }, profile = "economy" },
+# | ]
+# | max_cost = 15.0
+# | strict_cost_budget = true
+#
 # --- Connection and generation ---------------------------------------------
 # base_url / model are mandatory in the default local profile.
 # vram_gb is a shared hardware setting in [universal]; override it in a
@@ -804,6 +818,9 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # call for it. false turns engine schemas off everywhere.
 # timeout: seconds per request. load_wait_seconds: model load wait.
 # max_consecutive_failures: abort an indexing batch after N failures.
+# progress_timeout: seconds without response/token progress before a stalled
+# request is aborted (0 disables; `timeout` still caps one request).
+# progress_timeout = 120.0
 # Image generation (opt-in discovery modality): `modality = "image"` marks a
 # profile as an image generator; `image_profile` names the [profiles.*] table
 # whose server serves /images/generations (Lemonade sd-cpp/Flux, or a hosted

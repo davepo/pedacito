@@ -3,6 +3,7 @@ import json
 import math
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ _NATIVE_TOOL_OPEN_RE = re.compile(
 _MAX_STREAM_TOOL_OPENS = 6
 
 _STREAM_REPEAT_WINDOW = 4000        # chars of tail the cycle test inspects
+_LONG_REPEAT_WINDOW = 12000         # long generated functions and test bodies
 
 _STREAM_REPEAT_MIN_CYCLE = 80       # shorter repeats may be real style
 
@@ -89,7 +91,17 @@ def _repeat_run(text: str) -> tuple[int, int]:
     window, so varied prose (even verbose prose) reports no run: only a
     loop that has FILLED the window trips the guard.
     """
-    s = " ".join(text.split())[-_STREAM_REPEAT_WINDOW:]
+    # Keep short-loop detection responsive even after a long varied prefix.
+    # A second, bounded window catches cycles too long to fit three times
+    # in the original one (e.g. a repeated 1,840-character generated test).
+    tail = text[-_LONG_REPEAT_WINDOW:]
+    short = _repeat_period(" ".join(tail[-_STREAM_REPEAT_WINDOW:].split()))
+    if short[0] or len(tail) <= _STREAM_REPEAT_WINDOW:
+        return short
+    return _repeat_period(" ".join(tail.split()))
+
+
+def _repeat_period(s: str) -> tuple[int, int]:
     n = len(s)
     if n < _STREAM_REPEAT_MIN_CYCLE * _STREAM_REPEAT_MIN_TIMES:
         return 0, 0
@@ -322,7 +334,7 @@ class _StreamLoopGuard:
         self.rep_since += len(delta)
         if self.rep_since >= _STREAM_REPEAT_CHECK_CHARS:
             self.rep_since = 0
-            self.rep_acc = self.rep_acc[-_STREAM_REPEAT_WINDOW:]
+            self.rep_acc = self.rep_acc[-_LONG_REPEAT_WINDOW:]
             if _repeat_run(self.rep_acc)[0]:
                 client.stream_repetition = True
                 client._nudge_presence = True
@@ -749,6 +761,116 @@ class RetryPolicy:
                 break
         return slept
 
+class _RequestProgressWatch:
+    """Watch one HTTP request for real forward progress.
+
+    A blocking ``requests`` read has no wall-clock bound of its own: the read
+    timeout resets on every byte, so a server that stalls after the response
+    headers (or crawls token-by-token) can keep a client parked indefinitely
+    and make its retry loop hammer a wedged backend. This helper runs a small
+    daemon watchdog alongside the attempt and invokes ``on_abort`` when:
+
+    * the cancellation token is set (prompt Stop while a socket read blocks),
+    * ``stall_timeout`` seconds pass since the last ``touch()`` (no response
+      headers/stream data), or
+    * ``total_timeout`` seconds pass since the request started.
+
+    ``reason`` is one of ``"cancel"``, ``"stall"``, ``"timeout"`` or ``""``.
+    The transport/caller turns that into a cancellation or non-retryable
+    timeout/stall error. Purely client-side: it never touches server state.
+    """
+
+    def __init__(self, *, stall_timeout: float = 0.0,
+                 total_timeout: float = 0.0, cancel_check=None,
+                 on_abort=None):
+        try:
+            self.stall_timeout = max(0.0, float(stall_timeout or 0.0))
+        except (TypeError, ValueError):
+            self.stall_timeout = 0.0
+        try:
+            self.total_timeout = max(0.0, float(total_timeout or 0.0))
+        except (TypeError, ValueError):
+            self.total_timeout = 0.0
+        self._cancel_check = cancel_check
+        self._on_abort = on_abort
+        self._lock = threading.Lock()
+        now = time.monotonic()
+        self._started = now
+        self._last = now
+        self._stop = threading.Event()
+        self._thread = None
+        self.reason = ""
+        self.idle_s = 0.0
+        self.elapsed_s = 0.0
+        self._touched = False
+
+    def start(self):
+        if not (self.stall_timeout > 0 or self.total_timeout > 0
+                or self._cancel_check is not None):
+            return self
+        poll = 0.1
+        limits = [v for v in (self.stall_timeout, self.total_timeout) if v > 0]
+        if limits:
+            poll = min(poll, max(0.01, min(limits) / 4.0))
+        self._thread = threading.Thread(
+            target=self._run, args=(poll,),
+            name="pedacito-request-watch", daemon=True)
+        self._thread.start()
+        return self
+
+    def touch(self):
+        with self._lock:
+            self._last = time.monotonic()
+            self._touched = True
+
+    @property
+    def aborted(self) -> bool:
+        return bool(self.reason)
+
+    def _run(self, poll: float) -> None:
+        while not self._stop.wait(poll):
+            if self._cancel_check is not None:
+                try:
+                    cancelled = bool(self._cancel_check())
+                except Exception:
+                    cancelled = False
+                if cancelled:
+                    self._fire("cancel", 0.0, 0.0)
+                    return
+            now = time.monotonic()
+            with self._lock:
+                idle = now - self._last
+                elapsed = now - self._started
+            if self.stall_timeout > 0 and idle >= self.stall_timeout:
+                self._fire("stall", idle, elapsed)
+                return
+            if self.total_timeout > 0 and elapsed >= self.total_timeout:
+                self._fire("timeout", idle, elapsed)
+                return
+
+    def _fire(self, reason: str, idle: float, elapsed: float) -> None:
+        with self._lock:
+            if self.reason:
+                return
+            self.reason = reason
+            self.idle_s = max(0.0, float(idle))
+            self.elapsed_s = max(0.0, float(elapsed))
+        if self._on_abort is not None:
+            try:
+                self._on_abort()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=0.25)
+            except Exception:
+                pass
+
+
 def dedupe_stream_chunks(chunks, seen_ids=None):
     """Drop already-seen stream chunks by opaque resume cursor/event id.
 
@@ -770,4 +892,4 @@ def dedupe_stream_chunks(chunks, seen_ids=None):
         new.append((key, text))
     return new, seen
 
-__all__ = ['CallTiming', 'RetryPolicy', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_SPECIAL_STOP_ANY_RE', '_STREAM_SPECIAL_STOP_RUN_RE', '_STREAM_SPECIAL_STOP_TAIL_RE', '_STREAM_SPECIAL_STOP_TOKENS', '_STREAM_SPECIAL_STOP_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_provider_reset', 'parse_retry_after', 'raw_retry_after', 'strip_trailing_stop_token_spam', 'timing_record']
+__all__ = ['CallTiming', 'RetryPolicy', '_RequestProgressWatch', '_MAX_STREAM_DUP_BLOCKS', '_MAX_STREAM_TOOL_OPENS', '_NATIVE_TOOL_OPEN_RE', '_STREAM_BLOCK_DONE_RE', '_STREAM_BLOCK_MIN_CHARS', '_STREAM_BLOCK_WINDOW', '_STREAM_LIVE_BUFFER', '_STREAM_REPEAT_CHECK_CHARS', '_STREAM_REPEAT_MIN_CYCLE', '_STREAM_REPEAT_MIN_TIMES', '_STREAM_REPEAT_WINDOW', '_STREAM_SPECIAL_STOP_ANY_RE', '_STREAM_SPECIAL_STOP_RUN_RE', '_STREAM_SPECIAL_STOP_TAIL_RE', '_STREAM_SPECIAL_STOP_TOKENS', '_STREAM_SPECIAL_STOP_WINDOW', '_STREAM_THINK_CLOSE', '_STREAM_THINK_CLOSE_RE', '_STREAM_THINK_MAX_TAG', '_STREAM_THINK_OPEN', '_STREAM_THINK_OPEN_RE', '_STREAM_THINK_TAGS', '_StreamLoopGuard', '_StreamThinkSplitter', '_repeat_run', '_retry_after', 'dedupe_stream_chunks', 'parse_provider_reset', 'parse_retry_after', 'raw_retry_after', 'strip_trailing_stop_token_spam', 'timing_record']

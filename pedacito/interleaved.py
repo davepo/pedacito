@@ -59,9 +59,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import autopsy as autopsy_mod
+from . import action_log as action_log_mod
 from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
+from .tools import navigation as tools_nav
 from .edits import Result, locate
 from .edits.validate_targets import malformed_write_path_refusal
 from .workspace_overlay import (PathRefused, VirtualWorkspace, WorkspaceError)
@@ -76,6 +78,10 @@ STOP_TOKENS = "max_task_completion_tokens"
 STOP_CANCELLED = "cancelled"
 STOP_TRUNCATED = "truncated"
 STOP_ERROR = "error"
+# WP-9306 §3: an economy execution bound (provider attempts / tool calls /
+# repeated identical calls / reasoning tokens) was reached. Opt-in only: this
+# stop reason can never appear without cfg._economy_execution_state.
+STOP_ECONOMY_LIMIT = "economy_execution_limit"
 
 # LH4: Canonical terminal finish reasons normalised across all adapters.
 FINISH_NORMAL = "normal"
@@ -134,6 +140,20 @@ def normalize_finish_reason(raw_reason, *, content: str = "",
     if "error" in raw or "fail" in raw:
         return FINISH_INCOMPLETE_STREAM
     return FINISH_NORMAL
+
+
+def _clock_pair() -> tuple[float, float]:
+    """Wall-clock epoch + monotonic pair, tolerating test doubles of `time`."""
+    try:
+        e = float(time.time())
+    except Exception:
+        e = 0.0
+    fn = getattr(time, "monotonic", None)
+    try:
+        m = float(fn()) if callable(fn) else e
+    except Exception:
+        m = e
+    return e, m
 
 
 def _mark_incomplete_prose(text: str, terminal: str) -> str:
@@ -291,6 +311,9 @@ class ToolOutcome:
     file: str = ""
     finish: bool = False                    # the `finish` tool accepted
     summary: str = ""
+    # WP-9306 §3: the read-dedup key when a `read` result is now in context
+    # (empty when the economy state is absent or the call is not a read).
+    economy_read_key: tuple = ()
 
 
 @dataclass
@@ -1600,6 +1623,11 @@ class _ToolRunner:
         self.read_files: set[str] = set()
         self._read_files_lock = threading.RLock()
         self._named: set[str] | None = None
+        # WP-9306 §3: the root-scoped economy execution state (None unless
+        # the opt-in cfg._economy_execution_state is present; every use below
+        # is then inert).
+        self._economy = tools_nav.economy_state(self.cfg)
+        self._economy_tool_refusals = 0
         if attempt_id is None:
             try:
                 from .loop.types import task_context
@@ -1671,6 +1699,16 @@ class _ToolRunner:
         handler = getattr(self, "_t_" + name, None)
         if handler is None:
             return ToolOutcome(f"ERROR: `{name}` is not available.", ok=False)
+        # WP-9306 §3: enforce the root tool-call bound BEFORE running the call
+        # (opt-in: inert without the economy execution state; a refused
+        # admission never consumes budget and never turns into a success).
+        # `finish` is a local control call, never charged against the bound.
+        if self._economy is not None and name != "finish":
+            from .session_ctx import ECONOMY_ADMISSION_TOOL_CALL
+            if not self._economy.admit(ECONOMY_ADMISSION_TOOL_CALL):
+                self._economy_tool_refusals += 1
+                return ToolOutcome(tools_nav.ECONOMY_TOOL_LIMIT_TEXT,
+                                   ok=False)
         try:
             outcome = handler(call.arguments)
         except PathRefused as exc:
@@ -1683,6 +1721,9 @@ class _ToolRunner:
             outcome = ToolOutcome(
                 f"ERROR: `{name}` failed unexpectedly "
                 f"({type(exc).__name__}: {str(exc)[:200]}).", ok=False)
+        if self._economy is not None:
+            self._economy.record_tool_output(
+                len(outcome.text.encode("utf-8", "replace")))
         if name in safety.EXTERNAL_ACTIONS or name == "run_test":
             outcome.text = safety.frame(
                 "run" if name == "run_test" else name, outcome.text, self.cfg)
@@ -1696,6 +1737,16 @@ class _ToolRunner:
                 self.cfg, full, name, MAX_OBSERVATION_CHARS)
             if spilled is not full:
                 outcome.text = spilled
+                if self._economy is not None:
+                    # WP-9306 §3 output bounds: keep failing assertions, test
+                    # identifiers, statuses and source ranges in the compact
+                    # stub (the full log stays in authorized scratch).
+                    note = tools_nav.economy_spill_note(self.cfg, full)
+                    if note:
+                        outcome.text = spilled + note
+                    self._economy.record_compacted_output(max(
+                        0, len(full.encode("utf-8", "replace"))
+                        - len(outcome.text.encode("utf-8", "replace"))))
         return outcome
 
     def _not_found(self, name: str) -> str:
@@ -1766,7 +1817,40 @@ class _ToolRunner:
                     f"with start_line={end + 1} for more"
                     + ("; the per-call line cap applies" if capped else "")
                     + "]")
-        return ToolOutcome(f"{rel} lines {start}-{end} of {total}:\n{body}{note}")
+        full = f"{rel} lines {start}-{end} of {total}:\n{body}{note}"
+        # WP-9306 §3 read dedup: the shared bounded cache between this path
+        # and `tool_read`, keyed by authorized workspace identity, revision,
+        # normalized path, content hash and requested range (staged overlays
+        # and external edits change the hash -> a miss; authorization was
+        # rechecked above before any reuse). A repeat of unchanged content
+        # while the source is still in context returns a compact reference;
+        # after compaction/invalidation the actual text is served again.
+        economy_key = ()
+        if self._economy is not None:
+            cache = tools_nav.economy_read_cache(self.cfg)
+            digest = hashlib.sha1("\n".join(lines).encode(
+                "utf-8", "replace")).hexdigest()[:16]
+            # The revision component matches `tool_read`'s key (the index
+            # generation) so both read paths share one dedup cache; the
+            # content hash carries staged-overlay/external-edit changes.
+            economy_key = tools_nav.read_dedup_key(
+                self.ws.root, getattr(self.index, "generation", 0), rel,
+                digest, start, end)
+            prev = cache.get(economy_key) if cache is not None else None
+            if prev is not None and tools_nav.read_in_context(
+                    self._economy.state_id, economy_key):
+                self._economy.record_dedup_read(len(prev.encode(
+                    "utf-8", "replace")))
+                return ToolOutcome(
+                    f"{rel} lines {start}-{end} of {total}: [economy "
+                    f"read-dedup: identical unchanged content is already in "
+                    f"this context ({len(prev)} bytes not re-sent; content "
+                    f"{digest[:8]}). If the earlier read was folded away the "
+                    f"actual text is restored on the next read.]",
+                    economy_read_key=economy_key)
+            if cache is not None:
+                cache.put(economy_key, full)
+        return ToolOutcome(full, economy_read_key=economy_key)
 
     # ------------------------------------------------------- navigation
     def _t_grep(self, args: dict) -> ToolOutcome:
@@ -1895,6 +1979,36 @@ class _ToolRunner:
             return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
         return ""
 
+    def _write_permission_error(self, action: str, target: str) -> str:
+        """R09: file mutations must pass the same mode-escalation approval gate
+        as the two-phase engine when `allow_write` is off and a live Permission
+        Broker is listening (or the run is explicitly read-only/safe). The
+        interleaved engine still offers edit/write tools without `allow_write`
+        (legacy behavior when no broker exists), so a live broker cannot be
+        bypassed: approve returns "" and a denial is terminal/fail-closed.
+        Review/dry-run staging (`ws.apply` false) never touches disk and is
+        not gated here: its edits must reach the user's review queue."""
+        if not bool(getattr(self.ws, "apply", True)):
+            return ""
+        if getattr(self.cfg, "allow_write", False):
+            return ""
+        safe = bool(getattr(self.cfg, "safe_mode", False)) or (
+            str(getattr(self.cfg, "permission_mode", "ask") or "ask")
+            .strip().lower() == "plan")
+        if not (security.permission_broker_active() or safe):
+            return ""
+        from .tools import execution as execution_mod
+        detail = str(target or "").strip()
+        return execution_mod._broker_approve_capability(
+            self.cfg, self.index, action,
+            setting_key="allow_write",
+            disabled_msg=(
+                f"ERROR: `{action}` is disabled (config allow_write = false). "
+                "Enable allow_write or approve the write through the "
+                "permission broker."),
+            detail=detail or action,
+        )
+
     def _external_edit_target(self, file: str) -> bool:
         """True when `file` is an explicit absolute path OUTSIDE the project
         root (an external edit target, B-35). A relative path -- including a
@@ -2006,6 +2120,9 @@ class _ToolRunner:
                 "existing text to replace), or a `symbol`, or "
                 "start_line/end_line. To create a file or replace one "
                 "wholesale, use write_file.", ok=False)
+        perm_err = self._write_permission_error("edit", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2042,6 +2159,9 @@ class _ToolRunner:
                 "file text). Emit one tool call with `file` and `content` as "
                 'a JSON object, e.g. {"tool": "write_file", "arguments": '
                 '{"file": "' + file + '", "content": "..."}}.', ok=False)
+        perm_err = self._write_permission_error("write", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         # External-path support (v0.8.5): an ABSOLUTE path routes through the
         # CAT_EXTERNAL_WRITE authorization + diff flow; a relative `..`
         # traversal stays with the workspace's own containment refusal.
@@ -2077,6 +2197,9 @@ class _ToolRunner:
         malformed = malformed_write_path_refusal(file, verb="delete_file")
         if malformed:
             return ToolOutcome(malformed, ok=False)
+        perm_err = self._write_permission_error("delete", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2098,6 +2221,10 @@ class _ToolRunner:
                      or malformed_write_path_refusal(dst_name, verb="move"))
         if malformed:
             return ToolOutcome(malformed, ok=False)
+        perm_err = self._write_permission_error(
+            "move", f"{src_name} -> {dst_name}")
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=src_name)
         blocked = self._allowlist_error(src_name)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2889,6 +3016,64 @@ def _assistant_message(turn: ModelTurn, calls: list[ToolCall], mode: str) -> dic
     return {"role": "assistant", "content": json.dumps(body, sort_keys=True)}
 
 
+def _interleaved_action_name(name: str) -> str:
+    key = str(name or "").strip().lower()
+    return {
+        "edit_file": "edit", "edit": "edit",
+        "write_file": "write", "write": "write",
+        "delete_file": "delete", "delete": "delete",
+        "create_file": "create",
+        "move_file": "move", "mv": "move", "rename": "move",
+        "run": "run", "shell": "run", "bash": "run",
+        "run_test": "run_test", "pytest": "run_test",
+        "grep": "grep", "search": "grep",
+        "task": "delegate",
+        "mcp": "mcp_call", "mcp_call": "mcp_call",
+        "finish": "finish",
+    }.get(key, key)
+
+
+def _interleaved_phase(action: str, name: str) -> str:
+    act = _interleaved_action_name(action)
+    if act in ("edit", "write", "delete", "move", "create", "append"):
+        return "apply"
+    if act in ("run_test", "pytest"):
+        return "verify"
+    if act in ("finish", "reply"):
+        return "answer"
+    if act == "run":
+        return "gather"
+    return "gather"
+
+
+def _interleaved_target(call) -> tuple[str | None, list[str]]:
+    args = call.arguments if isinstance(getattr(call, "arguments", None), dict) else {}
+    name = str(getattr(call, "name", "") or "").strip().lower()
+    targets: list[str] = []
+    for key in ("file", "path", "filename", "target", "file_path"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            targets.append(v)
+            break
+    if name in ("move", "move_file", "rename", "mv"):
+        for key in ("to", "dest", "destination", "new_path"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                targets.append(v)
+                break
+    primary = targets[0] if targets else None
+    if primary is None and name not in ("finish",):
+        for key in ("pattern", "symbol", "query", "command"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                primary = v
+                break
+    if name == "task":
+        role = args.get("role")
+        primary = str(role) if role else "delegate"
+    return primary, targets
+
+
 class _Loop:
     def __init__(self, agent, task: str, ws: VirtualWorkspace, *,
                  cancel_event, on_event):
@@ -2910,6 +3095,11 @@ class _Loop:
             self._attempt_id = 1
         self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates,
                                   attempt_id=self._attempt_id)
+        # WP-9306 §3: the root-scoped economy execution state (None unless the
+        # opt-in cfg._economy_execution_state is present; then every economy
+        # hook below is inert and existing behaviour is unchanged).
+        self._economy = tools_nav.economy_state(self.cfg)
+        self._economy_tool_refusals = 0
         self.messages: list[dict] = []
         self.records: list[dict] = []      # structured history (for re-render)
         self.transcript: list[dict] = []
@@ -2941,10 +3131,17 @@ class _Loop:
         from . import context_manager as context_manager_mod
         self.context_manager = context_manager_mod.ContextManager(
             self.cfg, provider_kind=str(getattr(self.cfg, "provider", "") or ""))
+        # WP-9630 per-run action telemetry (opt-in via cfg._action_recorder).
+        self._action_recorder = action_log_mod.recorder_for(self.cfg)
+        self._pending_calls: dict[str, dict] = {}
+        self._action_reply_recorded = False
+        self._turn_window: tuple | None = None
 
     # ----------------------------------------------------------- events
     def emit(self, kind: str, **fields) -> None:
         fields.setdefault("turn", self.result.turns)
+        if kind == "edit_staged" and self._action_recorder is not None:
+            self._finish_staged_edit(fields)
         if self.on_event is not None:
             try:
                 self.on_event(kind, dict(fields))
@@ -2956,6 +3153,98 @@ class _Loop:
                 agent.events.emit(kind, **fields)
         except Exception:
             pass
+
+    # ------------------------------------------------------- telemetry
+    def _finish_staged_edit(self, fields: dict) -> None:
+        rel = str(fields.get("file") or "")
+        now_e, now_m = _clock_pair()
+        for entry in list(self._pending_calls.values()):
+            if entry.get("done"):
+                continue
+            act = entry.get("action")
+            if act not in ("edit", "write", "delete", "move", "create", "append"):
+                continue
+            target = str(entry.get("target") or "")
+            if rel and target and target != rel:
+                continue
+            meta = {
+                "staged": True,
+                "applied": bool(fields.get("applied", self.ws.apply)),
+                "fuzzy": bool(fields.get("fuzzy", False)),
+                "deleted": bool(fields.get("deleted", False)),
+                "gate_errors": 0,
+            }
+            # Preserve numeric additions/removals as bounded scalar metadata.
+            for key in ("added", "removed"):
+                val = fields.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    meta[key] = int(val)
+            entry["handle"].finish(ok=True, meta=meta,
+                                   end_epoch=now_e, end_mono=now_m)
+            entry["done"] = True
+
+    def _begin_tool_action(self, call: ToolCall) -> None:
+        if self._action_recorder is None:
+            return
+        act = _interleaved_action_name(call.name)
+        target, targets = _interleaved_target(call)
+        meta: dict = {}
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        cmd = str(args.get("command") or args.get("cmd") or "")
+        if act == "run" and cmd:
+            low = cmd.lower()
+            if any(tok in low for tok in ("pytest", "unittest", "npm test",
+                                          "cargo test", "go test", "vitest",
+                                          "jest", "test_")):
+                meta["test_like"] = True
+        if act == "finish":
+            meta["tool"] = "finish"
+        handle = action_log_mod.begin(
+            self.cfg, phase=_interleaved_phase(call.name, act),
+            action=act, source="interleaved", target=target,
+            targets=targets, meta=meta)
+        self._pending_calls[str(call.id)] = {
+            "handle": handle, "action": act, "target": target,
+            "name": str(call.name or ""), "done": False,
+            "call": call,
+        }
+
+    def _finish_tool_action(self, call: ToolCall, outcome: ToolOutcome,
+                            *, ok: bool | None = None) -> None:
+        entry = self._pending_calls.get(str(call.id))
+        if entry is None or entry.get("done"):
+            if entry is not None and not entry.get("done"):
+                entry["done"] = True
+            return
+        act = entry.get("action")
+        info = entry.get("handle")
+        if info is None:
+            entry["done"] = True
+            return
+        success = bool(outcome.ok) if ok is None else bool(ok)
+        meta: dict = {
+            "gate_errors": len(outcome.gate_errors or ()),
+            "retries": 0,
+            "streamed": False,
+            "truncated": bool(getattr(getattr(self, "agent", None),
+                                      "client", None)
+                              and getattr(self.agent.client,
+                                          "stream_truncated", False)),
+        }
+        if outcome.finish:
+            meta["finish"] = True
+        if act in ("finish", "reply"):
+            summary = str(outcome.summary or "")
+            meta["citation"] = action_log_mod.reply_has_citation(summary)
+            if summary and self._action_recorder is not None:
+                self._action_recorder.note_reply(summary)
+        if act == "run_test":
+            meta["test_like"] = True
+        now_e, now_m = _clock_pair()
+        info.finish(ok=success, meta=meta, end_epoch=now_e, end_mono=now_m)
+        entry["done"] = True
+        if act in ("finish", "reply") and outcome.finish:
+            self._action_reply_recorded = True
 
     # --------------------------------------------------------- messages
     def _base_messages(self) -> list[dict]:
@@ -3077,9 +3366,17 @@ class _Loop:
                         + self.records[folded_end:])
         prefix_before = self.context_manager.prefix_hash(original)
         self.folds += 1
+        if self._action_recorder is not None:
+            action_log_mod.record(
+                self.cfg, phase="answer", action="compaction",
+                source="interleaved", ok=True, meta={"folds": int(self.folds)})
         self._rerender()
         if self.context_manager.prefix_hash(self.messages) != prefix_before:
             raise RuntimeError("interleaved compaction changed the prompt prefix")
+        if self._economy is not None:
+            # WP-9306 §3: compacted read results may no longer be in context;
+            # the next identical read restores the actual text.
+            tools_nav.clear_read_context(self._economy.state_id)
         return True
 
     def _fold_if_needed(self, force: bool = False) -> bool:
@@ -3118,7 +3415,15 @@ class _Loop:
                 break
         if changed:
             self.folds += 1
+            if self._action_recorder is not None:
+                action_log_mod.record(
+                    self.cfg, phase="answer", action="compaction",
+                    source="interleaved", ok=True, meta={"folds": int(self.folds)})
             self._rerender()
+            if self._economy is not None:
+                # WP-9306 §3: folded read results may no longer be in
+                # context; the next identical read restores the actual text.
+                tools_nav.clear_read_context(self._economy.state_id)
             # The two-message prefix is never part of an interleaved fold.
             if self.context_manager.prefix_hash(self.messages) != prefix_before:
                 self._system = None
@@ -3161,9 +3466,23 @@ class _Loop:
                 "content": (f"[The USER says, mid-task: {note}  -- follow "
                             "this over your earlier plan.]"),
             })
-            self.emit("steer", turn=self.result.turns, chars=len(note))
+            self.emit("steer", turn=self.result.turns, chars=len(note),
+                      note=str(note)[:4000])
 
     def _preflight_step(self, max_tokens: int) -> int:
+        # WP-9624: opt-in occupancy diagnostics shared with the two_phase loop
+        # (no-op unless adaptive_context=True; never mutates messages/tools).
+        try:
+            from . import adaptive_context as _adaptive_ctx
+            if _adaptive_ctx.is_adaptive_enabled(self.cfg):
+                diag = _adaptive_ctx.note_loop_context(
+                    self.agent, self.messages, phase="interleaved",
+                    task=self.task, tools=self.schemas,
+                    cfg=self.cfg, compactions=self.folds,
+                    cache_reuse=self.context_manager.cache_metrics_snapshot())
+                self._adaptive_diagnostics = diag
+        except Exception:
+            pass
         from .loop.answer import preflight_context_budget
         # Duck-typed test/scripted clients do not expose a calibrated token
         # estimator (and never hit a real server window); keep their historical
@@ -3201,6 +3520,7 @@ class _Loop:
         cfg = self.cfg
         try:
             cfg._task_text = self.task
+            cfg._unexpected_creation_allowed = set()
         except Exception:
             pass
         # N0-C3: turn-boundary git_head + Index.stale() check when Index is reused
@@ -3286,12 +3606,29 @@ class _Loop:
             self._inject_steering()
             self.model_calls += 1
             res.turns += 1
+            _tw_e0, _tw_m0 = _clock_pair()
             try:
                 turn = self._request(max_tokens)
             except _Stop as exc:
                 stop, res.error = exc.reason, exc.message
                 break
+            _tw_e1, _tw_m1 = _clock_pair()
+            self._turn_window = (_tw_e0, _tw_m0, _tw_e1, _tw_m1)
             self._count_tokens(turn)
+            # WP-9306 §3: charge reasoning output against the root bound; an
+            # exceeded bound stops the run (opt-in; inert without the state).
+            if self._economy is not None:
+                usage = turn.usage or {}
+                r_tokens = 0
+                with contextlib.suppress(TypeError, ValueError):
+                    r_tokens = int(usage.get("reasoning_tokens") or 0)
+                if not r_tokens and (turn.reasoning or ""):
+                    r_tokens = _estimate_tokens(turn.reasoning)
+                if r_tokens > 0 and not self._economy.use_reasoning(r_tokens):
+                    stop = STOP_ECONOMY_LIMIT
+                    res.error = ("economy execution bound: the reasoning-token "
+                                "limit for this root task is reached")
+                    break
             r_chars = (len(turn.reasoning or "")
                        or int(getattr(self.agent.client,
                                       "last_reasoning_chars", 0) or 0))
@@ -3338,6 +3675,7 @@ class _Loop:
 
     def _request(self, max_tokens: int) -> ModelTurn:
         from . import llm as llm_mod
+        from .session_ctx import ECONOMY_ADMISSION_REQUEST
         retried_overflow = False
         while True:
             try:
@@ -3347,14 +3685,29 @@ class _Loop:
             except llm_mod.LLMError as exc:
                 if not retried_overflow and self._fold_if_needed(force=True):
                     retried_overflow = True
+                    if self._economy is not None:
+                        self._economy.record_retry()
                     continue
                 raise _Stop(STOP_ERROR, str(exc))
+            # WP-9306 §3: the provider-attempt bound (retries/planning/
+            # verification included) is enforced BEFORE the request is sent.
+            # A refused admission never consumes budget and never sends.
+            if self._economy is not None \
+                    and not self._economy.admit(ECONOMY_ADMISSION_REQUEST):
+                raise _Stop(STOP_ECONOMY_LIMIT,
+                            "economy execution bound: the provider-attempt "
+                            "limit for this root task is reached")
             try:
-                return self.io.request(self.messages, self.schemas,
+                turn = self.io.request(self.messages, self.schemas,
                                        call_max_tokens,
                                        self.cancel_event, self.valid,
                                        self.result.turns)
+                if self._economy is not None:
+                    self._economy.record_provider_request()
+                return turn
             except NativeUnsupported:
+                if self._economy is not None:
+                    self._economy.record_retry()
                 self.io.mode = "json"
                 self._rebuild()
                 self.emit("interleaved_turn", calls=[], mode="json",
@@ -3369,6 +3722,8 @@ class _Loop:
             except llm_mod.ContextOverflowError as exc:
                 if retried_overflow or not self._fold_if_needed(force=True):
                     raise _Stop(STOP_ERROR, f"context window exceeded: {exc}")
+                if self._economy is not None:
+                    self._economy.record_retry()
                 retried_overflow = True
             except llm_mod.CancelledError:
                 raise _Stop(STOP_CANCELLED, "")
@@ -3487,8 +3842,27 @@ class _Loop:
         call = ToolCall("approved_roster_1", "task", args)
         self.emit("tool_call", name=call.name, id=call.id,
                   args=_brief(call.arguments))
-        outcome = self.runner.run(call)
+        self._begin_tool_action(call)
+        old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+        _h = self._pending_calls.get(str(call.id), {}).get("handle")
+        if _h is not None and getattr(_h, "action_id", ""):
+            try:
+                self.cfg._action_parent_action_id = _h.action_id
+            except Exception:
+                pass
+        try:
+            outcome = self.runner.run(call)
+        finally:
+            try:
+                if _h is not None and getattr(_h, "action_id", ""):
+                    if old_parent is None:
+                        delattr(self.cfg, "_action_parent_action_id")
+                    else:
+                        self.cfg._action_parent_action_id = old_parent
+            except Exception:
+                pass
         self.result.tool_calls += 1
+        self._finish_tool_action(call, outcome)
         self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
                   chars=len(outcome.text), preview=outcome.text[:1000],
                   novel=True, gate_errors=len(outcome.gate_errors),
@@ -3807,6 +4181,30 @@ class _Loop:
         self.result.error = f"stopped: generation truncated ({terminal})"
         return STOP_TRUNCATED
 
+    def _run_call_with_parent(self, call: ToolCall) -> ToolOutcome:
+        entry = self._pending_calls.get(str(call.id))
+        handle = entry.get("handle") if entry else None
+        act = entry.get("action") if entry else None
+        old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+        if act == "delegate" and handle is not None \
+                and getattr(handle, "action_id", ""):
+            try:
+                self.cfg._action_parent_action_id = handle.action_id
+            except Exception:
+                pass
+        try:
+            return self.runner.run(call)
+        finally:
+            if act == "delegate" and handle is not None \
+                    and getattr(handle, "action_id", ""):
+                try:
+                    if old_parent is None:
+                        delattr(self.cfg, "_action_parent_action_id")
+                    else:
+                        self.cfg._action_parent_action_id = old_parent
+                except Exception:
+                    pass
+
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
         prose_turns = getattr(self, "_prose_turns", None)
@@ -3840,18 +4238,49 @@ class _Loop:
 
         def emit_call(call: ToolCall) -> None:
             res.tool_calls += 1
+            self._begin_tool_action(call)
             self.emit("tool_call", name=call.name, id=call.id,
                       args=_brief(call.arguments))
 
         def merge_outcome(index: int, call: ToolCall,
                           outcome: ToolOutcome) -> None:
             nonlocal progressed, finished, stop
+            self._finish_tool_action(call, outcome)
             adaptive_on = bool(getattr(self.cfg, "adaptive_execution", False))
             sig = (_action_fingerprint(call, self.ws.revision)
                    if adaptive_on else _signature(call, self.ws.revision))
             novel = sig not in self.seen
             self.seen.add(sig)
             oscillating = False
+            if self._economy is not None:
+                # WP-9306 §3: bounded repeated-identical-call enforcement,
+                # compact failure history and read-context registration
+                # (objective observations only -- never savings claims).
+                if not novel:
+                    allowed = self._economy.record_repeated_identical_call()
+                    if not allowed and not stop:
+                        stop = STOP_ECONOMY_LIMIT
+                        res.error = ("stopped: economy repeated-identical-call "
+                                     "limit ("
+                                     f"{self._economy.limits.max_repeated_identical_calls}"
+                                     ") reached")
+                if outcome.text.startswith("ERROR: economy execution bound"):
+                    self._economy_tool_refusals += 1
+                    if self._economy_tool_refusals >= 2 and not stop:
+                        stop = STOP_ECONOMY_LIMIT
+                        res.error = ("stopped: economy tool-call bound reached "
+                                     "repeatedly without progress")
+                if not outcome.ok and call.name in ("run_test", "run",
+                                                    "edit_file", "write_file"):
+                    log = tools_nav.failure_log_for(self.cfg)
+                    if log is not None:
+                        log.record(call.name, outcome.text[:200],
+                                   source_range=str(
+                                       getattr(outcome, "file", "") or ""))
+                key = getattr(outcome, "economy_read_key", ()) or ()
+                if key:
+                    tools_nav.register_read_in_context(self._economy.state_id,
+                                                       key)
             if outcome.staged or (outcome.ok and call.name in (
                     "edit_file", "write_file", "delete_file", "move")):
                 ws_fp = _workspace_state_fingerprint(self.ws)
@@ -3916,10 +4345,81 @@ class _Loop:
                 "[cancelled before this call ran]" if stop == STOP_CANCELLED
                 else "[skipped: the run already ended this turn]")
 
+        def _effect_ledger():
+            led = getattr(self.cfg, "_effect_ledger", None)
+            if led is not None:
+                return led
+            path = getattr(self.cfg, "_effect_ledger_path", "") or ""
+            if not path:
+                return None
+            from . import provider_execution as _pe
+            led = _pe.CommittedEffectLedger(path)
+            try:
+                setattr(self.cfg, "_effect_ledger", led)
+            except Exception:
+                pass
+            return led
+
         def invoke(call: ToolCall) -> ToolOutcome:
             if call.name == "finish":
                 return self._finish(call)
-            return self.runner.run(call)
+            ledger = _effect_ledger()
+            if ledger is None:
+                return self.runner.run(call)
+            from . import provider_execution as _pe
+            raw_args = json.dumps(call.arguments or {}, sort_keys=True,
+                                  ensure_ascii=False, default=str)
+            call_like = {"id": str(call.id or ""), "name": call.name,
+                         "arguments_json": raw_args}
+            request_key = str(
+                getattr(self.cfg, "_effect_request_key", "") or
+                getattr(self.cfg, "_root_task_id", "") or "interleaved")
+            key = _pe.call_effect_key(request_key, call_like)
+            fp = _pe.call_fingerprint(call_like)
+
+            def _run_and_serialize() -> dict:
+                outcome = self.runner.run(call)
+                if outcome.ok and call.name in (
+                        "edit_file", "write_file", "delete_file", "move"):
+                    try:
+                        self.ws.commit()
+                    except Exception:
+                        pass
+                return {
+                    "text": outcome.text, "ok": outcome.ok,
+                    "staged": outcome.staged,
+                    "gate_errors": list(outcome.gate_errors),
+                    "rolled_back": outcome.rolled_back,
+                    "file": outcome.file, "finish": outcome.finish,
+                    "summary": outcome.summary,
+                    "economy_read_key": list(outcome.economy_read_key),
+                }
+
+            try:
+                receipt = ledger.apply_once(
+                    key, _run_and_serialize, fingerprint=fp,
+                    metadata={"request_key": request_key,
+                              "name": call.name,
+                              "logical_effect_identity": key})
+            except _pe.EffectUncertainError as exc:
+                return ToolOutcome(
+                    "ERROR: durable effect is uncertain; automatic replay is "
+                    f"refused ({exc})", ok=False)
+            except _pe.EffectConflictError as exc:
+                return ToolOutcome(
+                    f"ERROR: durable effect conflict ({exc})", ok=False)
+            data = receipt.result if isinstance(receipt.result, dict) else {}
+            return ToolOutcome(
+                text=str(data.get("text") or ""),
+                ok=bool(data.get("ok", True)),
+                staged=bool(data.get("staged", False)),
+                gate_errors=list(data.get("gate_errors") or []),
+                rolled_back=bool(data.get("rolled_back", False)),
+                file=str(data.get("file") or ""),
+                finish=bool(data.get("finish", False)),
+                summary=str(data.get("summary") or ""),
+                economy_read_key=tuple(data.get("economy_read_key") or ()),
+            )
 
         index = 0
         while index < len(calls):
@@ -3954,7 +4454,8 @@ class _Loop:
                         submitted.append((
                             offset,
                             call,
-                            executor.submit(ctx.run, self.runner.run, call),
+                            executor.submit(ctx.run,
+                                            self._run_call_with_parent, call),
                         ))
                     outcomes: list[tuple[int, ToolCall, ToolOutcome]] = []
                     for offset, call, future in submitted:
@@ -3986,14 +4487,46 @@ class _Loop:
             call = calls[index]
             emit_call(call)
             try:
-                outcome = invoke(call)
+                if call.name in ("finish",):
+                    outcome = invoke(call)
+                else:
+                    entry = self._pending_calls.get(str(call.id))
+                    handle = entry.get("handle") if entry else None
+                    act = entry.get("action") if entry else None
+                    old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+                    if act == "delegate" and handle is not None \
+                            and getattr(handle, "action_id", ""):
+                        try:
+                            self.cfg._action_parent_action_id = handle.action_id
+                        except Exception:
+                            pass
+                    try:
+                        outcome = invoke(call)
+                    finally:
+                        if act == "delegate" and handle is not None \
+                                and getattr(handle, "action_id", ""):
+                            try:
+                                if old_parent is None:
+                                    delattr(self.cfg, "_action_parent_action_id")
+                                else:
+                                    self.cfg._action_parent_action_id = old_parent
+                            except Exception:
+                                pass
             except Exception as exc:
                 outcome = ToolOutcome(
                     f"ERROR: `{call.name}` failed unexpectedly "
                     f"({type(exc).__name__}: {str(exc)[:200]}).", ok=False)
+            self._finish_tool_action(call, outcome)
             merge_outcome(index, call, outcome)
             index += 1
 
+        for _entry in list(self._pending_calls.values()):
+            if not _entry.get("done"):
+                try:
+                    _entry["handle"].finish(ok=False)
+                except Exception:
+                    pass
+                _entry["done"] = True
         full_calls = list(calls)
         for extra in turn.tool_calls[MAX_CALLS_PER_TURN:]:
             full_calls.append(extra)
@@ -4140,9 +4673,35 @@ class _Loop:
                                  "reached",
                     STOP_CANCELLED: "cancelled",
                     STOP_TRUNCATED: "stopped: generation truncated before completion",
+                     STOP_ECONOMY_LIMIT: "stopped: economy execution bound "
+                                         "reached (provider attempts / tool "
+                                         "calls / repeated identical calls / "
+                                         "reasoning)",
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
+        if self._economy is not None:
+            # WP-9306 §3: expose the objective counter snapshot (telemetry /
+            # explanation surface). Counters are observations, never savings.
+            self.emit("economy_counters",
+                      **self._economy.snapshot_counters())
+        if self._action_recorder is not None and res.summary:
+            self._action_recorder.note_reply(res.summary)
+            if not self._action_reply_recorded:
+                tw = self._turn_window or (None, None, None, None)
+                h = action_log_mod.begin(
+                    self.cfg, phase="answer", action="reply",
+                    source="interleaved",
+                    start_epoch=tw[0], start_mono=tw[1],
+                    meta={"streamed": False,
+                          "truncated": bool(res.incomplete)})
+                if h.recorder is not None:
+                    h.finish(
+                        ok=bool(res.ok),
+                        citation=action_log_mod.reply_has_citation(res.summary),
+                        end_epoch=tw[2], end_mono=tw[3],
+                        meta={"streamed": False,
+                              "truncated": bool(res.incomplete)})
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,

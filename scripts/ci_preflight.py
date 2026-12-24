@@ -7,7 +7,7 @@ CI validation used both locally and by ``.github/workflows/ci.yml``:
 * ``select-shard`` splits the discovered test files into deterministic,
   disjoint and exhaustive shards (POSIX-normalized, including on Windows)
   and never selects the serial-only modules under xdist.
-* ``select-serial`` prints the three serial-only modules once for the
+* ``select-serial`` prints the serial-only modules once for the
   non-xdist ``-n 0`` step.
 * ``validate-ci`` checks workflow YAML syntax, the full CI job coverage,
   matrix/shard consistency, serial-step placement, Playwright cache/version
@@ -16,6 +16,9 @@ CI validation used both locally and by ``.github/workflows/ci.yml``:
   workflow wiring) with an actionable mismatch diagnostic.
 * ``wheel`` validates the pyproject wheel manifest and, when a wheel is
   supplied, the actual wheel archive contents.
+* ``portability`` runs the WP-9620 AST checks over the test suite (capability
+  guards, parametrization shadowing autouse resets, raw path assertions and
+  Windows fixture empty-root assumptions).
 * ``preflight`` computes the changed-area checks (lint targets, affected
   tests, workflow/browser/wheel validation and selective quality gates) and
   runs them unless ``--dry-run`` is used.
@@ -29,6 +32,7 @@ installation.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import itertools
@@ -44,12 +48,25 @@ from typing import Any, Iterable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = ".github/workflows/ci.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 
 SERIAL_ONLY_TESTS: tuple[str, ...] = (
     "tests/test_wp9101_scale_bench.py",
     "tests/test_wp9311_index_links.py",
     "tests/test_buglog2_validation.py",
 )
+
+# Wall-clock gates inside otherwise-sharded modules are selected serially by
+# node id and explicitly deselected from the xdist shard step (no overlap).
+SERIAL_ONLY_NODES: tuple[str, ...] = (
+    "tests/test_wp9102_state_polling.py::test_api_state_p95_under_40ms_on_1000_file_repo",
+)
+
+# WP-9620: committed-scope CI preflight keeps small diffs targeted, but a
+# large merge that selects most of the suite defers the duplicate test run to
+# the required full matrix. Workflow validation, lint, portability and wheel
+# checks still run; CI logs the selection size and share.
+COMMITTED_TEST_SELECTION_THRESHOLD = 0.5
 
 REQUIRED_JOBS: tuple[str, ...] = (
     "preflight",
@@ -84,6 +101,8 @@ _MIN_ACTION_MAJORS = {
     "actions/setup-python": 6,
     "actions/cache": 5,
     "actions/attest-build-provenance": 4,
+    "actions/upload-artifact": 4,
+    "actions/download-artifact": 4,
 }
 
 _TEST_DOCS_PATHS = (
@@ -191,9 +210,11 @@ def select_shard(
 
 
 def serial_only_tests(root: str | Path = REPO_ROOT) -> list[str]:
-    """The serial-only modules (normalized), including missing ones for
-    diagnostics; callers validate existence separately."""
-    return sorted(normalize_path(item) for item in SERIAL_ONLY_TESTS)
+    """The serial-only modules and wall-clock nodes (normalized), including
+    missing ones for diagnostics; callers validate existence separately."""
+    return sorted(
+        [normalize_path(item) for item in SERIAL_ONLY_TESTS]
+        + [normalize_path(item) for item in SERIAL_ONLY_NODES])
 
 
 def shard_manifest(
@@ -247,6 +268,7 @@ def shard_manifest(
         "serial_expected": serial_expected,
         "serial_present": serial_present,
         "serial_missing": serial_missing,
+        "serial_nodes": [normalize_path(item) for item in SERIAL_ONLY_NODES],
         "single": single,
         "windows_total": int(windows_total),
         "windows": windows,
@@ -257,6 +279,634 @@ def shard_manifest(
                    for key, files in sorted(windows.items())]
             ).encode("utf-8")
         ).hexdigest(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Portability AST checks (WP-9620)
+# ---------------------------------------------------------------------------
+
+_CAPABILITY_CALLS = {
+    "create_isolated_environment": "native --isolated",
+    "apply_isolated_environment": "native --isolated",
+    "enforce_isolated": "native --isolated",
+    "enforce_after_parse": "native --isolated",
+    "cleanup_isolated_environment": "native --isolated",
+    "_OwnerBroker": "os.fork",
+    "OwnerBroker": "os.fork",
+}
+_FORK_CALLS = {"fork", "forkpty"}
+_GUARD_TOKENS = (
+    "platform", "os.name", "hasattr", "supports", "available_backends",
+    "MODE_ISOLATED", "fork", "geteuid", "skip",
+)
+_POSIX_MODE_LITERALS = {0o700, 0o600, 0o640, 0o644, 0o755, 0o777, 0o444, 0o555}
+# Existing tests that intentionally assert an OS-native path string (argv
+# entries, path lists, daemon output) rather than a POSIX-serialized report.
+# New/changed tests should use .as_posix() whenever output is POSIX-shaped.
+_PATH_ASSERT_ALLOWLIST = frozenset({
+    "tests/test_autopsy_tools_v041.py",
+    "tests/test_buglog9_validation.py",
+    "tests/test_buglog_validation.py",
+    "tests/test_calibration_and_telemetry.py",
+    "tests/test_cli_bench.py",
+    "tests/test_cli_sessions_picker.py",
+    "tests/test_config_editor.py",
+    "tests/test_consolidated_followups_7_to_13.py",
+    "tests/test_debug_report.py",
+    "tests/test_desktop_app.py",
+    "tests/test_dogfood_c1_cli_tui.py",
+    "tests/test_dogfood_c1_gui_external.py",
+    "tests/test_dogfood_c2_gui_external.py",
+    "tests/test_dogfood_c3_gui_review.py",
+    "tests/test_dogfood_c4_external_write.py",
+    "tests/test_dogfood_c4_misc.py",
+    "tests/test_dogfood_fixes_cli_v042.py",
+    "tests/test_dogfood_r2_fixes.py",
+    "tests/test_dogfood_r3_fixes.py",
+    "tests/test_dogfood_v051.py",
+    "tests/test_dogfood_v051_fixes_a.py",
+    "tests/test_dogfood_v051_fixes_b.py",
+    "tests/test_dogfood_v051_fixes_c.py",
+    "tests/test_env_resolve_v041.py",
+    "tests/test_external_read.py",
+    "tests/test_external_write_security.py",
+    "tests/test_external_write_ui_and_desktop.py",
+    "tests/test_gui.py",
+    "tests/test_gui_no_project.py",
+    "tests/test_isolation.py",
+    "tests/test_lang_gates_v051.py",
+    "tests/test_leaderboard.py",
+    "tests/test_local_service_broker.py",
+    "tests/test_loop.py",
+    "tests/test_lsp_gate_v041.py",
+    "tests/test_multi_repo.py",
+    "tests/test_multimodal_input.py",
+    "tests/test_recipe_doctor_safemode_v042.py",
+    "tests/test_recover_cli_v041.py",
+    "tests/test_registry.py",
+    "tests/test_remaining.py",
+    "tests/test_reported_defects.py",
+    "tests/test_reset.py",
+    "tests/test_review_provenance.py",
+    "tests/test_sandbox_dynamic_mounts.py",
+    "tests/test_sandbox_parity.py",
+    "tests/test_scheduler_watcher_v042.py",
+    "tests/test_scoped_allowlist.py",
+    "tests/test_scorecard.py",
+    "tests/test_scorecard_v2.py",
+    "tests/test_security_audit.py",
+    "tests/test_security_audit_dag.py",
+    "tests/test_semantic_router.py",
+    "tests/test_session_isolation.py",
+    "tests/test_skill_doctor_and_pkg_eval.py",
+    "tests/test_skills_and_consolidation.py",
+    "tests/test_smoke.py",
+    "tests/test_sprint_p_surgical_ast.py",
+    "tests/test_testsel.py",
+    "tests/test_tui.py",
+    "tests/test_tui_worktree_and_context.py",
+    "tests/test_v040_r2_fixes_cli.py",
+    "tests/test_v085_sprint2_external_and_undo.py",
+    "tests/test_v092_harnesses.py",
+    "tests/test_v093_sh1_integrity.py",
+    "tests/test_v094_durable_staged_review.py",
+    "tests/test_v094_external_effect_truth.py",
+    "tests/test_v094_first_edit_reliability.py",
+    "tests/test_v094_gui_review_recovery.py",
+    "tests/test_v094_maintenance_contracts.py",
+    "tests/test_v094_protected_host_policy.py",
+    "tests/test_v094_tui_explicit_root.py",
+    "tests/test_voice_and_rate_limit_resume.py",
+    "tests/test_webcheck.py",
+    "tests/test_windows_portability.py",
+    "tests/test_worktree_isolation.py",
+    "tests/test_wp8104_gates_runner.py",
+    "tests/test_wp9002_sandbox_hardening.py",
+    "tests/test_wp9003_recovery_atomic_review.py",
+    "tests/test_wp9007_leases_and_routers.py",
+    "tests/test_wp9014_cli_onboarding_importers_errors.py",
+    "tests/test_wp9016a_gui_desktop_fixes.py",
+    "tests/test_wp9020_rlm_and_curriculum.py",
+    "tests/test_wp9101_migrations.py",
+    "tests/test_wp9102_platform_fixes.py",
+    "tests/test_wp9103_queue_safety.py",
+    "tests/test_wp9106_desktop_pyside6.py",
+    "tests/test_wp9108_cli_git_sdk.py",
+    "tests/test_wp9108_scheduler_w036_w040.py",
+    "tests/test_wp9201a2_checkpoints_rename_lfs.py",
+    "tests/test_wp9201b1_resume_campaign_bwrap.py",
+    "tests/test_wp9201c_index_lazy_watcher.py",
+    "tests/test_wp9202c_acp_mcp_sdk_daemon.py",
+    "tests/test_wp9206a_p2_wargames.py",
+    "tests/test_wp9208b1_cli_sdk_budget_wiring.py",
+    "tests/test_wp9208b2_gui_tui_daemon_budget.py",
+    "tests/test_wp9307_carryover.py",
+    "tests/test_wp9312_requirement_evidence.py",
+    "tests/test_wp9314_root_task_continuity.py",
+    "tests/test_wp9319_telemetry_autopsy.py",
+    "tests/test_wp9507_command_aliases.py",
+    "tests/test_wp9508_08b_instance_propagation.py",
+})
+
+
+def _dotted_name(node: ast.AST) -> str:
+    parts: list[str] = []
+    cur: Any = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+def _is_call_to(node: ast.AST, names: set[str]) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    dotted = _dotted_name(node.func)
+    leaf = dotted.rsplit(".", 1)[-1]
+    return leaf in names or dotted in names
+
+
+def _is_skip_marker(node: ast.AST) -> bool:
+    """True only for an actual pytest skip/skipif/xfail marker node."""
+    for sub in ast.walk(node):
+        target: ast.AST | None = None
+        if isinstance(sub, ast.Call):
+            target = sub.func
+        elif isinstance(sub, ast.Attribute):
+            target = sub
+        if target is None:
+            continue
+        parts = _dotted_name(target).split(".")
+        if len(parts) >= 2 and parts[-2] == "mark" and parts[-1] in {
+                "skip", "skipif", "xfail"}:
+            return True
+    return False
+
+
+def _decorator_has_skip(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(_is_skip_marker(dec) for dec in func.decorator_list)
+
+
+def _module_has_skip_marker(tree: ast.AST) -> bool:
+    """Module-level ``pytestmark = pytest.mark.skip/skipif/xfail(...)``."""
+    if not isinstance(tree, ast.Module):
+        return False
+    for node in tree.body:
+        value: ast.AST | None = None
+        targets: list[ast.AST] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark"
+               for t in targets) and _is_skip_marker(value):
+            return True
+    return False
+
+
+def _function_guard_text(func: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    """Only decorators and branch conditions count as guards (not incidental
+    API calls or pytest.skip calls for unrelated symlink/setup checks)."""
+    chunks: list[str] = []
+    for dec in func.decorator_list:
+        chunks.append(ast.unparse(dec) if hasattr(ast, "unparse") else ast.dump(dec))
+    for node in ast.walk(func):
+        if isinstance(node, (ast.If, ast.While)):
+            cond = node.test
+            chunks.append(ast.unparse(cond) if hasattr(ast, "unparse") else ast.dump(cond))
+    return "\n".join(chunks)
+
+
+def _has_capability_guard(
+    func: ast.FunctionDef | ast.AsyncFunctionDef,
+    kind: str = "any",
+    *,
+    module_skip: bool = False,
+) -> bool:
+    """True when the test body/decorators guard the given capability.
+
+    POSIX chmod guards (``if os.name != "nt"``) are not sufficient guards for
+    native ``--isolated`` (macOS is POSIX but may lack a native backend), and
+    vice versa; each capability class requires its own token.
+    """
+    guard_text = _function_guard_text(func)
+    if module_skip or _decorator_has_skip(func):
+        return True
+    if kind == "isolated":
+        return any(token in guard_text for token in (
+            "MODE_ISOLATED", "supports", "available_backends",
+            "_landlock_abi", "select_backend"))
+    if kind == "fork":
+        return any(token in guard_text for token in (
+            "fork", "hasattr", "os.name", "platform"))
+    if kind == "posix_mode":
+        return any(token in guard_text for token in (
+            "os.name", "platform", "posix", "geteuid"))
+    return any(token in guard_text for token in _GUARD_TOKENS)
+
+
+def _collect_param_names(dec: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(dec, ast.Call):
+        return names
+    dotted = _dotted_name(dec.func)
+    if not dotted.endswith("parametrize"):
+        return names
+    if not dec.args:
+        return names
+    first = dec.args[0]
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        names.update(part.strip() for part in first.value.split(",") if part.strip())
+    elif isinstance(first, (ast.List, ast.Tuple)):
+        for elt in first.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                names.update(part.strip() for part in elt.value.split(",") if part.strip())
+    return names
+
+
+def _is_autouse_fixture(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in func.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        dotted = _dotted_name(dec.func)
+        if not dotted.endswith("fixture"):
+            continue
+        for kw in dec.keywords:
+            if kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return True
+    return False
+
+
+def _path_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names = {"tmp_path", "tmp_path_factory"}
+    for arg in [*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs]:
+        label = arg.arg.lower()
+        if (label in {"home", "cfg_path", "config_path", "user_config",
+                      "project_dir", "state_dir", "config_dir", "root_dir"}
+                or label.endswith(("_path", "_dir"))):
+            names.add(arg.arg)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Assign):
+                continue
+            value = node.value
+            uses_path = (
+                isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div)
+                or isinstance(value, ast.Call) and (
+                    _dotted_name(value.func).endswith(("_path", "Path", "path"))
+                    or any(_dotted_name(value.func).endswith(x)
+                           for x in ("resolve", "expanduser", "with_name", "with_suffix")))
+                or isinstance(value, ast.Attribute) and value.attr in (
+                    "parent", "resolve", "root", "config_dir", "state_dir",
+                    "identity", "home", "tmp_dir", "cfg_path")
+                or isinstance(value, ast.Name) and value.id in names
+                or isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name)
+                   and value.value.id in names
+            )
+            if uses_path:
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id not in names:
+                        names.add(target.id)
+                        changed = True
+    return names
+
+
+def _expr_uses_path_var(node: ast.AST, path_vars: set[str]) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in path_vars:
+            return True
+    return False
+
+
+def _contains_raw_path_string(node: ast.AST, path_vars: set[str]) -> bool:
+    """True when node contains str(<path>) or shlex.quote(<path>)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            dotted = _dotted_name(sub.func)
+            leaf = dotted.rsplit(".", 1)[-1]
+            if leaf == "str" and sub.args and _expr_uses_path_var(sub.args[0], path_vars):
+                return True
+            if leaf == "quote" and sub.args:
+                arg = sub.args[0]
+                if _expr_uses_path_var(arg, path_vars):
+                    # .as_posix() is the portable form and is not raw str().
+                    if not any(isinstance(x, ast.Call)
+                               and _dotted_name(x.func).endswith("as_posix")
+                               for x in ast.walk(arg)):
+                        return True
+    return False
+
+
+def _is_whole_root_listing(call: ast.Call) -> bool:
+    leaf = _dotted_name(call.func).rsplit(".", 1)[-1]
+    if leaf == "iterdir":
+        return True
+    if leaf in ("glob", "rglob"):
+        return bool(call.args) and isinstance(call.args[0], ast.Constant) \
+            and call.args[0].value in ("*", "*.*")
+    return False
+
+
+def _assert_checks_empty_root(node: ast.Assert, root_vars: set[str]) -> bool:
+    for sub in ast.walk(node.test):
+        if isinstance(sub, ast.Compare):
+            left = sub.left
+            if isinstance(left, ast.UnaryOp) and isinstance(left.op, ast.Not):
+                left = left.operand
+            if isinstance(left, ast.Call) and _is_whole_root_listing(left) \
+                    and _expr_uses_path_var(left, root_vars):
+                return True
+        if isinstance(sub, ast.Call):
+            leaf = _dotted_name(sub.func).rsplit(".", 1)[-1]
+            if leaf == "exists" and not sub.args:
+                if not _expr_uses_path_var(sub.func, root_vars):
+                    continue
+                if any(
+                    isinstance(anc, ast.UnaryOp)
+                    and isinstance(anc.op, ast.Not)
+                    and sub in ast.walk(anc.operand)
+                    for anc in ast.walk(node.test)
+                ):
+                    return True
+            if leaf in ("list", "any", "sorted", "set") and sub.args:
+                for call in ast.walk(sub.args[0]):
+                    if isinstance(call, ast.Call) and _is_whole_root_listing(call):
+                        if _expr_uses_path_var(call, root_vars):
+                            return True
+    return False
+
+
+def _is_user_file_path_expr(expr: ast.AST, file_paths: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in file_paths:
+        return True
+    if isinstance(expr, ast.Attribute):
+        if expr.attr == "USER_CONFIG":
+            return True
+        if expr.attr == "parent":
+            return False
+        if expr.attr == "resolve":
+            return _is_user_file_path_expr(expr.value, file_paths)
+    if isinstance(expr, ast.Call):
+        leaf = _dotted_name(expr.func).rsplit(".", 1)[-1]
+        if leaf == "_path" or leaf.endswith("config_path"):
+            return True
+        if leaf in {"Path", "PurePath", "expanduser", "resolve"} and expr.args:
+            return _is_user_file_path_expr(expr.args[0], file_paths)
+    return False
+
+
+def _is_user_root_dir_expr(expr: ast.AST, dir_names: set[str],
+                           file_paths: set[str]) -> bool:
+    dir_roots = {
+        "USER_STATE_DIR", "APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE",
+    }
+    if isinstance(expr, ast.Name) and expr.id in dir_names:
+        return True
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in dir_roots:
+            return True
+        if expr.attr == "parent":
+            return _is_user_file_path_expr(expr.value, file_paths)
+        if expr.attr == "resolve":
+            return _is_user_root_dir_expr(expr.value, dir_names, file_paths)
+    if isinstance(expr, ast.Call):
+        leaf = _dotted_name(expr.func).rsplit(".", 1)[-1]
+        if leaf in {"Path", "PurePath", "expanduser", "resolve"} and expr.args:
+            return _is_user_root_dir_expr(
+                expr.args[0], dir_names, file_paths)
+        if leaf in {"_path_dir", "user_state_dir", "user_config_dir"}:
+            return True
+    return False
+
+
+def _root_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Names that refer to a user-config/state directory (not a file path)."""
+    dir_names: set[str] = set()
+    file_paths: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(func):
+            if not isinstance(node, ast.Assign):
+                continue
+            value = node.value
+            suspicious_dir = _is_user_root_dir_expr(
+                value, dir_names, file_paths)
+            suspicious_file = _is_user_file_path_expr(value, file_paths)
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if suspicious_dir and target.id not in dir_names:
+                    dir_names.add(target.id)
+                    changed = True
+                if suspicious_file and target.id not in file_paths:
+                    file_paths.add(target.id)
+                    changed = True
+    return dir_names
+
+
+def _line_of(node: ast.AST) -> int:
+    return int(getattr(node, "lineno", 0) or 0)
+
+
+def _portability_findings_for_tree(
+    tree: ast.AST,
+    rel: str,
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+
+    def add(rule: str, node: ast.AST, message: str) -> None:
+        findings.append({
+            "file": normalize_path(rel),
+            "line": _line_of(node),
+            "rule": rule,
+            "message": message,
+        })
+
+    module_skip = _module_has_skip_marker(tree)
+    module_autouse: set[str] = set()
+    for node in tree.body if isinstance(tree, ast.Module) else []:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and _is_autouse_fixture(node):
+            module_autouse.add(node.name)
+    class_autouse: dict[int, set[str]] = {}
+    parents: dict[int, ast.AST] = {}
+    for parent_node in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent_node):
+            parents[id(child)] = parent_node
+        if isinstance(parent_node, ast.ClassDef):
+            class_autouse[id(parent_node)] = {
+                stmt.name for stmt in parent_node.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _is_autouse_fixture(stmt)
+            }
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        guarded = {
+            "isolated": _has_capability_guard(
+                node, "isolated", module_skip=module_skip),
+            "fork": _has_capability_guard(
+                node, "fork", module_skip=module_skip),
+            "posix_mode": _has_capability_guard(
+                node, "posix_mode", module_skip=module_skip),
+        }
+        monkeypatched_backend = any(
+            isinstance(sub, ast.Call)
+            and _dotted_name(sub.func).endswith("setattr")
+            and any(isinstance(a, ast.Constant) and a.value == "select_backend"
+                    for a in sub.args)
+            for sub in ast.walk(node)
+        )
+        # 1. Capability guards: native --isolated, os.fork, POSIX modes.
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                dotted = _dotted_name(sub.func)
+                leaf = dotted.rsplit(".", 1)[-1]
+                if leaf in _CAPABILITY_CALLS:
+                    kind = "fork" if "fork" in _CAPABILITY_CALLS[leaf].lower() \
+                        else "isolated"
+                    if not guarded[kind] and not (
+                            leaf == "enforce_isolated"
+                            and monkeypatched_backend):
+                        add(
+                            "missing-capability-guard", sub,
+                            f"{node.name}: calls {leaf} without a platform/"
+                            "capability guard (native --isolated/os.fork)")
+                if dotted.startswith(("os.", "pty.")) and leaf in _FORK_CALLS:
+                    if not guarded["fork"]:
+                        add(
+                            "missing-capability-guard", sub,
+                            f"{node.name}: calls {dotted} without an "
+                            "os.fork/POSIX guard")
+            if isinstance(sub, ast.Assert):
+                mode_literal = False
+                for cmp_node in ast.walk(sub):
+                    if isinstance(cmp_node, ast.Compare) and (
+                            isinstance(cmp_node.left, ast.Constant)
+                            and cmp_node.left.value in _POSIX_MODE_LITERALS
+                            or any(
+                                isinstance(c, ast.Constant)
+                                and c.value in _POSIX_MODE_LITERALS
+                                for c in cmp_node.comparators)):
+                        mode_literal = True
+                mode_expr = any(
+                    (isinstance(c, ast.Attribute) and c.attr in ("st_mode", "S_IMODE"))
+                    or (isinstance(c, ast.Call)
+                        and _dotted_name(c.func).endswith("S_IMODE"))
+                    or (isinstance(c, ast.BinOp) and isinstance(c.op, ast.BitAnd)
+                        and any(isinstance(x, ast.Attribute) and x.attr == "st_mode"
+                                for x in ast.walk(c)))
+                    for c in ast.walk(sub)
+                )
+                if mode_literal and mode_expr and not guarded["posix_mode"]:
+                    add(
+                        "missing-capability-guard", sub,
+                        f"{node.name}: asserts POSIX permission bits without "
+                        "an os.name/skipif guard")
+        # 2. Parametrization shadowing an autouse reset fixture (module or
+        # enclosing class scope).
+        autouse_here = set(module_autouse)
+        scope_node: ast.AST | None = node
+        while id(scope_node) in parents:
+            scope_node = parents[id(scope_node)]
+            if isinstance(scope_node, ast.ClassDef):
+                autouse_here |= class_autouse.get(id(scope_node), set())
+                break
+        for dec in node.decorator_list:
+            for pname in _collect_param_names(dec):
+                if pname in autouse_here:
+                    add(
+                        "parametrize-shadows-autouse", dec,
+                        f"{node.name}: parametrize arg {pname!r} shadows "
+                        "an autouse fixture reset")
+        # 3. Raw/shell-quoted str(Path) assertions.
+        if normalize_path(rel) not in _PATH_ASSERT_ALLOWLIST:
+            path_vars = _path_vars_for_function(node)
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Assert):
+                    continue
+                test = sub.test
+                for cmp_node in ast.walk(test):
+                    if not isinstance(cmp_node, ast.Compare):
+                        continue
+                    for op, comparator in zip(cmp_node.ops, cmp_node.comparators):
+                        if not isinstance(op, (ast.In, ast.Eq)):
+                            continue
+                        if _contains_raw_path_string(cmp_node.left, path_vars) or                                 _contains_raw_path_string(comparator, path_vars):
+                            add(
+                                "raw-path-assertion", sub,
+                                f"{node.name}: asserts raw str(Path)/shlex.quote "
+                                "path against serialized output; use .as_posix()")
+                            break
+                    else:
+                        continue
+                    break
+        # 4. Empty-root assumptions where Windows fixtures create APPDATA/LOCALAPPDATA.
+        root_vars = _root_vars_for_function(node)
+        if root_vars:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Assert) and _assert_checks_empty_root(sub, root_vars):
+                    add(
+                        "empty-root-assumption", sub,
+                        f"{node.name}: assumes user-config/state root is empty or "
+                        "missing; snapshot before/after instead (Windows fixtures "
+                        "create APPDATA/LOCALAPPDATA)")
+    return findings
+
+
+def check_portability(
+    root: str | Path = REPO_ROOT,
+    paths: Sequence[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Lightweight AST portability checks over the test suite (WP-9620)."""
+    base = Path(root).resolve()
+    if paths is not None:
+        rels = [normalize_path(p) for p in paths]
+    else:
+        rels = discover_test_files(base)
+    findings: list[dict[str, Any]] = []
+    errors: list[str] = []
+    checked: list[str] = []
+    for rel in rels:
+        if not rel.endswith(".py"):
+            continue
+        path = base / rel
+        if not path.is_file():
+            continue
+        checked.append(rel)
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source, filename=rel)
+        except (OSError, SyntaxError) as exc:
+            errors.append(f"{rel}: cannot parse for portability checks: {exc}")
+            continue
+        for finding in _portability_findings_for_tree(tree, rel):
+            findings.append(finding)
+    rule_counts: dict[str, int] = {}
+    for finding in findings:
+        rule_counts[finding["rule"]] = rule_counts.get(finding["rule"], 0) + 1
+        errors.append(
+            f"{finding['file']}:{finding['line']}: [{finding['rule']}] "
+            f"{finding['message']}")
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "findings": findings,
+        "checked_files": len(checked),
+        "rule_counts": rule_counts,
     }
 
 
@@ -675,6 +1325,11 @@ def _validate_ci_workflow(
                     errors.append(
                         "ci.yml: serial-only module listed in sharded test step: "
                         f"{serial}")
+            for node in SERIAL_ONLY_NODES:
+                if f"--deselect {node}" not in shard_run:
+                    errors.append(
+                        "ci.yml: sharded test step must deselect serial-only "
+                        f"wall-clock node: {node}")
             env = shard_steps[0].get("env")
             if not isinstance(env, dict) or "SHARD" not in env or "TOTAL_SHARDS" not in env:
                 errors.append(
@@ -774,6 +1429,348 @@ def _validate_ci_workflow(
                 "ci.yml: preflight job must validate workflows/shards/assets")
 
 
+def _workflow_on_block(data: Mapping[str, Any]) -> Any:
+    for key in ("on", True, "True"):
+        if key in data:
+            return data[key]
+    return None
+
+
+def _validate_release_action_ref(uses: str, errors: list[str], rel: str) -> None:
+    if not isinstance(uses, str) or "@" not in uses:
+        return
+    action, ref = uses.rsplit("@", 1)
+    if action.startswith("./"):
+        return
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return
+    if action.startswith("actions/"):
+        match = re.fullmatch(r"v(\d+)(?:\.\d+)*", ref)
+        if match is None:
+            errors.append(
+                f"{rel}: action {uses} is not pinned to an immutable commit "
+                "SHA or major version tag")
+            return
+        minimum = _MIN_ACTION_MAJORS.get(action)
+        if minimum is not None and int(match.group(1)) < minimum:
+            errors.append(
+                f"{rel}: {action}@v{match.group(1)} is older than required "
+                f"minimum v{minimum}")
+        return
+    # Third-party actions: immutable commit SHA or an exact release tag.
+    # Mutable branches (release/v1, main, master) and bare unpinned refs are
+    # rejected. Commit-SHA resolution requires network access; exact tags are
+    # the documented offline fallback until SHAs can be verified.
+    if re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", ref):
+        return
+    errors.append(
+        f"{rel}: third-party action {uses} must be pinned to an immutable "
+        "commit SHA or exact release tag (mutable branch refs are forbidden)")
+
+
+def validate_release_workflow_data(
+    data: Mapping[str, Any],
+    errors: list[str] | None = None,
+    *,
+    rel: str = RELEASE_WORKFLOW,
+) -> list[str]:
+    """Enforce the WP-9319 release.yml integrity invariants on parsed YAML."""
+    errors = [] if errors is None else errors
+
+    on_block = _workflow_on_block(data)
+    if not isinstance(on_block, Mapping):
+        errors.append(f"{rel}: missing 'on' trigger mapping")
+    else:
+        dispatch = on_block.get("workflow_dispatch")
+        if dispatch is None:
+            errors.append(f"{rel}: missing workflow_dispatch trigger")
+        else:
+            inputs = dispatch.get("inputs") if isinstance(dispatch, Mapping) else None
+            if not isinstance(inputs, Mapping):
+                inputs = {}
+            for name in (
+                "promote_tag", "expected_commit", "expected_wheel_sha256",
+                "expected_sdist_sha256", "build_run_id",
+                "approve_publication",
+            ):
+                if name not in inputs:
+                    errors.append(
+                        f"{rel}: workflow_dispatch input {name!r} is missing")
+            approve = inputs.get("approve_publication")
+            if isinstance(approve, Mapping):
+                options = approve.get("options") or []
+                if "approve" not in options:
+                    errors.append(
+                        f"{rel}: approve_publication options must include "
+                        "'approve'")
+                if approve.get("default") != "deny":
+                    errors.append(
+                        f"{rel}: approve_publication default must be 'deny'")
+            else:
+                errors.append(
+                    f"{rel}: approve_publication input must be a choice")
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        errors.append(f"{rel}: jobs must be a mapping")
+        return errors
+    for required_job in ("build", "publish"):
+        if required_job not in jobs:
+            errors.append(f"{rel}: required job {required_job!r} is missing")
+    if not isinstance(jobs.get("build"), dict) or not isinstance(
+            jobs.get("publish"), dict):
+        return errors
+
+    build_job = jobs["build"]
+    publish_job = jobs["publish"]
+    all_steps: list[dict[str, Any]] = []
+    for job in jobs.values():
+        if isinstance(job, Mapping):
+            all_steps.extend(_job_steps(job))
+    all_runs = "\n".join(_step_run(step) for step in all_steps)
+
+    # No in-place README mutation during build.
+    if re.search(
+            r"readme\.write_text|_rewrite_html_img|_rewrite_md_img|"
+            r"_rewrite_md_link", all_runs):
+        errors.append(
+            f"{rel}: build must not mutate README.md in place")
+
+    # Action pinning across the workflow.
+    for step in all_steps:
+        uses = step.get("uses")
+        if isinstance(uses, str):
+            _validate_release_action_ref(uses, errors, rel)
+
+    # Tag pushes must never publish.
+    cond = str(publish_job.get("if") or "")
+    if not re.search(
+            r"github\.event_name\s*==\s*['\"]workflow_dispatch['\"]", cond):
+        errors.append(
+            f"{rel}: publish must require github.event_name == "
+            "'workflow_dispatch'")
+    if not re.search(
+            r"inputs\.approve_publication\s*==\s*['\"]approve['\"]", cond):
+        errors.append(
+            f"{rel}: publish must require inputs.approve_publication == "
+            "'approve'")
+    base_inputs = {
+        "promote_tag": "v0.9.6",
+        "expected_commit": "a" * 40,
+        "expected_wheel_sha256": "b" * 64,
+        "expected_sdist_sha256": "c" * 64,
+        "build_run_id": "12345",
+        "approve_publication": "approve",
+    }
+    contexts = {
+        "dispatch_approve": {
+            "github": {"event_name": "workflow_dispatch",
+                       "ref": "refs/heads/main"},
+            "inputs": dict(base_inputs),
+        },
+        "dispatch_deny": {
+            "github": {"event_name": "workflow_dispatch",
+                       "ref": "refs/heads/main"},
+            "inputs": {**base_inputs, "approve_publication": "deny"},
+        },
+        "tag_push": {
+            "github": {"event_name": "push", "ref": "refs/tags/v0.9.6"},
+            # Even if an approval-like input were present, a tag push must
+            # still be refused by the event_name condition.
+            "inputs": dict(base_inputs),
+        },
+    }
+    expected = {"dispatch_approve": True, "dispatch_deny": False,
+                "tag_push": False}
+    for name, context in contexts.items():
+        try:
+            result = evaluate_condition(cond, context)
+        except ValueError as exc:
+            errors.append(f"{rel}: cannot evaluate publish condition: {exc}")
+            break
+        if result is not expected[name]:
+            errors.append(
+                f"{rel}: publish condition must evaluate to "
+                f"{str(expected[name]).lower()} for {name} context")
+
+    env = publish_job.get("environment")
+    env_name = env.get("name") if isinstance(env, Mapping) else env
+    if env_name != "release-publication":
+        errors.append(
+            f"{rel}: publish must use environment 'release-publication'")
+    permissions = publish_job.get("permissions") or {}
+    if not isinstance(permissions, Mapping) or \
+            permissions.get("id-token") != "write":
+        errors.append(
+            f"{rel}: publish must request id-token: write for OIDC publishing")
+
+    publish_steps = _job_steps(publish_job)
+    publish_run = "\n".join(_step_run(step) for step in publish_steps)
+    publish_blob = json.dumps(publish_job, default=str)
+    full_blob = json.dumps(data, default=str)
+
+    # Trusted validator code must come from main while notes come from the
+    # tagged commit.
+    checkout_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith("actions/checkout@")
+    ]
+    if not checkout_steps or not any(
+            isinstance(step.get("with"), Mapping)
+            and step["with"].get("ref") == "main"
+            for step in checkout_steps):
+        errors.append(
+            f"{rel}: publish must checkout the trusted validator from main")
+
+    if "--clobber" in full_blob:
+        errors.append(f"{rel}: --clobber is forbidden")
+    if "--skip-existing" in all_runs:
+        errors.append(f"{rel}: --skip-existing is forbidden")
+
+    # skip-existing must be explicitly false on the PyPI publish action.
+    pypi_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith(
+            "pypa/gh-action-pypi-publish@")
+    ]
+    for step in publish_steps:
+        with_block = step.get("with")
+        if isinstance(with_block, Mapping) and "skip-existing" in with_block:
+            value = with_block.get("skip-existing")
+            if value is True or str(value).strip().lower() in (
+                    "true", "yes", "1"):
+                errors.append(
+                    f"{rel}: skip-existing: true is forbidden")
+    if pypi_steps:
+        for step in pypi_steps:
+            with_block = step.get("with")
+            if not isinstance(with_block, Mapping):
+                errors.append(
+                    f"{rel}: PyPI publish step must set skip-existing: false")
+                continue
+            value = with_block.get("skip-existing")
+            if not (value is False or str(value).strip().lower() == "false"):
+                errors.append(
+                    f"{rel}: PyPI publish step must set skip-existing: false")
+
+    # External owner digest verification.
+    for token in (
+        "expected_commit", "expected_wheel_sha256",
+        "expected_sdist_sha256", "build_run_id",
+    ):
+        if token not in publish_blob:
+            errors.append(
+                f"{rel}: publish must verify/use {token}")
+    if not re.search(r"hashlib\.sha256|sha256sum", publish_blob):
+        errors.append(
+            f"{rel}: publish must verify actual artifact SHA-256 digests")
+    if not re.search(r"git\s+(?:rev-parse|rev-list)", publish_run):
+        errors.append(
+            f"{rel}: publish must bind the tag to the expected commit")
+
+    # Trusted validator re-verification and CI-green gate.
+    if not re.search(r"evidence_validator\.py\s+manifest\s+verify",
+                     publish_run):
+        errors.append(
+            f"{rel}: publish must run evidence_validator.py manifest verify")
+    if "ci.yml" not in publish_run or not (
+            "--workflow ci.yml" in publish_run
+            or "--workflow=ci.yml" in publish_run):
+        errors.append(
+            f"{rel}: publish must verify the required ci.yml run")
+    for token in ("conclusion", "success", "headSha"):
+        if token not in (publish_run + publish_blob):
+            errors.append(
+                f"{rel}: publish CI gate must check {token}")
+
+    # Release notes must come from the tagged commit, never default-branch
+    # working tree CHANGELOG.md.
+    if not re.search(
+            r"git\s+show\s+[^\n]*\$\{?COMMIT\}?:CHANGELOG\.md",
+            publish_run):
+        errors.append(
+            f"{rel}: release notes must be read from the tagged commit "
+            "(`git show \"${COMMIT}:CHANGELOG.md\"`)")
+
+    # Existing published GitHub Releases must fail closed (no overwrite).
+    if "gh release upload" in publish_run:
+        errors.append(
+            f"{rel}: publish must not upload/overwrite existing release "
+            "assets")
+    if "gh release create" in publish_run:
+        if "gh release view" not in publish_run or "exit 1" not in publish_run:
+            errors.append(
+                f"{rel}: publish must refuse an existing GitHub Release")
+
+    # Explicit provenance run id for artifact download + artifact minimums.
+    download_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith(
+            "actions/download-artifact@")
+    ]
+    if not download_steps:
+        errors.append(
+            f"{rel}: publish must download the prebuilt bundle with "
+            "actions/download-artifact")
+    for step in download_steps:
+        uses = str(step.get("uses"))
+        match = re.search(r"@v(\d+)", uses)
+        if match and int(match.group(1)) < 4:
+            errors.append(
+                f"{rel}: actions/download-artifact must be v4 or newer")
+        with_block = step.get("with")
+        run_id = with_block.get("run-id") if isinstance(
+            with_block, Mapping) else None
+        if not isinstance(run_id, str) or "build_run_id" not in run_id:
+            errors.append(
+                f"{rel}: download-artifact must use explicit build_run_id "
+                "provenance")
+    upload_steps = [
+        step for step in _job_steps(build_job)
+        if str(step.get("uses") or "").startswith(
+            "actions/upload-artifact@")
+    ]
+    if not upload_steps:
+        errors.append(
+            f"{rel}: build must upload the prebuilt bundle with "
+            "actions/upload-artifact")
+    for step in upload_steps:
+        uses = str(step.get("uses"))
+        match = re.search(r"@v(\d+)", uses)
+        if match and int(match.group(1)) < 4:
+            errors.append(
+                f"{rel}: actions/upload-artifact must be v4 or newer")
+
+    # Any other job must not publish (tag push safety).
+    for job_id, job in jobs.items():
+        if job_id == "publish" or not isinstance(job, Mapping):
+            continue
+        blob = json.dumps(job, default=str)
+        if any(token in blob for token in (
+                "gh-action-pypi-publish", "twine upload",
+                "gh release create", "gh release upload")):
+            errors.append(
+                f"{rel}: job {job_id!r} contains publishing steps; only the "
+                "manual approval-gated publish job may publish")
+
+    # SBOMs must be generated from an isolated venv with the exact wheel.
+    if "cyclonedx-py" in all_runs:
+        if "python -m venv" not in all_runs or not re.search(
+                r"pip install[^\n]*dist/\*\.whl", all_runs):
+            errors.append(
+                f"{rel}: SBOM generation must use an isolated venv installing "
+                "the exact built wheel")
+        if re.search(r"(?m)^\s*cyclonedx-py\s+environment", all_runs):
+            errors.append(
+                f"{rel}: cyclonedx-py must not run against the build-tooling "
+                "environment")
+        if not re.search(r"venv/bin/cyclonedx-py\s+environment", all_runs):
+            errors.append(
+                f"{rel}: SBOM generation must invoke cyclonedx-py from the "
+                "isolated venv")
+    return errors
+
+
 def validate_workflows(root: str | Path = REPO_ROOT) -> dict[str, Any]:
     """Validate every workflow file plus the complete CI matrix/selection."""
     base = Path(root).resolve()
@@ -804,9 +1801,16 @@ def validate_workflows(root: str | Path = REPO_ROOT) -> dict[str, Any]:
             errors.append(f"{CI_WORKFLOW}: missing or unparsable")
     else:
         _validate_ci_workflow(parsed[ci_rel], base, errors)
+    release_rel = normalize_path(RELEASE_WORKFLOW)
+    if release_rel not in parsed:
+        if not any(RELEASE_WORKFLOW in msg for msg in errors):
+            errors.append(f"{RELEASE_WORKFLOW}: missing or unparsable")
+    else:
+        validate_release_workflow_data(parsed[release_rel], errors,
+                                       rel=release_rel)
     return {
         "ok": not errors,
-        "errors": errors,
+        "errors": sorted(set(errors)),
         "warnings": warnings,
         "files": sorted(parsed),
     }
@@ -1266,7 +2270,7 @@ def compute_affected_tests(
             selected.add(rel)
         if rel.startswith("docs/") or posixpath.basename(rel) in {
                 "README.md", "QUICKSTART.md", "MODEL_GUIDE.md",
-                "TECHNIQUES.md", "CHANGELOG.md", "RELEASE.md",
+                "TECHNIQUES.md", "CHANGELOG.md",
                 "README.es.md", "QUICKSTART.es.md",
                 "MODEL_GUIDE.es.md", "TECHNIQUES.es.md"}:
             for candidate in (
@@ -1316,6 +2320,7 @@ def build_preflight_plan(
     *,
     wheel_paths: Sequence[str | Path] = (),
     dist_dir: str | Path | None = None,
+    scope: str = "local",
 ) -> dict[str, Any]:
     base = Path(root).resolve()
     changed_norm = sorted({normalize_path(item) for item in changed if normalize_path(item)})
@@ -1332,9 +2337,22 @@ def build_preflight_plan(
     serial = set(SERIAL_ONLY_TESTS)
     affected_serial = [t for t in affected if t in serial]
     affected_parallel = [t for t in affected if t not in serial]
+    all_tests = discover_test_files(base)
+    total_tests = len(all_tests)
+    selected_count = len(affected)
+    selection_share = (selected_count / total_tests) if total_tests else 0.0
+    deferred_tests: list[str] = []
+    tests_deferred = False
+    if (scope == "committed" and selected_count
+            and selection_share > COMMITTED_TEST_SELECTION_THRESHOLD):
+        tests_deferred = True
+        deferred_tests = list(affected)
+        affected_serial = []
+        affected_parallel = []
     workflow_report = validate_workflows(base)
     browser_report = check_browser_install(base, require=False)
     wheel_report = check_wheels(base, wheel_paths=wheel_paths, dist_dir=dist_dir)
+    portability_report = check_portability(base)
     quality_relevant = bool(
         any(rel.startswith(("pedacito/", "scripts/")) or rel == "pyproject.toml"
             for rel in changed_norm)
@@ -1375,7 +2393,25 @@ def build_preflight_plan(
         workflow_report["errors"]
         + browser_report.get("errors", [])
         + wheel_report["errors"]
+        + portability_report["errors"]
     )
+    selection_log = (
+        f"preflight selection: scope={scope} changed={len(changed_norm)} "
+        f"tests={selected_count}/{total_tests} "
+        f"share={selection_share:.1%} "
+        f"threshold={COMMITTED_TEST_SELECTION_THRESHOLD:.0%} "
+        f"deferred={len(deferred_tests)}")
+    selection = {
+        "scope": scope,
+        "changed_files": len(changed_norm),
+        "selected_tests": selected_count,
+        "total_tests": total_tests,
+        "share": round(selection_share, 4),
+        "threshold": COMMITTED_TEST_SELECTION_THRESHOLD,
+        "capped": tests_deferred,
+        "deferred_tests": deferred_tests,
+        "log": selection_log,
+    }
     return {
         "ok": not static_errors,
         "root": normalize_path(base),
@@ -1384,6 +2420,15 @@ def build_preflight_plan(
         "affected_tests": affected,
         "affected_tests_parallel": affected_parallel,
         "affected_tests_serial": affected_serial,
+        "deferred_tests": deferred_tests,
+        "tests_deferred": tests_deferred,
+        "selection": selection,
+        "portability": {
+            "ok": portability_report["ok"],
+            "errors": portability_report["errors"],
+            "checked_files": portability_report["checked_files"],
+            "rule_counts": portability_report["rule_counts"],
+        },
         "quality_gate_relevant": quality_relevant,
         "workflows": {
             "ok": workflow_report["ok"],
@@ -1470,6 +2515,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_root(validate)
     validate.add_argument("--json", action="store_true")
 
+    portability = sub.add_parser(
+        "portability", help="Run WP-9620 AST portability checks over tests.")
+    _add_common_root(portability)
+    portability.add_argument("--files", nargs="*", default=None,
+                             help="specific test files to inspect")
+    portability.add_argument("--json", action="store_true")
+
     browser = sub.add_parser("browser", help="Validate Playwright/Chromium version wiring.")
     _add_common_root(browser)
     browser.add_argument("--require", action="store_true",
@@ -1524,7 +2576,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "select-serial":
         root = Path(args.root).resolve()
         files = serial_only_tests(root)
-        missing = [item for item in files if not (root / item).is_file()]
+        missing = [
+            item for item in files
+            if not (root / item.split("::", 1)[0]).is_file()]
         if json_out:
             _print_json({"ok": not missing, "files": files, "missing": missing})
         else:
@@ -1554,9 +2608,11 @@ def main(argv: list[str] | None = None) -> int:
         manifest = shard_manifest(args.root)
         wheel_report = validate_wheel_manifest(args.root)
         browser_report = check_browser_install(args.root, require=False)
+        portability_report = check_portability(args.root)
         errors = sorted(set(
             report["errors"] + manifest["errors"]
-            + wheel_report["errors"] + browser_report.get("errors", [])))
+            + wheel_report["errors"] + browser_report.get("errors", [])
+            + portability_report["errors"]))
         payload = {
             "ok": not errors,
             "errors": errors,
@@ -1564,6 +2620,7 @@ def main(argv: list[str] | None = None) -> int:
             "shard_manifest": manifest,
             "wheel": wheel_report,
             "browser": browser_report,
+            "portability": portability_report,
         }
         if json_out:
             _print_json(payload)
@@ -1572,6 +2629,18 @@ def main(argv: list[str] | None = None) -> int:
             for err in errors:
                 print(f"  - {err}")
         return 0 if not errors else 1
+
+    if args.command == "portability":
+        report = check_portability(args.root, paths=args.files)
+        if json_out:
+            _print_json(report)
+        else:
+            print(f"portability: {'PASS' if report['ok'] else 'FAIL'} "
+                  f"(checked={report['checked_files']} "
+                  f"findings={len(report['findings'])})")
+            for err in report["errors"]:
+                print(f"  - {err}")
+        return 0 if report["ok"] else 1
 
     if args.command == "browser":
         report = check_browser_install(args.root, require=args.require)
@@ -1603,7 +2672,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         plan = build_preflight_plan(
-            root, changed, wheel_paths=args.wheel, dist_dir=args.dist)
+            root, changed, wheel_paths=args.wheel, dist_dir=args.dist,
+            scope=args.scope)
         if args.dry_run or args.plan_only:
             if json_out:
                 _print_json(plan)
@@ -1613,6 +2683,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"lint={len(plan['lint_targets'])} "
                     f"tests={len(plan['affected_tests'])} "
                     f"errors={len(plan['errors'])}")
+                print(plan["selection"]["log"])
                 for command in plan["commands"]:
                     print("  " + " ".join(command["argv"]))
                 for err in plan["errors"]:
@@ -1625,6 +2696,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"preflight: {'PASS' if result['ok'] else 'FAIL'} "
                 f"(changed={len(changed)}, tests={len(plan['affected_tests'])})")
+            print(plan["selection"]["log"])
             for err in result["errors"]:
                 print(f"  - {err}")
             for item in result.get("results", []):

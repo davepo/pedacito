@@ -1,7 +1,7 @@
 """CI workflows: issue-to-PR, PR review and failing-CI analysis.
 
-These helpers power ``pdc issue``, ``pdc review`` and ``pdc fix-ci`` and the
-recipes under ``docs/ci/``. They are deliberately conservative:
+These helpers power ``pdc issue``, ``pdc review`` and ``pdc fix-ci``.
+They are deliberately conservative:
 
 * every external call is an argv list through ``subprocess.run(..., shell=False)``
   or :mod:`pedacito.proc`; no shell is ever involved;

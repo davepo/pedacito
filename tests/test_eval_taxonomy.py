@@ -150,6 +150,80 @@ def test_a_correct_answer_has_no_label_and_edit_labels_are_unchanged(tmp_path):
     assert row["failure"] == "wrong file"
 
 
+def _assert_repair_source_present(repair):
+    lowered = repair.lower()
+    assert "source (current contents of the files that failed)" in lowered
+    assert "shop/pricing.py" in lowered
+    assert "TAX_RATE = 0.08" in repair
+    gathered = "shop/pricing.py lines 1-20" in lowered
+    fresh_disk = any(
+        line.strip().lower().startswith("file: shop/pricing.py (")
+        and "lines total; showing 1-" in line.lower()
+        for line in repair.splitlines())
+    assert gathered or fresh_disk, repair
+
+
+def test_malformed_header_repair_gets_the_read_source_and_forbids_new_file(
+        tmp_path):
+    """R12 eval regression: a reply with `--- SHOP/pricing.py` (no FILE
+    keyword, wrong case) failed as malformed; the old repair prompt said the
+    failed files were new and told the model to write full new contents, so a
+    local model created `tax.py`. The repair prompt must include the source it
+    already read and explicitly forbid creating a new file for a bad header."""
+    task = _task("py-tax-rate-config")
+    malformed = (
+        "--- SHOP/pricing.py\n<<<<<<< SEARCH\n"
+        "def add_tax(price):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + TAX_RATE), 2)\n"
+        "=======\n"
+        "def add_tax(price, rate=None):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    if rate is None:\n"
+        "        rate = TAX_RATE\n"
+        "    return round(price * (1 + rate), 2)\n"
+        ">>>>>>> REPLACE\n")
+    good = (
+        "--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n"
+        "def add_tax(price):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + TAX_RATE), 2)\n"
+        "=======\n"
+        "def add_tax(price, rate=TAX_RATE):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + rate), 2)\n"
+        ">>>>>>> REPLACE\n")
+
+    class RepairClient(EvalModel):
+        def __init__(self):
+            super().__init__("", READ_PRICING)
+            self.replies = [malformed, good]
+            self.prompts = []
+
+        def chat(self, messages, max_tokens, **kw):
+            self.stats["calls"] += 1
+            self.prompts.append(messages)
+            return self.replies.pop(0) if self.replies else ""
+
+    client = RepairClient()
+    row = evalrun.run_task(task, client, _eval_cfg(), tmp_path)
+    assert len(client.prompts) == 2
+    repair = client.prompts[1][-1]["content"]
+    _assert_repair_source_present(repair)
+    # On Windows the malformed uppercase SHOP/pricing.py resolves on the
+    # case-insensitive filesystem, so the repair source is the fresh disk
+    # excerpt instead of the gathered `shop/pricing.py lines 1-20` rendering.
+    _assert_repair_source_present(
+        "SOURCE (current contents of the files that failed)\n\n"
+        "FILE: SHOP/pricing.py (21 lines total; showing 1-21)\n"
+        "    1| TAX_RATE = 0.08\n")
+    assert "MALFORMED FILE HEADER" in repair
+    assert "Do NOT create a new file" in repair
+    assert "failed files are new" not in repair
+    assert row["edit_ok"] is True
+    assert row["changed"] == ["shop/pricing.py"], row["failure"]
+
+
 def test_every_emitted_label_is_in_the_taxonomy(tmp_path):
     rows = [
         _ask(tmp_path, "py-where-is-tax", "I cannot say.", READ_PRICING),

@@ -1,8 +1,8 @@
 // pedacito gui view -- Project & helper modals: Browse, Security preflight,
 // BTW, Thread rename/delete, Restore, Rename Symbol, Memory, Consolidate,
 // Checks, Prune & Reset (extracted from app.js).
-import { BASE_DOC_TITLE, PDC, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
-import { swapTranscript } from './workspace.js';
+import { $, BASE_DOC_TITLE, PDC, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
+import { helpClose, swapTranscript } from './workspace.js';
 import { downloadText } from './diagnostics.js';
 
 function _needRoot() {
@@ -1242,6 +1242,74 @@ function organizeProfiles(src, fallbackNames) {
 }
 
 
+const MODAL_FOCUSABLE = 'button:not(:disabled),[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';
+
+function modalFocusables(box) {
+  if (!box) return [];
+  return Array.from(box.querySelectorAll(MODAL_FOCUSABLE)).filter((el) => {
+    if (el.hidden || el.closest('[hidden]')) return false;
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+    return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden');
+  });
+}
+
+function syncModalChrome() {
+  const stack = PDC.modalStack || [];
+  const hasModal = stack.length > 0;
+  const blocking = stack.some((m) => !m.autoSetup);
+  const top = hasModal ? stack[stack.length - 1] : null;
+  const shell = $('shell');
+  if (shell) {
+    shell.inert = blocking;
+    if (blocking) shell.setAttribute('aria-hidden', 'true');
+    else shell.removeAttribute('aria-hidden');
+  }
+  if (document.body) document.body.classList.toggle('modal-open', hasModal);
+  stack.forEach((entry, idx) => {
+    const isTop = entry === top;
+    entry.overlay.inert = !isTop;
+    if (isTop) entry.overlay.removeAttribute('aria-hidden');
+    else entry.overlay.setAttribute('aria-hidden', 'true');
+    entry.overlay.style.zIndex = String(100 + idx * 10);
+  });
+}
+
+function onModalKeyDown(e) {
+  const stack = PDC.modalStack || [];
+  if (!stack.length || e.defaultPrevented) return;
+  const top = stack[stack.length - 1];
+  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (top && !top.opts.locked) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wasAutoSetup = !!top.autoSetup;
+      top.close();
+      if (wasAutoSetup && S && S.howDrawer && S.howDrawer.open) helpClose();
+    }
+    return;
+  }
+  if (e.key === 'Tab' && top && top.box) {
+    const focusables = modalFocusables(top.box);
+    if (!focusables.length) {
+      e.preventDefault();
+      top.box.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (active === first || active === top.box || !top.box.contains(active)) {
+        e.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last || !top.box.contains(active)) {
+      e.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  }
+}
+
 export {
   Term,
   askBtw,
@@ -1280,4 +1348,7 @@ export {
   createSkillsBrowser,
   rehydrateRemote,
   initRemote,
+  modalFocusables,
+  syncModalChrome,
+  onModalKeyDown,
 };

@@ -46,10 +46,12 @@ import logging
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
 import urllib.error
+import uuid
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -250,6 +252,153 @@ def _check_protocol_version(result: Any, name: str) -> None:
             name, version, ", ".join(_ACCEPTED_PROTOCOL_VERSIONS))
 
 
+# Cross-process ownership of live stdio children. A CLI `mcp restart`/`remove`
+# runs in a fresh process while a long-lived GUI/daemon may still own a cached
+# stdio server; closing only in-process caches leaves that child running.
+# Each spawned session records its pid + OS start time under the per-instance
+# state dir; forget_server reaps records for that server after verifying the
+# recorded process identity (so a recycled PID is never killed).
+_CHILD_REG_DIR = "mcp_children"
+_CHILD_REG_TOLERANCE = 2.0     # seconds, matches workspace start-time tolerance
+
+
+def _child_registry_dir() -> Path:
+    try:
+        from . import instance_paths
+        base = Path(instance_paths.user_state_dir())
+    except Exception:
+        try:
+            from . import config as config_mod
+            base = Path(config_mod.USER_STATE_DIR)
+        except Exception:
+            return Path()
+    return base / _CHILD_REG_DIR
+
+
+def _process_start_identity(pid: int) -> float:
+    try:
+        from . import workspace
+        return float(workspace._process_start_time(pid) or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _register_child_record(pid: int, name: str) -> str:
+    """Persist one owned stdio child's pid+start-time; '' on best-effort miss."""
+    try:
+        directory = _child_registry_dir()
+        if not directory or not directory.is_absolute():
+            return ""
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        rec = {
+            "version": 1,
+            "pid": int(pid),
+            "pgid": int(pid),
+            "server": str(name or ""),
+            "owner_pid": os.getpid(),
+            "start_time": _process_start_identity(pid),
+            "created_at": time.time(),
+        }
+        path = directory / f"{int(pid)}-{uuid.uuid4().hex}.json"
+        tmp = directory / (path.name + ".tmp")
+        tmp.write_text(json.dumps(rec), encoding="utf-8")
+        os.replace(tmp, path)
+        return str(path)
+    except Exception:
+        return ""
+
+
+def _unregister_child_record(path: str) -> None:
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _pid_alive_checked(pid: int) -> bool:
+    try:
+        from . import workspace
+        return bool(workspace._pid_alive(pid))
+    except Exception:
+        return False
+
+
+def _reap_record(rec: dict) -> bool:
+    """Kill one recorded stdio child iff its PID identity still matches."""
+    try:
+        pid = int(rec.get("pid") or 0)
+        start = float(rec.get("start_time") or 0.0)
+        pgid = int(rec.get("pgid") or pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1 or pid == os.getpid() or start <= 0.0:
+        # Never kill self, and fail closed when no start-time identity exists.
+        return False
+    try:
+        from . import workspace
+        cur = float(workspace._process_start_time(pid) or 0.0)
+        if cur <= 0.0 or abs(cur - start) > _CHILD_REG_TOLERANCE:
+            return False
+        if not workspace._pid_alive(pid):
+            return False
+    except Exception:
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           capture_output=True, timeout=10)
+        except Exception:
+            pass
+    else:
+        if pgid == pid and pgid > 1:
+            try:
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return True
+
+
+def _reap_registered_children(name: str) -> None:
+    """Reap stdio children registered for `name` by any Pedacito process."""
+    try:
+        directory = _child_registry_dir()
+        if not directory or not directory.is_dir():
+            return
+        paths = sorted(directory.glob("*.json"))
+    except OSError:
+        return
+    for path in paths:
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("server") or "") != str(name):
+            continue
+        try:
+            owner_pid = int(rec.get("owner_pid") or 0)
+        except (TypeError, ValueError):
+            owner_pid = 0
+        if owner_pid == os.getpid():
+            # In-process sessions were closed above; never race a fresh one.
+            continue
+        reaped = _reap_record(rec)
+        try:
+            pid = int(rec.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if reaped or pid <= 0 or not _pid_alive_checked(pid):
+            _unregister_child_record(str(path))
+
+
 class _Session:
     def __init__(self, command: str, timeout: int = 30, *, argv=None,
                  env: dict | None = None, allow_sampling: bool = False,
@@ -277,6 +426,7 @@ class _Session:
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             shell=False, **kwargs)
+        self._child_record = _register_child_record(self.proc.pid, self.name)
         self._next_id = 1
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -446,6 +596,7 @@ class _Session:
                 self.proc.stdout.close()
         except OSError:
             pass
+        _unregister_child_record(getattr(self, "_child_record", ""))
 
 
 # Per-command (consecutive failures, retry-not-before): a server that will not
@@ -1665,6 +1816,7 @@ def forget_server(name: str) -> None:
             session.close()
         except Exception:
             pass
+    _reap_registered_children(name)
 
 
 def _install_optional_keyring_logout_guard() -> None:

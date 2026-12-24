@@ -875,7 +875,7 @@ def test_tui_new_refuses_a_non_empty_target(tmp_path):
     try:
         session.handle_line(f"/new {target} a tiny demo cli")
         assert session.root == tmp_path.resolve()    # never switched
-        assert "is not empty" in out.getvalue()
+        assert "is not empty" in " ".join(out.getvalue().split())
         session.handle_line("/new")
         assert "Usage: /new <dir> <prompt>" in out.getvalue()
     finally:

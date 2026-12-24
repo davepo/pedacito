@@ -203,6 +203,73 @@ def test_profile_catalog_has_no_unconditional_image_name_fallback():
     assert details["two"]["is_image_model"] is True
 
 
+def test_calibration_chat_only_metadata_outranks_image_name(home,
+                                                            monkeypatch):
+    """R10-F05: an image-named chat-only model must be calibrated as text and
+    never receive an image probe or image_generation card, while a genuine
+    image generator with metadata-free profile config stays image."""
+    mimic = "qwen-image-mimic-TEXT-ONLY"
+    models = [
+        {"id": mimic, "object": "model", "owned_by": "lemonade",
+         "labels": ["chat", "custom", "tool-calling"], "recipe": "llamacpp",
+         "size_bytes": 5_000_000_000, "context_length": 32768},
+        {"id": QWEN_IMG, "object": "model", "owned_by": "lemonade",
+         "labels": ["image"], "recipe": "sd-cpp",
+         "size_bytes": 18_000_000_000, "context_length": 32768},
+    ]
+    with LemonadeFake(models=models, loaded=[mimic]) as fake:
+        cfg = Config()
+        cfg.base_url = fake.v1
+        cfg.model = mimic
+        cfg.active_profile = "default"
+        cfg.profiles = {"default": {"base_url": fake.v1, "model": mimic}}
+        cfg.auto_refresh_model_catalog = False
+        cfg.auto_evict_servers = False
+        cfg.auto_fit = False
+        cfg.auto_detect_context = False
+        cfg.sources = {}
+        assert imagegen.profile_is_image_model(
+            cfg, probe_server=True) is False
+
+        class _ChatOnlyClient:
+            chars_per_token = 3.2
+            stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                     "cached_tokens": 0, "cache_write_tokens": 0,
+                     "seconds": 0.0, "cost": 0.0, "by_site": {}}
+
+            def chat_json(self, messages, schema, max_tokens, **kw):
+                return {"action": "done", "reasoning": "r"}
+
+            def chat(self, messages, max_tokens, **kw):
+                return "ok"
+
+            def model_info(self):
+                return {}
+
+        image_probes: list = []
+        monkeypatch.setattr(
+            imagegen, "generate_image",
+            lambda *a, **kw: image_probes.append((a, kw)) or {
+                "ok": True, "format": "png", "width": 1, "height": 1,
+                "elapsed_s": 0.0})
+        card = modelcard.calibrate(_ChatOnlyClient(), cfg, verbose=False,
+                                   quick=True)
+        assert image_probes == []
+        assert card.get("modality") != "image"
+        assert "image_generation" not in (
+            card.get("measured") or {}).get("specialties", [])
+        assert card.get("labels") == ["chat", "custom", "tool-calling"]
+        assert card.get("recipe") == "llamacpp"
+
+        img_cfg = Config()
+        img_cfg.base_url = fake.v1
+        img_cfg.model = QWEN_IMG
+        img_cfg.active_profile = "img"
+        img_cfg.profiles = {"img": {"base_url": fake.v1, "model": QWEN_IMG}}
+        assert imagegen.profile_is_image_model(
+            img_cfg, probe_server=True) is True
+
+
 # ------------------------------------------------- scan/import forwarding ----
 
 def test_scan_and_import_forward_metadata_and_persist_text(gui):

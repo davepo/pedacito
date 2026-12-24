@@ -340,7 +340,7 @@ def _deadline_seconds(max_minutes: float) -> float:
 
 
 def run_command(argv, *, timeout: float | None = None,
-                cwd=None) -> dict[str, Any]:
+                cwd=None, env=None) -> dict[str, Any]:
     """Run ``argv`` (shell=False) with a hard wall-clock deadline.
 
     Returns ``{returncode, stdout, stderr, timed_out, spawn_error}``. On expiry
@@ -354,7 +354,8 @@ def run_command(argv, *, timeout: float | None = None,
         # Its own session/process group lets us signal the whole tree on expiry.
         kwargs["start_new_session"] = True
     from . import instance_paths
-    kwargs["env"] = instance_paths.apply_identity_env(os.environ)
+    base_env = dict(env) if isinstance(env, dict) else os.environ
+    kwargs["env"] = instance_paths.apply_identity_env(base_env)
     try:
         proc = subprocess.Popen(
             list(argv), shell=False, cwd=str(cwd) if cwd is not None else None,
@@ -395,7 +396,8 @@ _CHILD_LOCK_HELD_BOOTSTRAP = (
 
 def default_runner(root, task: str, cfg, *, max_cost_usd: float = 0.50,
                    max_minutes: float = 10.0, mode: str = "auto",
-                   lock_held_by_parent: bool = False) -> dict[str, Any]:
+                   lock_held_by_parent: bool = False,
+                   lineage_env: dict[str, str] | None = None) -> dict[str, Any]:
     """Run ``pedacito ask TASK --apply`` in ``root`` (argv-only, shell=False).
 
     The budget is forwarded as ``--max-cost`` / ``--max-minutes`` so the child
@@ -420,7 +422,10 @@ def default_runner(root, task: str, cfg, *, max_cost_usd: float = 0.50,
     else:
         argv = [sys.executable, "-m", "pedacito", *child_args]
     timeout = _deadline_seconds(minutes) if minutes > 0 else None
-    res = run_command(argv, timeout=timeout)
+    env = dict(os.environ)
+    if lineage_env:
+        env.update({str(k): str(v) for k, v in lineage_env.items()})
+    res = run_command(argv, timeout=timeout, env=env)
     if res.get("spawn_error"):
         return {"ok": False, "output": safety.redact(
                     f"subprocess failed: {res['stderr']}"),
@@ -590,6 +595,7 @@ def _finalize(cfg, root: Path, outcome: dict[str, Any], session_id: str) -> dict
 def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
                      max_minutes: float = 10.0, mode: str = "auto",
                      session_id: str = "",
+                     scheduled_task_id: str = "",
                      runner: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Enforce the shared WP-4202C execution guard around one triggered run.
 
@@ -632,6 +638,36 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
         "ok": False, "event": "failed", "cost_usd": 0.0,
         "worktree": None, "patch": None, "error": "",
     }
+    from . import session_ctx as _sctx0
+    # WP-9306 §3: scheduled retries inherit the root economy execution state
+    # (same root allowances; never a fresh budget). Across a restart the
+    # durable to_dict/from_dict snapshot restores the same root identity and
+    # counters. Opt-in: inert without cfg._economy_execution_state.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, cfg)
+    except Exception:
+        pass
+    session_ctx_obj = _sctx0.SessionContext(
+        session_id=str(session_id), root=root, cfg=cfg, mode="subagent")
+    existing_root = str(getattr(cfg, "_root_task_id", "") or "").strip()
+    root_task_id = existing_root or f"sched_{_safe_id(scheduled_task_id or session_id)}"
+    lineage_env = {
+        "PEDACITO_USAGE_ROOT_TASK_ID": root_task_id,
+        "PEDACITO_USAGE_SESSION_ID": str(session_id),
+        "PEDACITO_USAGE_SCHEDULED_TASK_ID": str(scheduled_task_id or ""),
+        "PEDACITO_USAGE_ACTOR": "scheduler",
+        "PEDACITO_USAGE_ROLE": "scheduled",
+        "PEDACITO_USAGE_CAMPAIGN_ID": str(getattr(cfg, "_campaign_id", "") or ""),
+    }
+    # WP-9621 B: scheduled workers inherit the durable lineage identity but
+    # never cutover policy-write rights.  The machine surfaces read this
+    # fail-closed posture (and the lineage env above) and present a delegated
+    # authority, which the frozen core refuses.
+    try:
+        cfg._cutover_delegated = True
+    except Exception:
+        pass
     try:
         sandbox.enforce_unattended_gate(cfg, background=True)
         is_git = _is_git_repo(root)
@@ -648,7 +684,22 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
             # Parent holds the project run.lock for the whole run; hand that
             # ownership to the child so it never self-conflicts on run.lock.
             runner_kwargs["lock_held_by_parent"] = True
-        result = runner(workdir, str(task), cfg, **runner_kwargs)
+        if runner is default_runner:
+            runner_kwargs["lineage_env"] = lineage_env
+        from . import session_ctx as _sctx
+        with _sctx.use_session(session_ctx_obj), _sctx.usage_ledger_scope(
+                cfg, workdir,
+                task_id=str(root_task_id or session_id or "") or None,
+                session_id=str(session_id),
+                parent_task_id="",
+                campaign_id=str(getattr(cfg, "_campaign_id", "") or ""),
+                actor="scheduler",
+                role="scheduled",
+                scheduled_task_id=str(scheduled_task_id or ""),
+                attempt_index=1,
+                **{k: v for k, v in lineage_env.items()
+                   if k in ("root_task_id", "campaign_id")}):
+            result = runner(workdir, str(task), cfg, **runner_kwargs)
         if not isinstance(result, dict):
             result = {"ok": bool(result), "output": "", "cost_usd": 0.0}
         outcome["cost_usd"] = max(0.0, float((result or {}).get("cost_usd", 0.0) or 0.0))
@@ -687,7 +738,9 @@ def run_due(spec: ScheduleSpec, cfg, now: datetime, *, runner=None,
     return run_task_guarded(cfg, Path(spec.project), spec.task,
                             max_cost_usd=spec.max_cost_usd,
                             max_minutes=spec.max_minutes, mode=spec.mode,
-                            session_id=session_id, runner=runner)
+                            session_id=session_id,
+                            scheduled_task_id=str(spec.id or ""),
+                            runner=runner)
 
 
 def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,

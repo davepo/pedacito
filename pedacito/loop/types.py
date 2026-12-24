@@ -261,6 +261,7 @@ class TaskRunContext:
     attempt_id: int = 1
     workspace_revision: WorkspaceRevision | None = None
     extra: dict = field(default_factory=dict)
+    action_recorder: Any = None
 
 
 def _mint_task_id() -> str:
@@ -295,6 +296,12 @@ def task_context(cfg) -> TaskRunContext:
         return ctx
     ctx = TaskRunContext()
     _mirror_task_ids(cfg, ctx)
+    try:
+        rec = getattr(cfg, "_action_recorder", None)
+        if rec is not None:
+            ctx.action_recorder = rec
+    except Exception:
+        pass
     try:
         cfg._task_context = ctx
     except Exception:
@@ -515,6 +522,13 @@ def detach_task_context(cfg) -> TaskRunContext:
         ctx.attempt_id = int(parent.attempt_id or 1)
         ctx.workspace_revision = parent.workspace_revision
         ctx.extra = dict(getattr(parent, "extra", None) or {})
+        ctx.action_recorder = parent.action_recorder
+    try:
+        rec = getattr(cfg, "_action_recorder", None)
+        if ctx.action_recorder is None and rec is not None:
+            ctx.action_recorder = rec
+    except Exception:
+        pass
     return ctx
 
 
@@ -1089,6 +1103,18 @@ class TaskResult:
     # (mocks, out-of-tree consumers) keeps the old "work landed" reading.
     settled: bool | None = None
     no_change_needed: bool = False
+    # WP-9630 additive action telemetry (all defaulted at the end so existing
+    # positional/dataclass consumers keep working; `steps` stays a string list).
+    action_log: list = field(default_factory=list)
+    actions: list = field(default_factory=list)
+    action_log_meta: dict = field(default_factory=dict)
+    action_log_truncated: bool = False
+    action_log_dropped: int = 0
+    first_useful_action: dict | None = None
+    timestamps: dict = field(default_factory=dict)
+    replies: list = field(default_factory=list)
+    reply_sha256: str = ""
+    reply_chars: int = 0
 
     def __post_init__(self):
         if self.settled is None:
@@ -1119,8 +1145,9 @@ def _task_stats(client, before: dict, started: float) -> dict:
 
 
 def safe_text(text: str, cfg=None) -> str:
-    """`text` with secret-looking values masked when redaction is on (log
-    lines and session files must not become a secret store)."""
+    """`text` with secret-looking values and private filesystem paths
+    masked when redaction is on (log lines and session files must not become
+    a secret store)."""
     if cfg is not None and not getattr(cfg, "redact_secrets", True):
         return text
     return safety.scrub(text)

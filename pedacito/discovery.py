@@ -376,10 +376,12 @@ def _probe_root(root: str, timeout: float, headers=None, deadline=None,
     if entries is None and label == "":
         return None
 
-    if label == "" and entries is not None:
-        if _is_lemonade(entries):
+    if entries is not None:
+        if _is_lemonade(entries) and label in ("", "LM Studio"):
+            # Lemonade also answers LM Studio's native /api/v0/models; if its
+            # own /api/v1/health probe was missed, the listing still names it.
             label = "Lemonade"
-        elif v1 is None and api is not None:
+        elif label == "" and v1 is None and api is not None:
             # Only a native /api/v1 surface answered: LM Studio's layout,
             # once Lemonade (which also serves /api/v1) is ruled out.
             label = "LM Studio"
@@ -759,8 +761,12 @@ def describe_models(base_url: str, timeout: float = 5.0, headers=None,
         status = entry.get("status")
         status = (str(status.get("value") or "").lower()
                   if isinstance(status, dict) else "")
-        if mid in states:
-            rec["loaded"] = states[mid] == "loaded"
+        # Lemonade answers LM Studio's /api/v0/models with entries that omit
+        # `state`; that is "unknown", not "unloaded" (which would make the
+        # default scan drop every model and exit 1).
+        state = str(states.get(mid) or "").strip().lower()
+        if state and state != "unknown":
+            rec["loaded"] = state == "loaded"
         elif status in ("loaded", "unloaded"):
             # llama-server's router and Strata/Avalon use the same shape.
             rec["loaded"] = status == "loaded"

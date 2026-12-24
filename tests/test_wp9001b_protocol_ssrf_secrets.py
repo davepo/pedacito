@@ -191,6 +191,9 @@ def _runner(cfg):
     runner = object.__new__(CampaignRunner)
     runner._run_test_commands = True
     runner.cfg = cfg
+    runner.verdict_store = None
+    runner._approved_commands = {}
+    runner._test_executions = {}
     return runner
 
 

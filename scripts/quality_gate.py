@@ -1154,6 +1154,24 @@ def _measure_read_batch_overhead_ms(
             records: list[dict[str, Any]] = []
             loop._append = records.append
             loop._progress_stop = lambda: ""
+            loop._action_recorder = None
+            loop._pending_calls = {}
+            loop._action_reply_recorded = False
+            loop._turn_window = None
+            loop._economy = None
+            loop._economy_tool_refusals = 0
+            loop._file_state_history = {}
+            loop._patch_fp_history = []
+            loop._patch_oscillation_recoveries = 0
+            loop._patch_oscillation_detected = False
+            loop._ws_state_history = []
+            loop._prose_turns = []
+            loop._prose_fp_counts = {}
+            loop._prose_loop_recoveries = 0
+            loop._attempt_id = 1
+            loop._total_schema_nudges = 0
+            loop._user0 = ""
+            loop._system = None
 
             batch_started = time.perf_counter()
             loop._run_calls(ModelTurn(tool_calls=calls), calls)

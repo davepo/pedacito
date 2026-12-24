@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from .. import action_log as action_log_mod
 from .. import autopsy as autopsy_mod
 from .. import events as events_mod
 from .. import fileio
@@ -607,12 +608,32 @@ def _execute_approved_delegation(agent, messages, gathered) -> bool:
     except Exception:
         pass
     action = str(step.get("action") or "task")
+    pending = action_log_mod.begin(
+        agent.cfg, phase="gather", action="delegate",
+        target="approved-roster", targets=["approved-roster"],
+        meta={"auto": True, "approved_roster": True})
+    old_parent = getattr(agent.cfg, "_action_parent_action_id", None)
+    if pending.action_id:
+        try:
+            agent.cfg._action_parent_action_id = pending.action_id
+        except Exception:
+            old_parent = None
     try:
         obs = dispatch(agent.index, cfg, step, client=agent.client,
                        agent=agent)
     except Exception as exc:  # a delegation failure is an observation
         obs = (f"ERROR: approved delegation failed "
                f"({type(exc).__name__}: {str(exc)[:200]}).")
+    finally:
+        if pending.action_id:
+            try:
+                if old_parent is None:
+                    delattr(agent.cfg, "_action_parent_action_id")
+                else:
+                    agent.cfg._action_parent_action_id = old_parent
+            except Exception:
+                pass
+    pending.finish(ok=not str(obs or "").startswith("ERROR"))
     obs = safety.frame("task", obs, cfg)
     obs = agent._cap_observation("task", obs)
     gathered.append(f"--- task approved-roster\n{obs}")
@@ -1620,8 +1641,12 @@ def _stage_review_or_dry_run_mutation(agent, action: str,
         return f"ERROR: {sensitive_error}"
     err = (_write_mod._protected_error(agent.cfg, rel, action)
            or _write_mod._task_allowlist_error(
-               agent.index, agent.cfg, rel, action))
+               agent.index, agent.cfg, rel, action)
+           or security.unexpected_creation_refusal(
+               agent.cfg, root, rel, verb=action, exists=path.is_file()))
     if err:
+        if "unexpected creation" in err.lower() or "target substitution" in err.lower():
+            _write_mod._note_refusal(agent.cfg, rel)
         return err
 
     task_text = str(getattr(agent.cfg, "_task_text", "") or "")
@@ -2360,15 +2385,13 @@ def run_gather(agent, task: str, verbose: bool = True,
     # files the task title names. Reset per task, like _backup_dir above.
     agent.cfg._task_reads = spans
     agent.cfg._task_allowlist = agent._task_file_targets(agent._targets_text)
-    # WP-8103: hard-deny paths ("do not modify game.js") are computed once per
-    # task and exclude those files from the write allowlist, so a gather write
-    # or an answer edit to a forbidden file is refused, not merely ungated.
     try:
-        from .. import verify as verify_mod
-        agent.cfg._task_deny = verify_mod.deny_paths_from_task(
-            agent._targets_text or "")
-    except Exception:
-        agent.cfg._task_deny = []
+        agent.cfg._unexpected_creation_allowed = set()
+    except (AttributeError, TypeError):
+        pass
+    # A hard denial is independent of the opt-in allowlist. Never silently
+    # drop the task's protections if parsing fails.
+    agent.cfg._task_deny = verify_mod.deny_paths_from_task(agent._targets_text)
     # Charged per NEW byte, so re-reading lines already in context is free.
     # Explicit pins are allocated first: automatic retrieval only gets
     # what remains after their (already-injected) source.
@@ -2652,6 +2675,10 @@ def run_gather(agent, task: str, verbose: bool = True,
         else:
             payload["pattern"] = plan.get("pattern", "")
             detail = str(payload["pattern"])
+        _atgt, _atgts = action_log_mod.step_target(payload)
+        _req_pending = action_log_mod.begin(
+            agent.cfg, phase="gather", action=act,
+            target=_atgt, targets=_atgts, meta={"auto": True})
         try:
             obs = _svc.dispatch(agent.index, agent.cfg, payload,
                            client=agent.client)
@@ -2661,6 +2688,9 @@ def run_gather(agent, task: str, verbose: bool = True,
         if not obs.startswith("ERROR"):
             obs = safety.frame(act, obs, agent.cfg)
             obs = agent._cap_observation(act, obs)
+        _req_pending.finish(
+            ok=not str(obs or "").startswith("ERROR"),
+            meta={"auto": True})
         changed = False
         if act == "read":
             if not obs.startswith("ERROR"):
@@ -2796,7 +2826,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 f"\n\n[The USER says, mid-task: {note}  -- follow this "
                 "over your earlier plan.]",
             )
-            agent._emit("steer", step=step, chars=len(note))
+            agent._emit("steer", step=step, chars=len(note),
+                        note=str(note)[:4000])
             if verbose:
                 print(f"  [steering delivered: {note[:70]}]", file=sys.stderr)
         model_calls += 1
@@ -2839,12 +2870,19 @@ def run_gather(agent, task: str, verbose: bool = True,
                         "fields. Reply with the JSON object only.]")
                     step -= 1        # the failed turn costs no step
                     continue
+                action_log_mod.record(
+                    agent.cfg, phase="gather", action="malformed",
+                    ok=False, meta={"malformed": True,
+                                    "reason": "invalid_json"})
                 print(f"  [gather step failed: {str(e)[:120]}...]\n"
                       "  [proceeding to the answer phase with what was "
                       "gathered so far]", file=sys.stderr)
                 break
             raise
         if not isinstance(stepjson, dict):
+            action_log_mod.record(
+                agent.cfg, phase="gather", action="malformed", ok=False,
+                meta={"malformed": True, "reason": "not_object"})
             print(f"  [gather step was {type(stepjson).__name__}, not an "
                   f"action object; moving to answer]", file=sys.stderr)
             break
@@ -2882,6 +2920,9 @@ def run_gather(agent, task: str, verbose: bool = True,
             # with the exact format, then give up and move to the answer.
             malformed_streak += 1
             agent._emit("step_rejected", n=step, reason="malformed")
+            action_log_mod.record(
+                agent.cfg, phase="gather", action="malformed", ok=False,
+                meta={"malformed": True, "reason": "no_action"})
             agent.steps_log.append(f"{step}. (no action parsed from plain reply)")
             obs = ("[I could not read an action from your reply. Reply in "
                    "plain words, ONE action only, e.g. `action read / file "
@@ -2989,6 +3030,10 @@ def run_gather(agent, task: str, verbose: bool = True,
                      "lines": _lines})
                 agent._emit("write_chunk_salvaged", n=step, file=_file,
                             lines=_lines)
+            action_log_mod.record(
+                agent.cfg, phase="gather", action=action or "malformed",
+                ok=False, meta={"truncated": True,
+                                "salvaged": bool(salvaged)})
             if not salvaged:
                 agent.steps_log.append(
                     f"{step}. (discarded: `{cut}` payload cut off; NOT "
@@ -3126,6 +3171,11 @@ def run_gather(agent, task: str, verbose: bool = True,
                       mutations))
             agent.steps_log.append(
                 f"{step}. {action} (rejected: {rejected_why})")
+            _rtgt, _rtgts = action_log_mod.step_target(stepjson)
+            action_log_mod.record(
+                agent.cfg, phase="gather", action=action or "malformed",
+                ok=False, target=_rtgt, targets=_rtgts,
+                meta={"rejected": True, "reason": rejected_why})
             agent._emit("step", n=step, action=action,
                        detail=rejected_label, obs_chars=len(obs),
                        preview=_step_preview(obs), error=True,
@@ -3436,53 +3486,92 @@ def run_gather(agent, task: str, verbose: bool = True,
             agent._emit("cached_failure", action=action,
                        first=failed_earlier[0])
         else:
+            _dtgt, _dtgts = action_log_mod.step_target(stepjson)
+            _log_action = "delegate" if action == "task" else action
+            _dispatch_pending = action_log_mod.begin(
+                agent.cfg, phase="gather", action=_log_action,
+                target=_dtgt, targets=_dtgts,
+                meta={"test_like": bool(action in ("run_test", "test", "pytest",
+                                                   "repro", "test_repro"))})
+            _old_parent = getattr(agent.cfg, "_action_parent_action_id", None)
+            _set_parent = bool(action == "task" and _dispatch_pending.action_id)
+            if _set_parent:
+                try:
+                    agent.cfg._action_parent_action_id = _dispatch_pending.action_id
+                except Exception:
+                    _set_parent = False
             try:
-                hk = agent._hook("pre_tool", action=action,
-                                args={k: v for k, v in stepjson.items()
-                                      if v not in ("", 0, None)
-                                      and k != "reasoning"})
-                if not hk.denied and action in ("run", "run_test"):
-                    # ARCH-19: `run_test` runs the same pre_run/post_run hooks
-                    # as `run` (a test subprocess is a command execution).
-                    hk = agent._hook("pre_run", command=str(
-                        stepjson.get("command", "")))
-                if hk.denied:
-                    obs = (f"ERROR: `{action}` was blocked by a pre_tool "
-                           f"hook: {hk.message}")
-                else:
-                    staged_obs = _stage_review_or_dry_run_mutation(
-                        agent, action, stepjson)
-                    if staged_obs is not None:
-                        obs = staged_obs
-                    elif (action in _MUTATING
-                          and hasattr(agent, "_attempt_is_current")
-                          and not agent._attempt_is_current()):
-                        obs = (f"ERROR: `{action}` refused -- stale or cancelled "
-                               "attempt fence.")
+                try:
+                    hk = agent._hook("pre_tool", action=action,
+                                    args={k: v for k, v in stepjson.items()
+                                          if v not in ("", 0, None)
+                                          and k != "reasoning"})
+                    if not hk.denied and action in ("run", "run_test"):
+                        # ARCH-19: `run_test` runs the same pre_run/post_run hooks
+                        # as `run` (a test subprocess is a command execution).
+                        hk = agent._hook("pre_run", command=str(
+                            stepjson.get("command", "")))
+                    if hk.denied:
+                        obs = (f"ERROR: `{action}` was blocked by a pre_tool "
+                               f"hook: {hk.message}")
                     else:
-                        obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
-                                       client=agent.client)
-                    post = agent._hook("post_run"
-                                       if action in ("run", "run_test")
-                                       else "post_tool", action=action,
-                                       ok=not obs.startswith(("ERROR", "NOT WRITTEN")))
-                    if post.context and not obs.startswith(("ERROR", "NOT WRITTEN")):
-                        obs += f"\n[hook output: {post.context}]"
-                if (action in ("run", "run_test", "screenshot", "browser")
-                        and not obs.startswith("ERROR")):
-                    agent.live_evidence_ok = True
-                    agent.live_evidence_kinds.add(action)
-            except Exception as e:
-                # A tool failure becomes an ERROR observation, not a crash.
-                print(f"  [{action} tool failed: "
-                      f"{type(e).__name__}: {e}]", file=sys.stderr)
-                obs = (f"ERROR: {action} failed "
-                       f"({type(e).__name__}): {str(e)[:200]}")
+                        staged_obs = _stage_review_or_dry_run_mutation(
+                            agent, action, stepjson)
+                        if staged_obs is not None:
+                            obs = staged_obs
+                        elif (action in _MUTATING
+                              and hasattr(agent, "_attempt_is_current")
+                              and not agent._attempt_is_current()):
+                            obs = (f"ERROR: `{action}` refused -- stale or cancelled "
+                                   "attempt fence.")
+                        else:
+                            obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
+                                           client=agent.client)
+                        post = agent._hook("post_run"
+                                           if action in ("run", "run_test")
+                                           else "post_tool", action=action,
+                                           ok=not obs.startswith(("ERROR", "NOT WRITTEN")))
+                        if post.context and not obs.startswith(("ERROR", "NOT WRITTEN")):
+                            obs += f"\n[hook output: {post.context}]"
+                    if (action in ("run", "run_test", "screenshot", "browser")
+                            and not obs.startswith("ERROR")):
+                        agent.live_evidence_ok = True
+                        agent.live_evidence_kinds.add(action)
+                except Exception as e:
+                    # A tool failure becomes an ERROR observation, not a crash.
+                    print(f"  [{action} tool failed: "
+                          f"{type(e).__name__}: {e}]", file=sys.stderr)
+                    obs = (f"ERROR: {action} failed "
+                           f"({type(e).__name__}): {str(e)[:200]}")
+            finally:
+                if _set_parent:
+                    try:
+                        if _old_parent is None:
+                            delattr(agent.cfg, "_action_parent_action_id")
+                        else:
+                            agent.cfg._action_parent_action_id = _old_parent
+                    except Exception:
+                        pass
             # Output from outside the project's own text is fenced as
             # data, control characters are stripped, and instruction-like
             # wording is flagged (small models are suggestible).
             obs = safety.frame(action, obs, agent.cfg)
             obs = agent._cap_observation(action, obs)
+            _ok_dispatch = not str(obs or "").startswith(("ERROR", "NOT WRITTEN"))
+            _dm = {"truncated": bool(getattr(gclient, "step_truncated", False))}
+            if str(obs or "").startswith("STAGED for Diff Review") \
+                    or bool(getattr(agent.cfg, "_dry_run_mode", False)):
+                _dm["dry_run"] = True
+            _cmd_low = str(stepjson.get("command") or "").lower()
+            if action in ("run_test", "test", "pytest", "repro",
+                          "test_repro") or (
+                              action == "run" and any(
+                                  tok in _cmd_low
+                                  for tok in ("pytest", "unittest", "npm test",
+                                              "cargo test", "go test", "vitest",
+                                              "jest", "test_"))):
+                _dm["test_like"] = True
+            _dispatch_pending.finish(ok=_ok_dispatch, meta=_dm)
             if action == "generate_image" and not obs.startswith("ERROR"):
                 note_generated_image(agent, obs)
             if read_page_cut and read_total and not obs.startswith("ERROR"):
@@ -4177,14 +4266,20 @@ def post_gather_prefetch(agent, task, messages, gathered, spans, nudge,
         return False
     stepjson = {"action": "read", "file": rel, "start": start,
                 "end": end, "reasoning": "prefetch"}
+    _pf_pending = action_log_mod.begin(
+        agent.cfg, phase="gather", action="read", target=rel,
+        meta={"prefetch": True})
     try:
         obs = _svc.dispatch(agent.index, agent.cfg, stepjson, client=agent.client)
     except Exception:
+        _pf_pending.finish(ok=False, meta={"prefetch": True})
         return False
     obs = safety.frame("read", obs, agent.cfg)
     obs = agent._cap_observation("read", obs)
     if obs.startswith("ERROR"):
+        _pf_pending.finish(ok=False, meta={"prefetch": True})
         return False
+    _pf_pending.finish(ok=True, meta={"prefetch": True})
     # Same token budget as live reads, so the ledger credits exactly the
     # lines the prefetch actually displayed.
     obs = agent._clip_read_to_token_budget(obs)
@@ -4278,15 +4373,21 @@ def prefetch_step0(agent, task: str, messages: list, gathered: list,
             break
         stepjson = {"action": "read", "file": rel, "start": start,
                     "end": end, "reasoning": "prefetch"}
+        _pf_pending = action_log_mod.begin(
+            agent.cfg, phase="gather", action="read", target=rel,
+            meta={"prefetch": True})
         try:
             obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
                            client=agent.client)
         except Exception:
+            _pf_pending.finish(ok=False, meta={"prefetch": True})
             continue
         obs = safety.frame("read", obs, agent.cfg)
         obs = agent._cap_observation("read", obs)
         if obs.startswith("ERROR"):
+            _pf_pending.finish(ok=False, meta={"prefetch": True})
             continue
+        _pf_pending.finish(ok=True, meta={"prefetch": True})
         obs = agent._clip_read_to_token_budget(obs)
         m = _READ_HEAD_RX.match(obs)
         if m:

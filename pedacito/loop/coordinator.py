@@ -89,6 +89,7 @@ from .phases.repair import (
     _CREATE_FILE_RETRY_NOTE,
 )
 from .phases.verify import (
+    _PendingTestCheck,
     _build_procedural_retry_note,
     _clip_report,
     _conditional_repair_miss,
@@ -103,6 +104,7 @@ from .phases.verify import (
     _is_noop_verify_item,
     _is_verification_task,
     _noop_verify_already_green,
+    _task_requires_passing_tests,
     _used_live_evidence,
     install_modules,
 )
@@ -407,6 +409,13 @@ class RunCoordinator:
                     cfg.__dict__.pop(attr, None)
                 except Exception:
                     pass
+            # Ticking a checklist item uses atomic_update_text, whose advisory
+            # lock leaves a zero-byte PLAN.md.lock behind. Clean it once the
+            # run is finished so it is not a stale workspace artifact.
+            try:
+                workspace.cleanup_empty_lock_file(Path(plan_path))
+            except Exception:
+                pass
 
     def _run_loop_body(
         self, root, cfg, client, idx, plan_path, apply, verify,
@@ -415,6 +424,13 @@ class RunCoordinator:
         verify_final, validate_plan, pinned, scaffold_build,
     ) -> int:
         attempted = 0
+        # max_tasks caps distinct plan-task executions, not bounded retries of
+        # the same still-unchecked task (procedural re-runs / retry notes).
+        # A retry is already bounded per task by _MAX_TASK_RETRIES; charging it
+        # against the plan budget could strand the remaining plan after a
+        # recovered retry (R05).
+        budget_used = 0
+        previous_task_key = None
         done = 0
         failed = 0
         strict_bad = False
@@ -486,6 +502,8 @@ class RunCoordinator:
         pending_check: list[str] = []     # check whose repair runs next (0 or 1)
         retried: dict[str, int] = {}      # task title -> corrective re-runs used
         retry_note: list[str] = []        # one-shot note for the next attempt
+        retry_edit = None
+        pending_tests: dict[str, _PendingTestCheck] = {}
         adaptive_on = bool(getattr(cfg, "adaptive_execution", False))
         clarified_tasks: set[str] = set()
         prev_agent_by_task: dict[str, Any] = {}
@@ -861,14 +879,23 @@ class RunCoordinator:
                 except Exception:
                     pass
 
-        while max_tasks == 0 or attempted < max_tasks:
+        while True:
             if _svc._cancel_requested(cfg, client):
                 print(f"\n[stopped by user; {plan_path.name} keeps its "
                       f"remaining unchecked tasks]", file=sys.stderr)
                 workspace.log_event(root, "auto stopped by user", "WARN")
                 _svc._emit_run_cancelled(root, cfg, "loop", plan=str(plan_path))
                 break
-            nxt = _svc.next_task(_svc.read_plan(plan_path))
+            lines = _svc.read_plan(plan_path)
+            nxt = _svc.next_task(lines)
+            if pending_tests:
+                # Leave pending boxes unchecked on disk (also on interruption).
+                # Run the remaining plan first, then recheck without another
+                # worker call or a second charge against --max-tasks.
+                ready = ["" if (m := _is_unchecked(line)) and
+                         m.group(3).strip() in pending_tests else line
+                         for line in lines]
+                nxt = _svc.next_task(ready) or nxt
             if nxt is None:
                 # TUI-01/P3-01: a scaffold build that still has failed tasks
                 # gets a bounded final repair pass -- reopen the [!] boxes and
@@ -952,6 +979,29 @@ class RunCoordinator:
                         "WARN")
                 break
             _, task = nxt
+            if task in pending_tests:
+                check = pending_tests.pop(task)
+                if (not failed and not red_tasks and not strict_bad
+                        and check.recheck(root, cfg, idx, task)
+                        and not _svc._cancel_requested(cfg, client)
+                        and _svc.mark_done(plan_path, task, notify=plan_changed)):
+                    check.retry_truth["resolved_by_recheck"] = True
+                    done += 1
+                    print(f"  [deferred verification passed: {task}]", file=sys.stderr)
+                    notify(task)
+                else:
+                    failed += 1
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
+                continue
+            task_key = (nxt[0], task)
+            is_retry = task_key == previous_task_key
+            if max_tasks and budget_used >= max_tasks and not is_retry:
+                # The plan-task budget is spent; only a bounded retry of the
+                # task already in flight may still run.
+                break
+            if not is_retry:
+                budget_used += 1
+                previous_task_key = task_key
             # WP-8104: files the remaining plan tasks (and the goal) still queue
             # are PENDING siblings for the frontend contract gate: an import of
             # a file a later task creates is not a hard contract error.
@@ -1208,6 +1258,7 @@ class RunCoordinator:
                 continue
             publish_tr = tr
             idx = tr.idx
+            prior_edit, retry_edit = retry_edit, None
 
             if _svc._policy_denied(tr):
                 if getattr(cfg, "safe_mode", False):
@@ -1337,6 +1388,18 @@ class RunCoordinator:
             # OR a gather-phase mutation); `applied` alone (any edit Result.ok)
             # would drop gather-only runs from the done path.
             if not getattr(tr, "settled", tr.applied) or not (ok_edits or tr.changed):
+                if prior_edit and prior_edit[0] == task:
+                    _, prior_agent, original = prior_edit
+                    following = _svc.next_task(lines[nxt[0] + 1:])
+                    if following and following[1] != task:
+                        check = _PendingTestCheck.from_retry(
+                            root, task, prior_agent, original, tr, following[1])
+                        if check:
+                            pending_tests[task] = check
+                            print(f"  [required suite still red; deferring "
+                                  f"{check.target} until after the remaining plan]",
+                                  file=sys.stderr)
+                            continue
                 if task != _REMEDIATION_TITLE:
                     # TUI-03: a "Create <new file>" brief that emitted a normal
                     # SEARCH/REPLACE block against a not-yet-existing path lands
@@ -1958,6 +2021,9 @@ class RunCoordinator:
                     if adaptive_on:
                         undo_step(attempted, task,
                                   f"reconciling failed attempt before rerun: {miss}", tr)
+                    elif (apply and not stop_on_fail and not verify
+                          and tr.tests_ok is False and _task_requires_passing_tests(task)):
+                        retry_edit = (task, agent, tr)
                     continue
                 if outcome == "retire":
                     if adaptive_on:
@@ -2056,8 +2122,13 @@ class RunCoordinator:
 
             # WP-8104: a task whose last gate round was RED, whose tests never
             # ran on an infrastructure stop, or whose check was retired
-            # unlaunchable is UNVERIFIED -- never ticked done.
-            tests_red = tr.tests_ok is False and not tr.tests_preexisting_only
+            # unlaunchable is UNVERIFIED -- never ticked done. A task that
+            # explicitly requires passing tests cannot use the pre-existing
+            # baseline exemption for its own required red suite.
+            tests_required = _task_requires_passing_tests(
+                task, getattr(agent, "requirements", None))
+            tests_red = (tr.tests_ok is False
+                         and (not tr.tests_preexisting_only or tests_required))
             infra_not_run = str(getattr(tr, "tests_infra", "") or "")
             gate_unverified = bool(tests_red or infra_not_run or check_unverified)
 
@@ -2072,6 +2143,22 @@ class RunCoordinator:
                                     "failed blocks or failing tests", "ERROR")
 
             if gate_unverified:
+                if tests_red and tests_required:
+                    # This task's declared verification requires tests to pass:
+                    # a red final suite is a failed task (nonzero exit), not a
+                    # silently ticked done or soft-unverified item.
+                    print("  [verification red: this task requires tests to "
+                          "pass and the final suite is RED -- marking it "
+                          "failed, not done; the files stay written]",
+                          file=sys.stderr)
+                    workspace.log_event(
+                        root, f"required tests remain red on task "
+                              f"'{task[:60]}': marking failed", "ERROR")
+                    failed += 1
+                    if stop_on_fail:
+                        break
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
+                    continue
                 # BUG-808 named the silence; WP-8104 removes the false done tick:
                 # the plan box becomes [?] (unverified), not [x].
                 red_tasks.append(task)

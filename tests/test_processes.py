@@ -25,6 +25,20 @@ def _cmd(script: Path) -> str:
     return f'"{sys.executable}" "{script}"'
 
 
+def test_child_exit_between_poll_and_pid_probe_keeps_code(monkeypatch):
+    from types import SimpleNamespace
+    from pedacito import processes, workspace
+
+    polls = iter((None, 7))
+    child = SimpleNamespace(poll=lambda: next(polls))
+    monkeypatch.setattr(processes, "_CHILDREN", {42: child})
+    monkeypatch.setattr(processes, "_EXIT_CODES", {})
+    monkeypatch.setattr(workspace, "_pid_alive", lambda pid: False)
+    assert processes._alive(42)
+    assert not processes._alive(42)
+    assert processes._cached_exit_code(42) == 7
+
+
 def test_start_list_logs_and_stop(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()

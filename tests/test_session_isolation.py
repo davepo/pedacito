@@ -538,6 +538,45 @@ def test_gui_jobs_spawn_propagates_session_and_clones_cfg(tmp_path):
         gui_core.REGISTRY.remove("ses_job_clone")
 
 
+def test_gui_project_snapshot_tolerates_loaded_cfg_without_client(tmp_path):
+    """Regression: a loaded cfg with no live client must still produce a
+    cloned project snapshot (test doubles/headless tabs), while an unindexed
+    root keeps the no-index error and a recorded config failure still wins."""
+    from pedacito.config import ConfigError
+
+    st = gui_core.STATE
+    fields = ("root", "cfg", "client", "agent", "idx", "args",
+              "profile_request", "thinking_override", "_config_error")
+    with st.lock:
+        saved = {name: getattr(st, name) for name in fields}
+        cfg = config_mod.Config()
+        cfg.max_steps = 12
+        st.root = tmp_path
+        st.cfg = cfg
+        st.client = None
+        st.agent = None
+        st.idx = None
+        st.args = None
+        st.profile_request = ""
+        st.thinking_override = None
+        st._config_error = ""
+    try:
+        snap = gui_jobs._project(need_index=False)
+        assert snap.cfg is not cfg
+        assert snap.cfg.max_steps == 12
+        assert snap.client is None
+        with pytest.raises(ConfigError, match="no index yet"):
+            gui_jobs._project(need_index=True)
+        with st.lock:
+            st._config_error = "vram_gb is mandatory for local model servers"
+        with pytest.raises(ConfigError, match="vram_gb is mandatory"):
+            gui_jobs._project(need_index=False)
+    finally:
+        with st.lock:
+            for name, value in saved.items():
+                setattr(st, name, value)
+
+
 def test_gui_server_events_and_permission_decide_session_scoped():
     st_a = gui_core.REGISTRY.get_or_create("ses_srv_a")
     st_b = gui_core.REGISTRY.get_or_create("ses_srv_b")

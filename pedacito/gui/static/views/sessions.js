@@ -7,6 +7,7 @@ import { html } from '../vendor.js';
 import { MessageView, inputEl } from './chat.js';
 import { securityPreflight } from './dialogs.js';
 import { startRun } from './workspace.js';
+import { openCutover } from './cutover.js';
 import { MODES, PDC, RT, S, currentScope, emit, loadSnapshot, lsGet, lsSet, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
 
 const GUI_DEFAULT_SESSION = 'gui-default';
@@ -730,6 +731,8 @@ function SessionsSidebar() {
           ${filterBtn('only', PDC.t('gui.session.filter_archived', null, PDC.lang === 'es' ? 'Archivadas' : 'Archived'))}
           ${filterBtn('1', PDC.t('gui.session.filter_all', null, PDC.lang === 'es' ? 'Todas' : 'All'))}
         </div>
+        <button type="button" class="ghost small" id="cutoverOpen"
+                onClick=${() => openCutover()}>${PDC.t('gui.cutover.open', null, 'Cutover')}</button>
       </div>
       <div class="sess-list">
         ${loading && !rows.length ? html`<div class="muted small-text" id="sessionLoading">${

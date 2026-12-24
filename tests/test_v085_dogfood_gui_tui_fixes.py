@@ -146,7 +146,10 @@ def test_bug016_api_campaign_run_is_non_blocking_async(
 
     status, detail = gui.get(f"/api/campaign/detail?id={cid}")
     assert status == 200
-    assert detail["campaign"]["status"] == "completed"
+    # WP-9627 fail-closed: no authoritative acceptance check ran, so the
+    # journal must not claim completed and the verdict stays Implemented.
+    assert detail["campaign"]["status"] == "failed"
+    assert detail["verdict"]["state"] == "Implemented"
     assert detail["work_packages"][0]["status"] == "applied"
     assert (root / "out.txt").read_text(encoding="utf-8") == "done\n"
 

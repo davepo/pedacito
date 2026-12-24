@@ -28,6 +28,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import config as config_mod
 from pedacito import llm as llm_mod
 
+
+@pytest.fixture
+def strict_grader():
+    """Positive grading requires outbound-network denial by the OS."""
+    if sys.platform == "win32":
+        from pedacito import confinement
+
+        try:
+            confinement.select_strict_backend()
+        except confinement.ConfinementUnavailable as exc:
+            if "win_restricted" not in str(exc):
+                raise
+            pytest.skip(str(exc))
+
 if os.name == "nt":
     import site
 
@@ -44,6 +58,69 @@ def _isolate_live_probes(monkeypatch, request):
     monkeypatch.setenv("PEDACITO_CHECK_FOR_UPDATES", "false")
     monkeypatch.setenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", "false")
     monkeypatch.setattr(llm_mod.LLMClient, "model_info", lambda self, model=None: None)
+
+
+def _invalidate_incomplete_cli_runtime() -> None:
+    """Drop a lazy ``pedacito.cli`` runtime built from a partial import.
+
+    Importing a handler submodule such as ``pedacito.cli.cmd_campaign`` before
+    the dispatch runtime is loaded can trigger ``_load_runtime`` mid-import:
+    the runtime snapshot then misses names defined later in that module (e.g.
+    ``_cmd_campaign``), poisoning every later dispatch in the same process.
+    Detect such an incomplete snapshot and let the next dispatch rebuild it.
+    """
+    dispatch = sys.modules.get("pedacito.cli.dispatch")
+    if dispatch is None:
+        return
+    runtime = getattr(dispatch, "_RUNTIME", None)
+    if runtime is None:
+        return
+    for module in getattr(dispatch, "_RUNTIME_MODULES", ()) or ():
+        for name in vars(module):
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            if name not in runtime:
+                dispatch._RUNTIME = None
+                dispatch._RUNTIME_DEFAULTS = None
+                dispatch._RUNTIME_MODULES = ()
+                return
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_lazy_runtime():
+    """Never let an import-time partial CLI runtime leak across tests."""
+    _invalidate_incomplete_cli_runtime()
+    yield
+    _invalidate_incomplete_cli_runtime()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gui_active_thread():
+    """Never leak an empty-thread GUI State into the next test.
+
+    The process-wide GUI ``STATE`` always owns one active thread. Fixtures that
+    reset it must not leave ``threads == {}`` / ``thread_id == ""`` behind, or
+    later tests in the same xdist worker trip over a missing default thread.
+    """
+    yield
+    core = sys.modules.get("pedacito.gui.core")
+    if core is None:
+        return
+    state = core.STATE
+    try:
+        with state.lock:
+            valid = bool(state.thread_id) and state.thread_id in state.threads
+        if not valid:
+            try:
+                state.bus.close()
+            except Exception:
+                pass
+            raw = core.REGISTRY.resolve()
+            raw.__init__(session_id=raw.session_id,
+                         load_global_threads=False)
+    except Exception:
+        # Preserve the test's own outcome; the GUI fixtures assert teardown.
+        pass
 
 
 @pytest.fixture(autouse=True)

@@ -100,7 +100,7 @@ def _config_file(tmp_path) -> Path:
 
 
 def test_bench_one_benchmark_json_with_injected_generator(
-        monkeypatch, tmp_path, capsys):
+        monkeypatch, tmp_path, capsys, strict_grader):
     _isolate(monkeypatch, tmp_path)
     # The suite isolates APPDATA, which hides user-site pytest from the
     # benchmark's child interpreter; put it back on the child's path.

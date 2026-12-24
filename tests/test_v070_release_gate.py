@@ -62,7 +62,12 @@ def _dep_name(spec: str) -> str:
 def test_pyproject_core_dependencies_have_zero_ml_or_webview_bloat():
     with (ROOT / "pyproject.toml").open("rb") as fh:
         deps = tomllib.load(fh)["project"]["dependencies"]
-    names = {_dep_name(d) for d in deps}
+    # Only Windows needs a bundled IANA database. Keep the unconditional
+    # dependencies exact and reject an unguarded or duplicate tzdata entry.
+    assert [d for d in deps if _dep_name(d) == "tzdata"] == [
+        "tzdata; sys_platform == 'win32'"
+    ]
+    names = {_dep_name(d) for d in deps if _dep_name(d) != "tzdata"}
     assert names == EXPECTED_CORE_DEPS, (
         f"Expected strictly {sorted(EXPECTED_CORE_DEPS)}, got {sorted(names)}"
     )

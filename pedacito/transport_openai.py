@@ -16,6 +16,7 @@ secret scanning, replay digests, streaming telemetry, and cost accounting.
 from __future__ import annotations
 
 import json
+from typing import Any
 from urllib.parse import urlparse
 
 
@@ -31,12 +32,61 @@ class StreamError(Exception):
         self.err_type = err_type or ""
 
 
-def _pos(value) -> int:
+def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
+    """Preserve provider field presence; explicit zero is valid."""
+    if not isinstance(usage, dict) or key not in usage:
+        return False, None
+    value = usage.get(key)
+    if value is None or isinstance(value, bool):
+        return True, None
     try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return n if n > 0 else 0
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")) \
+                    or value < 0 or not value.is_integer():
+                return True, None
+            n = int(value)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return True, None
+            n = int(raw)
+        else:
+            n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return True, None
+    if n < 0:
+        return True, None
+    return True, n
+
+
+def _first_field_raw(usage: dict, *keys: str) -> tuple[bool, Any]:
+    """WP-9619 F05: presence-preserving first-key pick.
+
+    Returns ``(present, value)`` where a valid count is an ``int`` and a
+    present-but-malformed/negative/nonfinite value propagates the raw
+    provider value, so downstream ``normalize_usage_evidence`` rejects it
+    instead of seeing a silently collapsed ``0``. The first present key
+    decides (aliases never substitute for a malformed value).
+    """
+    for key in keys:
+        if key not in usage:
+            continue
+        _present, value = _usage_field(usage, key)
+        if value is not None:
+            return True, value
+        return True, usage.get(key)
+    return False, None
+
+
+def _pick_field(details: dict, usage: dict, key: str) -> tuple[bool, Any]:
+    """Nested-details-then-top-level pick with raw malformed propagation."""
+    if key in details:
+        _present, value = _usage_field(details, key)
+        return True, value if value is not None else details.get(key)
+    if key in usage:
+        _present, value = _usage_field(usage, key)
+        return True, value if value is not None else usage.get(key)
+    return False, None
 
 
 def _thinking_level_set(value) -> bool:
@@ -387,7 +437,15 @@ def _map_status(status: str | None, *, incomplete_reason: str = "",
 
 
 def _normalise_usage(usage: dict | None) -> dict:
-    usage = usage or {}
+    """WP-9619 F05: presence-preserving usage normalization.
+
+    Optional fields are emitted only when present in the provider payload;
+    explicit zeros are preserved; malformed/negative/nonfinite values
+    propagate raw so downstream ``normalize_usage_evidence`` /
+    ``compute_actual_cost`` reject them instead of treating them as
+    reported ``0``. Absent fields stay absent (never collapsed to 0).
+    """
+    usage = usage if isinstance(usage, dict) else {}
     in_details = usage.get("input_tokens_details")
     if not isinstance(in_details, dict):
         in_details = {}
@@ -395,22 +453,34 @@ def _normalise_usage(usage: dict | None) -> dict:
     if not isinstance(out_details, dict):
         out_details = {}
 
-    prompt_tokens = _pos(usage.get("input_tokens")) or _pos(usage.get("prompt_tokens"))
-    completion_tokens = _pos(usage.get("output_tokens")) or _pos(usage.get("completion_tokens"))
-    cached_tokens = _pos(in_details.get("cached_tokens")) or _pos(usage.get("cached_tokens"))
-    reasoning_tokens = _pos(out_details.get("reasoning_tokens")) or _pos(usage.get("reasoning_tokens"))
+    prompt_present, prompt_tokens = _first_field_raw(
+        usage, "input_tokens", "prompt_tokens")
+    completion_present, completion_tokens = _first_field_raw(
+        usage, "output_tokens", "completion_tokens")
+    cached_present, cached_tokens = _pick_field(
+        in_details, usage, "cached_tokens")
+    reasoning_present, reasoning_tokens = _pick_field(
+        out_details, usage, "reasoning_tokens")
 
-    out: dict = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": cached_tokens,
-    }
-    if reasoning_tokens > 0:
+    out: dict = {}
+    if cached_present:
+        out["cached_tokens"] = cached_tokens
+    if prompt_present:
+        out["prompt_tokens"] = prompt_tokens
+    if completion_present:
+        out["completion_tokens"] = completion_tokens
+    if reasoning_present:
+        # Explicit zero reasoning is preserved (no >0 guard).
         out["reasoning_tokens"] = reasoning_tokens
-        out["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
-    total_tokens = _pos(usage.get("total_tokens"))
-    if total_tokens > 0:
-        out["total_tokens"] = total_tokens
+        out["completion_tokens_details"] = {
+            "reasoning_tokens": reasoning_tokens,
+        }
+    total_present, total_tokens = _usage_field(usage, "total_tokens")
+    if total_present:
+        # Explicit zero totals are preserved; malformed totals propagate.
+        out["total_tokens"] = (
+            total_tokens if total_tokens is not None
+            else usage.get("total_tokens"))
     return out
 
 
@@ -501,6 +571,13 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
     usage: dict = {}
     status = ""
     inc_reason = ""
+    # WP-9619 F13: stream observation tracking (provisional vs duplicate
+    # final vs delta). Terminal Responses usage frames are final
+    # observations; repeated terminal usage with the same content counts as
+    # a duplicate final and is never double-booked.
+    from . import billing as _billing
+    usage_tracker = _billing.UsageStreamTracker(
+        provider="openai", endpoint="responses")
 
     for raw in resp.iter_lines(decode_unicode=True):
         if cancel_check is not None and cancel_check():
@@ -597,6 +674,7 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                     inc_reason = str(inc.get("reason") or "")
                 if isinstance(resp_obj.get("usage"), dict):
                     usage = resp_obj["usage"]
+                    usage_tracker.observe(usage, final=True)
                 # Fallback if output items arrived only on completion
                 if not text_parts and not tool_buffers and resp_obj.get("output"):
                     done_parsed = parse_response(resp_obj)
@@ -625,7 +703,7 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                 "arguments_json": "".join(entry.get("json") or []) or "{}",
             })
 
-    return {
+    result = {
         "id": response_id,
         "text": "".join(text_parts),
         "reasoning": "".join(reasoning_parts),
@@ -635,3 +713,7 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             status, incomplete_reason=inc_reason, has_tool_calls=bool(tool_calls)),
         "usage": _normalise_usage(usage),
     }
+    if usage_tracker.observations:
+        # WP-9619 F13: provisional/duplicate-final/delta observation summary.
+        result["usage_tracking"] = usage_tracker.settled_view()
+    return result

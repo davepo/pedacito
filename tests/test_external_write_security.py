@@ -367,6 +367,32 @@ def test_user_only_fields_declared():
     assert "USER_ONLY_FIELDS" in config_mod.__all__
 
 
+def test_hosted_delegation_needs_owner_opt_in(tmp_path, monkeypatch):
+    owner = tmp_path / "owner.toml"
+    monkeypatch.setattr(config_mod, "USER_CONFIG", owner)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = project / ".pedacito.toml"
+    enable = "auto_route_allow_hosted = true\n"
+    config.write_text(enable + "[profiles.demo]\n" + enable + 'model = "demo"\n',
+                      encoding="utf-8")
+
+    def load(**kwargs):
+        return config_mod.load(root=project, use_env=False, require_hardware=False,
+                               upgrade_user_config=False, **kwargs)
+
+    for trusted in (False, True):
+        if trusted:
+            config_mod.trust_project(config)
+        assert load().auto_route_allow_hosted is False
+        assert load(profile="demo").auto_route_allow_hosted is False
+    owner.write_text(enable, encoding="utf-8")
+    assert load().auto_route_allow_hosted is True
+    config.write_text("auto_route_allow_hosted = false\n", encoding="utf-8")
+    assert load().auto_route_allow_hosted is False
+    assert load(explicit=owner).auto_route_allow_hosted is True
+
+
 def test_drop_user_only_strips_boundary_roots(tmp_path, capsys):
     stripped = config_mod._drop_user_only(
         tmp_path / ".pedacito.toml",

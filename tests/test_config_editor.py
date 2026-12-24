@@ -562,6 +562,30 @@ def test_upgrade_config_respects_commented_out_user_keys():
     E.validate_text(out)
 
 
+def test_reference_explains_budget_rules_without_upgrading_owner(tmp_path, monkeypatch, capsys):
+    owner = tmp_path / "config.toml"
+    owner.write_bytes(_OLD_CONFIG.encode())
+    monkeypatch.setattr(config_mod, "USER_CONFIG", owner)
+    assert main(["config", "--reference", "--root", str(tmp_path)]) == 0
+    reference = capsys.readouterr().out
+    help_text = " ".join(reference.replace("#", "").split())
+    assert "min_input_tokens = 50001" in help_text
+    assert "min_cumulative_spend_usd = 10" in help_text
+    assert "strict_cost_budget = true" in help_text
+    assert owner.read_bytes() == _OLD_CONFIG.encode()
+    assert not owner.with_suffix(".toml.bak").exists()
+    import tomllib
+    from pedacito.model_policy import CustomRule
+    example = tomllib.loads("\n".join(line[4:] for line in reference.splitlines()
+                                     if line.startswith("# | ")))
+    assert example["max_cost"] == 15 and example["strict_cost_budget"]
+    assert example["model_policy_mode"] == "custom"
+    rules = [CustomRule(when=item["when"]) for item in example["model_policy_rules"]]
+    for tokens, spend, switch in [(50000, 9.99, False), (50001, 0, True), (100, 10, True)]:
+        ctx = {"input_tokens": tokens, "spent_usd": spend}
+        assert any(rule.matches(ctx) for rule in rules) == switch
+
+
 def test_cli_config_upgrade_and_auto_sync(tmp_path, monkeypatch, capsys):
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(_OLD_CONFIG, encoding="utf-8")

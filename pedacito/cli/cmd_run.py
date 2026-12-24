@@ -144,8 +144,10 @@ class _BudgetScope:
             except (TypeError, ValueError):
                 max_cost = 0.0
             try:
+                env_root = str(
+                    os.environ.get("PEDACITO_USAGE_ROOT_TASK_ID", "") or "").strip()
                 self.ledger = billing.create_task_ledger(
-                    None,
+                    env_root or None,
                     strict=strict,
                     max_cost_usd=max_cost,
                     workspace_root=self.root,
@@ -154,6 +156,14 @@ class _BudgetScope:
                 if strict:
                     raise
                 self.ledger = None
+        if self.ledger is not None:
+            # R14-F4: reopen/refresh authoritative persisted spend and caps
+            # before a retry can dispatch (PEDACITO_USAGE_ROOT_TASK_ID or a
+            # reused root ledger keeps the same task boundary).
+            try:
+                self.ledger.refresh()
+            except Exception:
+                pass
         if self.ledger is not None and not existed:
             self._ctx = billing.use_ledger(self.ledger, self.cfg)
             self._ctx.__enter__()
@@ -164,6 +174,33 @@ class _BudgetScope:
             pass
         self.root_task_id = str(
             getattr(self.ledger, "root_task_id", "") or "")
+        if self.ledger is not None:
+            try:
+                from .. import session_ctx as _sctx
+                _sctx.bind_usage_ledger(
+                    self.cfg, self.ledger,
+                    root_task_id=str(os.environ.get(
+                        "PEDACITO_USAGE_ROOT_TASK_ID", "") or self.root_task_id),
+                    session_id=str(os.environ.get(
+                        "PEDACITO_USAGE_SESSION_ID", "")
+                        or getattr(self.cfg, "_session_id", "") or ""),
+                    parent_task_id=str(getattr(self.cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(os.environ.get(
+                        "PEDACITO_USAGE_CAMPAIGN_ID", "")
+                        or getattr(self.cfg, "_campaign_id", "") or ""),
+                    actor=str(os.environ.get(
+                        "PEDACITO_USAGE_ACTOR", "") or self.label or "run"),
+                    role=str(os.environ.get(
+                        "PEDACITO_USAGE_ROLE", "") or "coordinator"),
+                    scheduled_task_id=str(os.environ.get(
+                        "PEDACITO_USAGE_SCHEDULED_TASK_ID", "")
+                        or getattr(self.cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(self.cfg, "_retry_of", "") or ""),
+                    attempt_index=int(getattr(self.cfg, "_attempt_id", 1) or 1),
+                    model_version=str(getattr(self.cfg, "model_version", "") or ""),
+                )
+            except Exception:
+                pass
         explicit = getattr(self.args, "receipt", None)
         if explicit:
             rp = Path(str(explicit)).expanduser()
@@ -307,6 +344,53 @@ class _BudgetScope:
                     local_seconds=float(totals.get("local_gpu_seconds") or 0.0),
                     electricity=float(totals.get("electricity_usd_est") or 0.0),
                 ), file=sys.stderr)
+            if receipt:
+                try:
+                    from .. import usage_reporting as _ur
+                    if self.ledger is not None:
+                        rep = _ur.project_usage(
+                            self.ledger, _ur.UsageQuery(scope="project"))
+                        cost = (rep.get("summary") or {}).get("known_cost") or {}
+                        micro = cost.get("amount_micro_usd")
+                        cov = rep.get("coverage") or {}
+                        from decimal import Decimal as _D
+                        settled = int(cost.get("settled_attempts") or 0)
+                        missing_n = int(cov.get("missing") or 0)
+                        partial_n = int(cov.get("partial") or 0)
+                        incomplete = missing_n > 0 or partial_n > 0
+                        source = str(cost.get("source")
+                                     or cost.get("amount_source") or "")
+                        source_label = {
+                            "calculated_from_reported_usage": "calculated",
+                            "provider_reported": "reported",
+                            "provider_corrected": "provider-corrected",
+                            "invoice_matched": "invoice-matched",
+                            "pending": "pending",
+                            "usage_estimated": "at least (estimated)",
+                        }.get(source, "unknown")
+                        if micro is None or (not settled
+                                             and not (cost.get("amount_usd"))):
+                            cost_txt = "unknown [unknown]"
+                        elif incomplete:
+                            cost_txt = (
+                                f"${_D(int(micro))/_D(1_000_000):.6f}"
+                                f" [{source_label}] [at least]")
+                        else:
+                            cost_txt = (
+                                f"${_D(int(micro))/_D(1_000_000):.6f}"
+                                f" [{source_label}]")
+                        label = ("unknown" if missing_n
+                                 else ("partial" if partial_n else "confirmed"))
+                        print(
+                            "Usage evidence: known cost " + cost_txt
+                            + f", dispatched={int(cov.get('dispatched_attempts') or 0)}"
+                            + f", complete={int(cov.get('complete') or 0)}"
+                            + f", partial={partial_n}"
+                            + f", missing={missing_n}"
+                            + f", coverage={label}",
+                            file=sys.stderr)
+                except Exception:
+                    pass
             if receipt_ok and not self._export_failed:
                 print(i18n.t("cli.budget.receipt",
                              path=str(self.receipt_path)), file=sys.stderr)
@@ -360,6 +444,26 @@ def _budget_refusal_detail(result=None, scope=None) -> str:
                 return text[:800]
     if isinstance(scope, _BudgetScope) and scope.preflight_error:
         return scope.preflight_error
+    if isinstance(scope, _BudgetScope) and scope.ledger is not None:
+        try:
+            receipt = scope.billing.export_receipt(scope.ledger) or {}
+            refused = [e for e in (receipt.get("entries") or [])
+                       if isinstance(e, dict) and e.get("status") == "refused"]
+            if refused:
+                last = refused[-1]
+                msg = str(last.get("message") or "").strip()
+                if msg:
+                    return msg[:800]
+                if str(last.get("reason") or "") == "max_reservation_exceeded":
+                    bound = float(
+                        receipt.get("max_reservation_usd")
+                        or scope.billing.MAX_LIABILITY_RESERVATION_USD)
+                    return (
+                        "Strict cost cap: maximum liability reservation "
+                        f"exceeds per-call bound ${bound:.4f} (hard per-call "
+                        "safety ceiling; --max-cost does not raise it).")
+        except Exception:
+            pass
     return "cost budget refused the run"
 
 
@@ -398,10 +502,19 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
     payload["receipt_path"] = meta.get("receipt_path", "")
     payload["receipt"] = meta.get("receipt_path", "")
     payload["cost_totals"] = totals_out
+    effective_limits = dict(snapshot.get("effective_limits") or {})
     payload["budget"] = {
         "strict": bool(snapshot.get("strict")),
         "budget_mode": str(snapshot.get("budget_mode") or mode),
+        "scope": str(snapshot.get("budget_scope") or "task"),
         "max_cost_usd": float(snapshot.get("max_cost_usd") or 0.0),
+        "per_call_liability_bound_usd": float(
+            effective_limits.get("per_call_liability_bound_usd")
+            or snapshot.get("max_reservation_usd") or 0.0),
+        "hard_liability_ceiling_usd": float(
+            effective_limits.get("hard_liability_ceiling_usd") or 0.0),
+        "max_cost_raises_per_call_bound": False,
+        "effective_limits": effective_limits,
         "spent_usd": float(snapshot.get("spent_usd") or 0.0),
         "reserved_usd": float(snapshot.get("reserved_usd") or 0.0),
         "committed_usd": float(snapshot.get("committed_usd") or 0.0),
@@ -409,6 +522,8 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
         "refused_attempts": totals_out["refused_attempts"],
         "poisoned": bool(snapshot.get("poisoned")),
     }
+    payload["effective_limits"] = effective_limits
+    payload["budget_scope"] = str(snapshot.get("budget_scope") or "task")
     payload["metered_api_usd"] = totals_out["metered_api_usd"]
     payload["flat_rate_quota_calls"] = totals_out["flat_rate_quota_calls"]
     payload["flat_rate_quota_tokens"] = totals_out["flat_rate_quota_tokens"]
@@ -427,6 +542,34 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
                 + str(meta.get("receipt_export_error")
                       or scope._export_error
                       or "could not write the requested receipt"))
+    try:
+        from .. import usage_reporting as _ur
+        if scope.ledger is not None:
+            rep = _ur.project_usage(scope.ledger,
+                                    _ur.UsageQuery(scope="project"))
+            payload["usage_evidence"] = {
+                "contract": rep.get("contract"),
+                "schema_version": rep.get("schema_version"),
+                "identity": {
+                    "ledger_revision": (rep.get("identity") or {}).get(
+                        "ledger_revision"),
+                    "freshness": (rep.get("identity") or {}).get("freshness"),
+                },
+                "coverage": dict(rep.get("coverage") or {}),
+                "summary": {
+                    "known_cost": (rep.get("summary") or {}).get("known_cost"),
+                    "pending_maximum_liability": (
+                        rep.get("summary") or {}).get(
+                            "pending_maximum_liability"),
+                    "cumulative": (rep.get("summary") or {}).get("cumulative"),
+                    "missing_receipts": (rep.get("summary") or {}).get(
+                        "missing_receipts"),
+                },
+                "rule_counters": rep.get("rule_counters"),
+                "headroom": rep.get("headroom"),
+            }
+    except Exception:
+        pass
     return payload
 
 
@@ -778,9 +921,46 @@ def _auto_terminal_result_guard(args, cfg, root):
 
     orig_run = getattr(loop_mod, "run_task", None)
     failures: list[str] = []
+    records: list[dict] = []
     if not callable(orig_run):
         yield failures
         return
+
+    def _task_key(task: str) -> str:
+        text = str(task or "").strip()
+        if not text:
+            return ""
+        try:
+            from .. import verify as verify_mod
+            cleaned = verify_mod.clean_task_for_coverage(text)
+        except Exception:
+            cleaned = ""
+        return cleaned or text
+
+    def _guard_success(truth: dict) -> bool:
+        if not isinstance(truth, dict) or truth.get("ok") is not True:
+            return False
+        # Require an emitted authoritative terminal event, not a heuristic
+        # fallback for a zero-edit attempt that the coordinator may still
+        # reject as failed.
+        if truth.get("event") not in _TERMINAL_RESULT_EVENTS:
+            return False
+        if str(truth.get("status") or "") not in _TERMINAL_OK_STATUSES:
+            return False
+        if truth.get("verification_red") is not False:
+            return False
+        try:
+            return int(truth.get("outstanding_count", 0) or 0) == 0
+        except (TypeError, ValueError):
+            return False
+
+    def _retire_same_task(task: str, truth: dict) -> None:
+        key = _task_key(task)
+        if key and _guard_success(truth):
+            # A later verified completion of the same task supersedes its
+            # earlier failed attempt's terminal result. Never retire another
+            # task's failure; an unrecovered refusal keeps its record.
+            records[:] = [rec for rec in records if rec["task"] != key]
 
     def _wrap(orig):
         @functools.wraps(orig)
@@ -800,8 +980,21 @@ def _auto_terminal_result_guard(args, cfg, root):
                 tr, agent, events, args=args, apply=apply_flag,
                 review=review_flag, task=task)
             if err and not is_repair:
-                failures.append(err)
+                deferred = bool(
+                    truth.get("status") == "outstanding"
+                    and getattr(tr, "no_change_needed", False)
+                    and getattr(tr, "ok", None) is not False)
+                if deferred:
+                    truth["resolved_by_recheck"] = False
+                records.append({
+                    "task": _task_key(task),
+                    "truth": truth,
+                    "err": err,
+                    "deferred": deferred,
+                })
                 _apply_auto_terminal_failure(tr, truth, err)
+            elif not is_repair:
+                _retire_same_task(task, truth)
             return tr
         return _wrapped
 
@@ -809,6 +1002,14 @@ def _auto_terminal_result_guard(args, cfg, root):
         setattr(loop_mod, "run_task", _wrap(orig_run))
         yield failures
     finally:
+        # Keep errors attached to their exact attempt. Only a successful
+        # coordinator recheck of that attempt's deferred suite retires one;
+        # a successful same-task retry retires an earlier failed attempt.
+        failures[:] = [
+            rec["err"] for rec in records
+            if not (rec["deferred"]
+                    and rec["truth"].get("resolved_by_recheck"))
+        ]
         try:
             setattr(loop_mod, "run_task", orig_run)
         except Exception:
@@ -932,6 +1133,17 @@ def _chat_command(line: str, args, cfg, ref) -> bool:
                   + (f"  {row['cache_write_tokens']:>8,} written"
                      if row.get("cache_write_tokens") else ""),
                   file=sys.stderr)
+        sstats = getattr(c, "stats", {}) or {}
+        if sstats.get("usage_missing_calls"):
+            print(f"    evidence: {sstats['usage_missing_calls']} call(s) "
+                  "missing usage — cost unknown", file=sys.stderr)
+        if sstats.get("usage_partial_calls"):
+            print(f"    evidence: {sstats['usage_partial_calls']} call(s) "
+                  "partial usage — provisional / at least", file=sys.stderr)
+        if (sstats.get("usage_complete_calls") and not sstats.get("cost")
+                and not sstats.get("usage_missing_calls")
+                and not sstats.get("usage_partial_calls")):
+            print("    evidence: $0.0000 confirmed zero", file=sys.stderr)
         return True
 
     if cmd == "memory":

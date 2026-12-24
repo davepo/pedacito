@@ -808,15 +808,21 @@ class ControlPlane:
             self.begin_atomic()
 
     def worker_boundary(self, cancel, *, finishing=False) -> list[str]:
-        """Park the *same* worker between operations, never replay its work."""
+        """Park the *same* worker between operations, never replay its work.
+
+        ``finishing`` marks a non-model boundary (job start/end or an edit
+        commit): it must not consume pending steering notes or mark them
+        applied. They stay pending until a real safe step drains them, or
+        :meth:`finish_turn` retires them as undelivered when the run ends.
+        """
         with self._changed:
-            self.end_atomic()
+            self.end_atomic(steer=not finishing)
             while self._paused and not self.fenced and not cancel.is_set():
                 self._changed.wait(timeout=0.25)
             if self.fenced or cancel.is_set():
                 from .llm import CancelledError
                 raise CancelledError("Stopped at control boundary")
-            self._flush_locked()
+            self._flush_locked(steer=not finishing)
             if finishing:
                 return []
             notes = self.take_steering()
@@ -838,12 +844,52 @@ class ControlPlane:
             self._safe_step = True
             self._flush_locked()
 
-    def end_atomic(self) -> None:
+    def end_atomic(self, *, steer: bool = True) -> None:
         """The atomic operation / turn settled: flush pending boundary cmds."""
         with self._lock:
             self._in_flight = False
             self._safe_step = True
-            self._flush_locked()
+            self._flush_locked(steer=steer)
+
+    def finish_turn(self) -> list[str]:
+        """Settle a finished turn without claiming undelivered steering landed.
+
+        Pending/outbox steering notes are returned (and retired as superseded
+        with an explicit "not delivered" detail) instead of being flipped to
+        ``applied`` by the job's final boundary. Non-steering boundary
+        commands (e.g. a pending pause) still settle normally.
+        """
+        with self._changed:
+            undelivered = list(self._steer_outbox)
+            self._steer_outbox.clear()
+            still: list[str] = []
+            for cid in self._pending:
+                cmd = self._commands.get(cid)
+                if cmd is not None and cmd.kind == "steer":
+                    note = str(cmd.payload.get("note")
+                               or cmd.payload.get("text") or "").strip()
+                    if note:
+                        undelivered.append(note)
+                    res = self._result_locked(
+                        cmd, "superseded",
+                        detail="run ended before a safe step; steering was "
+                               "not delivered")
+                    self._seq += 1
+                    res.seq = self._seq
+                    self._results[cid] = res
+                    if self._persist is not None:
+                        try:
+                            self._persist(cmd, res)
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
+                else:
+                    still.append(cid)
+            self._pending = still
+            self._in_flight = False
+            self._safe_step = True
+            self._flush_locked(steer=False)
+            self._changed.notify_all()
+            return undelivered
 
     # -- properties ----------------------------------------------------------
     @property
@@ -1869,7 +1915,7 @@ class ControlPlane:
             cmd, "applied", applied_at=self._clock(),
             detail="queued as the next turn")
 
-    def _flush_locked(self) -> None:
+    def _flush_locked(self, *, steer: bool = True) -> None:
         """Deliver pending commands whose boundary has been reached."""
         still: list[str] = []
         for cid in self._pending:
@@ -1877,6 +1923,9 @@ class ControlPlane:
             if cmd is None:
                 continue
             if cmd.kind == "steer":
+                if not steer:
+                    still.append(cid)
+                    continue
                 if (self._safe_step and not self._paused
                         and not self._cancelled and not self._fenced):
                     note = str(cmd.payload.get("note")

@@ -191,8 +191,12 @@ def test_approve_pause_and_resume_persist_the_state(gui, tmp_path, monkeypatch):
     job.thread.join(timeout=5)
     assert not job.thread.is_alive()
     saved = _journal_json(root, cid)
-    assert saved["status"] == "completed"
+    # WP-9627 Repair 1: the fake executor provides no authoritative check
+    # evidence, so the campaign must not claim completed/Verified.
+    assert saved["status"] == "failed"
     assert saved["ledger"]["resume_reason"] == "resumed by operator"
+    detail = cockpit.detail_payload(root, cid)
+    assert detail["verdict"]["state"] == "Implemented"
 
     status, data = gui.post("/api/campaign/pause", {"campaign_id": "camp_none"})
     assert status == 404
@@ -378,7 +382,7 @@ def test_a_paused_campaign_refuses_run_until_resumed(tmp_path, monkeypatch):
                            channels=None, json=False)
     errors = io.StringIO()
     monkeypatch.setattr(sys, "stderr", errors)
-    assert cmd_campaign._campaign_execute(args, journal, resume=False) == 1
+    assert cmd_campaign._campaign_execute(args, journal, resume=False) == 3
     assert "is paused" in errors.getvalue()
     assert journal.status == "paused"
 
@@ -436,7 +440,11 @@ def test_api_campaign_run_wires_the_real_executor(gui, tmp_path, monkeypatch):
     assert not job.thread.is_alive()
 
     status, detail = gui.get(f"/api/campaign/detail?id={cid}")
-    assert status == 200 and detail["campaign"]["status"] == "completed"
+    assert status == 200
+    # WP-9627 Repair 1: no authoritative checks ran, so the journal must not
+    # claim completed and the canonical verdict stays Implemented.
+    assert detail["campaign"]["status"] == "failed"
+    assert detail["verdict"]["state"] == "Implemented"
     assert [wp["status"] for wp in detail["work_packages"]] == [
         "applied", "applied"]
     assert (root / "generated.txt").is_file()
@@ -458,24 +466,33 @@ def test_run_campaign_requires_approval_and_runs_pending(tmp_path, monkeypatch):
     monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
                         _fake_executor_factory())
     out = cockpit.run_campaign(root, cid)
-    assert out["ok"] is True
+    assert out["ok"] is False
     assert out["applied"] == ["WP-1"]
+    assert out["verdict"]["state"] == "Implemented"
     assert (root / "generated.txt").is_file()
 
 
 def test_run_campaign_persists_completed_journal_atomically(
         tmp_path, monkeypatch):
-    """GUI-05: `run_campaign` must persist a terminal, populated journal before
-    returning -- never a stale `running` with an empty work_packages list."""
+    """GUI-05 + WP-9627 Repair 1: `run_campaign` persists a terminal,
+    populated journal and authoritatively verified verdict when its declared
+    acceptance test actually passes; a newly added file invalidates it."""
     import pedacito.campaign as campaign_mod
     root = tmp_path / "proj"
     root.mkdir()
-    cid = cockpit.plan_campaign_action(root, "goal")["campaign_id"]
+    test_cmd = ("python -c \"import pathlib; "
+                "raise SystemExit(0 if pathlib.Path('generated.txt').is_file() else 1)\"")
+    cid = cockpit.plan_campaign_action(root, "goal", [{
+        "wp_id": "WP-1", "title": "WP-1", "target_files": ["generated.txt"],
+        "test_command": test_cmd,
+    }])["campaign_id"]
     cockpit.approve_campaign(root, cid)
     monkeypatch.setattr(campaign_mod, "build_agent_wp_executor",
                         _fake_executor_factory())
     out = cockpit.run_campaign(root, cid)
     assert out["ok"] is True and out["applied"] == ["WP-1"]
+    assert out["verdict"]["state"] == "Verified"
+    assert out["verdict"]["exit_code"] == 0
 
     journal = load_campaign_journal(root, cid)
     assert journal.status == "completed"
@@ -485,6 +502,16 @@ def test_run_campaign_persists_completed_journal_atomically(
     assert wp.checkpoint_id
     assert journal.wp_records["WP-1"]["status"] == "applied"
     assert journal.wp_records["WP-1"]["checkpoint_id"]
+
+    store = cockpit.verdict_store(root, cid)
+    assert store.evaluate("WP-1")["state"] == "Verified"
+    # Newly added file on disk (no explicit record_file_change) invalidates
+    # the whole-revision check and drops authoritative Verified.
+    (root / "new_file.py").write_text("x = 1\n", encoding="utf-8")
+    verdict = cockpit.campaign_verdict_payload(root, cid)
+    assert verdict["state"] != "Verified"
+    assert verdict["verified"] is False
+    assert verdict["exit_code"] != 0
 
 
 # ------------------------------------------------------------------- TUI ----

@@ -167,7 +167,9 @@ def test_staged_secret_findings_real_filename_line(gui, tmp_path):
     assert "src/leak.py:7" in text
     assert "<staged diff>" not in text
 
-    code, body = gui.post("/api/git/commit", {"message": "feat: leak"})
+    code, body = gui.post("/api/git/commit", {
+        "message": "feat: leak",
+        "staged_tree": status["staged_tree"], "branch": status["branch"]})
     assert code == 400 and body.get("ok") is False
     assert "src/leak.py:7" in body["detail"]
     assert "<staged diff>" not in body["detail"]
@@ -525,7 +527,9 @@ def test_notification_privacy_default_and_explicit_opt_in(
         project="secret_client_project")
     notify.dispatch(opt_in, note2, gui_sink=seen.append)
     detailed = seen[-1]
-    assert detailed["project"] == "secret_client_project"
+    assert detailed["project"] == ""
     assert detailed["session_id"] == "sess-secret-1234"
-    assert "/tmp/private-app/secret_client_project/app.py" in detailed["body"]
+    assert "Finished editing" in detailed["body"]
+    assert "/tmp/private-app/secret_client_project/app.py" not in detailed["body"]
+    assert "secret_client_project" not in json.dumps(detailed)
     assert CANARY not in json.dumps(detailed)

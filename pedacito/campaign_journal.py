@@ -61,6 +61,8 @@ __all__ = [
     "BudgetCheck",
     "CampaignJournal",
     "CampaignJournalError",
+    "CampaignRunConflict",
+    "campaign_run_lease",
     "HunkRevisionError",
     "RouteRejectedError",
     "StaleApprovalError",
@@ -116,6 +118,24 @@ _CI_FAILURE_BUCKETS = frozenset({"fail", "failing", "failed"})
 
 class CampaignJournalError(RuntimeError):
     """Base class for campaign-journal / self-hosting / post-WP failures."""
+
+
+class CampaignRunConflict(CampaignJournalError):
+    """Another live `campaign run`/`resume` owns the project campaign lease.
+
+    Carries HTTP-style ``status = 409`` semantics so CLI, TUI and GUI surfaces
+    can surface an actionable conflict instead of silently queueing behind the
+    other run's model lease.
+    """
+
+    status = 409
+    http_status = 409
+    code = "campaign_run_conflict"
+
+    def __init__(self, detail: str, *, holder: dict | None = None):
+        super().__init__(detail)
+        self.detail = str(detail)
+        self.holder = dict(holder or {})
 
 
 class SelfHostingGuardError(CampaignJournalError):
@@ -240,9 +260,12 @@ def _scrub_obj(value: Any) -> Any:
     from . import safety
 
     if isinstance(value, str):
-        return safety.scrub(value)
+        # The journal stores local state (project root, WPs, checkpoints) that
+        # must round-trip; only secrets are masked, never absolute paths.
+        return safety.scrub(value, redact_paths=False)
     if isinstance(value, dict):
-        return {safety.scrub(str(k)): _scrub_obj(v) for k, v in value.items()}
+        return {safety.scrub(str(k), redact_paths=False): _scrub_obj(v)
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_scrub_obj(v) for v in value]
     return value
@@ -362,6 +385,149 @@ def _lock_release(fh) -> None:
         msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
     except OSError:
         pass
+
+
+def _run_lease_path(project_root: Path | str) -> Path:
+    """Per-project campaign execution lease (hidden so listings ignore it)."""
+    return _campaigns_dir(project_root) / ".run.lease"
+
+
+def _lease_try_lock(fh) -> bool:
+    """Try to take a non-blocking exclusive advisory lock on `fh`.
+
+    Returns ``True`` on success and ``False`` when another holder owns it.
+    """
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None
+    if msvcrt is not None:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(),
+                           getattr(msvcrt, "LK_NBLCK", msvcrt.LK_LOCK), 1)
+            return True
+        except OSError:
+            return False
+    # Last-resort fallback: create an exclusive sibling marker. Released by
+    # the context manager below.
+    marker = Path(str(getattr(fh, "name", "")) + ".held")
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _lease_unlock(fh) -> None:
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None
+    if msvcrt is not None:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    try:
+        Path(str(getattr(fh, "name", "")) + ".held").unlink()
+    except OSError:
+        pass
+
+
+def _read_lease_holder(fh) -> dict:
+    try:
+        fh.seek(0)
+        raw = fh.read(4096).decode("utf-8", errors="replace").strip()
+        data = json.loads(raw) if raw else {}
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+@contextmanager
+def campaign_run_lease(project_root: Path | str, campaign_id: str):
+    """Exclusive cross-process lease for executing a campaign in `project_root`.
+
+    Serialises *whole campaign runs*: a concurrent run/resume fails fast with
+    :class:`CampaignRunConflict` (409 semantics) naming the active holder and
+    how to proceed, instead of silently waiting behind the other run's model
+    lease. Work-package mutex serialisation inside a run is unchanged.
+    """
+    cid = _safe_campaign_id(campaign_id)
+    path = _run_lease_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+b")
+    try:
+        # Guarantee at least one byte for msvcrt and for readers.
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        if not _lease_try_lock(fh):
+            holder = _read_lease_holder(fh)
+            who = ""
+            if holder.get("pid"):
+                who = f" (campaign {holder.get('campaign_id') or '?'}, " \
+                      f"pid {holder.get('pid')})"
+            detail = (
+                "409 conflict: a campaign run is already active for this "
+                f"project{who}; wait for it to finish or stop it before "
+                "retrying, then re-run `pdc campaign resume`")
+            raise CampaignRunConflict(detail, holder=holder)
+        payload = {
+            "version": 1,
+            "pid": os.getpid(),
+            "campaign_id": cid,
+            "acquired_at": time.time(),
+        }
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps(payload).encode("utf-8"))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        except OSError:
+            pass
+        try:
+            yield payload
+        finally:
+            _lease_unlock(fh)
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 @contextmanager
@@ -2290,6 +2456,8 @@ def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
     token/cost usage (from ``wp.micro_facts['_usage']``) to the campaign
     ledger, and persists atomically. Never raises back into the runner.
     """
+    accounted: set[tuple[str, str]] = set()
+
     def _hook(plan: Any, wp: Any, event: Any) -> None:
         try:
             journal.sync_plan(plan)
@@ -2297,15 +2465,70 @@ def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
             if str(event or "") in ("applied", "failed"):
                 usage = _wp_usage(wp)
                 if usage:
+                    wid = str(getattr(wp, "wp_id", "") or
+                              (wp.get("wp_id") if isinstance(wp, dict) else "")
+                              or "")
+                    micro = (wp.get("micro_facts") if isinstance(wp, dict)
+                             else getattr(wp, "micro_facts", None))
+                    charge = micro.get("_usage_id")
+                    marker = micro.get("_usage_accounted")
+                    # Older journals persisted a list of amounts, with no
+                    # identity. Only a fresh execution issues a new charge ID.
+                    if ((charge and ((wid, charge) in accounted or marker == charge))
+                            or (not charge and marker)):
+                        journal.save()
+                        return
                     journal.add_tokens(usage.get("tokens_in") or 0,
                                        usage.get("tokens_out") or 0,
                                        usage.get("cached_tokens") or 0)
                     journal.add_cost(usage.get("cost_usd") or 0.0)
+                    if wid:
+                        try:
+                            rec = journal.wp_records.setdefault(wid, {})
+                            rec["usage_evidence"] = {
+                                "tokens_in": int(usage.get("tokens_in") or 0),
+                                "tokens_out": int(usage.get("tokens_out") or 0),
+                                "cached_tokens": int(usage.get("cached_tokens") or 0),
+                                "cost_usd": float(usage.get("cost_usd") or 0.0),
+                                "cost_micro_usd": usage.get("cost_micro_usd"),
+                                "usage_status": str(
+                                    usage.get("usage_status") or "missing"),
+                                "usage_complete": bool(
+                                    usage.get("usage_complete")),
+                                "usage_evidence": str(
+                                    usage.get("usage_evidence") or "missing"),
+                                "source": "executor_report",
+                            }
+                        except Exception:
+                            pass
+                        if charge:
+                            accounted.add((wid, charge))
+                        if isinstance(micro, dict):
+                            micro["_usage_accounted"] = charge or True
             journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass
 
     return _hook
+
+
+class PendingCampaignEnd(dict):
+    """An execution-end event whose journal writes await final evaluation."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.journals: list[CampaignJournal] = []
+
+    def budget_reason(self) -> str:
+        for journal in self.journals:
+            check = journal.check_budget()
+            if check.exceeded:
+                return check.reason
+        return ""
+
+    def publish(self, summary: dict[str, Any]) -> None:
+        for journal in self.journals:
+            make_journal_event_callback(journal)("campaign_end", None, summary)
 
 
 def make_journal_event_callback(journal: CampaignJournal) -> Callable[..., Any]:
@@ -2324,8 +2547,17 @@ def make_journal_event_callback(journal: CampaignJournal) -> Callable[..., Any]:
                 journal.record_wp(wp)
                 journal.save()
             elif name == "campaign_end":
-                journal.status = ("completed" if (data or {}).get("ok")
-                                  else "failed")
+                if isinstance(data, PendingCampaignEnd):
+                    data.journals.append(journal)
+                    return
+                payload = data if isinstance(data, dict) else {}
+                status = str(payload.get("status") or "")
+                if payload.get("ok") and status in ("", "done"):
+                    journal.status = "completed"
+                elif status in ("paused", "budget_exhausted"):
+                    journal.status = "paused"
+                else:
+                    journal.status = "failed"
                 journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass
@@ -2475,6 +2707,7 @@ class HandoffReport:
     ci_results: list[dict[str, Any]] = field(default_factory=list)
     ci_links: list[str] = field(default_factory=list)
     ledger: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
     status: str = ""
 
@@ -2493,6 +2726,7 @@ class HandoffReport:
             "ci_results": [dict(r) for r in self.ci_results],
             "ci_links": list(self.ci_links),
             "ledger": dict(self.ledger),
+            "usage": dict(self.usage),
             "caveats": list(self.caveats),
         }
 
@@ -2570,6 +2804,32 @@ class HandoffReport:
             lines.append(f"- cached_tokens: {self.ledger.get('cached_tokens', 0)}")
             lines.append(f"- cost_usd: {self.ledger.get('cost_usd', 0.0)}")
             lines.append(f"- elapsed_seconds: {self.ledger.get('elapsed_seconds', 0.0)}")
+        if self.usage:
+            u = self.usage
+            cov = u.get("coverage") or {}
+            lines.append("")
+            lines.append("## Usage evidence")
+            lines.append(f"- contract: {u.get('contract', '')}")
+            lines.append(f"- evidence_source: {u.get('evidence_source', '')}")
+            lines.append(f"- complete: {str(bool(u.get('complete'))).lower()}")
+            lines.append(f"- ledger_revision: {u.get('ledger_revision')}")
+            lines.append(
+                f"- coverage: dispatched={cov.get('dispatched_attempts', 0)} "
+                f"complete={cov.get('complete', 0)} "
+                f"partial={cov.get('partial', 0)} "
+                f"missing={cov.get('missing', 0)}")
+            own = u.get("own") or {}
+            inc = u.get("inclusive") or {}
+            lines.append(
+                f"- own_attempts: {own.get('attempts', 0)}; "
+                f"inclusive_attempts: {inc.get('attempts', 0)}")
+            lines.append(f"- unattributed: {len(u.get('unattributed') or [])}")
+            lines.append(f"- corrections: {u.get('corrections', 0)}")
+            if u.get("legacy_incomplete"):
+                lines.append("- legacy fallback: INCOMPLETE (no confirmed "
+                             "per-attempt evidence)")
+            for warning in u.get("warnings") or ():
+                lines.append(f"- warning: {warning}")
 
         if self.caveats:
             lines.append("")
@@ -2816,6 +3076,12 @@ class PostCampaignPipeline:
                 if getattr(wp, "checkpoint_id", None):
                     report.checkpoints.append(str(wp.checkpoint_id))
         report.ledger = journal.ledger.to_dict()
+        try:
+            from . import campaign_cockpit as _cockpit
+            report.usage = _cockpit.campaign_usage_summary(
+                root, journal.campaign_id, journal=journal)
+        except Exception:
+            report.usage = {}
 
         report.test_results.append(self._run_tests(root))
         report.dogfood_results = self._run_dogfood(root)

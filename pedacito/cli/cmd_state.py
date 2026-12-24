@@ -1323,6 +1323,1207 @@ def _cmd_index_scope(args, root: Path) -> int:
     return 2
 
 
-__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope']
+
+# ---------------------------------------------------------------------------
+# WP-9619 read-only usage command
+# ---------------------------------------------------------------------------
+
+_USAGE_SCOPES = ("session", "tree", "project", "campaign", "day")
+_USAGE_BREAKDOWNS = {
+    "session": "by_session", "sessions": "by_session",
+    "root": "by_root", "tree": "by_root",
+    "project": "by_project", "projects": "by_project",
+    "campaign": "by_campaign", "campaigns": "by_campaign",
+    "day": "by_day", "days": "by_day",
+    "model": "by_model", "models": "by_model",
+    "provider": "by_provider", "providers": "by_provider",
+    "upstream": "by_upstream",
+    "role": "by_role", "roles": "by_role",
+    "attempt": "by_attempt", "attempts": "by_attempt",
+}
+
+
+def _usage_text(key: str, fallback: str, **kw) -> str:
+    """Localized usage text with an English fallback (new keys not yet in catalogs)."""
+    text = i18n.t(key, **kw)
+    if text == key:
+        try:
+            return fallback.format(**kw)
+        except Exception:
+            return fallback
+    return text
+
+
+def _usage_money(micro) -> str:
+    from decimal import Decimal
+    if micro is None:
+        return "unknown"
+    d = Decimal(int(micro)) / Decimal(1_000_000)
+    return f"${d:.6f}"
+
+
+def _usage_evidence_label(ev: str) -> str:
+    return {
+        "exact": "confirmed",
+        "defensible_upper_bound": "at least",
+        "estimated": "at least (estimated)",
+        "unknown": "unknown",
+        "legacy_unverified": "legacy/unverified",
+    }.get(str(ev or ""), "unknown")
+
+
+def _usage_amount_source_label(source: str) -> str:
+    return {
+        "calculated_from_reported_usage": "calculated",
+        "provider_reported": "reported",
+        "provider_corrected": "provider-corrected",
+        "invoice_matched": "invoice-matched",
+        "pending": "pending",
+        "usage_estimated": "at least (estimated)",
+    }.get(str(source or ""), "unknown")
+
+
+def _usage_mode_label(mode: str) -> str:
+    if str(mode or "") in ("flat_rate_quota", "token_plan", "subscription"):
+        return "flat-rate"
+    if str(mode or "") == "local_gpu":
+        return "local"
+    return "calculated"
+
+
+def _usage_validate_ident(name: str, value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if ("/" in text or "\\" in text or "\x00" in text
+            or text.startswith(".") or ".." in text):
+        raise ValueError(f"unsafe {name} identifier")
+    return text
+
+
+def _usage_authorized_billing_dir(root: Path) -> Path:
+    from .. import session_ctx
+    return session_ctx.authorized_billing_dir(root)
+
+
+def _usage_find_ledger(root: Path, *, project_id: str = "",
+                       root_task_id: str = "", field: str = "",
+                       ident: str = ""):
+    from .. import session_ctx, usage_reporting as ur
+    try:
+        return session_ctx.resolve_read_only_ledger(
+            root, project_id=project_id, root_task_id=root_task_id)
+    except ur.UsageAuthorizationError:
+        if not (field and ident):
+            raise
+    real_dir = _usage_authorized_billing_dir(root)
+    candidates = []
+    for path in sorted(real_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(real_dir) or not real.is_file():
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("entries") or []
+        if field == "session_id":
+            if any(isinstance(e, dict) and str(e.get("session_id") or "") == ident
+                   for e in entries):
+                candidates.append((real.stat().st_mtime, real))
+        elif field == "campaign_id":
+            if (str(data.get("campaign_id") or "") == ident
+                    or any(isinstance(e, dict)
+                           and str(e.get("campaign_id") or "") == ident
+                           for e in entries)):
+                candidates.append((real.stat().st_mtime, real))
+        elif field == "root_task_id":
+            if (str(data.get("root_task_id") or "") == ident
+                    or any(isinstance(e, dict)
+                           and str(e.get("root_task_id") or "") == ident
+                           for e in entries)):
+                candidates.append((real.stat().st_mtime, real))
+    if not candidates:
+        raise ur.UsageAuthorizationError(
+            "no authorized ledger found for the requested scope")
+    candidates.sort()
+    return session_ctx.read_only_ledger(candidates[-1][1])
+
+
+def _usage_find_campaign_ledger(root: Path, ident: str):
+    """Resolve a campaign identifier against authorized durable ledger state.
+
+    Exact durable ``campaign_id`` matches win. A unique prefix over durable
+    campaign identities (top-level or entry rows) is accepted so shortened
+    campaign identifiers resolve without widening scope to ambiguous or
+    unrelated campaigns. Only ledgers inside the authorized billing
+    directory are considered; resolution never opens or exposes another
+    campaign's entries.
+    """
+    from .. import session_ctx, usage_reporting as ur
+    real_dir = _usage_authorized_billing_dir(root)
+    by_campaign: dict[str, list[tuple[float, str, Path]]] = {}
+    for path in sorted(real_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(real_dir) or not real.is_file():
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        identities: set[str] = set()
+        top = str(data.get("campaign_id") or "").strip()
+        if top:
+            identities.add(top)
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("campaign_id") or "").strip()
+            if cid:
+                identities.add(cid)
+        if not identities:
+            continue
+        try:
+            mtime = float(real.stat().st_mtime)
+        except OSError:
+            continue
+        for cid in identities:
+            by_campaign.setdefault(cid, []).append((mtime, str(real), real))
+    if ident in by_campaign:
+        canonical = ident
+    else:
+        matches = sorted(cid for cid in by_campaign if cid.startswith(ident))
+        if len(matches) != 1:
+            raise ur.UsageAuthorizationError(
+                "no authorized ledger found for the requested scope")
+        canonical = matches[0]
+    rows = by_campaign.get(canonical) or []
+    if not rows:
+        raise ur.UsageAuthorizationError(
+            "no authorized ledger found for the requested scope")
+    rows.sort(key=lambda item: (item[0], item[1]))
+    return session_ctx.read_only_ledger(rows[-1][2]), canonical
+
+
+def _usage_authorized_ledgers(root: Path) -> list:
+    """Open every authorized ledger under this project's billing directory."""
+    from .. import session_ctx, usage_reporting as ur
+    real_dir = _usage_authorized_billing_dir(root)
+    ledgers = []
+    for path in sorted(real_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+            if not real.is_relative_to(real_dir) or not real.is_file():
+                continue
+            ledgers.append(session_ctx.read_only_ledger(real))
+        except (OSError, ValueError, ur.UsageReportError):
+            continue
+        except Exception:
+            continue
+    if not ledgers:
+        raise ur.UsageAuthorizationError("no billing ledger found")
+    return ledgers
+
+
+def _usage_latest_ledger(root: Path):
+    from .. import usage_reporting as ur
+    real_dir = _usage_authorized_billing_dir(root)
+    rows = []
+    for path in real_dir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if real.is_relative_to(real_dir) and real.is_file():
+                rows.append((real.stat().st_mtime, real))
+        except OSError:
+            continue
+    if not rows:
+        raise ur.UsageAuthorizationError("no billing ledger found")
+    rows.sort()
+    from .. import session_ctx
+    return session_ctx.read_only_ledger(rows[-1][1])
+
+
+def _usage_parse_breakdowns(values) -> list[str]:
+    out: list[str] = []
+    for raw in values or ():
+        for part in str(raw or "").split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name == "all":
+                for key in _USAGE_BREAKDOWNS.values():
+                    if key not in out:
+                        out.append(key)
+                continue
+            key = _USAGE_BREAKDOWNS.get(name)
+            if key is None:
+                raise ValueError(f"unknown breakdown {part.strip()!r}")
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def _usage_known_cost_text(known: dict, cov: dict) -> str:
+    """Evidence-aware known-cost label (WP-9619 F12).
+
+    Never renders a confirmed zero when any attempt is missing/partial and
+    never mislabels calculated-from-reported-usage evidence as reported.
+    """
+    settled = int(known.get("settled_attempts") or 0)
+    known_micro = known.get("amount_micro_usd")
+    missing = int(cov.get("missing") or 0)
+    partial = int(cov.get("partial") or 0)
+    incomplete = missing > 0 or partial > 0
+    source = str(known.get("source") or known.get("amount_source") or "")
+    source_label = _usage_amount_source_label(source)
+    if known_micro is None:
+        return "unknown [unknown]"
+    try:
+        micro = int(known_micro)
+    except (TypeError, ValueError):
+        return "unknown [unknown]"
+    if incomplete:
+        if settled == 0 and micro == 0:
+            return ("unknown (no settled attempts; incomplete coverage; "
+                    "pending exposure below)")
+        return f"{_usage_money(micro)} [{source_label}] [at least]"
+    if micro == 0 and settled == 0:
+        return "unknown [unknown]"
+    if micro == 0:
+        return "$0.000000 [confirmed zero]"
+    return f"{_usage_money(micro)} [{source_label}]"
+
+
+def _usage_redact_legacy_view(view: dict) -> dict:
+    """Scrub a legacy receipt view while preserving its compatibility keys."""
+    from .. import session_ctx, usage_reporting as ur
+    return session_ctx.scrub_usage_payload(ur._redact(view))
+
+
+def _usage_render_human(report: dict, breakdowns: list[str]) -> str:
+    lines: list[str] = []
+    ident = report.get("identity") or {}
+    query = ident.get("query") or {}
+    lines.append(_usage_text(
+        "cli.usage.header",
+        "Usage report [{contract}] revision {revision} scope={scope} "
+        "timezone={tz} freshness={freshness}",
+        contract=report.get("contract", ""),
+        revision=ident.get("ledger_revision"),
+        scope=query.get("scope", ""),
+        tz=ident.get("timezone_reporting", "UTC"),
+        freshness=ident.get("freshness", "")))
+    cov = report.get("coverage") or {}
+    lines.append(_usage_text(
+        "cli.usage.coverage",
+        "Coverage: dispatched={dispatched} complete={complete} "
+        "partial={partial} missing={missing} unattributed={unattributed} "
+        "pre_dispatch_refusals_excluded={excluded}",
+        dispatched=cov.get("dispatched_attempts", 0),
+        complete=cov.get("complete", 0),
+        partial=cov.get("partial", 0),
+        missing=cov.get("missing", 0),
+        unattributed=len((report.get("detail") or {}).get("unattributed") or []),
+        excluded=cov.get("pre_dispatch_refusals_excluded", 0)))
+    summary = report.get("summary") or {}
+    cum = summary.get("cumulative") or {}
+    ctx = summary.get("context") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.context', 'Context occupancy')}: "
+        + ("unknown" if ctx.get("occupancy_tokens") is None
+           else f"{int(ctx.get('occupancy_tokens') or 0):,} "
+                f"[{_usage_evidence_label(ctx.get('occupancy_evidence'))}]"))
+    lines.append(
+        f"{_usage_text('cli.usage.cumulative', 'Cumulative tokens')}: "
+        f"{int(cum.get('prompt_tokens') or 0):,} in / "
+        f"{int(cum.get('completion_tokens') or 0):,} out / "
+        f"{int(cum.get('cached_tokens') or 0):,} cached / "
+        f"{int(cum.get('cache_write_tokens') or 0):,} cache-write "
+        f"[{_usage_evidence_label(cum.get('evidence'))}]")
+    known = summary.get("known_cost") or {}
+    cost_text = _usage_known_cost_text(known, cov)
+    lines.append(f"{_usage_text('cli.usage.cost', 'Known cost')}: {cost_text}")
+    pend = summary.get("pending_maximum_liability") or {}
+    pend_micro = pend.get("amount_micro_usd")
+    freshness = str(ident.get("freshness") or "")
+    known_source = str(known.get("source")
+                       or known.get("amount_source") or "")
+    if (pend_micro is None or freshness == "corrupt"
+            or known_source == "unknown"):
+        pend_text = "unknown [unknown]"
+    elif not pend_micro:
+        if int(cov.get("missing") or 0) or int(cov.get("partial") or 0):
+            pend_text = "$0.000000 [pending] [at least]"
+        else:
+            pend_text = "$0.000000 [confirmed zero]"
+    else:
+        pend_text = f"{_usage_money(pend_micro)} [pending]"
+    lines.append(
+        f"{_usage_text('cli.usage.pending', 'Pending maximum liability')}: "
+        f"{pend_text}")
+    lines.append(
+        f"{_usage_text('cli.usage.flat_rate', 'Flat-rate quota')}: "
+        f"{int((summary.get('flat_rate_quota') or {}).get('calls') or 0)} "
+        "calls [flat-rate]")
+    local = summary.get("local_usage") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.local', 'Local usage')}: "
+        f"{int(local.get('calls') or 0)} calls [local]")
+    prov = summary.get("provisional") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.provisional', 'Provisional')}: "
+        f"{int(prov.get('partial_usage_attempts') or 0)} partial attempt(s) "
+        "[provisional]")
+    lines.append(
+        f"{_usage_text('cli.usage.missing_receipts', 'Missing receipts')}: "
+        f"{int(summary.get('missing_receipts') or 0)}")
+    detail = report.get("detail") or {}
+    corrections = list(detail.get("adjustments") or [])
+    lines.append(_usage_text(
+        "cli.usage.corrections", "Corrections: {count}", count=len(corrections)))
+    headroom = report.get("headroom") or {}
+    if headroom:
+        lines.append(
+            f"{_usage_text('cli.usage.headroom', 'Headroom')}: "
+            f"{headroom.get('status', 'unknown')}"
+            + (f" {_usage_money(headroom.get('amount_micro_usd'))} "
+               f"[{_usage_evidence_label('exact' if headroom.get('guarantee') else 'estimated')}]"
+               if headroom.get("amount_micro_usd") is not None else " [unknown]"))
+    for warning in report.get("warnings") or []:
+        lines.append(f"warning: {warning}")
+    attempts = list(detail.get("attempts") or [])
+    if attempts:
+        lines.append(_usage_text("cli.usage.attempts", "Attempts:"))
+        for row in attempts:
+            row_tokens = row.get("tokens") or {}
+            row_cost = row.get("cost") or {}
+            mode = str(row.get("billing_mode") or "")
+            money_ev = (row.get("money_evidence") or {})
+            source = str(row_cost.get("amount_source")
+                         or money_ev.get("amount_source") or "")
+            if mode in ("flat_rate_quota", "token_plan", "subscription"):
+                cost_desc = "flat-rate"
+            elif mode == "local_gpu":
+                cost_desc = "local"
+            elif row_cost.get("actual_micro_usd") is not None:
+                cost_desc = (f"{_usage_money(row_cost.get('actual_micro_usd'))} "
+                             f"[{_usage_amount_source_label(source)}]")
+            elif row_cost.get("retained_liability_micro_usd"):
+                cost_desc = (f"{_usage_money(row_cost.get('retained_liability_micro_usd'))} "
+                             "[pending]")
+            else:
+                cost_desc = "unknown"
+            lines.append(
+                "  - {eid} attempt={att} root={root} child={child} "
+                "parent={parent} session={session} campaign={campaign} "
+                "role={role} status={status} tokens={pin}/{cout} "
+                "[{tev}] cost={cost} mode={mode}".format(
+                    eid=row.get("entry_id", ""),
+                    att=row.get("attempt_id", ""),
+                    root=row.get("root_task_id", ""),
+                    child=row.get("child_id", ""),
+                    parent=row.get("parent_task_id", ""),
+                    session=row.get("session_id", ""),
+                    campaign=row.get("campaign_id", ""),
+                    role=row.get("role", ""),
+                    status=row.get("status", ""),
+                    pin=int(row_tokens.get("prompt") or 0),
+                    cout=int(row_tokens.get("completion") or 0),
+                    tev=_usage_evidence_label(row.get("token_evidence")),
+                    cost=cost_desc,
+                    mode=_usage_mode_label(mode)))
+    rollups = detail.get("rollups") or {}
+    for key in breakdowns:
+        bucket_map = rollups.get(key) or {}
+        lines.append(f"{key}:")
+        if not bucket_map:
+            lines.append("  (none)")
+            continue
+        for name, row in sorted(bucket_map.items()):
+            lines.append(
+                f"  {name}: attempts={int(row.get('attempts') or 0)} "
+                f"complete={int(row.get('complete') or 0)} "
+                f"partial={int(row.get('partial') or 0)} "
+                f"missing={int(row.get('missing') or 0)} "
+                f"settled={_usage_money(row.get('settled_micro_usd'))} "
+                f"pending={_usage_money(row.get('retained_liability_micro_usd'))}")
+    own = detail.get("own") or {}
+    inc = detail.get("inclusive") or {}
+    lines.append(
+        f"Own: attempts={int(own.get('attempts') or 0)} "
+        f"settled={_usage_money(own.get('settled_micro_usd'))}; "
+        f"Inclusive: attempts={int(inc.get('attempts') or 0)} "
+        f"settled={_usage_money(inc.get('settled_micro_usd'))}")
+    return "\n".join(lines)
+
+
+def _usage_enrich_aggregate(report: dict, ledgers: list, query) -> dict:
+    """Fill projection fields aggregate_usage omits and surface corruption."""
+    ident = report.setdefault("identity", {})
+    ident.setdefault("timezone_reporting", query.timezone)
+    ident.setdefault("enforcement_timezone", "UTC")
+    detail = report.setdefault("detail", {})
+    rows = list(detail.get("attempts") or [])
+    if "inclusive" not in detail:
+        detail["inclusive"] = {
+            "attempts": len(rows),
+            "settled_micro_usd": sum(
+                int((r.get("cost") or {}).get("actual_micro_usd") or 0)
+                for r in rows),
+        }
+    if "own" not in detail:
+        root = query.root_task_id
+        own_rows = [
+            r for r in rows
+            if not r.get("parent_task_id")
+            or (root and str(r.get("child_id") or "") == str(root))
+        ]
+        detail["own"] = {
+            "attempts": len(own_rows),
+            "settled_micro_usd": sum(
+                int((r.get("cost") or {}).get("actual_micro_usd") or 0)
+                for r in own_rows),
+        }
+    if "unattributed" not in detail:
+        detail["unattributed"] = [
+            r.get("entry_id") for r in rows
+            if not r.get("project_id") and not r.get("session_id")
+            and not r.get("actor")
+        ]
+    if any(str(getattr(led, "state_integrity", "ok")) == "corrupt"
+           for led in ledgers):
+        ident["freshness"] = "corrupt"
+        warnings = list(report.get("warnings") or [])
+        msg = ("ledger state is corrupt/unreadable: reported totals are "
+               "unknown and durable files were never rewritten")
+        if msg not in warnings:
+            warnings.append(msg)
+        report["warnings"] = warnings
+    return report
+
+
+def _cmd_usage(args) -> int:
+    """`pedacito usage`: read-only evidence report (no config/model/index)."""
+    from .. import usage_reporting as ur
+    raw_paths = getattr(args, "paths", None) or []
+    raw_pos = getattr(args, "root_path", None)
+    raw_root = getattr(args, "root", None)
+    if raw_root:
+        root = Path(str(raw_root)).expanduser().resolve()
+    elif raw_pos:
+        root = Path(str(raw_pos)).expanduser().resolve()
+    elif raw_paths:
+        root = Path(str(raw_paths[0])).expanduser().resolve()
+    else:
+        root = Path.cwd().resolve()
+    if not root.exists() or not root.is_dir():
+        print(_usage_text("cli.usage.error", "usage: project root not found"),
+              file=sys.stderr)
+        return 2
+    legacy = getattr(args, "legacy_receipt", None)
+    if legacy:
+        try:
+            from .. import instance_paths
+            receipts = (instance_paths.project_state_dir(root)
+                        / "receipts").resolve()
+            cand = Path(str(legacy)).expanduser()
+            if not cand.is_absolute():
+                cand = (root / cand)
+            cand = cand.resolve()
+            if not cand.is_relative_to(receipts) or not cand.is_file():
+                raise ur.UsageAuthorizationError(
+                    "legacy receipt path is outside the authorized receipts directory")
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            view = _usage_redact_legacy_view(ur.legacy_receipt_view(data))
+        except (ur.UsageReportError, OSError, ValueError) as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
+        text = json.dumps(view, indent=2, sort_keys=True, default=str)
+        out_path = getattr(args, "output", None)
+        if out_path:
+            try:
+                Path(str(out_path)).expanduser().write_text(
+                    text + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"usage: could not write output: {exc}", file=sys.stderr)
+                return 2
+        else:
+            print(text)
+        return 0
+    try:
+        project_id = _usage_validate_ident(
+            "project", getattr(args, "project_id", ""))
+        session_id = _usage_validate_ident(
+            "session", getattr(args, "session_id", ""))
+        root_task_id = _usage_validate_ident(
+            "tree", getattr(args, "root_task_id", ""))
+        campaign_id = _usage_validate_ident(
+            "campaign", getattr(args, "campaign_id", ""))
+        scope = str(getattr(args, "scope", None) or "").strip().lower()
+        if not scope:
+            if getattr(args, "day", None):
+                scope = "day"
+            elif campaign_id:
+                scope = "campaign"
+            elif project_id:
+                scope = "project"
+            elif root_task_id:
+                scope = "tree"
+            else:
+                scope = "session"
+        if scope not in _USAGE_SCOPES:
+            raise ValueError(f"invalid scope {scope!r}")
+        day = getattr(args, "day", None)
+        if day is not None:
+            day = str(day).strip()
+            if not day:
+                day = None
+        timezone = str(getattr(args, "timezone", None) or "UTC").strip()
+        breakdowns = _usage_parse_breakdowns(
+            getattr(args, "breakdown", None) or [])
+        # WP-9619 F13: project/day reports span every authorized durable
+        # ledger; session/tree/campaign keep single-ledger resolution.
+        ledgers = None
+        if scope in ("project", "day"):
+            ledgers = _usage_authorized_ledgers(root)
+        else:
+            if project_id:
+                ledger = _usage_find_ledger(root, project_id=project_id)
+            elif root_task_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=root_task_id,
+                    field="root_task_id", ident=root_task_id)
+            elif campaign_id:
+                ledger, campaign_id = _usage_find_campaign_ledger(
+                    root, campaign_id)
+            elif session_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=session_id,
+                    field="session_id", ident=session_id)
+            else:
+                ledger = _usage_latest_ledger(root)
+        query = ur.UsageQuery(
+            project_id=project_id,
+            root_task_id=root_task_id,
+            session_id=session_id,
+            campaign_id=campaign_id,
+            scope=scope,
+            timezone=timezone,
+            day=day,
+            breakdowns=tuple(breakdowns),
+        )
+        if scope in ("project", "day"):
+            if len(ledgers) == 1:
+                report = ur.project_usage(ledgers[0], query)
+            else:
+                report = _usage_enrich_aggregate(
+                    ur.aggregate_usage(ledgers, query), ledgers, query)
+        else:
+            report = ur.project_usage(ledger, query)
+        if getattr(args, "csv", False) and getattr(args, "json", False):
+            raise ValueError("--json and --csv are mutually exclusive")
+        if getattr(args, "csv", False):
+            text = ur.export_usage_csv(report)
+        else:
+            from .. import session_ctx
+            scrubbed = session_ctx.scrub_usage_payload(report)
+            if getattr(args, "json", False):
+                text = ur.export_usage_json(scrubbed)
+            else:
+                safe_report = json.loads(
+                    ur.export_usage_json(scrubbed, indent=None))
+                text = _usage_render_human(safe_report, breakdowns)
+    except ur.UsageAuthorizationError as exc:
+        print(f"usage: unauthorized: {exc}", file=sys.stderr)
+        return 2
+    except (ur.UsageReportError, ValueError, OSError) as exc:
+        print(f"usage: {exc}", file=sys.stderr)
+        return 2
+    out_path = getattr(args, "output", None)
+    if out_path:
+        try:
+            Path(str(out_path)).expanduser().write_text(
+                text if text.endswith("\n") else text + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(f"usage: could not write output: {exc}", file=sys.stderr)
+            return 2
+    else:
+        print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+# ---------------------------------------------------------------------------
+# WP-9621 workstream B: `pedacito cutover` — owner-only session cutover chain
+# controls wired to the frozen pedacito.session_cutover contract.
+#
+# Zero inference: status/preview/refresh never construct a model client, call
+# a provider or touch the network.  Every mutation is owner-only and uses the
+# core's expected-revision compare-and-swap.  With no chain enabled the legacy
+# dispatch path is preserved untouched.
+# ---------------------------------------------------------------------------
+
+#: Exit code for "consequences shown, waiting for explicit owner confirm".
+_CUTOVER_NEEDS_CONFIRMATION = 4
+
+
+def _cutover_text(key: str, fallback: str, **kw) -> str:
+    """Localized cutover text with an English fallback (keys not yet in
+    catalogs resolve to the fallback until owner C adds them)."""
+    return _usage_text(key, fallback, **kw)
+
+
+def _cutover_root(args) -> Path:
+    return _root(args)
+
+
+def _cutover_config(args, root: Path):
+    """Light config for cutover controls: never a model, index or server."""
+    from ..config import ConfigError
+    try:
+        return _light_config(args)
+    except ConfigError:
+        raise
+    except Exception as exc:  # pragma: no cover - defensive
+        raise ConfigError(str(exc)) from exc
+
+
+def _cutover_load_policy(args) -> dict:
+    """Read a wp9621.policy.v1 document from --policy (inline JSON or a file
+    path).  Malformed input raises ValueError with a clear message."""
+    src = str(getattr(args, "policy", None) or "").strip()
+    if not src:
+        raise ValueError("missing --policy (JSON file path or inline JSON "
+                         "document)")
+    data = None
+    try:
+        data = json.loads(src)
+    except ValueError:
+        data = None
+    if data is None:
+        cand = Path(src).expanduser()
+        if not cand.is_absolute():
+            cand = Path.cwd() / cand
+        try:
+            raw = cand.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(
+                "policy is neither valid inline JSON nor a readable file: "
+                f"{exc}") from exc
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"policy file is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("policy must be a JSON object (wp9621.policy.v1)")
+    return data
+
+
+def _cutover_authority(args, cfg=None) -> dict:
+    """Owner authority with an authenticated actor id.  Caller-declared
+    delegated/read-only/project-controlled postures are passed through so the
+    frozen core rejects them (fail closed, never downgraded)."""
+    from ..rpc import cutover_authority as _build
+    ident_name = ""
+    try:
+        from .. import instance_paths
+        ident_name = str(instance_paths.current_identity().name or "")
+    except Exception:
+        ident_name = ""
+    params = {
+        "actor": str(getattr(args, "actor", None) or "").strip(),
+        "delegated": bool(getattr(args, "delegated", False)),
+        "read_only": bool(getattr(args, "read_only", False)),
+        "project_controlled": bool(getattr(args, "project_controlled", False)),
+    }
+    return _build(params, cfg, ident_name)
+
+
+def _cutover_ledger(root: Path, *, mutate: bool, create: bool = False,
+                    session_id: str = ""):
+    """Resolve the canonical ledger for this command.
+
+    WP9621-F08: an explicit ``--session`` selects only that session's own
+    ledger/ref (validated SessionStore cutover-ref / lineage matching, the
+    same isolation semantics as GUI/TUI); a fresh session never inherits
+    another session's chain.  WP9621-F10: only ``save`` may create a new
+    ledger - ``edit``/``disable``/``resume`` pass ``create=False`` so they
+    never leave an orphan ledger file behind on a fresh root.
+    """
+    from ..rpc import _cutover_open_session_ledger
+    return _cutover_open_session_ledger(root, session_id, mutate=mutate,
+                                        create=create)
+
+
+def _cutover_remember(root: Path, ledger, payload: dict,
+                      session_id: str) -> None:
+    """Persist the project-level ledger reference for default mutations so
+    later billing-ledger mtimes cannot orphan the chain."""
+    if session_id or ledger is None:
+        return
+    from ..rpc import _cutover_remember_project_ref
+    _cutover_remember_project_ref(root, ledger, payload)
+
+
+def _cutover_money(micro) -> str:
+    if micro is None:
+        return "?"
+    try:
+        return f"${int(micro) / 1_000_000:.6f}".rstrip("0").rstrip(".")
+    except Exception:
+        return str(micro)
+
+
+def _cutover_status_lines(payload: dict, ledger=None) -> str:
+    """Human rendering of a wp9621.status.v1 payload: current stage, exact
+    counters with confidence, next trigger, reason, independent caps and
+    resumable pause."""
+    lines: list[str] = []
+    if payload.get("no_chain_enabled"):
+        lines.append(_cutover_text(
+            "cli.cutover.status.no_chain",
+            "No session cutover chain is enabled; the legacy dispatch path "
+            "is in charge (zero inference)."))
+        return "\n".join(lines)
+    policy = payload.get("policy") or {}
+    state = "enabled" if payload.get("policy_enabled") else "disabled"
+    lines.append(_cutover_text(
+        "cli.cutover.status.header",
+        "Session cutover chain: {state} (policy revision {rev}, stage "
+        "{stage}/{stage_rev})").format(
+            state=state,
+            rev=payload.get("policy_revision"),
+            stage=payload.get("stage"),
+            stage_rev=payload.get("stage_revision")))
+    lines.append(_cutover_text(
+        "cli.cutover.status.route",
+        "Active route: {route} ({fingerprint})").format(
+            route=payload.get("active_route") or "-",
+            fingerprint=str(payload.get("active_route_fingerprint") or "-")[:24]))
+    if policy.get("initial_route"):
+        lines.append(_cutover_text(
+            "cli.cutover.status.initial",
+            "Initial route: {route}").format(route=policy.get("initial_route")))
+    counters = payload.get("counters") or {}
+    if counters:
+        lines.append(_cutover_text("cli.cutover.status.counters", "Counters:"))
+        for name, item in counters.items():
+            value = item.get("value")
+            evidence = str(item.get("evidence") or "")
+            conf = ("exact" if evidence == "exact"
+                    else "upper bound" if evidence == "defensible_upper_bound"
+                    else evidence or "unknown")
+            if item.get("unit") == "micro_usd":
+                shown = _cutover_money(value)
+            else:
+                shown = "?" if value is None else str(value)
+            reasons = item.get("blocking_reasons") or []
+            suffix = f" [{', '.join(reasons)}]" if reasons else ""
+            lines.append(f"  {name}: {shown} ({conf}){suffix}")
+    trigger = payload.get("next_trigger")
+    if trigger:
+        lines.append(_cutover_text(
+            "cli.cutover.status.next_trigger",
+            "Next trigger: rule {rule} on {metric} {op} {threshold} -> "
+            "{dest} (current {current}, evidence {evidence})").format(
+                rule=trigger.get("rule_id"), metric=trigger.get("metric"),
+                op=trigger.get("operator"), threshold=trigger.get("threshold"),
+                dest=trigger.get("destination"),
+                current=trigger.get("current_value"),
+                evidence=trigger.get("evidence")))
+    else:
+        lines.append(_cutover_text(
+            "cli.cutover.status.no_trigger",
+            "Next trigger: none eligible yet."))
+    pause = payload.get("pending_pause")
+    if isinstance(pause, dict) and pause:
+        lines.append(_cutover_text(
+            "cli.cutover.status.pause",
+            "Paused: {reason} — {message} (resumable: {resumable})").format(
+                reason=pause.get("reason_code"),
+                message=pause.get("message"),
+                resumable=bool(pause.get("resumable"))))
+        blocking = pause.get("blocking_reasons") or []
+        if blocking:
+            lines.append("  blocking: " + ", ".join(str(b) for b in blocking))
+    decision = payload.get("last_decision")
+    if isinstance(decision, dict) and decision:
+        lines.append(_cutover_text(
+            "cli.cutover.status.last_decision",
+            "Last decision: {code} ({src} -> {dst}, max liability {liab})").format(
+                code=decision.get("reason_code"),
+                src=decision.get("source_route"),
+                dst=decision.get("destination_route"),
+                liab=_cutover_money(
+                    decision.get("maximum_liability_micro_usd"))))
+    if ledger is not None:
+        caps = []
+        try:
+            caps.append(("max_cost_usd", ledger.max_cost_usd))
+            caps.append(("daily_limit_usd", ledger.daily_limit_usd))
+        except Exception:
+            pass
+        if caps:
+            lines.append(_cutover_text(
+                "cli.cutover.status.caps",
+                "Independent caps (always enforced, even after cutover):"))
+            for name, value in caps:
+                lines.append(f"  {name}: {_cutover_money(int(float(value or 0) * 1_000_000))}")
+    lines.append(_cutover_text(
+        "cli.cutover.status.inference",
+        "Inference calls: {n} (viewing/refresh is zero inference)").format(
+            n=payload.get("inference_calls", 0)))
+    return "\n".join(lines)
+
+
+def _cutover_preview_lines(payload: dict) -> str:
+    lines: list[str] = []
+    if payload.get("ok"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.ok",
+            "Policy preview: valid. Consequences:"))
+    else:
+        lines.append(_cutover_text(
+            "cli.cutover.preview.invalid",
+            "Policy preview: INVALID — no state was changed."))
+    for err in payload.get("errors") or []:
+        lines.append(f"  error [{err.get('code')}]: {err.get('message')}")
+        for reason in err.get("reasons") or []:
+            lines.append(f"    reason: {reason}")
+    cons = payload.get("consequences") or {}
+    if cons:
+        lines.append(_cutover_text(
+            "cli.cutover.preview.stages",
+            "Initial stage {stage} on route {route}; rules advance stages "
+            "monotonically:").format(
+                stage=cons.get("initial_stage"),
+                route=cons.get("initial_route")))
+        for rule in cons.get("rules") or []:
+            lines.append(
+                f"  stage {rule.get('stage')}: {rule.get('metric')} "
+                f"{rule.get('operator')} {rule.get('threshold')}"
+                f"{(' (' + rule.get('mode') + ')') if rule.get('mode') else ''}"
+                f" -> {rule.get('destination')}")
+    for dest in payload.get("destinations") or []:
+        prices = dest.get("prices") or {}
+        lines.append(_cutover_text(
+            "cli.cutover.preview.destination",
+            "Destination {route}: {provider}/{model} @ {endpoint} "
+            "(local: {local}, credential ready: {ready}, in ${pin}/Mtok, "
+            "out ${pout}/Mtok, context {ctx}, max output {maxout})").format(
+                route=dest.get("route"), provider=dest.get("provider"),
+                model=dest.get("model"), endpoint=dest.get("endpoint"),
+                local=dest.get("local"), ready=dest.get("credential_ready"),
+                pin=prices.get("input_per_mtok"),
+                pout=prices.get("output_per_mtok"),
+                ctx=dest.get("context_tokens"),
+                maxout=dest.get("max_output_tokens")))
+    if cons.get("previously_incurred_spend_preserved"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.spend_preserved",
+            "Previously incurred spend and liability are preserved."))
+    if cons.get("hard_caps_preserved"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.caps_preserved",
+            "Independent hard caps remain enforced on every destination."))
+    lines.append(_cutover_text(
+        "cli.cutover.preview.inference",
+        "Inference calls: {n} (preview is zero inference)").format(
+            n=payload.get("inference_calls", 0)))
+    return "\n".join(lines)
+
+
+def _cutover_emit(payload: dict, as_json: bool, human: str) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(human)
+
+
+def _cutover_no_ledger_error(session_id: str):
+    """Structured WP9621-F10 refusal for edit/disable/resume when no ledger
+    exists: never create one (no orphan file), fail with ``stale_decision``."""
+    from .. import session_cutover as sc
+    details = {"no_ledger": True}
+    if session_id:
+        details["session_id"] = session_id
+    return sc.CutoverStaleError(
+        "no canonical cutover ledger exists for this session; save a policy "
+        "first", details=details)
+
+
+def _cutover_confirm(args, payload: dict) -> bool:
+    """Explicit owner confirmation of shown consequences."""
+    if bool(getattr(args, "yes", False)):
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(_cutover_text(
+            "cli.cutover.confirm.prompt",
+            "Apply this cutover policy to the canonical ledger? [y/N] ")
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
+
+
+def _cmd_cutover(args) -> int:
+    """`pedacito cutover`: owner-only session cutover chain controls."""
+    from .. import session_cutover as sc
+    from ..config import ConfigError
+    action = str(getattr(args, "action", "status") or "status").strip().lower()
+    as_json = bool(getattr(args, "json", False))
+    # WP9621-F08: --session scopes every ledger resolution to one session's
+    # own canonical ledger; without it the legacy newest-ledger behavior is
+    # preserved (a fresh session never inherits another session's chain).
+    session = str(getattr(args, "session", None) or "").strip()
+    root = _cutover_root(args)
+    if not root.is_dir():
+        print(_cutover_text("cli.cutover.error.root",
+                            "cutover: project root not found: {root}",
+                            root=str(root)), file=sys.stderr)
+        return 2
+    try:
+        cfg = _cutover_config(args, root)
+    except ConfigError as e:
+        print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+        return 2
+    authority = _cutover_authority(args, cfg)
+    try:
+        if action == "status":
+            ledger = _cutover_ledger(root, mutate=False, session_id=session)
+            if ledger is None:
+                payload = {
+                    "schema": sc.STATUS_SCHEMA, "policy": None,
+                    "policy_revision": 0, "stage": 0, "stage_revision": 0,
+                    "policy_enabled": False, "no_chain_enabled": True,
+                    "active_route": "", "active_route_fingerprint": "",
+                    "source_revision": 0, "ledger_revision": 0,
+                    "last_decision": None, "pending_pause": None,
+                    "next_trigger": None, "remaining_rules": [],
+                    "history_count": 0, "read_only": False,
+                    "inference_calls": 0,
+                }
+            else:
+                payload = sc.get_status(ledger, cfg, authority=authority)
+            if session:
+                # Observability: the client sees which session this status
+                # was resolved for (never another session's chain).
+                payload["session_id"] = session
+            _cutover_emit(payload, as_json,
+                          _cutover_status_lines(payload, ledger))
+            return 0
+        if action == "preview":
+            policy = _cutover_load_policy(args)
+            payload = sc.preview_policy(cfg, policy, authority=authority)
+            _cutover_emit(payload, as_json, _cutover_preview_lines(payload))
+            return 0 if payload.get("ok") else 1
+        if action in ("save", "confirm"):
+            policy = _cutover_load_policy(args)
+            preview = sc.preview_policy(cfg, policy, authority=authority)
+            if not preview.get("ok"):
+                _cutover_emit(preview, as_json, _cutover_preview_lines(preview))
+                return 1
+            if not _cutover_confirm(args, preview):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "needs_confirmation": True, "state_changed": False,
+                    "preview": preview, "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_preview_lines(preview) + "\n" + _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                expected = 0
+            ledger = _cutover_ledger(root, mutate=True, create=True,
+                                     session_id=session)
+            payload = sc.save_policy(
+                ledger, cfg, policy, expected_revision=int(expected),
+                explicit_stage=getattr(args, "resulting_stage", None),
+                authority=authority)
+            _cutover_remember(root, ledger, payload, session)
+            human = _cutover_text(
+                "cli.cutover.save.ok",
+                "Cutover policy saved: revision {rev}, stage {stage} on "
+                "route {route}.").format(
+                    rev=payload.get("policy_revision"),
+                    stage=payload.get("stage"),
+                    route=payload.get("active_route"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "cancel":
+            payload = {
+                "ok": True, "cancelled": True, "state_changed": False,
+                "note": "draft discarded; no ledger state was touched",
+                "inference_calls": 0,
+            }
+            _cutover_emit(payload, as_json, _cutover_text(
+                "cli.cutover.cancel.ok",
+                "Cutover draft cancelled; no state changed and no inference "
+                "was called."))
+            return 0
+        if action == "edit":
+            policy = _cutover_load_policy(args)
+            stage = getattr(args, "resulting_stage", None)
+            if stage is None:
+                raise sc.CutoverValidationError(
+                    "edit requires an explicit --stage (the resulting stage)",
+                    reasons=["resulting_stage_required"])
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                raise sc.CutoverValidationError(
+                    "edit requires --expected-revision (compare-and-swap)",
+                    reasons=["expected_revision_required"])
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
+            preview = sc.preview_policy(cfg, policy, authority=authority)
+            if not preview.get("ok"):
+                _cutover_emit(preview, as_json,
+                              _cutover_preview_lines(preview))
+                return 1
+            if not _cutover_confirm(args, preview):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "action": "edit", "needs_confirmation": True,
+                    "state_changed": False,
+                    "expected_revision": int(expected),
+                    "resulting_stage": int(stage),
+                    "preview": preview, "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_preview_lines(preview) + "\n" + _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
+            payload = sc.edit_policy(
+                ledger, cfg, policy, expected_revision=int(expected),
+                resulting_stage=int(stage), authority=authority)
+            _cutover_remember(root, ledger, payload, session)
+            human = _cutover_text(
+                "cli.cutover.edit.ok",
+                "Cutover policy edited: revision {rev}, resulting stage "
+                "{stage} on route {route}.").format(
+                    rev=payload.get("policy_revision"),
+                    stage=payload.get("stage"),
+                    route=payload.get("active_route"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "disable":
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                raise sc.CutoverValidationError(
+                    "disable requires --expected-revision (compare-and-swap)",
+                    reasons=["expected_revision_required"])
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
+            with ledger._locked_state(mutate=False) as state:
+                routing = state.get("routing") if isinstance(state, dict) else None
+                routing = routing if isinstance(routing, dict) else {}
+                current_rev = int(routing.get("policy_revision") or 0)
+                has_policy = isinstance(routing.get("policy"), dict)
+            if int(expected) != current_rev:
+                raise sc.CutoverStaleError(
+                    f"stale policy revision: expected {int(expected)}, "
+                    f"current {current_rev}",
+                    details={"expected_revision": int(expected),
+                             "current_revision": current_rev})
+            if not has_policy:
+                raise sc.CutoverStaleError("no cutover policy is configured")
+            if not _cutover_confirm(args, None):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "action": "disable", "needs_confirmation": True,
+                    "state_changed": False,
+                    "expected_revision": int(expected),
+                    "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
+            payload = sc.disable_policy(
+                ledger, cfg, expected_revision=int(expected),
+                authority=authority)
+            _cutover_remember(root, ledger, payload, session)
+            human = _cutover_text(
+                "cli.cutover.disable.ok",
+                "Cutover chain disabled at revision {rev}; history, "
+                "liability and hard caps are preserved.").format(
+                    rev=payload.get("policy_revision"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "resume":
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
+            payload = sc.resume_cutover(
+                ledger, cfg,
+                expected_revision=getattr(args, "expected_revision", None),
+                expected_stage_revision=getattr(
+                    args, "expected_stage_revision", None),
+                resume_stage=getattr(args, "resume_stage", None),
+                authority=authority)
+            _cutover_remember(root, ledger, payload, session)
+            if payload.get("ok") and payload.get("resumed"):
+                human = _cutover_text(
+                    "cli.cutover.resume.ok",
+                    "Cutover resumed: stage {stage} on route {route}.").format(
+                        stage=payload.get("stage"),
+                        route=payload.get("active_route"))
+            else:
+                human = _cutover_text(
+                    "cli.cutover.resume.paused",
+                    "Resume did not complete; still paused: {message}").format(
+                        message=(payload.get("pending_pause") or {}).get(
+                            "message") or "blocked")
+            _cutover_emit(payload, as_json, human)
+            return 0 if payload.get("ok") else 1
+        raise sc.CutoverValidationError(
+            f"unknown cutover action {action!r}", reasons=["unknown_action"])
+    except sc.CutoverError as exc:
+        payload = exc.to_dict()
+        pause = getattr(exc, "pause", None)
+        if isinstance(pause, dict) and pause:
+            payload["pause"] = dict(pause)
+        if as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        else:
+            print(f"cutover: {exc.message}", file=sys.stderr)
+            for reason in exc.reasons:
+                print(f"  reason: {reason}", file=sys.stderr)
+            if isinstance(pause, dict) and pause.get("message"):
+                print(f"  pause: {pause['message']}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"cutover: {exc}", file=sys.stderr)
+        return 2
+
+
+__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope', '_cmd_usage', '_cmd_cutover']
 
 _common.forward_handlers(globals(), __all__)

@@ -73,8 +73,8 @@ SUMMARY_DEFAULT_CHARS = 2400
 _DEFAULT_BRANCH = "main"
 
 # The `mode` values a session may carry (`sessions.mode`).
-SESSION_MODES = ("ask", "chat", "tui", "gui", "acp", "auto", "goal",
-                 "scratchpad", "task")
+SESSION_MODES = ("ask", "chat", "tui", "gui", "acp", "daemon", "auto",
+                 "goal", "scratchpad", "task")
 
 _TURN_ROLES = ("user", "assistant", "system", "tool", "summary")
 
@@ -2081,16 +2081,27 @@ class SessionStore(SQLiteStore):
         except sqlite3.OperationalError:
             pass
 
+    # Structural path fields persisted in local session/root-task metadata must
+    # survive round-trips (while still redacting any secrets inside them).
+    _PATH_PRESERVING_KEYS = frozenset({
+        "worktree_path",
+        "worktree_dir",
+        "worktree",
+        "project_root",
+        "root_path",
+        "repo_root",
+    })
+
     # -- helpers -----------------------------------------------------------
-    def _redact(self, text: str) -> str:
+    def _redact(self, text: str, *, redact_paths: bool = True) -> str:
         if not text:
             return text
         if not self.redact:
             return text
-        return self._redact_always(text)
+        return self._redact_always(text, redact_paths=redact_paths)
 
     @staticmethod
-    def _redact_always(text: str) -> str:
+    def _redact_always(text: str, *, redact_paths: bool = True) -> str:
         """`safety.redact` + `security.redact_secrets_in_text`, never skipped.
 
         A distilled summary handed to another model is a new egress point, so
@@ -2100,16 +2111,18 @@ class SessionStore(SQLiteStore):
             return text
         from . import safety, security
         try:
-            return security.redact_secrets_in_text(safety.redact(text))
+            out = security.redact_secrets_in_text(safety.redact(text))
+            return safety.redact_private_paths(out) if redact_paths else out
         except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.debug("Full session-store redaction failed: %s", exc)
             try:
-                return safety.redact(text)
+                out = safety.redact(text)
+                return safety.redact_private_paths(out) if redact_paths else out
             except (OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
                 logger.debug("Fallback session-store redaction failed: %s", fallback_exc)
                 return text
 
-    def _redact_data(self, value: Any) -> Any:
+    def _redact_data(self, value: Any, *, redact_paths: bool = True) -> Any:
         """Recursively redact every string in a JSON-ish value (BUG-5105).
 
         `metadata` is free-form caller data (tool payloads, handoff notes), so
@@ -2119,14 +2132,20 @@ class SessionStore(SQLiteStore):
         if not self.redact:
             return value
         if isinstance(value, str):
-            return self._redact(value)
+            return self._redact(value, redact_paths=redact_paths)
         if isinstance(value, dict):
-            return {(self._redact(k) if isinstance(k, str) else k):
-                    self._redact_data(v) for k, v in value.items()}
+            out = {}
+            for k, v in value.items():
+                rk = self._redact(k) if isinstance(k, str) else k
+                keep_path = (not redact_paths) or (
+                    isinstance(k, str) and k in self._PATH_PRESERVING_KEYS
+                )
+                out[rk] = self._redact_data(v, redact_paths=not keep_path)
+            return out
         if isinstance(value, (list, tuple)):
-            return [self._redact_data(v) for v in value]
+            return [self._redact_data(v, redact_paths=redact_paths) for v in value]
         if isinstance(value, set):
-            return [self._redact_data(v) for v in value]
+            return [self._redact_data(v, redact_paths=redact_paths) for v in value]
         return value
 
     def _redact_json(self, data: dict | None) -> str:
@@ -2441,6 +2460,65 @@ class SessionStore(SQLiteStore):
                 (self._redact_json(merged), sid),
             )
             return bool(cur.rowcount)
+
+    # -- WP-9621 durable cutover routing reference -------------------------
+    def save_cutover_ref(self, session_id: str, ref: dict[str, Any]) -> bool:
+        """Persist the authoritative ledger/policy reference for a session.
+
+        The canonical routing state lives in the billing ledger; the session
+        stores only the validated ledger reference and policy/root identity
+        (never credentials).  A fresh session has no reference and therefore
+        never inherits another session's chain.
+        """
+        sid = str(session_id or "").strip()
+        if not sid or not isinstance(ref, dict):
+            return False
+        safe = {
+            "schema": "wp9621.session-ref.v1",
+            "ledger_path": str(ref.get("ledger_path") or ""),
+            "root_task_id": str(ref.get("root_task_id") or ""),
+            "session_id": str(ref.get("session_id") or sid),
+            "policy_revision": int(ref.get("policy_revision") or 0),
+            "source_revision": int(ref.get("source_revision") or 0),
+        }
+        # The validated ledger path is local state intended to be re-read
+        # (SEC-4: private-path redaction applies to user-facing surfaces, not
+        # this internal reference); other fields still go through redaction.
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return False
+            merged = self._loads(row["metadata_json"])
+            others = self._redact_data(
+                {k: v for k, v in merged.items() if k != "cutover_ref"})
+            clean_ref = self._redact_data(
+                {k: v for k, v in safe.items() if k != "ledger_path"})
+            clean_ref["ledger_path"] = safe["ledger_path"]
+            merged = {**others, "cutover_ref": clean_ref}
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
+                (self._dumps(merged), sid),
+            )
+            return bool(cur.rowcount)
+
+    def load_cutover_ref(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+        if row is None:
+            return None
+        try:
+            meta = self._loads(row["metadata_json"])
+        except Exception:
+            return None
+        ref = meta.get("cutover_ref") if isinstance(meta, dict) else None
+        return dict(ref) if isinstance(ref, dict) else None
 
     # -- root-task continuity (WP-9314) -----------------------------------
     def _read_root_task_row(self, session_id: str) -> dict[str, Any] | None:

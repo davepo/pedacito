@@ -63,6 +63,7 @@ LANDLOCK_ACCESS_FS_MAKE_BLOCK = 1 << 11
 LANDLOCK_ACCESS_FS_MAKE_SYM = 1 << 12
 LANDLOCK_ACCESS_FS_REFER = 1 << 13        # ABI v2
 LANDLOCK_ACCESS_FS_TRUNCATE = 1 << 14     # ABI v3
+LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 1 << 16  # ABI v9
 
 LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0     # ABI v4
 LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1  # ABI v4
@@ -314,6 +315,12 @@ def _handled_access(abi: int, network: bool) -> tuple[int, int]:
         write |= LANDLOCK_ACCESS_FS_REFER
     if abi >= 3:
         write |= LANDLOCK_ACCESS_FS_TRUNCATE
+    if abi >= 9:
+        # Pathname Unix-domain socket connects/sendmsg recipients are gated by
+        # their own filesystem right (ABI v9+). Handling it here denies
+        # foreign sockets by default; the writable root rules below grant it
+        # inside the allowed trees (the project/private temp).
+        write |= LANDLOCK_ACCESS_FS_RESOLVE_UNIX
     handled_fs = _ACCESS_FS_READ | write | LANDLOCK_ACCESS_FS_EXECUTE
     handled_net = 0
     if abi >= 4 and not network:

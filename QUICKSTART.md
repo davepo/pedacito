@@ -75,9 +75,11 @@ is needed for the default setup. `pip install -r requirements.txt` installs the
 same core set without installing Pedacito itself.
 
 `-e` means "editable": a later `git pull` takes effect without reinstalling.
-Optional extras: `pip install -e ".[full]"` adds screenshots and the headless
-browser, or pick one with `pip install -e ".[vision]"` (screenshots) or
-`pip install -e ".[browser]"` for the headless browser (then run
+Optional extras: `pip install -e ".[full]"` installs all six optional extras
+(`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`). If you only want
+screenshots and headless browser verification, install `pip install -e ".[browser,vision]"`
+(or pick one: `pip install -e ".[vision]"` for screenshots or
+`pip install -e ".[browser]"` for the headless browser, then run
 `python -m playwright install chromium`). After installing, `pedacito deps`
 shows which extras are installed and their exact install command, and
 `pedacito deps install browser --yes` installs one without reinstalling
@@ -262,11 +264,11 @@ model is configured.
 ### A10. Compare models with the benchmarks
 
 Click **▦ Benchmarks** in the top bar. Choose a profile, and optionally a folder
-for the output, then click **Run Benchmark**. Each run builds one of six small
+for the output, then click **Run Benchmark**. Each run builds one of eight small
 projects with the normal Pedacito loop, then grades it with a hidden holdout
 rubric. The full report is `BENCHMARK_REPORT.md` in the new project folder. A
 run can take several minutes. [MODEL_GUIDE.md](MODEL_GUIDE.md#compare-models-with-the-diagnostic-benchmarks)
-describes the six projects and how to read the results. The pelican benchmark
+describes the eight projects and how to read the results. The pelican benchmark
 also draws the SVG the model produced, inline in the scorecard.
 
 ### A11. Undo a write
@@ -291,8 +293,9 @@ shows what it wants, why, and the exact target.
   project files.
 
 If you do not answer, the request is denied when the dialog times out or you press
-Stop. A denial never crashes the run. The CLI has no dialog, so there a gated tool
-reports that it is disabled in the config.
+Stop. A denial never crashes the run. Non-interactive (non-TTY / headless) CLI runs
+have no broker, so there a gated tool reports that it is disabled in the config
+(an interactive terminal prompts inline via the CLI TTY broker).
 
 ### A13. Turn on web access (optional)
 
@@ -339,8 +342,9 @@ the checked IP so a second DNS answer cannot swap it mid-request.
   same numbers as a one-line ribbon after each task; `show_telemetry = false`
   hides it.
 - **Themes:** open the Theme Manager with the palette button in the top bar. It
-  offers nine built-in schemes (`slate`, `light`, `daylight`, `nord`, `midnight`,
-  `jazz_solo`, `trapper_keeper`, `memphis_arcade`, `windbreaker`) and any custom
+  offers eleven built-in schemes (`slate`, `light`, `daylight`, `nord`, `midnight`,
+  `jazz_solo`, `trapper_keeper`, `memphis_arcade`, `windbreaker`,
+  `high_contrast_dark`, `high_contrast_light`) and any custom
   themes you save — the same set the TUI's `/theme` offers. The choice is saved
   in `themes.json` beside your config.
 - **Attach** a text file, or drag it into the chat box, to use it as the task, a
@@ -986,14 +990,14 @@ Permission prompts appear in the prompt bar (`y` once, `s` for this session, `p`
 
 ### B11. Benchmarks
 
-The six-project benchmark suite runs from the GUI (the **▦ Benchmarks** button in
+The eight-project benchmark suite runs from the GUI (the **▦ Benchmarks** button in
 Part A10) or from the CLI:
 
 ```bash
 pedacito bench --list                                  # ids, checks, deliverables
 pedacito bench --recent                                # past runs, no model needed
 pedacito bench rpn_expression_calc                     # one benchmark
-pedacito bench all --json --strict                     # all six, CI-friendly
+pedacito bench all --json --strict                     # all eight, CI-friendly
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
 pedacito bench submit --from-run benchmarks/run.json --out submission.json
 pedacito bench submit --import-harness aider .aider.results.json --table
@@ -1418,9 +1422,11 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito tui PROJ` | Split-screen terminal UI: transcript + activity/plan sidebar + Context Meter, token burn and tok/s telemetry. `/help` lists the slash commands; `--headless` is scriptable |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and agents; the index stays warm |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout for editor and agent hosts; text, `@file` resources, images, streamed updates and permission prompts |
-| `pedacito daemon [start\|stop\|status\|sessions]` | Headless loopback-only session daemon with a warm shared index; `status` works offline and exits 0 when no daemon is running |
+| `pedacito daemon [start\|stop\|restart\|status\|sessions]` | Headless loopback-only session daemon with a warm shared index; `status` works offline and exits 0 when no daemon is running |
 | `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NAME]` | Show the active runtime identity and manage OS-isolated instances (`--temporary`, `--yes`, `--json`); `--isolated` and `--protect-config` set the run isolation mode |
-| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions (list, attach, steer, cancel, diff); `pedacito sessions` is the list alias |
+| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions (list, attach, steer, cancel, diff, plus session controls) |
+| `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Manage SessionStore history (search, rename, pin, archive, retention `gc`, worktree merge-back); bare `pedacito sessions` lists live daemon/background sessions |
+| `pedacito cutover [status\|preview\|save\|confirm\|cancel\|edit\|disable\|resume] [--policy SOURCE] [--expected-revision N] [--yes] [--json]` | Owner-only WP-9621 session cutover chain controls with expected-revision compare-and-swap; `status`/preview never call a model, and no enabled chain preserves legacy dispatch |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every run is worktree-isolated, D14 sandbox-gated and budget-capped |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Debounced file-triggered tasks: run the task when a watched file changes (skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks) |
 | `pedacito mcp list` | Show the tools of the named MCP servers and their trust flags |
@@ -1431,6 +1437,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito plan [--check \| --clear \| --purge] [PLAN.md] PROJ` | Validate a checklist against the index (`--check --impact`), or archive and clear the active `PLAN.md` (`--clear`) |
 | `pedacito autopsy --last PROJ` | Classify why the last run failed, from its recorded typed events (read-only, no model call; `--json` for scripts) |
 | `pedacito debug-report [PROJ]` | Write a standardized, redacted debug report to share by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`); nothing is uploaded. The GUI shows it under Project ▾ → Debug Report… |
+| `pedacito usage [PROJECT] [--scope session\|tree\|project\|campaign\|day] [--breakdown NAME ...] [--json] [--csv]` | Read-only usage/cost evidence over the durable billing ledger: session/tree/project/campaign/day scopes, rollups by model/provider/role, redacted JSON or injection-safe CSV. Never calls a model |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; `--allow-tool` restores one pruned tool for that task only |
 | `pedacito evidence impact\|failure\|completion\|recipes` | Bounded cited evidence over `pedacito/evidence-v1`: change impact, failure extraction, completion checks, and selectable read-only evidence recipes (offline, `--json`) |
 | `pedacito prompt --explain --last PROJ` | Show the last run's prompt budget and provenance (section order, token counts, counting method, hashes, dispositions). `--compare RUN_ID` diffs ids/hashes/counts only; never prompt text |
@@ -1446,7 +1453,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | List, preview or apply one deterministic recipe (imports, print→logger, constant, annotation, parameter, try/context, move symbol/file, deprecated, re-export). `--file`, `--symbol`, repeatable `--option KEY=VALUE`; preview by default (no writes); `apply` needs `allow_write` and one atomic snapshotted transaction |
 | `pedacito recipe list\|show\|run NAME` | List, show or run a parameterised prompt recipe. Bundled `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; project recipes in `.pedacito/recipes/*.toml`. `--var K=V` fills placeholders, `--dry-run` prints the rendered prompt offline, `--json` is machine-readable |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a gate |
-| `pedacito bench [BENCHMARK\|all]` | Run the six diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
+| `pedacito bench [BENCHMARK\|all]` | Run the eight diagnostic benchmarks and holdout rubric. `--list`/`--recent` are free; `--json`/`--strict` for CI |
 | `pedacito dataset [SOURCES...] --out DIR` | Filter, deduplicate, secret-redact, and split verified trajectories into ChatML, ShareGPT, or tool-call JSONL datasets |
 | `pedacito train MODEL --backend B --dataset-dir DIR --output DIR --license ID` | Plan or run optional-extra QLoRA fine-tuning (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) with VRAM/license checks and eval-gated promotion |
 | `pedacito distill --teacher-profile PROFILE --task TEXT [--root DIR] [--max-cost USD]` | Run cost-capped hosted teacher distillation verified through deterministic gates into local trajectories |
@@ -1465,12 +1472,12 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito reset PROJ [--reindex]` | Wipe `.pedacito/` runtime state. Code and config stay |
 | `pedacito trust PROJ` | Approve a project's `.pedacito.toml` so its execution settings and capability toggles apply |
 | `pedacito trust --package NAME_OR_PATH` | Pin a reviewed package manifest and its assets |
-| `pedacito pkg install|uninstall|list|audit|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
+| `pedacito pkg install\|uninstall\|list\|audit\|reload` | Manage local/Git packages, the SHA-256 lockfile and package capability audits |
 | `pedacito worktree create\|list\|remove NAME` | Manage isolated git worktrees |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (TOML or a stdlib YAML subset), composed with `.pedacito/agents/*.md` personas, bounded parallel helpers and blackboard handoffs; state is redacted per node and one budget covers the run |
-| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Plan-first multi-work-package campaigns: the plan DAG and journals live under `.pedacito/campaigns/`, `approve` unlocks `run`/`resume`, and `--channels NAME` relays gate, failure, budget and completion alerts. `--allow-unsafe-self-edit` is required for editable in-place self-hosting |
+| `pedacito campaign plan\|approve\|run\|resume\|gate\|pause\|takeover\|restore\|rescue\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Plan-first multi-work-package campaigns: the plan DAG and journals live under `.pedacito/campaigns/`, `approve` unlocks `run`/`resume`, and `--channels NAME` relays gate, failure, budget and completion alerts. `--allow-unsafe-self-edit` is required for editable in-place self-hosting |
 | `pedacito workspace init\|list\|status\|index [--root DIR] [--json]` | Discover a multi-repo/monorepo workspace (in-tree members from `pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`, plus trusted external roots from `.pedacito/workspace.toml`), index each root and resolve cross-repo imports/symbols via `alias::rel` keys |
-| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Apply a declarative persona (bundled `planner`, `builder`, `reviewer`, `tester`, `documenter`, or your own). It can only narrow permissions, tools and budgets |
+| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Apply a declarative persona (bundled `planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`, or your own). It can only narrow permissions, tools and budgets |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
 | `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (device pairing, TLS, read-only review) |
 | `pedacito connect user@host:/project [--port N] [--dry-run]` | Open an argv-only SSH tunnel to a remote workspace |
@@ -1487,7 +1494,7 @@ Flags available on most commands: `--exclude 'pattern'`, `--include 'pattern'`,
 
 Per project, under `<project>/.pedacito/`:
 
-- `index.json`: the map.
+- `index.db`: the SQLite FTS5 map (legacy `index.json` upgrades automatically).
 - `summaries.json`: the summary cache.
 - `backups/<stamp>/`: pre-write snapshots.
 - `sessions/<stamp>.md`: what was asked, looked up, and changed. Open this when an

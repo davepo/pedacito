@@ -28,8 +28,25 @@ def _usage_line(client) -> str:
                         f"{events_mod.cache_hit_ratio(s):.0%}")
         if s.get("cache_write_tokens"):
             bits.append(f"{s['cache_write_tokens']:,} written to cache")
-    if s.get("cost"):
+    missing = int(s.get("usage_missing_calls") or 0)
+    partial = int(s.get("usage_partial_calls") or 0)
+    complete = int(s.get("usage_complete_calls") or 0)
+    if missing:
+        if s.get("cost"):
+            bits.append(
+                f"cost at least ${s.get('cost', 0):.4f} (incomplete)")
+        else:
+            bits.append("cost unknown")
+    elif partial:
+        bits.append(f"cost at least ${s.get('cost', 0):.4f} (provisional)")
+    elif s.get("cost"):
         bits.append(f"${s['cost']:.4f}")
+    elif complete:
+        bits.append("$0.0000 confirmed zero")
+    if missing:
+        bits.append(f"{missing} missing-usage")
+    if partial:
+        bits.append(f"{partial} provisional")
     bits.append(f"{s['seconds']:.0f}s")
     return "[" + ", ".join(bits) + "]"
 

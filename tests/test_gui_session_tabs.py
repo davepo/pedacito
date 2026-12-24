@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
+import threading
 import time
 
 import pytest
@@ -185,3 +187,41 @@ def test_events_stream_is_scoped_to_the_addressed_tab(tabs):
             seen.append(json.loads(line[5:]))
     conn.close()
     assert seen and "tab-event" in json.dumps(seen[0])
+
+
+def test_closed_sse_streams_release_handlers_promptly(tabs):
+    """Rapid tab switches close the previous EventSource; the server must
+    release each accepted SSE socket/thread promptly instead of lingering
+    through two 15s keepalive timeouts (~30s)."""
+    sids = [core.REGISTRY.default_id]
+    for _ in range(5):
+        sids.append(_new_tab(tabs))
+    baseline = set(threading.enumerate())
+
+    def extra_workers():
+        return [t for t in threading.enumerate()
+                if t not in baseline and t.is_alive()]
+
+    conns = []
+    for sid in sids:
+        sock = socket.create_connection(("127.0.0.1", tabs.port), timeout=5)
+        sock.sendall(
+            f"GET /events?session_id={sid}&since=0 HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n\r\n".encode()
+        )
+        data = b""
+        deadline = time.monotonic() + 5
+        while b"retry: 1500" not in data and time.monotonic() < deadline:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        assert b"retry: 1500" in data, data
+        conns.append(sock)
+    assert len(extra_workers()) >= len(sids)
+    for sock in conns:
+        sock.close()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and extra_workers():
+        time.sleep(0.05)
+    assert not extra_workers(), "closed SSE handlers lingered after client close"

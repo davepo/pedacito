@@ -211,6 +211,18 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
             results.append(Result(False, rel, refusal))
             del groups[rel]
 
+    # ---- explicit task-scoped permission denials ---------------------------
+    # A human denial of a mutating escalation for a path is terminal for
+    # this task. Answer-phase edit blocks (and the atomic/structured edit
+    # engines) must not bypass the denied gate and report applied:True
+    # (R13-F3).
+    for rel in list(groups):
+        denial = security.permission_denial_for(
+            cfg, action="edit", target=rel, root=root_resolved)
+        if denial:
+            results.append(Result(False, rel, denial))
+            del groups[rel]
+
     # ---- unified policy engine (WP-4005) -----------------------------------
     try:
         from .. import policy as policy_mod
@@ -357,6 +369,32 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     # ---- rename detection --------------------------------------------------
     renames, by_file, orphan_placeholders = classify_renames(
         groups, root_resolved, cfg)
+    for old, new in list(renames.items()):
+        if new not in by_file:
+            continue
+        denial = security.permission_denial_for(
+            cfg, action="rename", target=old, root=root_resolved)
+        if denial:
+            results.append(Result(False, old, denial))
+            del by_file[new]
+
+    # ---- unexpected target substitution / creation authorization (R15-F2) --
+    # Creating new files is normally allowed, but a new path that substitutes
+    # an existing intended file (e.g. `project/conventions/greet.py` while
+    # `greet.py` is the task target) must not silently persist under a broad
+    # write grant: it needs explicit authorization for the exact target.
+    rename_dests = set(renames.values())
+    for rel in list(by_file):
+        if rel in rename_dests:
+            continue
+        path = resolve_inside(root_resolved, rel)
+        if path is None:
+            continue
+        refusal = security.unexpected_creation_refusal(
+            cfg, root_resolved, rel, verb="edit", exists=path.is_file())
+        if refusal:
+            results.append(Result(False, rel, refusal))
+            del by_file[rel]
 
     results_before = len(results)   # rollback truncates Results back to here
     undo: list = []                 # (rel, restore-fn) for EVERY mutation below
@@ -650,13 +688,17 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 # Claim only sources that still exist at apply time.
                 srcs_now = tuple(o for o in srcs if (root_resolved / o).is_file())
                 gone = [o for o in srcs if o not in srcs_now]
-                if original is not None and not srcs_now:
+                trusted_span = any(
+                    getattr(e, "span_verified", False) for e in creating)
+                if original is not None and not srcs_now and not trusted_span:
                     # Overwriting an existing file with model-composed whole-file
                     # content is the edit-path twin of the `write` action, so it
                     # gets the same fragment guard (a window re-quote from a
                     # partial read would silently erase the rest of the file).
                     # A rename target is exempt: its real content arrives from
-                    # the moved source, not from the REPLACE text.
+                    # the moved source, not from the REPLACE text. A verified
+                    # revision-bound span is also exempt: it is an intentional
+                    # minimal deletion/replacement, not a partial-read rewrite.
                     refusal = fragment_refusal(rel, original, text, task=task_text)
                     if refusal:
                         results.append(Result(False, rel, refusal))

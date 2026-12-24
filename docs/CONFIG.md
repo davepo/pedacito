@@ -20,7 +20,9 @@ scheme tokens, model profiles, language selection, and the full settings referen
 Settings resolve in layers. Each layer overrides the one before it: built-in defaults, then the
 user config, then the project's `.pedacito.toml`, then `--config FILE`, then `--profile`, then
 command-line flags. Environment variables `PEDACITO_<KEY>` (for example `PEDACITO_MODEL`) and
-`PEDACITO_PROFILE` are also honoured. Unknown keys are rejected with a suggestion.
+`PEDACITO_PROFILE` are also honoured. Project `.pedacito.toml` files reject all unknown keys with a
+suggestion, while user `config.toml` rejects near-miss typos with a suggestion and preserves
+custom/plugin keys safely without applying them to `Config`.
 
 To see the value of every setting and where it came from, run `pedacito config`. To print the
 annotated template, run `pedacito config --reference`.
@@ -67,8 +69,10 @@ the context window) and not needed for hosted APIs.
 Settings resolve in layers, each overriding the previous: built-in defaults →
 user config → the project's `.pedacito.toml` → `--config FILE` → `--profile` →
 command-line flags. Environment variables `PEDACITO_<KEY>` (for example
-`PEDACITO_MODEL`) and `PEDACITO_PROFILE` are also honored. Unknown keys are
-rejected with a suggestion. The legacy `[lmstudio]` section is still accepted as
+`PEDACITO_MODEL`) and `PEDACITO_PROFILE` are also honored. Project `.pedacito.toml`
+files reject all unknown keys with a suggestion; user `config.toml` rejects near-miss
+typos with a suggestion and preserves custom/plugin keys safely without applying them
+to `Config`. The legacy `[lmstudio]` section is still accepted as
 an alias for `[server]`.
 
 ## Project rules: `.pedacito/rules.md`
@@ -80,7 +84,7 @@ through `client.py`" or "never add a dependency without asking".
 
 ```markdown
 - Use `pytest -q` for tests. Do not change `tests/conftest.py` fixtures.
-- Public functions in `pedacito/api/` keep their signatures.
+- Public functions in `src/api/` keep their signatures.
 - Do not write to `legacy/`.
 ```
 
@@ -1487,7 +1491,7 @@ config --reference` prints the annotated template. Key settings:
 | `base_url` | `http://localhost:1234/v1` | Server address. |
 | `model` | `google/gemma-3-27b` | Exact id/name the server reports. |
 | `api_key` / `api_key_env` | `"lm-studio"` / `""` | For hosted APIs and secured servers. `api_key_env` stores the *name* of an environment variable holding the key, so the secret never lands in the config file. |
-| `vram_gb` | *(required for local)* | GPU VRAM; set in `[universal]`, overridable per profile. |
+| `vram_gb` | `0` *(required for local)* | GPU VRAM; set in `[universal]`, overridable per profile. |
 | `context_tokens` | `8192` | Server-side context window. With `auto_detect_context` on (the default) the server's reported window replaces it; set it explicitly when detection is wrong. |
 | `auto_tune` | false | Opt in to hardware/probe-driven tuning of context, retrieval budgets and timeout. Off by default: nothing changes until it is true. See [Advanced system profiling and auto-tune](#advanced-system-profiling-and-auto-tune). |
 | `profile_probe_on_load` | true | Schedule the background speed probe once per server+model after a successful explicit load. `false` = no probe thread starts after a load; `pdc profile --run` still works. |
@@ -1551,7 +1555,7 @@ config --reference` prints the annotated template. Key settings:
 | `max_thinking_level` | `"high"` | Strict ceiling (`off`, `on`, `low`, `medium`, `high`, `xhigh`) applied to `thinking_level` across config, CLI (`--think`, `profile:level`), TUI (`/think`), GUI topbar dropdown, and orchestrator overrides. |
 | `allow_orchestrator_thinking_override` | true | Allow the orchestrator/router and user natural-language thinking directives to adjust `thinking_level` per task or work package (always clamped to `max_thinking_level`). |
 | `default_profile` | `""` | Profile used when `--profile` isn't given. |
-| `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`). A persona can only narrow permissions, tools and budgets. |
+| `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`). A persona can only narrow permissions, tools and budgets. |
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
 | `specialties` | `()` | What this profile's model is good at, e.g. `["coding", "testing_qa"]`; empty = the model card detects them (name heuristics + architecture library + six micro-probes). An explicit list always beats the card. See [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing). |
 | `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-delegate` / `--no-auto-delegate` flip it per run (`--auto-route` / `--no-auto-route` are compatibility aliases). Chat-mode routing (`unified_chat_default_mode`) is a separate setting. |
@@ -1592,7 +1596,7 @@ config --reference` prints the annotated template. Key settings:
 | `wrap_observations` / `redact_secrets` | true | Fence untrusted output; mask secrets in logs and sessions. |
 | `max_total_tokens` / `max_cost` | 0 | Stop before the next call once spent (0 = no limit). |
 | `price_input_per_mtok` / `price_output_per_mtok` / `price_cached_per_mtok` / `price_cache_write_per_mtok` | 0 | USD per million tokens, for cost reporting; the write price covers explicit-cache creation tokens. |
-| `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. |
+| `strict_cost_budget` | false | Enforce `max_cost` strictly: reserve a conservative maximum from known pricing/output bound before each billable call and refuse unknown pricing, unknown usage after a call, or unbounded output. Default false keeps the legacy estimate-only `max_cost`. Billed-provider corrections beyond reported usage are outside the local guarantee. `max_cost` is **task-scoped**: one durable task root/ledger owns the cap, so a stale-state retry in the same session/root reuses that authoritative ledger and refreshes actual spend instead of getting a fresh budget; a new session/task root gets a new task budget (session totals aggregate those task roots). A hard **$2.00 per-call liability safety ceiling** (`MAX_LIABILITY_RESERVATION_USD`) bounds one call's worst-case reservation and is **not raised by `--max-cost`**; the refusal names the $2 ceiling explicitly so it is never silent. Snapshots, receipts and session metadata expose `effective_limits` (`scope: "task"`, `max_cost_usd`, `per_call_liability_bound_usd`, `hard_liability_ceiling_usd`). |
 | `prompt_cache` / `prompt_cache_ttl` / `prompt_cache_key` | `auto` / `5m` / `""` | Hosted prompt caching (see [Hosted prompt caching](#hosted-prompt-caching)): `auto` lets the provider table decide, `implicit`/`explicit`/`off` override it, `prompt_cache_key = "auto"` derives a stable cache-affinity key. |
 | `enable_prompt_cache` / `enable_prompt_lookup` / `prompt_lookup_num_tokens` | true / false / 10 | Local server acceleration (see [Local inference acceleration](#local-inference-acceleration)): send `cache_prompt` and/or `prompt_lookup_num_tokens` to self-hosted endpoints only; a 400/422 refusal strips the key and is remembered per server+model. |
 | `kv_cache_persist` | false | Opt-in persistent prefix KV cache (see [Persistent prefix KV cache and speculative decoding](#persistent-prefix-kv-cache-and-speculative-decoding)): save/restore a llama.cpp slot cache across restarts. (`draft_model` / `draft_profile` / `prefix_affinity_routing` were retired in v0.8.1.) |
@@ -1619,9 +1623,9 @@ config --reference` prints the annotated template. Key settings:
 | `tool_mode` | `grammar` | `native` sends lookup steps through the model's tool-call channel; `plain` (v0.3.3) sends them as short plain words (`read app.py 1 40`), which suits small models that stumble on JSON; `calibrate` A/B-tests the formats and keeps the one that scores better. Valid values: `grammar`, `native`, `plain`. |
 | `execution_mode` | `auto` | The task engine: `auto` (the default) picks `interleaved` (one agentic read/edit/test conversation) for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls, and `two_phase` (gather then answer) for tiny/small/medium and uncalibrated local models. Pin `interleaved` or `two_phase` to override the choice. `--execution-mode` overrides it per run; the TUI's `/mode` switches it live. |
 | `step_reasoning_first` | true | `true` puts `reasoning` before the action in each lookup step (the model says what it needs, then picks); unset lets the model card decide. `calibrate` measures both orders with the same adopt-only-if-0.1-better rule as `tool_mode`. |
-| `fewshot_steps` | unset | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
+| `fewshot_steps` | `None` (unset) | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
 | `edit_plan_brief` | true | The edit brief asks for 1-3 plan lines before the blocks (file, lines or symbol, why) and no other text between or inside blocks. A prompt override (`edit_format.md`, `answer.md`) bypasses it. |
-| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | How far the OS sandbox confines `run` and test commands: read-only (project read-only, private temp writable), workspace-write (project and temp writable), danger-full-access (no filesystem confinement), or off (same as `sandbox = false`). Independent of `approval_policy`. Trust-gated (an `EXEC_FIELDS` setting). Safe mode forces `read-only`. |
+| `sandbox_mode` | `"workspace-write"` | Allowed values: `"read-only"`, `"workspace-write"`, `"danger-full-access"`, `"off"`. How far the OS sandbox confines `run` and test commands: read-only (project read-only, private temp writable), workspace-write (project and temp writable), danger-full-access (no filesystem confinement), or off (same as `sandbox = false`). Independent of `approval_policy`. Trust-gated (an `EXEC_FIELDS` setting). Safe mode forces `read-only`. |
 | `sandbox` / `sandbox_network` | true / false | OS sandbox for `run` and test commands; allow network inside it. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Extra writable dirs; refuse to run when no sandbox can be applied. |
 | `atomic_edits` | false (auto for local small tiers) | Staged all-or-nothing multi-file apply: every file is validated and its preimage snapshotted to a durable WAL before the first write; a write failure rolls back the whole batch and a crash mid-commit is recovered on the next run. An explicit `true`/`false` always wins; left unset it turns itself on only for a local endpoint whose tier is tiny/small/medium. |
@@ -1635,12 +1639,13 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | Setting | Default | Meaning |
 |---|---|---|
 | `timeout` | `600.0` | Seconds to wait for one request before failing. |
+| `progress_timeout` | `120.0` | Seconds without response or streamed-token progress before the client aborts a stalled request as non-retryable. `0` disables the watchdog; `timeout` still caps one request. |
 | `max_concurrency` | `0` | Concurrent requests this endpoint can serve. |
 | `max_consecutive_failures` | `3` | Stop a batch after this many failures in a row. |
 | `max_tokens_summary` | `220` | Output-token budget for one indexing summary call. |
 | `max_tokens_step` | `700` | One tool call plus a short note; the schema puts the action first so a truncated reply loses only the explanation. |
 | `max_tokens_answer` | `3000` | Output-token budget for the answer phase. |
-| `max_total_model_calls` | `30` | Action-independent global safety bounds that still apply when max_steps = 0 removes the lookup cap: a hard ceiling on total LLM invocations per task, and a ceiling on consecutive gather steps that show no progress (ad... |
+| `max_total_model_calls` | `30` | Action-independent global safety bounds that still apply when `max_steps = 0` removes the lookup cap: a hard ceiling on total LLM invocations per task, paired with `max_no_progress_steps` for consecutive gather steps that show no progress (add no new unread line span to the read ledger and resolve no new symbol). Either ceiling ends gather cleanly with a harness note; `0` = off. |
 | `max_no_progress_steps` | `4` | Consecutive gather steps that add no new code or symbol before gather ends cleanly. |
 | `max_task_completion_tokens` | `60000` | Task-level budget guard (BUG-218): ceilings on ONE task's total completion tokens and wall-clock seconds, gather + answer + repair together. |
 | `max_task_seconds` | `900` | Wall-clock ceiling for one task; 0 disables it. |
@@ -1712,14 +1717,14 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_todo_chars` | `1500` | Cap on the model's own checklist when injected into a prompt. |
-| `dynamic_tool_pruning` | `true` | Dynamic tool schema pruning: keep the core navigation actions always available, but omit an enabled optional/specialized action from the prompt schema once the repository's tool-use stats show it has gone unused for `... |
+| `dynamic_tool_pruning` | `true` | Dynamic tool schema pruning: keep the core navigation actions always available, but omit an enabled optional/specialized action from the prompt schema once the repository's tool-use stats show it has gone unused for `tool_prune_after_tasks` tasks and the current task text has no trigger keyword for it. Disabled actions are already omitted. |
 | `tool_prune_after_tasks` | `10` | Consecutive tasks a tool may go unused before pruning considers it. |
 | `max_completion_rounds` | `0` | Limit on follow-up answer turns when the model defers remaining work; 0 = no limit (stops on NOTHING MORE or when no blocks are produced). |
 | `max_continuation_rounds` | `0` | Limit on continuation turns when a reply is cut off mid-block; 0 = no limit (the continuation char budget is the real bound). |
-| `max_rehydration_rounds` | `2` | Rounds of `NEED path/to/file.py:120-168` exact-span rehydration allowed per answer, repair or verifier generation: the harness fetches ONLY those spans (hash-checked, token-clipped like a `read`), APPENDS them at the... |
+| `max_rehydration_rounds` | `2` | Rounds of `NEED path/to/file.py:120-168` exact-span rehydration allowed per answer, repair or verifier generation: the harness fetches ONLY those spans (hash-checked, token-clipped like a `read`), APPENDS them at the conversation tail so the prompt-prefix cache survives, and re-asks. `0` disables the directive. |
 | `max_read_lines` | `200` | Maximum lines returned by one `read` call. |
 | `read_context_hint` | `true` | Attach the enclosing signature and module imports when a `read` starts mid- file. |
-| `read_skeleton` | `true` | When a `read` targets a class/module larger than the read budget, return a deterministic AST skeleton (signatures + docstrings + [lines X-Y] pointers, bodies folded) instead of the first page of the giant unit; contin... |
+| `read_skeleton` | `true` | When a `read` targets a class/module larger than the read budget, return a deterministic AST skeleton (signatures + docstrings + `[lines X-Y]` pointers, bodies folded) instead of the first page of the giant unit; continuation parts of a split definition auto-merge into one span either way. Set `false` for the old truncated-read behaviour. |
 | `compact_step_schema` | `false` | EXPERIMENTAL: require only `action` and `reasoning` in the gather step schema so grammar-constrained decoding may omit unused fields (~20-40 output tokens per step). |
 | `fold_tail_steps` | `0` | Recent gather steps kept verbatim when older ones are folded into a STATE digest at window pressure; 0 = chosen from the tier. |
 | `max_memory_chars` | `1500` | Cap on project and user memory text included in prompts. |
@@ -1771,7 +1776,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `hybrid_routing` | `false` | Run each task in two stages: a strong architect model plans first (root cause, target files, exact signatures, edge cases), then the active editor model implements the blueprint. |
 | `architect_provider` | `""` | The profile whose server/model plans in hybrid Stage 1. |
 | `architect_model` | `""` | The model id the architect runs on. |
-| `auto_route_allow_hosted` | `false` | Allow specialist routing to pick a HOSTED (remote API) profile. |
+| `auto_route_allow_hosted` | `false` | Allow specialist routing to pick a HOSTED (remote API) profile. User-config only: a project `.pedacito.toml` cannot set this to `true` (even after `pedacito trust`). |
 
 </details>
 
@@ -1830,3 +1835,165 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_prefill_seconds` | `0.0` | Optional target maximum prompt-prefill latency (in seconds) for local models; caps `flat_map_token_budget` and `max_gathered_chars` using the card's measured prefill tok/s (`0.0` disables). |
 
 </details>
+
+## Model policy and hybrid rescue (WP-9618 / WP-9613)
+
+One explicit route resolver (`pedacito/model_policy.py`) backs the model policy
+keys: an empty `model_policy_mode` preserves the legacy routing untouched, and
+every other mode still obeys the hard invariants — local-only constraints,
+grants, privacy, deadlines and spend ceilings. The settings API reads and
+persists the policy and consent keys at `GET`/`POST /api/settings/policy`
+(validation only; it never runs inference, calibration or network probes).
+Hybrid hosted rescue is a separate, consent-gated workflow: absence or `false`
+is NOT consent, and hosted rescue is never silent.
+
+### Model policy keys (`model_policy_*`)
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selects the WP-9618 route policy. `""` preserves the legacy WP-9618 price ranking; any other mode routes through the resolver. `economy` is the opt-in entry point for [economy routing](#economy-routing-and-the-offline-economy-benchmark-wp-9306): an explicit pin always wins over the economy comparison and a conflict fails closed. Every mode still obeys `local_only`, grants, privacy, deadlines and spend ceilings. |
+| `model_policy_pin` | string | `""` | a model pin or profile reference | Fixed-model pin or profile reference; `fixed_model` requires it. Pins model AND endpoint through retries, delegation and compaction, and wins over mode ranking. |
+| `model_policy_override` | string | `""` | a profile/model reference | Manual override reference: wins over mode ranking, never over the hard invariants. |
+| `model_policy_rules` | list of tables | `[]` | ordered rules | Ordered custom-mode rules (the WP-9621 hook): `[{"when": {...}, "profile": "name", "name": "label"}]`; the last satisfied rule wins. Each rule needs a `when` mapping. |
+
+### Hybrid assistance consent (`hybrid_consent*`)
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `hybrid_consent` | bool | `false` | `true`, `false` | Explicit consent flag consumed by the policy resolver. Hosted rescue egress requires it: without it every dispatch stays local. The settings API accepts only real booleans, `0`/`1` and their string spellings — `"false"` never coerces to `true`. |
+| `hybrid_consent_revoked` | bool | `false` | `true`, `false` | Revocation switch: once `true`, hosted rescue is refused and runs stay local-only even if `hybrid_consent` is still `true`. |
+| `hybrid_consent_provider` | string | `""` | a provider label | Provider bound to the consent: when set, the dispatched rescue provider must match it, or egress fails closed. |
+
+### Scoped rescue workflow (`hybrid_rescue_*`)
+
+A rescue consults a hosted provider about one demonstrated local blocker: it
+is previewed with the exact canonical bytes + hash, bound to a single-use
+nonce plus destination, max cost and source revision, and always returns to
+local application and independent local verification.
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Rescue routing policy. `local_only` never permits hosted consultation; `custom` requires an explicit non-empty `hybrid_rescue_allowed_providers` list. |
+| `hybrid_rescue_max_cost_usd` | number | `2.0` | a number strictly greater than 0 | Maximum USD cost one scoped rescue may reserve. `RescuePolicy` rejects a bound of 0 or less with `max_cost_bound_must_be_positive`; a configured 0 is coerced to 0.0 and then refused. |
+| `hybrid_rescue_allowed_providers` | list of strings | `[]` | explicit provider names | Provider allow-list for rescue egress. Globs and wildcards are refused; when nothing is configured the outbound policy fails closed instead of falling back to `*`. |
+| `hybrid_rescue_allowed_categories` | list of strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | data categories | Categories of data a rescue preview may carry out. |
+| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"`, or `"unknown"` | Ceiling on the sensitivity of data a rescue may carry: a label is carried only when its rank does not exceed the ceiling (`public`=0 … `secret`=4). `unknown` is accepted and ranked 100, above every named level: as a ceiling it never withholds on sensitivity grounds, and a label whose sensitivity cannot be determined normalizes to `unknown` and is withheld under any lower ceiling. |
+| `hybrid_rescue_allowed_endpoints` | list of strings | `[]` | explicit endpoint URLs | Endpoint allow-list for rescue egress; configured profile endpoints join it. Wildcards and globs are refused and the policy fails closed — an open wildcard is never a fallback. |
+| `hybrid_rescue_state_path` | string | `""` | a path | Optional relative state-file path inside the fixed `<workspace>/.pedacito/rescue/` directory; `rescue_session_from_cfg()` reads it when no explicit `state_path` argument is supplied. Absolute paths, `..` traversal, NUL bytes and symlinks are silently ignored and fall back to `state.json`. Explicit programmatic `state_path` arguments still go through containment and symlink refusal. |
+
+## Economy routing and the offline economy benchmark (WP-9306)
+
+Pedacito can bound what an economy-optimized run is allowed to spend on
+work, and ships an offline benchmark-readiness comparator for evaluating it.
+Both are strictly **opt-in**: with the default configuration nothing changes.
+
+### Opting in
+
+Economy hosted routing activates only when the model policy mode is
+explicitly set to `economy` (`model_policy_mode = "economy"` in the profile,
+or the equivalent programmatic setting). Any other mode keeps the legacy
+WP-9618 price ranking untouched. An explicit model pin always wins over the
+economy comparison, and a conflict fails closed.
+
+Validated economy settings (an optional `[profiles.NAME.economy]` table, or
+the programmatic `cfg.economy_settings`) control the bounds:
+
+| Setting | Meaning |
+|---|---|
+| `enabled` | Must be true for the economy ranking to run. |
+| `max_attempts` | Provider-attempt horizon for the bounded decision tree. |
+| `max_escalations` | Permitted escalations per root task. |
+| `min_completion_rate` | Quality floor; never lowered by economy routing. |
+| `max_liability_usd` | Maximum liability the comparison may reserve. |
+| `restriction_ids` | Restriction identifiers that apply to the route. |
+
+`cost_optimization = "off"` explicitly disables the WP-9306 optimization
+behavior even in economy mode. Economy never moves, skips, rewinds or
+disables a WP-9621 cutover stage, never introduces a hosted hop from a
+local-only or privacy-constrained route, and never claims financial savings
+from its counters: the exposed counters (provider requests, duplicated read
+bytes, tool-output bytes, planner calls, retries, reasoning usage, fan-out)
+are objective observations only.
+
+### Execution reductions (what the bounds enforce)
+
+With economy enabled, a root-scoped execution state is enforced before work
+is spawned or requests are sent:
+
+- provider attempts (retries, planning and verification included), tool
+  calls, repeated identical calls, reasoning/output bounds, permitted
+  escalations, child count and concurrent fan-out;
+- descendants, scheduled retries and campaign phases inherit the same root
+  allowances -- they can never acquire a fresh budget accidentally, and the
+  root identity survives reconnect/restart;
+- deterministic-first: simple resolvable tasks use the existing
+  `find`/`outline`/`diagnose`/symbol-lookup/targeted-test/edit-guard tools
+  with no extra paid planner or fan-out;
+- shared bounded read dedup between the two read paths (unchanged repeats
+  return a compact reference while the source is in context; the actual text
+  is restored after compaction or invalidation; authorization is rechecked
+  before reuse);
+- output bounds that keep failing assertions, test identifiers, statuses and
+  source ranges in the compact stub (oversized logs stay in the authorized
+  `.pedacito/scratch/` store); a truncated failure is never turned into a
+  success;
+- escalation only on a concrete failed check, insufficient evidence or
+  bounded repeated no-progress, carrying a redacted record of attempted
+  changes, failing checks, source ranges, unresolved facts and remaining
+  limits.
+
+Approvals, sandboxing, verification, completion-verdict and effect
+safeguards are preserved unchanged.
+
+### Offline benchmark readiness: `pdc bench economy`
+
+`pedacito bench economy` runs the offline WP-9306 economy benchmark
+comparator. It exits through a model-free path before any normal bench
+execution: no model server, no live hosted run, no paid probe. It freezes the
+reproducible representative fixture manifest (>=30 distinct representative
+tasks across investigation/patch/migration/tests/multi-file/greenfield/
+ambiguous/large-repo/interruption/UI work types, short/long lengths and
+interactive/background modes), a seeded paired schedule (>=3 repetitions,
+cold and warm regimes measured separately), and exercises every condition
+arm with deterministic simulated receipts:
+
+1. archived v0.9.2 defaults (explicitly labeled **unavailable historical
+   execution** when the exact archived baseline identity is absent),
+2. fixed-model baseline (the preregistered adoption baseline),
+3. fixed model + universal optimization,
+4. fixed model + provider-specific optimization,
+5. candidate economy off,
+6. candidate economy on,
+7. local-assisted/hybrid (separately labeled, never in hosted-only
+   comparators).
+
+Unseen competitive fixtures stay reserved for v0.9.8 and are never executed.
+
+The report (`wp9306.report.v1`, readable plus full-precision JSON) covers the
+primary metric -- total metered spend across all billable attempts (planning,
+coordinators, children, repairs, failed attempts, cancellations, cache
+storage, reconstruction and verification) divided by independently verified
+successful root trials -- plus first-pass and final verification rates,
+manual rescues, safety regressions, p50/p95 elapsed time, requests, component
+tokens, cache reads/writes, route changes, retries, actual versus projected
+spend, receipt coverage and uncertainty. Zero verified solves is nonviable;
+unknown spend, unmatched trials, missing graders, stale calibration or
+insufficient evidence makes the ranking inconclusive.
+
+### Adoption and limitations
+
+Adoption is only ever established by **measured matched hosted-only**
+results: at least 20% lower metered cost per verified root versus the
+preregistered baseline, no lower final or first-pass success, no additional
+rescues, no safety regression and at most 10% p95 slowdown. Each comparator
+and stratum is reported separately.
+
+Limitations, stated plainly:
+
+- simulated results **always** produce `adoption_eligible = false`, even when
+  synthetic values satisfy every threshold, and simulated arm labels can
+  never establish historical results;
+- counters and projected savings are observations, not financial settlement;
+- there is no live-run switch in this package: live hosted comparisons remain
+  unrun pending explicit authorization for providers, data, duration and a
+  hard cap.

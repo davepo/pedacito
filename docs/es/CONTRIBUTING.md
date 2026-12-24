@@ -22,18 +22,19 @@ pip install -e ".[dev]"
 python -m pytest -q                       # la suite completa
 python -m pytest tests/test_doc_sync.py tests/test_release_hygiene.py -x -q   # protecciones de docs y publicación
 ruff check pedacito tests scripts  # lint
-python scripts/quality_gate.py --all  # protecciones de código muerto, rendimiento y tamaño de prompts
+python scripts/quality_gate.py --all  # protecciones de código muerto, rendimiento, tamaño de prompts e importaciones diferidas
 ```
 
 Se requiere Python 3.11 o superior. Las pruebas no deben necesitar un servidor de modelos en ejecución.
 
 ## Controles continuos de calidad
 
-[`scripts/quality_gate.py`](../../scripts/quality_gate.py) aplica tres líneas base automatizadas en CI:
+[`scripts/quality_gate.py`](../../scripts/quality_gate.py) aplica cuatro líneas base automatizadas en CI:
 
 - **Alcanzabilidad y código muerto (`--dead-code`):** ejecuta un barrido con `ast` de la biblioteca estándar sobre módulos, funciones y clases en `pedacito/` (más `vulture` opcional si está instalado en `PATH`), consultando [`scripts/dead_code_allowlist.json`](../../scripts/dead_code_allowlist.json) para puntos de entrada dinámicos, APIs públicas, utilidades de plataforma y elementos heredados pendientes de limpieza.
 - **Presupuestos de rendimiento (`--perf`):** mide la latencia de importación en frío (`pedacito` y `pedacito.cli`), la indexación de un fixture Python de 50 archivos con `index.build`, la latencia del manejador `/api/state`, una consulta/árbol SessionStore de 100 turnos y cinco ramas, y cuatro lecturas pequeñas con el ejecutor concurrente de solo lectura (junto a una referencia secuencial), frente a [`perf_budget.json`](../../perf_budget.json). Los límites de importación son 250/300 ms, SessionStore 150 ms y lotes de lectura 100 ms. Usa `--multiplier FLOAT` (CI usa `--multiplier 2.0`) para escalar los límites de tiempo en ejecutores más lentos.
 - **Inflación de tokens de prompt (`--prompt-bloat`):** verifica que los prompts del sistema y esquemas `lean` (en dos fases e intercalado) y `standard` gather por defecto se mantengan dentro de los límites de tokens fijados en [`perf_budget.json`](../../perf_budget.json).
+- **Carga diferida en arranque en frío (`--lazy-imports`):** verifica que los módulos opcionales o pesados (`faster_whisper`, `pedacito.voice`, `pedacito.trace_store`) no se importen de forma anticipada al cargar `pedacito` o `pedacito.cli`.
 
 Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe legible por máquina (código de salida `0` si pasa, `1` si hay regresión).
 
@@ -44,10 +45,10 @@ Ejecuta `python scripts/quality_gate.py --all --json` para obtener un informe le
 | `pedacito/cli/` | Analizador de argumentos y cada subcomando de `pedacito` (carga diferida de comandos) |
 | `pedacito/config/` | El dataclass `Config`, valores por defecto, carga de TOML, preajustes, clasificación de endpoints y plantillas |
 | `pedacito/index.py`, `chunker*.py` | Análisis del proyecto en unidades con rangos de línea exactos |
-| `pedacito/loop/`, `agent.py`, `tools.py` | Ciclo de recolección, acciones, orquestación de respuesta/reparación/verificación y shim `agent.py` |
+| `pedacito/loop/`, `agent.py`, `tools/` | Ciclo de recolección, acciones, orquestación de respuesta/reparación/verificación y shim `agent.py` |
 | `pedacito/session_store.py`, `context_manager.py`, `goal_loop.py` | Sesiones duraderas con ramas, gestión unificada de contexto y ejecución continua de objetivos |
 | `pedacito/auto_classifier.py`, `blackboard.py`, `channels.py`, `lang_gates.py` | Clasificación automática de dos capas, coordinación del daemon, retransmisión de permisos y compuertas no Python |
-| `pedacito/edits.py`, `verify.py` | Bloques de edición, reparación y verificación |
+| `pedacito/edits/`, `verify/` | Bloques de edición, reparación y verificación |
 | `pedacito/llm/`, `providers.py`, `servers.py` | Clientes de modelos, streaming/caché/enrutamiento, tabla de proveedores alojados, ciclo de vida de servidores |
 | `pedacito/security.py`, `safety.py`, `sandbox.py` | Escaneo de secretos, redacción, sandbox del sistema operativo |
 | `pedacito/skills.py`, `mcp.py`, `hooks.py`, `prompts.py` | Skills, puente MCP, hooks, sobrescritura de prompts |

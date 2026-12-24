@@ -76,9 +76,8 @@ This operator checklist is the cutover plan for building Pedacito **v0.9.0 and l
   python scripts/dogfood_smoke.py --all
   ```
 
-  The journeys are specified in `tests/dogfood/DOGFOOD_JOURNEYS.md`
-  (Tier A `DJ-01`–`DJ-08`, Tier C `DJ-09`–`DJ-10`; Tier B `DJ-11`–`DJ-15` are
-  the human/agent live-model friction journeys).
+  Tier A covers `DJ-01`–`DJ-08`, Tier C covers `DJ-09`–`DJ-10`, and Tier B
+  (`DJ-11`–`DJ-15`) is the human/agent live-model friction playbook.
 - [ ] Run `python -m pytest tests/test_doc_sync.py -x -q` and `python -m pytest tests/test_i18n_and_docs_integrity.py -x -q`. Verify EN/ES links, mirrors and documentation integrity.
 - [ ] Run the full suite with the project-approved parallel runner:
 

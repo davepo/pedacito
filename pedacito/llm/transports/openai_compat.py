@@ -31,6 +31,7 @@ from ..diagnostics import (
     thinking_suffix_for,
 )
 from ..errors import LLMError, RunCancelledError
+from .base import request_scope
 from .http import _classify_error
 from ..routing import _is_local_server, _native_transport, cost_route, requests
 from ..streaming import (
@@ -60,6 +61,7 @@ class _OpenAICompatMixin:
     """The buffered/streamed ``/v1/chat/completions`` request path, the
     structured-output ladder, acceleration keys and cache markers."""
 
+    @request_scope
     def _chat_once(self, messages: list[dict], max_tokens: int,
                    schema: dict | None = None, stream: bool = False,
                    disable_thinking: bool | None = None,
@@ -100,29 +102,33 @@ class _OpenAICompatMixin:
             prompt_inspect.note_request(messages, schema)
         except Exception:
             pass
-        # Hosted cost routing (WP-8006): compact before a context price cliff,
-        # then let the cache-first ladder choose effort/tier/thinking. Any
-        # failure falls back to the existing behavior unchanged.
-        cost_decision = None
-        try:
+        # Estimation, compaction and credential selection are part of the
+        # dispatch decision. Failure must never send on the previous route.
+        from ... import model_policy as _mp
+        prompt_est = estimate_messages(messages, self.estimate_tokens)
+        cliff_result = self.context_manager.maybe_context_cliff_compact(
+            messages, prompt_est)
+        if cliff_result is not None and cliff_result.compacted:
             prompt_est = estimate_messages(messages, self.estimate_tokens)
-            cliff_result = self.context_manager.maybe_context_cliff_compact(
-                messages, prompt_est)
-            if cliff_result is not None and cliff_result.compacted:
-                prompt_est = estimate_messages(messages, self.estimate_tokens)
-            cost_decision = cost_route(
-                self.cfg, role=self._cost_role(),
-                background=bool(getattr(self.cfg, "_background_task", False)),
-                prompt_tokens=prompt_est,
-                is_reasoning_turn=not bool(
-                    getattr(self.cfg, "disable_thinking", False)),
-                cache_status=self.cache_ttl_status())
-            self.last_cost_route = cost_decision
-            if cost_decision.disable_thinking is not None \
-                    and disable_thinking is None:
-                disable_thinking = cost_decision.disable_thinking
-        except Exception:
-            cost_decision = None
+        policy_res = self._bind_request(prompt_est or None, max_tokens)
+        cost_decision = cost_route(
+            self.cfg, role=self._cost_role(),
+            background=bool(getattr(self.cfg, "_background_task", False)),
+            prompt_tokens=prompt_est, expected_output_tokens=max_tokens,
+            is_reasoning_turn=not bool(getattr(self.cfg, "disable_thinking", False)),
+            cache_status=self.cache_ttl_status(),
+            spent_usd=float(self.stats.get("cost", 0.0) or 0.0),
+            policy_res=policy_res)
+        self.last_cost_route = cost_decision
+        if cost_decision.disable_thinking is not None and disable_thinking is None:
+            disable_thinking = cost_decision.disable_thinking
+        if cost_decision.policy_route and "|" in cost_decision.policy_route:
+            routed_ep = cost_decision.policy_route.partition("|")[0].rstrip("/")
+            bound_ep = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+            if routed_ep and bound_ep and routed_ep != bound_ep:
+                raise _mp.ModelPolicyError(
+                    f"model policy route endpoint {routed_ep!r} does not "
+                    f"match bound client endpoint {bound_ep!r}")
         # Native provider transports: OpenAI /v1/responses, Anthropic
         # /v1/messages, and Google Gemini /v1beta generateContent. The outbound
         # secret guard, replay digest, telemetry and cost accounting still run
@@ -461,6 +467,19 @@ class _OpenAICompatMixin:
                 strip_fields = hosted_provider_strip_fields(self._provider().id)
             payload = strip_unsupported_thinking_fields(
                 payload, allowed_keys=allowed, strip_fields=strip_fields)
+        # WP-9621: re-evaluate the authoritative cutover chain against the
+        # COMPLETE rendered payload; if the destination changes, re-render
+        # for the selected approved route before any reservation/egress.
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                endpoint=self.url, cost_decision=cost_decision, effort=effort):
+            return self._chat_once(
+                messages, max_tokens, schema, stream, disable_thinking,
+                thinking_level=thinking_level, json_schema=json_schema,
+                cancel_event=cancel_event, on_stream=on_stream,
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                tools=tools, tool_choice=tool_choice)
         # WP-9208: resolve -> render -> reserve -> send -> reconcile.
         # Reserve atomically AFTER compaction, routing, model/effort/tier
         # selection, and complete payload rendering (tools, schemas, images,
@@ -589,6 +608,17 @@ class _OpenAICompatMixin:
         guard = _StreamLoopGuard()
         reasoning_chars = 0
         usage: dict = {}
+        usage_frames: list[dict] = []
+        # WP-9619 F13: stream observation tracking (provisional frames vs
+        # duplicate finals vs deltas). Usage frames seen while the stream
+        # is running are provisional observations; the collected final
+        # usage becomes a final observation only when the stream completes
+        # normally — interrupted streams never book provisional usage as
+        # confirmed.
+        from ... import billing as _billing_stream
+        usage_tracker = _billing_stream.UsageStreamTracker(
+            provider=str(getattr(self.cfg, "provider", "") or ""),
+            endpoint=str(getattr(self.cfg, "base_url", "") or ""))
         timings: dict | None = None
         # Per-attempt diagnostics for chat()'s empty-completion retry.
         self.last_finish_reason = ""
@@ -632,6 +662,17 @@ class _OpenAICompatMixin:
                 # mistakenly strip cache_prompt first.
                 self._stream_usage_ok = False
                 payload.pop("stream_options", None)
+                if self._cutover_prepare_for_transport(
+                        payload=payload, messages=msgs,
+                        max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                        endpoint=self.url, cost_decision=cost_decision,
+                        effort=effort):
+                    return self._chat_once(
+                        messages, max_tokens, schema, stream, disable_thinking,
+                        thinking_level=thinking_level, json_schema=json_schema,
+                        cancel_event=cancel_event, on_stream=on_stream,
+                        _count_call=_count_call, trip_circuit=trip_circuit,
+                        tools=tools, tool_choice=tool_choice)
                 self._reserve_rendered_attempt(
                     payload=payload,
                     messages=msgs,
@@ -750,6 +791,8 @@ class _OpenAICompatMixin:
                 raise RunCancelledError(
                     "Stopped by user; nothing was read from the reply.")
             for raw in r.iter_lines(decode_unicode=True):
+                if self._watch_fired():
+                    raise RuntimeError("request progress watchdog fired")
                 if self._cancel_requested(external_cancel):
                     cancelled = True
                     break
@@ -759,12 +802,14 @@ class _OpenAICompatMixin:
                 # the bytes branch is belt-and-braces for a custom session.
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", "replace")
-                if sse_data_seen == 0 and not raw.startswith(":") \
-                        and prelude_chars < 2_000_000:
-                    prelude.append(raw)
-                    prelude_chars += len(raw)
                 if raw.startswith(":"):
                     continue                    # SSE comment / keep-alive
+                # A real stream line is forward progress for the stall watch;
+                # keep-alive comments deliberately do NOT reset it.
+                self._progress_touch()
+                if sse_data_seen == 0 and prelude_chars < 2_000_000:
+                    prelude.append(raw)
+                    prelude_chars += len(raw)
                 if raw.startswith("data:"):
                     body = raw[5:].lstrip()
                 else:
@@ -784,6 +829,12 @@ class _OpenAICompatMixin:
                     if isinstance(usage, dict) and \
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
+                    # WP-9619 F13: usage frames observed mid-stream are
+                    # provisional until the stream completes. Keep every
+                    # frame so incremental delta usage can be merged once.
+                    if isinstance(usage, dict):
+                        usage_frames.append(dict(usage))
+                        usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
                 try:
@@ -983,15 +1034,12 @@ class _OpenAICompatMixin:
                 post_accept_ambiguous=True,
             )
 
-        # Usage fallback: servers that omit the final usage frame still get
-        # deterministic counted tokens instead of zero telemetry.
-        usage = dict(usage or {})
-        estimated = tokens_now()
-        if usage:
-            if not _positive_int(usage.get("completion_tokens")):
-                usage["completion_tokens"] = estimated
-            if not _positive_int(usage.get("prompt_tokens")):
-                usage["prompt_tokens"] = prompt_est
+        # Preserve provider field presence: do not fabricate a missing
+        # prompt/completion field here. compute_actual_cost treats partial
+        # usage as incomplete/estimated (strict ledgers refuse it) using
+        # prompt_est/out_tokens_est only for advisory estimates.
+        usage, _usage_style = _billing_stream.merge_stream_usage_frames(
+            usage_frames)
         if cancelled:
             self._retain_ambiguous_attempt(reason="cancelled_mid_stream")
             raise RunCancelledError(
@@ -1000,6 +1048,11 @@ class _OpenAICompatMixin:
         if dropped is not None and not usage:
             # Retain upper-bound liability on mid-stream disconnect without usage.
             self._retain_ambiguous_attempt(reason=f"stream_drop:{type(dropped).__name__}")
+        # WP-9619 F13: only a normally-completed stream confirms its usage
+        # as a final observation.
+        if usage:
+            usage_tracker.observe(dict(usage), final=True)
+        self.last_stream_usage_tracking = usage_tracker.settled_view()
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))
@@ -1019,6 +1072,23 @@ class _OpenAICompatMixin:
             committed = bool(
                 text.strip() or reasoning_text or tool_call_parts)
             self.stream_tokens_committed = committed
+            if isinstance(dropped, requests.exceptions.Timeout):
+                # R10-F02: a read timeout means a stalled/slow backend, not a
+                # transient drop; fail fast (keeping partial_text for the UI)
+                # instead of replaying the POST into a crawling server.
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from dropped
             if not text.strip():
                 oom = _oom_hint(str(dropped))
                 raise _classify_error(
@@ -1028,6 +1098,8 @@ class _OpenAICompatMixin:
                     retryable=(not committed) and not bool(oom),
                     hard_quota=False,
                     tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
                 ) from dropped
             # Partial answer survives: flag it truncated so the existing
             # continuation machinery asks for the rest instead of losing it.
@@ -1104,12 +1176,19 @@ class _OpenAICompatMixin:
         pending_reasoning: list[str] = []
         pending_content: list[str] = []
         usage: dict = {}
+        usage_frames: list[dict] = []
         timings: dict | None = None
         reasoning_chars = 0
         counted_chars = 0
         reported_tokens = 0
         chunks = 0
         events = 0
+        # WP-9619 F13: stream observation tracking for the fallback SSE
+        # reader (same provisional/final semantics as the primary path).
+        from ... import billing as _billing_stream_fb
+        usage_tracker = _billing_stream_fb.UsageStreamTracker(
+            provider=str(getattr(self.cfg, "provider", "") or ""),
+            endpoint=str(getattr(self.cfg, "base_url", "") or ""))
         started = time.monotonic()
         first_token_at: float | None = None
         last_emit = started
@@ -1160,6 +1239,8 @@ class _OpenAICompatMixin:
                 raise RunCancelledError(
                     "Stopped by user; nothing was read from the reply.")
             for raw in r.iter_lines(decode_unicode=True):
+                if self._watch_fired():
+                    raise RuntimeError("request progress watchdog fired")
                 if self._cancel_requested(external):
                     self.partial_text = strip_reasoning("".join(out))
                     raise RunCancelledError(
@@ -1169,7 +1250,10 @@ class _OpenAICompatMixin:
                     continue
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", "replace")
-                if raw.startswith(":") or not raw.startswith("data:"):
+                if raw.startswith(":"):
+                    continue
+                self._progress_touch()
+                if not raw.startswith("data:"):
                     continue
                 body = raw[5:].lstrip()
                 if body.strip() == "[DONE]":
@@ -1185,6 +1269,12 @@ class _OpenAICompatMixin:
                     if isinstance(usage, dict) and \
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
+                    # WP-9619 F13: usage frames observed mid-stream are
+                    # provisional until the stream completes. Keep every
+                    # frame so incremental delta usage can be merged once.
+                    if isinstance(usage, dict):
+                        usage_frames.append(dict(usage))
+                        usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
                 try:
@@ -1278,6 +1368,20 @@ class _OpenAICompatMixin:
             committed = bool(
                 partial.strip() or reasoning_parts or tool_call_parts)
             self.stream_tokens_committed = committed
+            if isinstance(e, requests.exceptions.Timeout):
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from e
             oom = _oom_hint(str(e))
             raise _classify_error(
                 LLMError(
@@ -1286,6 +1390,8 @@ class _OpenAICompatMixin:
                 retryable=(not committed) and not bool(oom),
                 hard_quota=False,
                 tokens_committed=committed,
+                unbilled=False,
+                post_accept_ambiguous=True,
             ) from e
         finally:
             with self._active_response_lock:
@@ -1325,13 +1431,15 @@ class _OpenAICompatMixin:
         reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
                            if reasoning_text else [])
         self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
-        usage = dict(usage or {})
+        usage, _usage_style = _billing_stream_fb.merge_stream_usage_frames(
+            usage_frames)
+        # Preserve provider field presence; missing components stay partial
+        # and are estimated only in advisory billing, never labelled exact.
+        # WP-9619 F13: the fallback reader confirms its collected usage as a
+        # final observation only when the stream ran to completion.
         if usage:
-            if not _positive_int(usage.get("completion_tokens")):
-                usage["completion_tokens"] = int(
-                    counted_chars / (self.chars_per_token or CHARS_PER_TOKEN))
-            if not _positive_int(usage.get("prompt_tokens")):
-                usage["prompt_tokens"] = prompt_est
+            usage_tracker.observe(dict(usage), final=True)
+        self.last_stream_usage_tracking = usage_tracker.settled_view()
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))

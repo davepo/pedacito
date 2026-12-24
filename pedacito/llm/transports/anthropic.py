@@ -6,7 +6,7 @@ import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp, _oom_hint
 from ..errors import LLMError, RunCancelledError, _Transient
-from ..routing import _api_key, requests
+from ..routing import requests
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, estimate_messages
 from .http import _classify_error
@@ -101,11 +101,24 @@ class _AnthropicTransportMixin:
             effective_effort=effective_effort,
             thinking_level=thinking_level,
             model=self._routed_wire_model(cost_decision))
-        headers = transport_anthropic.build_headers(_api_key(self.cfg),
+        headers = transport_anthropic.build_headers(self._bound_api_key,
                                                     ttl=cache_ttl,
                                                     idempotency_key=self.idempotency_key())
         endpoint_url = transport_anthropic.messages_endpoint(self.cfg.base_url)
 
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                endpoint=endpoint_url, cost_decision=cost_decision,
+                effort=effective_effort):
+            # Return to the transport dispatcher so cross-transport cutovers
+            # (e.g. Anthropic -> OpenAI-compatible) render for the new route.
+            return self._chat_once(
+                messages, max_tokens, schema=schema, stream=stream,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema, cancel_event=cancel_event,
+                on_stream=on_stream, _count_call=_count_call,
+                trip_circuit=trip_circuit, tools=tools, tool_choice=tool_choice)
         # WP-9208: reserve AFTER complete payload rendering.
         self._reserve_rendered_attempt(
             payload=payload,
@@ -264,7 +277,10 @@ class _AnthropicTransportMixin:
                 emit()
 
         def cancel_check() -> bool:
-            return self._cancel_requested(external_cancel)
+            if self._cancel_requested(external_cancel):
+                return True
+            fired = getattr(self, "_watch_fired", None)
+            return bool(fired()) if callable(fired) else False
 
         self._mark_attempt_dispatched()
         try:
@@ -291,6 +307,7 @@ class _AnthropicTransportMixin:
 
         seen_tool = [False]
         saw_message_stop = [False]
+        _touch_progress = getattr(self, "_progress_touch", None)
 
         class _AnthropicStreamProxy:
             def __init__(self, resp):
@@ -300,6 +317,9 @@ class _AnthropicTransportMixin:
                 for raw in self._resp.iter_lines(*args, **kwargs):
                     line = (raw.decode("utf-8", "replace")
                             if isinstance(raw, bytes) else str(raw or ""))
+                    if line and not line.startswith(":") and callable(
+                            _touch_progress):
+                        _touch_progress()
                     if "message_stop" in line:
                         saw_message_stop[0] = True
                     if line.startswith("data:") and (
@@ -408,6 +428,20 @@ class _AnthropicTransportMixin:
             self.stream_tokens_committed = committed
             self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
             self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+            if isinstance(dropped, requests.exceptions.Timeout):
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from dropped
             if text.strip() and not seen_tool[0]:
                 self.stream_truncated = True
                 self._account({}, None, time.time() - t0, prompt_est, text)

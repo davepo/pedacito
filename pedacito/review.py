@@ -513,12 +513,25 @@ class ReviewQueue:
         self._owns_store = False
         self._store_error = ""
         self.durable = bool(durable) or store is not None
+        # R15 F2: a daemon stop/restart preserves pending durable review
+        # records; explicit cancel/delete keeps the ordinary terminal path.
+        self._preserve_pending_for_shutdown = False
 
     # -- configuration -----------------------------------------------------
     def set_listener(self, listener) -> None:
         """Install (or clear, with None) the staging callback."""
         with self._lock:
             self.listener = listener
+
+    def preserve_pending_for_shutdown(self, preserve: bool = True) -> None:
+        """Keep durable pending review records across a daemon restart.
+
+        Live waiters are still unblocked with a cancelled outcome, but the
+        durable record stays pending for recovery revalidation instead of
+        turning into a terminal cancellation.
+        """
+        with self._lock:
+            self._preserve_pending_for_shutdown = bool(preserve)
 
     def has_listener(self) -> bool:
         with self._lock:
@@ -782,7 +795,9 @@ class ReviewQueue:
             if review.expires_at and now >= review.expires_at:
                 self._expire_locked(review)
                 return False, "this review expired; stage it again"
-            verb = str(action or "").lower()
+            verb = str(action or "").strip().lower()
+            if verb in ("approve", "accept"):
+                verb = "apply"
             if verb in ("reject", "cancel", "discard"):
                 detail = self._discard_locked(review, "cancelled",
                                               "No files were changed.")
@@ -898,8 +913,13 @@ class ReviewQueue:
         review.detail = detail or reason or outcome
         review.done.set()
         # WP02: the durable lifecycle follows the in-memory decision
-        # (cancelled / expired); best-effort like every record write.
-        if self.durable and review.on_discard is None:
+        # (cancelled / expired); best-effort like every record write. A
+        # restart-preserving shutdown unblocks live waiters without
+        # terminally cancelling the durable pending proposal.
+        preserve = (outcome == "cancelled"
+                    and bool(getattr(self, "_preserve_pending_for_shutdown",
+                                     False)))
+        if self.durable and review.on_discard is None and not preserve:
             self._persist_decision(review, outcome, detail=review.detail)
         return review.detail
 
@@ -1055,10 +1075,27 @@ class ReviewQueue:
             _log.warning("could not read durable reviews for session %s: %s",
                          self.session_id, exc)
             return []
+        # Advance the local review-id counter across ALL durable history
+        # (including terminal/superseded records), so staging a fresh review
+        # after a restart can never collide with an old recorded id.
+        try:
+            all_rows = store.list_staged_reviews(
+                self.session_id, include_superseded=True)
+        except Exception:
+            all_rows = rows
+        max_seq = self._seq
+        for row in all_rows:
+            tail = re.search(r"_(\d+)$", str(row.get("review_id") or ""))
+            if tail:
+                try:
+                    max_seq = max(max_seq, int(tail.group(1)))
+                except (TypeError, ValueError):
+                    pass
         recovered: list[StagedReview] = []
         with self._lock:
             if self._deciding is not None:
                 return []
+            self._seq = max(self._seq, max_seq)
             for row in rows:
                 rid = str(row.get("review_id") or "")
                 if not rid or rid in self._reviews:
@@ -1079,6 +1116,16 @@ class ReviewQueue:
                     _log.warning("cannot recover review %s: %s", rid, exc)
                     continue
                 if review.session_id != self.session_id:
+                    continue
+                if review.expires_at and time.time() >= review.expires_at:
+                    detail = ("Review window timed out; nothing was "
+                              "written.")
+                    try:
+                        store.decide_staged_review(
+                            self.session_id, rid, "expired", detail=detail)
+                    except Exception as exc:
+                        _log.warning("could not expire review %s: %s",
+                                     rid, exc)
                     continue
                 if revalidate and root is not None:
                     state, landed = _recovered_record_state(review, root)
