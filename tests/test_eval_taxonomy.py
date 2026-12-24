@@ -150,6 +150,19 @@ def test_a_correct_answer_has_no_label_and_edit_labels_are_unchanged(tmp_path):
     assert row["failure"] == "wrong file"
 
 
+def _assert_repair_source_present(repair):
+    lowered = repair.lower()
+    assert "source (current contents of the files that failed)" in lowered
+    assert "shop/pricing.py" in lowered
+    assert "TAX_RATE = 0.08" in repair
+    gathered = "shop/pricing.py lines 1-20" in lowered
+    fresh_disk = any(
+        line.strip().lower().startswith("file: shop/pricing.py (")
+        and "lines total; showing 1-" in line.lower()
+        for line in repair.splitlines())
+    assert gathered or fresh_disk, repair
+
+
 def test_malformed_header_repair_gets_the_read_source_and_forbids_new_file(
         tmp_path):
     """R12 eval regression: a reply with `--- SHOP/pricing.py` (no FILE
@@ -196,9 +209,14 @@ def test_malformed_header_repair_gets_the_read_source_and_forbids_new_file(
     row = evalrun.run_task(task, client, _eval_cfg(), tmp_path)
     assert len(client.prompts) == 2
     repair = client.prompts[1][-1]["content"]
-    assert "SHOP/pricing.py" in repair
-    assert "shop/pricing.py lines 1-20" in repair
-    assert "TAX_RATE = 0.08" in repair
+    _assert_repair_source_present(repair)
+    # On Windows the malformed uppercase SHOP/pricing.py resolves on the
+    # case-insensitive filesystem, so the repair source is the fresh disk
+    # excerpt instead of the gathered `shop/pricing.py lines 1-20` rendering.
+    _assert_repair_source_present(
+        "SOURCE (current contents of the files that failed)\n\n"
+        "FILE: SHOP/pricing.py (21 lines total; showing 1-21)\n"
+        "    1| TAX_RATE = 0.08\n")
     assert "MALFORMED FILE HEADER" in repair
     assert "Do NOT create a new file" in repair
     assert "failed files are new" not in repair
