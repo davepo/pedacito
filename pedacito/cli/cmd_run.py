@@ -921,10 +921,46 @@ def _auto_terminal_result_guard(args, cfg, root):
 
     orig_run = getattr(loop_mod, "run_task", None)
     failures: list[str] = []
-    pending: list[tuple[dict, str]] = []
+    records: list[dict] = []
     if not callable(orig_run):
         yield failures
         return
+
+    def _task_key(task: str) -> str:
+        text = str(task or "").strip()
+        if not text:
+            return ""
+        try:
+            from .. import verify as verify_mod
+            cleaned = verify_mod.clean_task_for_coverage(text)
+        except Exception:
+            cleaned = ""
+        return cleaned or text
+
+    def _guard_success(truth: dict) -> bool:
+        if not isinstance(truth, dict) or truth.get("ok") is not True:
+            return False
+        # Require an emitted authoritative terminal event, not a heuristic
+        # fallback for a zero-edit attempt that the coordinator may still
+        # reject as failed.
+        if truth.get("event") not in _TERMINAL_RESULT_EVENTS:
+            return False
+        if str(truth.get("status") or "") not in _TERMINAL_OK_STATUSES:
+            return False
+        if truth.get("verification_red") is not False:
+            return False
+        try:
+            return int(truth.get("outstanding_count", 0) or 0) == 0
+        except (TypeError, ValueError):
+            return False
+
+    def _retire_same_task(task: str, truth: dict) -> None:
+        key = _task_key(task)
+        if key and _guard_success(truth):
+            # A later verified completion of the same task supersedes its
+            # earlier failed attempt's terminal result. Never retire another
+            # task's failure; an unrecovered refusal keeps its record.
+            records[:] = [rec for rec in records if rec["task"] != key]
 
     def _wrap(orig):
         @functools.wraps(orig)
@@ -944,14 +980,21 @@ def _auto_terminal_result_guard(args, cfg, root):
                 tr, agent, events, args=args, apply=apply_flag,
                 review=review_flag, task=task)
             if err and not is_repair:
-                if (truth.get("status") == "outstanding"
-                        and getattr(tr, "no_change_needed", False)
-                        and getattr(tr, "ok", None) is not False):
+                deferred = bool(
+                    truth.get("status") == "outstanding"
+                    and getattr(tr, "no_change_needed", False)
+                    and getattr(tr, "ok", None) is not False)
+                if deferred:
                     truth["resolved_by_recheck"] = False
-                    pending.append((truth, err))
-                else:
-                    failures.append(err)
+                records.append({
+                    "task": _task_key(task),
+                    "truth": truth,
+                    "err": err,
+                    "deferred": deferred,
+                })
                 _apply_auto_terminal_failure(tr, truth, err)
+            elif not is_repair:
+                _retire_same_task(task, truth)
             return tr
         return _wrapped
 
@@ -960,9 +1003,13 @@ def _auto_terminal_result_guard(args, cfg, root):
         yield failures
     finally:
         # Keep errors attached to their exact attempt. Only a successful
-        # coordinator recheck of that attempt's deferred suite retires one.
-        failures.extend(err for truth, err in pending
-                        if not truth.get("resolved_by_recheck"))
+        # coordinator recheck of that attempt's deferred suite retires one;
+        # a successful same-task retry retires an earlier failed attempt.
+        failures[:] = [
+            rec["err"] for rec in records
+            if not (rec["deferred"]
+                    and rec["truth"].get("resolved_by_recheck"))
+        ]
         try:
             setattr(loop_mod, "run_task", orig_run)
         except Exception:
