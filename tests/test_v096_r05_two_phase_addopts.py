@@ -9,6 +9,8 @@ must still fail closed.
 """
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -77,6 +79,12 @@ GATHER_FIX_ADD_ONLY = (
 GATHER_FIX_BOTH = (
     "def add(a, b):\n    return a + b\n\n\n"
     "def mul(a, b):\n    return a * b\n"
+)
+FIX_MUL_REPLY = "Fix mul().\n\n" + FIX_BOTH_REPLY[FIX_BOTH_REPLY.rindex("--- FILE:"):]
+ADD_NOOP = (
+    "The `add()` function already correctly returns `a + b`. The test "
+    "`test_add()` passes (1 passed in the test run). No code change is "
+    "needed for this task.\n\nVERDICT: PASS — `test_add` passes."
 )
 
 
@@ -651,3 +659,150 @@ def test_gather_mutation_credit_leaves_unedited_file_clause_outstanding(
     assert add_req.final is True
     assert verify_req.final is True
     assert helper_req.final is False
+
+
+def _run_shared_suite(tmp_path, monkeypatch, capsys, *, steps, replies,
+                      endurance=False, task=TASK_ADD, test_text=MATHOPS_TESTS):
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch, tasks=[task, TASK_MUL], steps=steps,
+        replies=replies, endurance=endurance, test_text=test_text,
+        extra_cfg="" if endurance else "auto_repair_rounds = 0\n")
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "2", "--max-minutes", "2",
+        *([] if endurance else ["--repair", "0"]), "-y", "--jsonl",
+    ])
+    out, err = capsys.readouterr()
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    assert (proj / "test_mathops.py").read_text() == test_text
+    assert (proj / "pytest.ini").read_text() == PYTEST_INI
+    return proj, plan.read_text(), code, rows, err
+
+
+def _assert_shared_suite_green(proj, plan, code, rows, err):
+    assert (proj / "mathops.py").read_text() == GATHER_FIX_BOTH, err
+    independent = subprocess.run(
+        [sys.executable, "-m", "pytest", "-o", "addopts=", "test_mathops.py", "-x", "-q"],
+        cwd=proj, capture_output=True, text=True)
+    assert independent.returncode == 0 and "2 passed" in independent.stdout
+    assert code == 0, err
+    assert plan == f"# Plan\n\n- [x] {TASK_ADD}\n- [x] {TASK_MUL}\n"
+    assert "2 task(s) done, 0 failed" in err
+    assert any(r["kind"] == "pytest_retry" and r["initial_rc"] == 4 for r in rows)
+    statuses = [r for r in rows if r["kind"] == "two_phase_status"]
+    assert statuses[-1]["status"] == "complete" and statuses[-1]["ok"]
+
+
+def _shared_suite_steps():
+    read = {"action": "read", "file": "mathops.py", "start": 1, "end": 10}
+    tests = dict(read, file="test_mathops.py")
+    run = {"action": "run_test", "target": "test_mathops.py"}
+    done = {"action": "done"}
+    return [
+        read, tests, done,  # answer fixes only add; impacted suite stays red
+        dict(read, file="PLAN.md"), read, tests, run, done,  # red, no writes
+        read, {"action": "write", "file": "mathops.py", "content": GATHER_FIX_BOTH},
+        run, done, read, done, done,  # mul gather, then a no-op answer
+    ]
+
+
+def test_r05_approved_red_noop_retry_then_sibling_fixes_shared_suite(
+        tmp_path, monkeypatch, capsys):
+    case = _run_shared_suite(
+        tmp_path, monkeypatch, capsys, steps=_shared_suite_steps(),
+        replies=[FIX_ADD_REPLY, ADD_NOOP, NOOP_REPLY])
+    _, _, _, rows, err = case
+    results = [r for r in rows if r["kind"] == "result"]
+    assert results[0]["unaccepted"] == ["R2"], err
+    assert results[1]["reply"] == ADD_NOOP and not results[1]["settled"], err
+    assert results[2]["task"].startswith(TASK_MUL) and results[2]["settled"], err
+    assert [r["rc"] for r in rows if r["kind"] == "test_result"] == [1, 1, 1, 0, 0, 0]
+    assert "deferred verification passed: " + TASK_ADD in err
+    _assert_shared_suite_green(*case)
+
+
+def test_r05_endurance_gather_then_repair_supersedes_refused_duplicate(
+        tmp_path, monkeypatch, capsys):
+    read = {"action": "read", "file": "mathops.py", "start": 1, "end": 6}
+    bad = {"action": "write", "file": "mathops.py", "content": "invalid syntax!"}
+    run = {"action": "run_test", "target": "test_mathops.py"}
+    done = {"action": "done"}
+    steps = [
+        dict(read, end=2), dict(read, end=2), bad, bad, read, bad,
+        dict(bad, content=GATHER_FIX_ADD_ONLY), dict(run, filter="test_add"), run,
+    ] + [read, dict(read, file="test_mathops.py"), run, done] * 3
+    case = _run_shared_suite(
+        tmp_path, monkeypatch, capsys, steps=steps, endurance=True,
+        replies=[FIX_ADD_REPLY, "No changes needed.", "NEED mathops.py:1-6",
+                 FIX_MUL_REPLY, NOOP_REPLY])
+    _, _, _, rows, err = case
+    assert "refusing 1 unread" in err, err
+    assert [r["ok"] for r in rows if r["kind"] == "tests"][:2] == [False, True], err
+    assert not any(r.get("reason") == "remediation" for r in rows), err
+    _assert_shared_suite_green(*case)
+
+
+@pytest.mark.parametrize("task", [
+    TASK_ADD.replace("in mathops.py", "in mathops.py and helper.py"),
+    TASK_ADD.replace("to run test_mathops.py", "to run test_mathops.py and test_helper.py"),
+    TASK_ADD + " Verify the page visually in the browser.",
+], ids=["missing-edit", "uncovered-test", "browser"])
+def test_r05_sibling_green_does_not_close_other_obligations(
+        tmp_path, monkeypatch, capsys, task):
+    _, plan, code, _, err = _run_shared_suite(
+        tmp_path, monkeypatch, capsys, task=task, steps=_shared_suite_steps(),
+        replies=[FIX_ADD_REPLY, ADD_NOOP, NOOP_REPLY])
+    assert code == 1, err
+    assert f"- [x] {task}" not in plan
+    assert "deferred verification passed" not in err
+
+
+def test_r05_sibling_green_cannot_credit_an_overwritten_edit(
+        tmp_path, monkeypatch, capsys):
+    steps = _shared_suite_steps()
+    # Still green for the fixture inputs and still contains the original
+    # replacement as a substring, but the landed add block no longer survives.
+    changed = GATHER_FIX_BOTH.replace("a + b", "a + b if b == 3 else 0")
+    next(s for s in steps if s["action"] == "write")["content"] = changed
+    proj, plan, code, rows, err = _run_shared_suite(
+        tmp_path, monkeypatch, capsys, steps=steps,
+        replies=[FIX_ADD_REPLY, ADD_NOOP, NOOP_REPLY])
+    assert (proj / "mathops.py").read_text() == changed
+    assert [r["rc"] for r in rows if r["kind"] == "test_result"][-2:] == [0, 0]
+    assert code == 1 and f"- [!] {TASK_ADD}" in plan, err
+    assert f"- [x] {TASK_MUL}" in plan
+
+
+@pytest.mark.parametrize("verdict", ["red", "filtered", "unrelated", "stale"])
+def test_r05_deferred_check_needs_current_full_green_run(
+        tmp_path, monkeypatch, capsys, verdict):
+    from pedacito import tools
+
+    # Gather dispatches inside tools.execution. Override only the coordinator's
+    # final independent check, after both real sibling test runs went green.
+    real = tools.tool_run_test
+    calls = []
+
+    def check(idx, cfg, target):
+        calls.append(target)
+        if verdict == "red":
+            return "RUN TEST: python -m pytest test_mathops.py\nEXIT: 1\n1 failed"
+        if verdict == "unrelated":
+            return "RUN TEST: python -m pytest test_other.py\nEXIT: 0\n2 passed"
+        if verdict == "filtered":
+            return real(idx, cfg, target, k_filter="test_add")
+        result = real(idx, cfg, target)
+        (idx.root / "extra.py").write_text("changed = True\n")
+        return result
+
+    monkeypatch.setattr(tools, "tool_run_test", check)
+    _, plan, code, rows, err = _run_shared_suite(
+        tmp_path, monkeypatch, capsys, steps=_shared_suite_steps(),
+        replies=[FIX_ADD_REPLY, ADD_NOOP, NOOP_REPLY])
+    assert calls == ["test_mathops.py"], err
+    assert code == 1 and f"- [!] {TASK_ADD}" in plan, err
+    assert f"- [x] {TASK_MUL}" in plan
+    last = [r for r in rows if r["kind"] == "two_phase_status"][-1]
+    assert last["status"] == "outstanding" and last["verification_red"]
