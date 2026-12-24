@@ -338,12 +338,19 @@ def _syntax_note(path: Path, text: str) -> str:
 
 def _protected_error(cfg, rel: str, verb: str) -> str:
     """ERROR observation when `rel` is a path the model may never write
-    (.git/, .pedacito/, the plan file, protected_paths), else ''."""
+    (.git/, .pedacito/, the plan file, protected_paths, task denials), else ''."""
     why = safety.is_protected(rel, cfg)
+    # Explicit task denials are mandatory even with auto_allowlist off.
+    # Match the answer edit guard, including a task naming just the basename.
+    denied = getattr(cfg, "_task_deny", None)
+    if not why and denied:
+        from ..edits.guards import forbidden_target_refusal
+        why = forbidden_target_refusal(
+            None, rel, denied, forbids_existing=False, created_keys=set())
     if not why:
         return ""
     _note_refusal(cfg, rel)
-    return f"ERROR: {verb} refused: {why}."
+    return f"ERROR: {verb} refused: {why.removeprefix('refused: ')}."
 
 
 def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
@@ -356,14 +363,6 @@ def _task_allowlist_error(index, cfg, rel: str, verb: str) -> str:
     reads = getattr(cfg, "_task_reads", None)
     if reads is None:
         return ""                  # no gather ever armed the ledger
-    # WP-8103: a hard-deny path ("do not modify <path>") outranks the
-    # allowlist: even a read/title-named file may not be written.
-    deny = {fileio.path_key(p)
-            for p in (getattr(cfg, "_task_deny", None) or ())}
-    if fileio.path_key(rel) in deny:
-        return (f"ERROR: {verb} of {rel} blocked: the task forbids modifying "
-                "this file (\"do not modify\"). It may not be written even "
-                "though it was read or named.")
     allowed = {fileio.path_key(p)
                for p in (getattr(cfg, "_task_allowlist", None) or ())}
     allowed |= {fileio.path_key(p) for p in reads}
