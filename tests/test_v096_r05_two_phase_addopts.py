@@ -74,6 +74,10 @@ GATHER_FIX_ADD_ONLY = (
     "def add(a, b):\n    return a + b\n\n\n"
     "def mul(a, b):\n    return a + b\n"
 )
+GATHER_FIX_BOTH = (
+    "def add(a, b):\n    return a + b\n\n\n"
+    "def mul(a, b):\n    return a * b\n"
+)
 
 
 def _project(root: Path, *, test_text: str = MATHOPS_TESTS) -> tuple[Path, Config]:
@@ -453,3 +457,197 @@ def test_r05_old_endurance_config_prefailing_required_tests_fail_closed(
     assert statuses[-1].get("verification_red") is True
     result_rows = [e for e in captured if e.get("kind") == "result"]
     assert any(e.get("unaccepted") for e in result_rows)
+
+
+# ---------------------------------------------------------------------------
+# 4. R05 escalation: partial fix -> retry gather fix -> no-op answer. The
+#    retry must not consume the plan-task budget, and the gather-mutation
+#    credit path must accept the verification clause from fresh green tests.
+# ---------------------------------------------------------------------------
+
+def _retry_gather_steps() -> list[dict]:
+    steps = [
+        # task 1 (add): no live evidence in gather; the answer fixes add only,
+        # leaving mul red -> the verification task is re-run once.
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "done"},
+        # task 2 (retry of add): red run, gather fixes mul too, green run,
+        # then a no-op answer. The final workspace is fully green.
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "run_test", "target": "test_mathops.py"},
+        {"action": "write", "file": "mathops.py", "content": GATHER_FIX_BOTH},
+        {"action": "run_test", "target": "test_mathops.py"},
+        {"action": "done"},
+    ]
+    # Harness re-asks (unread/located clauses) and the following mul task.
+    for _ in range(8):
+        steps.extend([
+            {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+            {"action": "run_test", "target": "test_mathops.py"},
+            {"action": "done"},
+        ])
+    return steps
+
+
+def test_r05_partial_fix_retry_gather_noop_credits_plan_and_exits_zero(
+        tmp_path, monkeypatch, capsys):
+    """Old endurance config: task 1 fixes add only and its required suite is
+    red, so the verification task is retried. The retry's gather fixes mul,
+    the answer is a no-op, and fresh green test evidence must credit both the
+    edit and verification clauses. The retry must not consume the second
+    plan-task slot, so the mul task also completes: plan 2/2, rc0."""
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD, TASK_MUL],
+        steps=_retry_gather_steps(),
+        replies=[FIX_ADD_REPLY] + [NOOP_REPLY] * 8,
+        extra_cfg="auto_repair_rounds = 0\n",
+        endurance=True,
+    )
+    captured: list[dict] = []
+    real_get = events.get
+
+    def _spy_get(r, c=None):
+        log = real_get(r, c)
+        if not getattr(log, "_r05_retry_credit_spied", False):
+            log._r05_retry_credit_spied = True
+            log.listeners.append(
+                lambda kind, fields: captured.append(
+                    {"kind": str(kind or ""), **dict(fields or {})}))
+        return log
+
+    monkeypatch.setattr(events, "get", _spy_get)
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "2", "--max-minutes", "2",
+        "--repair", "0",
+    ])
+    out, err = capsys.readouterr()
+    plan_text = plan.read_text(encoding="utf-8")
+    assert code == 0, out + "\n" + err
+    assert plan_text.count("- [x]") == 2, plan_text
+    assert f"- [x] {TASK_ADD}" in plan_text
+    assert f"- [x] {TASK_MUL}" in plan_text
+    assert "2 task(s) done" in err
+    assert (proj / "mathops.py").read_text(encoding="utf-8") == GATHER_FIX_BOTH
+    assert any(e.get("kind") == "pytest_retry"
+               and e.get("initial_rc") == 4 for e in captured)
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert any(e.get("ok") is False and e.get("rc") == 1 for e in results)
+    assert any(e.get("ok") is True and e.get("rc") == 0 for e in results)
+    statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
+    assert statuses and statuses[-1]["status"] == "complete"
+    assert statuses[-1]["ok"] is True
+    assert statuses[-1]["outstanding_count"] == 0
+    assert statuses[-1]["verification_red"] is False
+    result_rows = [e for e in captured if e.get("kind") == "result"]
+    # The retried add task and the following mul task are both fully credited.
+    assert result_rows[1].get("unaccepted") == []
+    assert result_rows[2].get("unaccepted") == []
+
+
+def test_r05_gather_mutation_with_red_required_tests_still_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    """The gather/no-op credit path must not turn a red required suite green:
+    a gather write that leaves the task's own test failing stays unaccepted,
+    the plan stays unchecked, and the run exits rc1."""
+    steps = [
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "write", "file": "mathops.py", "content": GATHER_FIX_BOTH},
+        {"action": "run_test", "target": "test_mathops.py"},
+        {"action": "done"},
+    ]
+    for _ in range(4):
+        steps.extend([
+            {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+            {"action": "run_test", "target": "test_mathops.py"},
+            {"action": "done"},
+        ])
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD],
+        steps=steps,
+        replies=[NOOP_REPLY] * 5,
+        test_text=FAILING_TESTS,
+        extra_cfg="auto_repair_rounds = 0\n",
+        endurance=True,
+    )
+    captured: list[dict] = []
+    real_get = events.get
+
+    def _spy_get(r, c=None):
+        log = real_get(r, c)
+        if not getattr(log, "_r05_gather_red_spied", False):
+            log._r05_gather_red_spied = True
+            log.listeners.append(
+                lambda kind, fields: captured.append(
+                    {"kind": str(kind or ""), **dict(fields or {})}))
+        return log
+
+    monkeypatch.setattr(events, "get", _spy_get)
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "1", "--max-minutes", "2",
+        "--repair", "0",
+    ])
+    out, err = capsys.readouterr()
+    plan_text = plan.read_text(encoding="utf-8")
+    assert code == 1, out + "\n" + err
+    assert f"- [x] {TASK_ADD}" not in plan_text
+    assert any(box in plan_text for box in ("- [ ]", "- [!]", "- [?]"))
+    assert (proj / "test_mathops.py").read_text(encoding="utf-8") == \
+        FAILING_TESTS
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert results and results[-1]["ok"] is False
+    assert results[-1]["rc"] == 1
+    statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
+    assert statuses and statuses[-1]["status"] != "complete"
+    assert statuses[-1].get("verification_red") is True
+
+
+def test_gather_mutation_credit_leaves_unedited_file_clause_outstanding(
+        tmp_path):
+    """Mixed-target guard: a gather write to mathops.py must not auto-accept
+    a clause that also targets an unedited file (helper.py). The verification
+    clause is still credited from the fresh green run."""
+    from pedacito import verify as verify_mod
+    from pedacito.loop.phases.execute_step import (
+        _credit_gather_mutation_clauses,
+    )
+
+    (tmp_path / "mathops.py").write_text(GATHER_FIX_BOTH, encoding="utf-8")
+    (tmp_path / "helper.py").write_text(
+        "def helper():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "test_mathops.py").write_text(MATHOPS_TESTS, encoding="utf-8")
+    task = (
+        "Fix add() in mathops.py. Also update helper.py. "
+        "Use run_test to run test_mathops.py and confirm it passes."
+    )
+    tracker = verify_mod.RequirementTracker(
+        verify_mod.clean_task_for_coverage(task))
+    green_run = {
+        "ok": True,
+        "relevant": True,
+        "stale_after": False,
+        "command": f"{sys.executable} -m pytest -q test_mathops.py",
+        "output": "2 passed", "target": "test_mathops.py",
+    }
+    credited = _credit_gather_mutation_clauses(
+        tmp_path, tracker, ["mathops.py"], None,
+        test_runs=[green_run], task=task)
+    assert credited is True
+    by_text = {req.text: req for req in tracker.items}
+    add_req = next(req for text, req in by_text.items()
+                   if "mathops.py" in text and "helper.py" not in text)
+    helper_req = next(req for text, req in by_text.items()
+                      if "helper.py" in text)
+    verify_req = next(req for text, req in by_text.items()
+                      if "run_test" in text)
+    assert add_req.final is True
+    assert verify_req.final is True
+    assert helper_req.final is False
