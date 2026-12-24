@@ -363,7 +363,7 @@ def test_serial_perf_modules_are_selected_once_outside_xdist_shards():
     assert counts == {
         "ubuntu-latest": 1,
         "windows-latest": 1,
-        "macos-15-intel": 1,
+        "macos-26": 1,
     }
 
 
