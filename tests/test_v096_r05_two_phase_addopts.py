@@ -888,3 +888,80 @@ def test_r05_deferred_check_needs_current_full_green_run(
     assert f"- [x] {TASK_MUL}" in plan
     last = [r for r in rows if r["kind"] == "two_phase_status"][-1]
     assert last["status"] == "outstanding" and last["verification_red"]
+
+
+BAD_PLAN_EDIT_REPLY = (
+    "Marking the task done in the plan file.\n\n"
+    "--- FILE: PLAN.md\n"
+    "<<<<<<< SEARCH\n"
+    f"- [ ] {TASK_MUL}\n"
+    "=======\n"
+    f"- [x] {TASK_MUL}\n"
+    ">>>>>>> REPLACE"
+)
+INCOMPLETE_PLAN_REPLY = (
+    "I cannot edit PLAN.md because it is the autonomous loop's plan file; "
+    "only the harness marks its boxes."
+)
+
+
+def _refusal_retry_steps():
+    read = {"action": "read", "file": "mathops.py", "start": 1, "end": 10}
+    tests = dict(read, file="test_mathops.py")
+    plan_read = {"action": "read", "file": "PLAN.md", "start": 1, "end": 10}
+    run = {"action": "run_test", "target": "test_mathops.py"}
+    done = {"action": "done"}
+    return [
+        read, tests, done,                  # task 1: answer fixes add and mul
+        read, tests, plan_read, run, done,  # task 2 attempt 1: refused edit
+        read, tests, run, done,             # task 2 retry: verified no-op
+        read, tests, run, done,             # safety for a repeated retry
+    ]
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False],
+                         ids=["same-task-retry-completes", "refusal-unrecovered"])
+def test_r05_refused_intermediate_attempt_retired_only_by_same_task_success(
+        tmp_path, monkeypatch, capsys, retry_succeeds):
+    """An intermediate refused PLAN.md edit raises a terminal outstanding
+    result; a successful same-task retry (final two_phase_status=complete,
+    outstanding 0) must supersede it so auto exits 0. If the retry never
+    recovers, the terminal outstanding failure must still exit rc1."""
+    replies = [FIX_BOTH_REPLY, BAD_PLAN_EDIT_REPLY, INCOMPLETE_PLAN_REPLY]
+    replies.append(NOOP_REPLY if retry_succeeds
+                   else BAD_PLAN_EDIT_REPLY)
+    if not retry_succeeds:
+        replies.append(INCOMPLETE_PLAN_REPLY)
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD, TASK_MUL],
+        steps=_refusal_retry_steps(),
+        replies=replies,
+        extra_cfg="auto_repair_rounds = 0\n",
+    )
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "2", "--max-minutes", "2",
+        "--repair", "0", "-y", "--jsonl",
+    ])
+    out, err = capsys.readouterr()
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    plan_text = plan.read_text(encoding="utf-8")
+    statuses = [r for r in rows if r["kind"] == "two_phase_status"]
+    if retry_succeeds:
+        assert code == 0, err
+        assert f"- [x] {TASK_ADD}" in plan_text
+        assert f"- [x] {TASK_MUL}" in plan_text
+        assert "terminal result" not in err
+        assert "PLAN.md" in err and "refused" in err
+        assert statuses and statuses[-1]["status"] == "complete"
+        assert statuses[-1]["ok"] is True
+        assert statuses[-1]["outstanding_count"] == 0
+    else:
+        assert code == 1, err
+        assert f"- [x] {TASK_MUL}" not in plan_text
+        assert "PLAN.md" in err and "refused" in err
+        assert not any(s["status"] == "complete" and s["ok"]
+                       for s in statuses[1:]), statuses
