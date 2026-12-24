@@ -11,9 +11,13 @@ extra installed. Availability probes use ``importlib.util.find_spec`` only.
 
   * **Tier 1** — `pedacito[desktop]` installed: a native `QMainWindow` +
     `QWebEngineView` shell over the loopback HTTP/SSE GUI (a blocking Qt event
-    loop on the caller's thread).
+    loop on the caller's thread).  Its embedded QtWebEngine persistent storage
+    and cache live under the active identity's ``browser_data_dir``; profile
+    setup fails closed to Tier 2 instead of using a shared default profile.
   * **Tier 2** — fallback (or an explicit ``--browser``): the default system
-    browser tab (`webbrowser.open` in `pedacito.gui.server`).
+    browser tab (`webbrowser.open` in `pedacito.gui.server`).  The system
+    browser's own profile remains user-owned; Pedacito does not read, move or
+    delete it.
 
 The shell preserves the legacy API surface for existing callers:
 `launch`, `desktop_available`, `preflight_desktop`, `last_launch_error`,
@@ -75,6 +79,8 @@ _QT_LOOP_RUNNING: bool = False
 _MAIN_THREAD_TASKS: queue.Queue = queue.Queue()
 _ACTIVE_BRIDGE: Any = None
 _ACTIVE_CAPABILITIES: dict[str, bool] | None = None
+_ACTIVE_BROWSER_PROFILE: Any = None
+_BROWSER_DATA_SUBDIRS = ("storage", "cache")
 _LAST_DOWNLOAD_DIR: str = ""
 
 
@@ -1032,7 +1038,8 @@ def _attach_web_channel(page: Any, bridge: DesktopBridge | None) -> bool:
 
 
 def _desktop_page_class(debug: bool, *, expected_port: int | None = None,
-                        bridge: DesktopBridge | None = None):
+                        bridge: DesktopBridge | None = None,
+                        profile: Any = None):
     """A ``QWebEnginePage`` subclass enforcing desktop navigation, external
     links, popouts, downloads, loopback permissions, and DevTools policy.
 
@@ -1074,7 +1081,10 @@ def _desktop_page_class(debug: bool, *, expected_port: int | None = None,
 
     class _DesktopPage(QWebEnginePage):
         def __init__(self, parent=None):
-            super().__init__(parent)
+            if profile is not None:
+                super().__init__(profile, parent)
+            else:
+                super().__init__(parent)
             self._pending_popups: list[Any] = []
             sig = getattr(self, "featurePermissionRequested", None)
             if sig is not None and callable(getattr(sig, "connect", None)):
@@ -1138,11 +1148,13 @@ def _desktop_page_class(debug: bool, *, expected_port: int | None = None,
 
 def _install_desktop_page(view: Any, *, debug: bool = False,
                           expected_port: int | None = None,
-                          bridge: DesktopBridge | None = None) -> Any:
+                          bridge: DesktopBridge | None = None,
+                          profile: Any = None) -> Any:
     """Install ``_DesktopPage`` on `view` (links, popouts, downloads, permissions)."""
     try:
         page_cls = _desktop_page_class(
-            debug, expected_port=expected_port, bridge=bridge)
+            debug, expected_port=expected_port, bridge=bridge,
+            profile=profile)
         page = page_cls(view)
         view.setPage(page)
         return page
@@ -1226,7 +1238,8 @@ def _open_popout(url: str, title: str, *, debug: bool = False,
         port = expected_port if expected_port is not None else urlparse(loopback).port
         _install_desktop_page(
             view, debug=debug, expected_port=port,
-            bridge=bridge if bridge is not None else _ACTIVE_BRIDGE)
+            bridge=bridge if bridge is not None else _ACTIVE_BRIDGE,
+            profile=_ACTIVE_BROWSER_PROFILE)
         _configure_web_settings(view)
         view.setUrl(QUrl(loopback))
         _enable_native_context_menu(view, debug=debug)
@@ -1607,6 +1620,81 @@ def _configure_qtwebengine_env(platform: str | None = None) -> None:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = updated
 
 
+def _prepare_browser_data_dirs(browser_data_dir: Path | str) -> tuple[Path, Path]:
+    """Create/validate per-identity QtWebEngine storage and cache directories.
+
+    Fails closed (raises) on symlinks or non-directories so the embedded shell
+    never silently falls back to a shared default browser profile.
+    """
+    root = Path(browser_data_dir)
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise RuntimeError(
+            f"browser data directory {root} is not a safe directory")
+    try:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot create browser data directory {root}: {exc}") from exc
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError(
+            f"browser data directory {root} is not a safe directory")
+    paths: list[Path] = []
+    for label in _BROWSER_DATA_SUBDIRS:
+        path = root / label
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise RuntimeError(
+                f"browser {label} directory {path} is not a safe directory")
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot create browser {label} directory {path}: {exc}") from exc
+        if path.is_symlink() or not path.is_dir():
+            raise RuntimeError(
+                f"browser {label} directory {path} is not a safe directory")
+        paths.append(path)
+    return paths[0], paths[1]
+
+
+def _configure_browser_profile(profile: Any,
+                               browser_data_dir: Path | str) -> tuple[Path, Path]:
+    """Point a QWebEngineProfile at the identity's persistent storage/cache."""
+    storage, cache = _prepare_browser_data_dirs(browser_data_dir)
+    profile.setPersistentStoragePath(str(storage))
+    profile.setCachePath(str(cache))
+    return storage, cache
+
+
+def _create_identity_browser_profile(app: Any) -> tuple[Any, Path]:
+    """Build the persistent QWebEngineProfile under the active browser dir.
+
+    Raises on unsafe paths or an off-the-record profile so the caller can fail
+    closed to Tier 2 instead of leaking state into a shared browser profile.
+    """
+    from PySide6.QtWebEngineCore import QWebEngineProfile
+    from .. import instance_paths
+
+    identity = instance_paths.current_identity()
+    browser_dir = Path(identity.browser_data_dir)
+    _prepare_browser_data_dirs(browser_dir)
+    profile = QWebEngineProfile(
+        f"pedacito-{identity.kind}-{identity.name}", app)
+    try:
+        _configure_browser_profile(profile, browser_dir)
+        is_off_record = getattr(profile, "isOffTheRecord", None)
+        if callable(is_off_record) and is_off_record():
+            raise RuntimeError(
+                "QtWebEngine created an off-the-record browser profile; "
+                "refusing non-isolated embedded storage")
+    except Exception:
+        try:
+            profile.deleteLater()
+        except Exception:
+            pass
+        raise
+    return profile, browser_dir
+
+
 def _ensure_qapplication() -> Any:
     """The running QApplication (created on first use)."""
     from PySide6.QtWidgets import QApplication
@@ -1650,11 +1738,13 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     """
     global _LAST_LAUNCH_ERROR, _SHUTDOWN_BRIDGE, _QT_MAIN_THREAD
     global _QT_LOOP_RUNNING, _ACTIVE_BRIDGE, _ACTIVE_CAPABILITIES
+    global _ACTIVE_BROWSER_PROFILE
     _SHUTDOWN_BRIDGE = None
     _QT_MAIN_THREAD = None
     _QT_LOOP_RUNNING = False
     _ACTIVE_BRIDGE = None
     _ACTIVE_CAPABILITIES = None
+    _ACTIVE_BROWSER_PROFILE = None
     # Must run before PySide6/QtWebEngine is imported (it reads the env at
     # module load) and before QApplication exists.
     _configure_qtwebengine_env()
@@ -1678,6 +1768,8 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
             app.setQuitOnLastWindowClosed(True)
         if icon_path:
             app.setWindowIcon(QIcon(icon_path))
+        browser_profile, _browser_dir = _create_identity_browser_profile(app)
+        _ACTIVE_BROWSER_PROFILE = browser_profile
 
         # The shutdown bridge lives on the Qt main thread (this thread), so a
         # worker-thread `close_windows()` or main-thread marshal can queue here.
@@ -1695,7 +1787,8 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
 
         view = QWebEngineView(window)
         page = _install_desktop_page(
-            view, debug=debug, expected_port=expected_port, bridge=bridge)
+            view, debug=debug, expected_port=expected_port, bridge=bridge,
+            profile=browser_profile)
         channel_ok = bool(
             page is not None and callable(getattr(page, "webChannel", None))
             and page.webChannel() is not None)
@@ -1732,6 +1825,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _QT_MAIN_THREAD = None
         _ACTIVE_BRIDGE = None
         _ACTIVE_CAPABILITIES = None
+        _ACTIVE_BROWSER_PROFILE = None
         return "failed"
 
     try:
@@ -1749,6 +1843,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _QT_MAIN_THREAD = None
         _ACTIVE_BRIDGE = None
         _ACTIVE_CAPABILITIES = None
+        _ACTIVE_BROWSER_PROFILE = None
 
     _cleanup_desktop_runtime()
     _stop_serve_thread(server, serve_thread)

@@ -75,7 +75,8 @@ def _cmd_instance(args) -> int:
     print(f"Active: {active.name} ({active.kind}) · protected from cleanup here")
     print(f"Runtime: {instance_ui.runtime_label(runtime)}")
     if action == "status":
-        print(f"Config: {active.user_config}\nState: {active.state_dir}")
+        print(f"Config: {active.user_config}\nState: {active.state_dir}"
+              f"\nBrowser data: {active.browser_data_dir}")
     records = [result["instance"]] if "instance" in result else result.get("instances", [])
     for item in records:
         status = "cleanup protected" if item["cleanup_protected"] else "idle"
