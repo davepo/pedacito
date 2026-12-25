@@ -594,19 +594,21 @@ def read_thread_file(path):
         # the file stores {role, content, ts, ...}; the runtime transcript is
         # {id, role, text, time, ...}
         msg = {"id": i + 1, "role": str(m.get("role") or "user"),
-               "text": str(m.get("content") if "content" in m
-                           else m.get("text") or ""),
+               "text": _scrub_thread_text(
+                   str(m.get("content") if "content" in m
+                       else m.get("text") or "")),
                "time": ts}
         for k in _THREAD_MSG_EXTRA_KEYS:
             if k in m and m[k] is not None:
-                msg[k] = m[k]
+                msg[k] = _scrub_thread_value(m[k])
         messages.append(msg)
     try:
         created = float(data.get("created_at") or 0)
         updated = float(data.get("updated_at") or created or 0)
     except (TypeError, ValueError):
         created = updated = time.time()
-    title = str(data.get("title") or "").strip() or default_thread_title()
+    title = _scrub_thread_text(
+        str(data.get("title") or "").strip() or default_thread_title())
     try:
         mirrored_max_id = int(data.get("mirrored_max_id") or 0)
     except (TypeError, ValueError):
@@ -614,6 +616,8 @@ def read_thread_file(path):
     last_turn_failure = data.get("last_turn_failure")
     if not isinstance(last_turn_failure, dict):
         last_turn_failure = None
+    else:
+        last_turn_failure = _scrub_thread_value(last_turn_failure)
     return {"id": tid, "title": title, "created_at": created, "updated_at": updated,
             "profile": str(data.get("profile") or ""),
             "title_custom": bool(data.get("title_custom")),
@@ -6519,7 +6523,9 @@ class SessionRegistry:
             tab_status = live_st or normalize_session_status(attn)
             rows.append({
                 "session_id": st.session_id,
-                "title": st.title or str(thread.get("title") or "") or st.session_id,
+                "title": _scrub_thread_text(
+                    st.title or str(thread.get("title") or "") or st.session_id,
+                    st.root),
                 "root": str(st.root) if st.root is not None else "",
                 "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
                 "model": str(getattr(cfg, "model", "") or "") if cfg else "",

@@ -365,6 +365,37 @@ def test_short_secret_in_gui_thread_title_and_rename_is_redacted(tmp_path):
         st.delete_thread(tid)
 
 
+def test_legacy_thread_json_with_secret_title_is_scrubbed_on_load(tmp_path):
+    import json as _json
+    st = core.State(session_id="wp9704-legacy", load_global_threads=False)
+    st.set_root(tmp_path)
+    tid = st.thread_id
+    try:
+        st.add_message("user", "hello")
+        path = core.threads_dir(tmp_path).joinpath(tid + ".json")
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        data["title"] = "legacy sk-canary-9999 /mnt/hdd/projects/reference/"
+        path.write_text(_json.dumps(data), encoding="utf-8")
+        loaded = core.read_thread_file(path)
+        assert loaded and "sk-canary-9999" not in loaded["title"]
+        assert "/mnt/hdd/projects/reference/" in loaded["title"]
+        # Tab-bar summary also scrubs an already-in-memory raw title.
+        reg = core.SessionRegistry(default_id="wp9704-reg")
+        rst = reg.default()
+        rst.set_root(tmp_path)
+        with rst.lock:
+            rst.threads[rst.thread_id]["title"] = (
+                "raw sk-secret-canary-12345 /mnt/hdd/projects/reference/")
+        summaries = reg.list_summaries()
+        assert len(summaries) == 1
+        assert "sk-secret-canary-12345" not in summaries[0]["title"]
+        assert "/mnt/hdd/projects/reference/" in summaries[0]["title"]
+        rst.delete_thread(rst.thread_id)
+        rst.bus.close()
+    finally:
+        st.delete_thread(tid)
+
+
 def test_shareable_session_exports_mask_private_paths_and_secrets(tmp_path):
     import json as _json
     from pedacito.gui.routes import sessions as session_routes
