@@ -304,7 +304,12 @@ def test_state_route_policy_fields_reflect_cfg(monkeypatch):
 
     def _cfg(**attrs):
         base = {"model_policy_mode": "", "active_profile": "gemini-4-neon",
-                "profiles": {"gemini-4-neon": {"model": "gemini-4-neon"}}}
+                "profiles": {"gemini-4-neon": {"model": "gemini-4-neon"}},
+                # Defensive: the REAL server.plan_payload reads
+                # STATE.cfg.auto_plan_file; give the stub cfg that field so a
+                # bound _state can never AttributeError even if plan_payload
+                # is not fully stubbed.
+                "auto_plan_file": "PLAN.md"}
         base.update(attrs)
         return SimpleNamespace(**base)
 
@@ -316,6 +321,18 @@ def test_state_route_policy_fields_reflect_cfg(monkeypatch):
     monkeypatch.setattr(route_jobs.STATE, "messages_snapshot", lambda: [],
                         raising=False)
     monkeypatch.setattr(route_jobs, "plan_payload", lambda: {}, raising=False)
+    # bind_routes() rebinds route functions' __globals__ to server.py's
+    # namespace, so the bound _state resolves plan_payload from THERE, not from
+    # route_jobs. Patch it in the globals the function actually uses: that is
+    # server's namespace once bound, or route_jobs' own dict when unbound.
+    # Patching route_jobs alone misses the bound case and lets the real
+    # server.plan_payload run -> it reads STATE.cfg.auto_plan_file and raises.
+    monkeypatch.setitem(route_jobs._state.__globals__, "plan_payload",
+                        lambda: {})
+    # Belt-and-braces: with plan_path/root None the real plan_payload returns
+    # the empty payload without touching cfg.auto_plan_file at all.
+    monkeypatch.setattr(route_jobs.STATE, "plan_path", None, raising=False)
+    monkeypatch.setattr(route_jobs.STATE, "root", None, raising=False)
 
     # S1 state: balanced mode + explicit gemini-4-neon -> explicit control.
     cfg = _cfg(model_policy_mode="balanced", _explicit_profile="gemini-4-neon",

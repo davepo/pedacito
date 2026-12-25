@@ -1505,3 +1505,38 @@ def test_repair_actual_upstream_and_resolver_both_checked(tmp_path, servers):
                        actual_upstream="upstream-a")
     assert result.status_code == 200
     assert len(a.captures) == 1
+
+
+def test_windows_msvcrt_lock_fallback_retries_and_unlocks(tmp_path, monkeypatch):
+    """Portable lock regression: without fcntl (Windows), ConsentStore uses
+    msvcrt.locking on byte 0 with retry on contention and unlock before close."""
+    import sys
+    import types
+
+    calls: list[tuple[int, int]] = []
+    state = {"first": True}
+    fake = types.ModuleType("msvcrt")
+    fake.LK_NBLCK = 2
+    fake.LK_UNLCK = 0
+
+    def locking(fd, mode, nbytes):
+        calls.append((mode, nbytes))
+        if mode == fake.LK_NBLCK and state["first"]:
+            state["first"] = False
+            raise OSError("simulated contention")
+        return None
+
+    fake.locking = locking
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.setattr(outbound_policy.time, "sleep", lambda _s: None)
+
+    path = tmp_path / "consent.json"
+    ConsentStore(path)
+    lock_path = tmp_path / "consent.json.lock"
+    assert lock_path.stat().st_size >= 1
+    assert calls[0] == (fake.LK_NBLCK, 1)
+    assert calls[1] == (fake.LK_NBLCK, 1)
+    assert calls[-1] == (fake.LK_UNLCK, 1)
+    assert sum(1 for mode, _ in calls if mode == fake.LK_NBLCK) >= 2
+    assert sum(1 for mode, _ in calls if mode == fake.LK_UNLCK) >= 1

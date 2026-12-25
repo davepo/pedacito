@@ -1573,19 +1573,52 @@ class ConsentStore:
             lock_path = self.path.with_name(self.path.name + ".lock")
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             fd = open(lock_path, "a+b")
+            lock_kind = ""
             try:
                 try:
                     import fcntl
-                    fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
                 except ImportError:
-                    pass
+                    fcntl = None
+                if fcntl is not None:
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                    lock_kind = "fcntl"
+                else:
+                    # Windows: msvcrt.locking locks a byte range at the
+                    # current file offset. Guarantee a 1-byte range exists,
+                    # lock byte 0 non-blockingly with retries, and unlock the
+                    # same byte before close.
+                    import msvcrt
+                    fd.seek(0, os.SEEK_END)
+                    if fd.tell() < 1:
+                        fd.write(b"\0")
+                        fd.flush()
+                    fd.seek(0)
+                    deadline = time.monotonic() + 30.0
+                    while True:
+                        try:
+                            msvcrt.locking(
+                                fd.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                    lock_kind = "msvcrt"
                 yield
             finally:
-                try:
-                    import fcntl
-                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
+                if lock_kind == "fcntl":
+                    try:
+                        import fcntl
+                        fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                elif lock_kind == "msvcrt":
+                    try:
+                        import msvcrt
+                        fd.seek(0)
+                        msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+                    except Exception:
+                        pass
                 try:
                     fd.close()
                 except OSError:
