@@ -4703,6 +4703,10 @@ class _Loop:
                         meta={"streamed": False,
                               "truncated": bool(res.incomplete)})
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
+                  model=str(getattr(self.cfg, "model", "") or ""),
+                  provider=str(getattr(self.cfg, "provider", "") or ""),
+                  profile=str(getattr(self.cfg, "active_profile", "") or ""),
+                  elapsed_s=round(max(0.0, time.time() - self.t0), 3),
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,
                   applied=ws.apply, error=res.error,

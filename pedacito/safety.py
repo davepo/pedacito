@@ -27,6 +27,12 @@ _REDACTED = "[REDACTED]"
 # Provider-shaped tokens: distinctive enough to mask anywhere in text.
 _TOKEN_RES = (
     re.compile(r"\bsk-(?:proj-|ant-|live-|or-v1-)?[A-Za-z0-9_\-]{20,}"),
+    # Short canary-shaped keys (`sk-secret-canary-12345`, `sk-canary-9999`).
+    # Require a digit and at least 8 suffix chars so ordinary prose/code like
+    # `sk-learn` is never mistaken for a provider token.
+    re.compile(
+        r"\bsk-(?:proj-|ant-|live-|or-v1-)?"
+        r"(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
     re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"),
@@ -212,6 +218,32 @@ def redact_private_paths_counted(text: str,
     return _PRIVATE_PATH_RE.subn(replacement, str(text))
 
 
+def redact_secrets_only(text, *, root=None,
+                        redact_acknowledged: bool = False) -> str:
+    """Scoped redaction mode for local storage: secrets ONLY.
+
+    Runs `redact` (provider-shaped tokens, private keys and high-entropy
+    assignments) plus `security.redact_secrets_in_text` (the audit scanner's
+    rules). User filesystem paths are intentionally preserved so the user's
+    own GUI threads, session logs, run log and sessions.db remain readable,
+    searchable and resumable (WP-9704). Use `redact_for_export` for anything
+    that can leave the machine or be shared.
+    """
+    from . import security
+    return security.redact_secrets_in_text(
+        redact(str(text or "")), root=root,
+        redact_acknowledged=redact_acknowledged)
+
+
+def redact_for_export(text, *, root=None,
+                      redact_acknowledged: bool = False) -> str:
+    """Scoped redaction mode for shareable/outbound surfaces: secrets AND
+    private absolute/home filesystem paths (WP-9704)."""
+    return redact_private_paths(
+        redact_secrets_only(
+            text, root=root, redact_acknowledged=redact_acknowledged))
+
+
 def scrub(text, *, root=None, redact_acknowledged: bool = False,
           redact_paths: bool = True) -> str:
     """The canonical union scrubber (WP-8101).
@@ -223,19 +255,16 @@ def scrub(text, *, root=None, redact_acknowledged: bool = False,
     filesystem paths. Use this wherever text may persist or be shown to the
     model; it covers the union of both scanners in one pass.
 
-    Callers that persist local state intended to be re-read (campaign
-    journals, stored project roots, checkpoint metadata) must pass
-    ``redact_paths=False`` so the masked-in paths survive the round trip;
-    raw output surfaces (stdout, logs, exports, notify, debug reports) keep
-    the default masking.
+    WP-9704: local storage surfaces call `redact_secrets_only` (or pass
+    ``redact_paths=False``) so the user's own filesystem paths survive;
+    shareable exports, debug reports, webhooks/notifications and bug reports
+    use `redact_for_export` (or the default path-redacting mode).
 
     `root`/`redact_acknowledged` pass through to `redact_secrets_in_text` so a
     caller that consults the acknowledgment store can still honour it.
     """
-    from . import security
-    out = security.redact_secrets_in_text(
-        redact(str(text or "")), root=root,
-        redact_acknowledged=redact_acknowledged)
+    out = redact_secrets_only(
+        text, root=root, redact_acknowledged=redact_acknowledged)
     if redact_paths:
         out = redact_private_paths(out)
     return out

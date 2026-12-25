@@ -2093,7 +2093,7 @@ class SessionStore(SQLiteStore):
     })
 
     # -- helpers -----------------------------------------------------------
-    def _redact(self, text: str, *, redact_paths: bool = True) -> str:
+    def _redact(self, text: str, *, redact_paths: bool = False) -> str:
         if not text:
             return text
         if not self.redact:
@@ -2101,7 +2101,7 @@ class SessionStore(SQLiteStore):
         return self._redact_always(text, redact_paths=redact_paths)
 
     @staticmethod
-    def _redact_always(text: str, *, redact_paths: bool = True) -> str:
+    def _redact_always(text: str, *, redact_paths: bool = False) -> str:
         """`safety.redact` + `security.redact_secrets_in_text`, never skipped.
 
         A distilled summary handed to another model is a new egress point, so
@@ -2122,7 +2122,7 @@ class SessionStore(SQLiteStore):
                 logger.debug("Fallback session-store redaction failed: %s", fallback_exc)
                 return text
 
-    def _redact_data(self, value: Any, *, redact_paths: bool = True) -> Any:
+    def _redact_data(self, value: Any, *, redact_paths: bool = False) -> Any:
         """Recursively redact every string in a JSON-ish value (BUG-5105).
 
         `metadata` is free-form caller data (tool payloads, handoff notes), so
@@ -2865,6 +2865,31 @@ class SessionStore(SQLiteStore):
         seq = int(seq_row["m"]) + 1
         tid = new_turn_id()
         redacted = self._redact(content)
+        model_s = str(model or "").strip()
+        profile_s = str(profile or "").strip()
+        # WP-9704: never persist a turn with blank model/profile when the
+        # effective run config (or session metadata) is available.
+        if not model_s or not profile_s:
+            try:
+                from . import session_ctx as _sctx
+                _sess = _sctx.current_session()
+                _cfg = getattr(_sess, "cfg", None) if _sess is not None else None
+                if _cfg is not None:
+                    if not model_s:
+                        model_s = str(getattr(_cfg, "model", "") or "")
+                    if not profile_s:
+                        profile_s = str(getattr(_cfg, "active_profile", "") or "")
+            except Exception:
+                pass
+        if not model_s or not profile_s:
+            try:
+                _meta = self._loads(sess_row["metadata_json"])
+                if not model_s:
+                    model_s = str(_meta.get("model") or "")
+                if not profile_s:
+                    profile_s = str(_meta.get("profile") or "")
+            except Exception:
+                pass
         self._conn.execute(
             "INSERT INTO turns"
             "(turn_id, session_id, branch_name, parent_turn_id, seq,"
@@ -2872,7 +2897,7 @@ class SessionStore(SQLiteStore):
             " tokens_out, cost_usd, created_at, metadata_json)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tid, sid, branch, parent, seq, role, redacted,
-             str(model or ""), str(profile or ""), str(checkpoint_id or ""),
+             model_s, profile_s, str(checkpoint_id or ""),
              int(tokens_in or 0), int(tokens_out or 0), float(cost_usd or 0.0),
              now, self._redact_json(metadata)))
         self._conn.execute(
@@ -4311,7 +4336,8 @@ class SessionStore(SQLiteStore):
             lines += ["", "Conclusion / decisions:",
                       self._summary_clip(final_assistant.content, 1200)]
 
-        text = self._redact_always("\n".join(lines).strip())
+        text = self._redact_always("\n".join(lines).strip(),
+                                   redact_paths=True)
         text, truncated = self._summary_truncate(text, limit)
         return {
             "ok": True,

@@ -401,7 +401,8 @@ def _resume_from_session_store(root, mode: str, ref: str) -> str:
 
 def _persist_session_store(root, cmd: str, task: str, tr, msgs, *,
                            checkpoint_id: str = "",
-                           pre_checkpoint_id: str = "") -> None:
+                           pre_checkpoint_id: str = "",
+                           model: str = "", profile: str = "") -> None:
     """Best-effort mirror of the finished task into the SessionStore.
 
     Never raises: the legacy checkpoint already succeeded, and a SessionStore
@@ -415,10 +416,15 @@ def _persist_session_store(root, cmd: str, task: str, tr, msgs, *,
         mode = "ask"
     try:
         with session_store.SessionStore(root) as store:
-            sess = store.create_session(title=(str(task or "").splitlines()[:1]
-                                                or [""])[0][:200], mode=mode)
+            sess = store.create_session(
+                title=(str(task or "").splitlines()[:1] or [""])[0][:200],
+                mode=mode,
+                metadata={"model": str(model or ""),
+                          "profile": str(profile or "")})
             store.append_turn(sess.session_id, "user", str(task or ""),
-                              checkpoint_id=str(pre_checkpoint_id or ""))
+                              checkpoint_id=str(pre_checkpoint_id or ""),
+                              model=str(model or ""),
+                              profile=str(profile or ""))
             for m in list(msgs or [])[-40:]:
                 if not isinstance(m, dict):
                     continue
@@ -432,11 +438,15 @@ def _persist_session_store(root, cmd: str, task: str, tr, msgs, *,
                     store.append_turn(
                         sess.session_id, role, str(content),
                         checkpoint_id=(str(checkpoint_id or "")
-                                       if role == "assistant" else ""))
+                                       if role == "assistant" else ""),
+                        model=str(model or ""),
+                        profile=str(profile or ""))
             reply = str(getattr(tr, "reply", "") or "")
             if reply:
                 store.append_turn(sess.session_id, "assistant", reply,
-                                  checkpoint_id=str(checkpoint_id or ""))
+                                  checkpoint_id=str(checkpoint_id or ""),
+                                  model=str(model or ""),
+                                  profile=str(profile or ""))
     except Exception:
         pass
 
@@ -469,13 +479,16 @@ class _SessionMirror:
     a SessionStore failure must not fail the task.
     """
 
-    def __init__(self, root, cmd: str, task: str) -> None:
+    def __init__(self, root, cmd: str, task: str, *,
+                 model: str = "", profile: str = "") -> None:
         self.root = Path(root)
         mode = str(cmd or "ask")
         if mode not in ("ask", "chat", "auto", "tui", "goal"):
             mode = "ask"
         self.mode = mode
         self.task = str(task or "")
+        self.model = str(model or "")
+        self.profile = str(profile or "")
         self.store = None
         self.session_id = ""
         self.user_turn_id = ""
@@ -492,10 +505,13 @@ class _SessionMirror:
             sess = self.store.create_session(
                 title=self._title() or (self.mode if self.mode != "ask"
                                          else "session"),
-                mode=self.mode)
+                mode=self.mode,
+                metadata={"model": self.model, "profile": self.profile})
             self.session_id = sess.session_id
             if self.task.strip():
-                turn = self.store.append_turn(self.session_id, "user", self.task)
+                turn = self.store.append_turn(
+                    self.session_id, "user", self.task,
+                    model=self.model, profile=self.profile)
                 self.user_turn_id = turn.turn_id
         except Exception:
             self.close()
@@ -512,7 +528,9 @@ class _SessionMirror:
             return
         self._seen_assistant.clear()
         try:
-            turn = self.store.append_turn(self.session_id, "user", self.task)
+            turn = self.store.append_turn(
+                self.session_id, "user", self.task,
+                model=self.model, profile=self.profile)
             self.user_turn_id = turn.turn_id
         except Exception:
             pass
@@ -538,7 +556,8 @@ class _SessionMirror:
         try:
             self.store.append_turn(self.session_id, role, content,
                                    checkpoint_id=str(checkpoint_id or ""),
-                                   metadata=metadata)
+                                   metadata=metadata,
+                                   model=self.model, profile=self.profile)
         except Exception:
             pass
 
@@ -2486,7 +2505,9 @@ def _dispatch_main(argv=None) -> int:
             else:
                 _persist_session_store(
                     root, args.cmd, task, tr, msgs,
-                    checkpoint_id=post_cp, pre_checkpoint_id=pre_cp)
+                    checkpoint_id=post_cp, pre_checkpoint_id=pre_cp,
+                    model=str(getattr(cfg, "model", "") or ""),
+                    profile=str(getattr(cfg, "active_profile", "") or ""))
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.
@@ -2641,7 +2662,10 @@ def _dispatch_main(argv=None) -> int:
             # and stream each turn into the store as it is produced. An
             # interrupted run then still has its transcript for --continue,
             # tree, export and rewind.
-            mirror = _SessionMirror(root, "ask", str(ask_task or "")).start()
+            mirror = _SessionMirror(
+                root, "ask", str(ask_task or ""),
+                model=str(getattr(cfg, "model", "") or ""),
+                profile=str(getattr(cfg, "active_profile", "") or "")).start()
             locals_ref["mirror"] = mirror
             if mirror.session_id:
                 cfg._session_id = mirror.session_id
@@ -2816,7 +2840,9 @@ def _dispatch_main(argv=None) -> int:
                 cfg._task_images = list(cli_images)
             mirror = _SessionMirror(
                 root, "auto",
-                str(getattr(args, "task", "") or "auto plan run")).start()
+                str(getattr(args, "task", "") or "auto plan run"),
+                model=str(getattr(cfg, "model", "") or ""),
+                profile=str(getattr(cfg, "active_profile", "") or "")).start()
             locals_ref["mirror"] = mirror
             if mirror.session_id:
                 cfg._session_id = mirror.session_id
@@ -2848,7 +2874,9 @@ def _dispatch_main(argv=None) -> int:
             events_mod.begin_run()
             mirror = _SessionMirror(
                 root, "goal",
-                str(getattr(args, "condition", "") or "goal")).start()
+                str(getattr(args, "condition", "") or "goal"),
+                model=str(getattr(cfg, "model", "") or ""),
+                profile=str(getattr(cfg, "active_profile", "") or "")).start()
             locals_ref["mirror"] = mirror
             if mirror.session_id:
                 cfg._session_id = mirror.session_id
@@ -2883,7 +2911,10 @@ def _dispatch_main(argv=None) -> int:
         # chat, instead of `store.create_session()` per turn (which split every
         # prompt into its own session). `save_checkpoint` flushes each turn's
         # assistant output into this same session via `locals_ref["mirror"]`.
-        mirror = _SessionMirror(root, "chat", "").start()
+        mirror = _SessionMirror(
+            root, "chat", "",
+            model=str(getattr(cfg, "model", "") or ""),
+            profile=str(getattr(cfg, "active_profile", "") or "")).start()
         locals_ref["mirror"] = mirror
         if mirror.session_id:
             cfg._session_id = mirror.session_id

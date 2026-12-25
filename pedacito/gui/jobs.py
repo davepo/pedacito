@@ -1085,13 +1085,36 @@ _STALL_POLL_S = 5.0
 
 
 def _waiting_on_human(target_state) -> bool:
-    """True while a Permission, Review or Question modal is open waiting for
-    human input."""
+    """True while a Permission, route-escalation confirmation, Review or
+    Question modal is open waiting for human input.
+
+    WP-9704: covers every parked confirmation path in the GUI, including the
+    pre-run `read-only Q&A -> edits` mode-escalation permission wait, and
+    tolerates both the live `State` and lightweight test doubles.
+    """
     if target_state is None:
         return False
     if getattr(target_state, "pending_permission", None) is not None:
         return True
     if getattr(target_state, "_perm_slots", None):
+        return True
+    for attr in ("pending_confirmation", "pending_route_escalation",
+                 "route_escalation", "pending_decision", "permission_wait",
+                 "pending_question"):
+        val = getattr(target_state, attr, None)
+        if isinstance(val, dict):
+            if val:
+                return True
+        elif val:
+            return True
+    pd = getattr(target_state, "permission_decision", None)
+    if isinstance(pd, dict):
+        if str(pd.get("decision") or "").strip().lower() in (
+                "ask", "pending", "waiting", "write"):
+            return True
+        if pd.get("pending"):
+            return True
+    elif pd:
         return True
     if getattr(target_state, "pending_review", None) is not None:
         return True
@@ -1142,19 +1165,26 @@ def _is_llm_wait_phase(job: Job | None, target_state) -> bool:
 
 def stall_status(job: Job | None, llm_call: dict | None, now: float) -> str:
     """The visible status for an active job that has streamed no tokens for
-    `STALL_NOTE_AFTER_S` seconds (a stalled or uncalibrated model). `""` when
-    the job is healthy, finished, or still producing tokens."""
+    `STALL_NOTE_AFTER_S` seconds while an LLM HTTP request is actually in
+    flight. `""` when the job is healthy, finished, still producing tokens,
+    waiting on a human, or not inside an LLM call at all."""
     if job is None or not job.active or job.live_tokens:
         return ""
+    call = llm_call or {}
+    # WP-9704: no LLM request is in flight (pre-run permission wait, route
+    # escalation, local indexing, between calls) -> no model stall is honest.
+    if not call:
+        return ""
     since = max(
-        float(job.started or 0.0),
         float(job.live_updated or 0.0),
         float(getattr(job, "stall_reset_at", 0.0) or 0.0),
+        float(call.get("started") or 0.0),
     )
+    if since <= 0.0:
+        since = float(job.started or 0.0)
     idle = now - since
     if since <= 0.0 or idle < STALL_NOTE_AFTER_S:
         return ""
-    call = llm_call or {}
     model = str(call.get("model") or "").strip()
     where = f" ({model})" if model else ""
     return (f"waiting on model / uncalibrated profile{where}: no tokens for "
@@ -1177,6 +1207,32 @@ def _watch_stall(job: Job, target_state) -> None:
     noted = ""
     stall_mid = 0
     was_waiting = False
+    last_wait_seen = 0.0
+
+    def _clear_stall_row() -> None:
+        nonlocal stall_mid
+        if not stall_mid:
+            return
+        mid, stall_mid = stall_mid, 0
+        setter = getattr(target_state, "set_message", None)
+        try:
+            if callable(setter):
+                setter(mid, text="", kind="stall", cleared=True)
+            else:
+                with target_state.lock:
+                    for m in reversed(getattr(target_state, "messages", None) or []):
+                        if int(m.get("id", 0) or 0) == mid:
+                            m["text"] = ""
+                            m["cleared"] = True
+                            break
+                pub = getattr(target_state, "bus", None)
+                if pub is not None:
+                    pub.publish("msg_set", id=mid,
+                                fields={"text": "", "kind": "stall",
+                                        "cleared": True})
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            pass
+
     while job.active:
         done_ev = getattr(job, "done_event", None)
         if done_ev is not None:
@@ -1193,22 +1249,28 @@ def _watch_stall(job: Job, target_state) -> None:
         try:
             now = time.time()
             publish_clear = False
+            clear_row = False
             text = None
             with target_state.lock:
                 if _waiting_on_human(target_state):
                     was_waiting = True
+                    last_wait_seen = now
                     job.stall_reset_at = now
                     if noted and target_state.note == noted:
                         target_state.note = ""
                         noted = ""
                         publish_clear = True
+                        clear_row = True
                     text = None
                 else:
                     if was_waiting:
                         was_waiting = False
                         prev_reset = float(
                             getattr(job, "stall_reset_at", 0.0) or 0.0)
-                        job.stall_reset_at = max(prev_reset, now)
+                        # Keep the real resolution time set by the modal
+                        # handler; never push the baseline past an LLM call
+                        # that already started while we were polling.
+                        job.stall_reset_at = max(prev_reset, last_wait_seen)
                     if not _is_llm_wait_phase(job, target_state):
                         # An index/calibrate/benchmark/tool/test phase: stay
                         # silent, and drop any stale stall note.
@@ -1217,11 +1279,16 @@ def _watch_stall(job: Job, target_state) -> None:
                             target_state.note = ""
                             noted = ""
                             publish_clear = True
+                            clear_row = True
                     else:
                         text = stall_status(
                             job, dict(target_state.llm_call or {}), now)
                         if text != noted:
                             target_state.note = text
+                            if not text and noted:
+                                clear_row = True
+            if clear_row:
+                _clear_stall_row()
             if publish_clear:
                 target_state.bus.publish("status")
             if text is None or text == noted:
@@ -1238,13 +1305,29 @@ def _watch_stall(job: Job, target_state) -> None:
         except (OSError, ValueError, RuntimeError, AttributeError) as exc:
             logger.debug("Could not publish job stall status: %s", exc)
             return
-    if noted:
+    # A finished, failed or cancelled job must never leave a stale stall note
+    # or transcript row behind (WP-9704).
+    cleared = False
+    try:
         with target_state.lock:
-            if target_state.note == noted:
+            if noted and getattr(target_state, "note", "") == noted:
                 target_state.note = ""
+                cleared = True
+            elif str(getattr(target_state, "note", "") or "").startswith(
+                    "waiting on model / uncalibrated profile"):
+                target_state.note = ""
+                cleared = True
+        _clear_stall_row()
+        if cleared:
+            target_state.bus.publish("status")
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
 
 
-def _emit_run_start(run_key: str, root, run_cfg, job: Job) -> None:
+def _emit_run_start(run_key: str, root, run_cfg, job: Job, *,
+                    model: str | None = None,
+                    profile: str | None = None,
+                    provider: str | None = None) -> None:
     """Write a per-run marker into the event log so the trace inspector can
     report an accurate `started_at` for this turn (the file stamp is shared by
     every turn of the long-lived GUI process). Best-effort: never disturbs the
@@ -1253,14 +1336,75 @@ def _emit_run_start(run_key: str, root, run_cfg, job: Job) -> None:
         return
     try:
         started = float(getattr(job, "started", None) or time.time())
+        eff_model = (str(model if model is not None
+                         else getattr(run_cfg, "model", "") or "")[:160])
+        eff_profile = (str(profile if profile is not None
+                           else getattr(run_cfg, "active_profile", "") or "")[:160])
+        eff_provider = (str(provider if provider is not None
+                            else getattr(run_cfg, "provider", "") or "")[:160])
         fields = {
             "run_id": run_key,
             "started_at": round(started, 3),
-            "model": str(getattr(run_cfg, "model", "") or "")[:160],
-            "provider": str(getattr(run_cfg, "provider", "") or "")[:160],
+            "model": eff_model,
+            "provider": eff_provider,
+            "profile": eff_profile,
         }
         events_mod.get(root, run_cfg, session_id=run_key).emit(
             "run_start", **fields)
+        job._run_starts = int(getattr(job, "_run_starts", 0) or 0) + 1
+    except _GUI_JOB_ERRORS:
+        pass
+
+
+def _emit_run_finish(run_key: str, root, run_cfg, job: Job, err: str = "",
+                     *, model: str | None = None,
+                     profile: str | None = None,
+                     provider: str | None = None) -> None:
+    """Emit the matching `finish` event for a GUI run (WP-9704).
+
+    Every started run gets exactly one finish with the same run_id/session_id,
+    target model/profile, ok verdict and stop_reason. Best-effort."""
+    if root is None:
+        return
+    try:
+        status = str(getattr(job, "terminal_status", "") or "")
+        ok = not err and status in ("", "success", "waiting_review")
+        stop_reason = str(getattr(job, "stop_reason", "") or "").strip()
+        if not stop_reason:
+            stop_reason = ("completed" if ok else
+                           "cancelled" if status == "cancelled" else
+                           "failed" if status in ("failed", "blocked", "partial")
+                           else "completed" if not err else "error")
+        tele = getattr(job, "telemetry", None)
+        if not isinstance(tele, dict):
+            tele = {}
+        eff_model = str(
+            model if model is not None else
+            (getattr(job, "target_model", "") or
+             tele.get("model") or getattr(run_cfg, "model", "") or ""))[:160]
+        eff_profile = str(
+            profile if profile is not None else
+            (getattr(job, "target_profile", "") or
+             getattr(run_cfg, "active_profile", "") or ""))[:160]
+        eff_provider = str(
+            provider if provider is not None else
+            (getattr(job, "target_provider", "") or
+             tele.get("provider") or getattr(run_cfg, "provider", "") or ""))[:160]
+        started = float(getattr(job, "started", None) or time.time())
+        fields = {
+            "run_id": run_key,
+            "model": eff_model,
+            "provider": eff_provider,
+            "profile": eff_profile,
+            "ok": bool(ok),
+            "stop_reason": stop_reason,
+            "elapsed_s": round(max(0.0, time.time() - started), 3),
+        }
+        if err:
+            fields["error"] = str(err)[:600]
+        events_mod.get(root, run_cfg, session_id=run_key).emit(
+            "finish", **fields)
+        job._run_finishes = int(getattr(job, "_run_finishes", 0) or 0) + 1
     except _GUI_JOB_ERRORS:
         pass
 
@@ -1404,6 +1548,22 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         sink=run_log,
         redact=bool(getattr(run_cfg, "redact_secrets", True)) if run_cfg is not None else True,
     )
+
+    def _track_run_finish(env) -> None:
+        # Interleaved/engine finish events emitted through this run's bus count
+        # as this run's finish so the spawn fallback does not duplicate them.
+        try:
+            if (env.kind == "finish"
+                    and str(env.session_id) == str(run_key)):
+                job._run_finishes = int(
+                    getattr(job, "_run_finishes", 0) or 0) + 1
+        except Exception:
+            pass
+
+    try:
+        run_bus.add_listener(_track_run_finish)
+    except Exception:
+        pass
     run_ctx = session_ctx.SessionContext(
         session_id=sid,
         root=root,
@@ -1420,9 +1580,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         ),
         mode="interactive",
     )
-    # WP-9702: calibrate jobs emit their own per-profile run_start with the
-    # actual probed model (never the active chat model in run_cfg).
-    if job.kind != "calibrate":
+    # WP-9702/WP-9704: calibrate/index/check jobs resolve their own target
+    # profile and emit their run_start from inside the worker (with the actual
+    # probed/used model), so a generic chat-model marker is never misleading.
+    if job.kind not in ("calibrate", "index", "check"):
         _emit_run_start(run_key, root, run_cfg, job)
 
     def worker():
@@ -1548,6 +1709,35 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             if job.terminal_status != "success" or not _pending_review_open(target_state):
                 _uninterruptible(_notify_job, job, err, run_cfg,
                                  Path(str(root or "")).name, sid)
+            # WP-9704: complete the run_start/finish pair with the same
+            # run_id/session_id and target model. Handlers that emit their own
+            # per-profile pairs (calibrate) are not duplicated; if a handler
+            # failed before emitting anything, emit a matched fallback pair.
+            try:
+                tele = job.telemetry if isinstance(job.telemetry, dict) else {}
+                eff_model = str(
+                    getattr(job, "target_model", "") or
+                    tele.get("model") or getattr(run_cfg, "model", "") or "")
+                eff_profile = str(
+                    getattr(job, "target_profile", "") or
+                    getattr(run_cfg, "active_profile", "") or "")
+                eff_provider = str(
+                    getattr(job, "target_provider", "") or
+                    tele.get("provider") or getattr(run_cfg, "provider", "") or "")
+                starts = int(getattr(job, "_run_starts", 0) or 0)
+                finishes = int(getattr(job, "_run_finishes", 0) or 0)
+                if starts <= 0:
+                    _uninterruptible(_emit_run_start, run_key, root, run_cfg,
+                                     job, model=eff_model,
+                                     profile=eff_profile,
+                                     provider=eff_provider)
+                if finishes <= 0:
+                    _uninterruptible(_emit_run_finish, run_key, root, run_cfg,
+                                     job, err, model=eff_model,
+                                     profile=eff_profile,
+                                     provider=eff_provider)
+            except _GUI_JOB_ERRORS:
+                pass
             # H4: fold the per-job client's usage/cache telemetry back into the
             # session's shared client so /api/state reflects real calls, tokens,
             # cost and a warm cache TTL the moment the run settles. A detached
@@ -1884,10 +2074,13 @@ def _plan_issue_text(issue) -> str:
 
 
 def _scrub_ledger_text(text: str, root=None) -> str:
-    """Union secret scrub for ledger fields that may carry command output."""
+    """Secret scrub for local ledger fields that may carry command output.
+
+    WP-9704: keep the user's own filesystem paths intact in local state while
+    still removing every provider token / credential."""
     try:
         from .. import safety
-        return safety.scrub(str(text or ""), root=root)
+        return safety.redact_secrets_only(str(text or ""), root=root)
     except (OSError, ValueError, TypeError, RuntimeError, ImportError):
         return str(text or "")
 
@@ -2775,6 +2968,8 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     saved_agent_cfg = getattr(agent, "cfg", _MISSING) if agent is not None else _MISSING
     saved_agent_client = (getattr(agent, "client", _MISSING)
                           if agent is not None else _MISSING)
+    saved_agent_events = (getattr(agent, "events", _MISSING)
+                          if agent is not None else _MISSING)
     try:
         client.cancel_event = job.cancel_event
     except (AttributeError, TypeError, ValueError) as exc:
@@ -2804,6 +2999,14 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
             pass
     client.stream_callback = feed.token
     elog = events_mod.get(root, cfg)
+    # WP-9704: bind the shared Agent's event sink to THIS run's log/bus for
+    # every turn (a stale adapter from the previous run would otherwise emit
+    # that run's session_id into this run's finish event).
+    if agent is not None:
+        try:
+            agent.events = elog
+        except (AttributeError, TypeError, ValueError):
+            pass
     bus = sess.event_bus if sess is not None else None
     bus_listener = None
     if bus is not None and hasattr(bus, "add_listener"):
@@ -2923,6 +3126,11 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                     agent.client = saved_agent_client
                 except (AttributeError, TypeError, ValueError) as exc:
                     logger.debug("Could not restore agent client: %s", exc)
+                    pass
+            if agent is not None and saved_agent_events is not _MISSING:
+                try:
+                    agent.events = saved_agent_events
+                except (AttributeError, TypeError, ValueError):
                     pass
             if bus is not None and bus_listener is not None:
                 bus.remove_listener(bus_listener)
@@ -3865,6 +4073,12 @@ def check_model(job: Job):
     never writes stale green status after a profile switch.
     """
     p = _project(need_index=False)
+    job.target_model = str(getattr(p.cfg, "model", "") or "")
+    job.target_profile = str(getattr(p.cfg, "active_profile", "") or "")
+    job.target_provider = str(getattr(p.cfg, "provider", "") or "")
+    _emit_run_start(str(getattr(job, "run_id", "") or ""), p.root, p.cfg, job,
+                    model=job.target_model, profile=job.target_profile,
+                    provider=job.target_provider)
     client = _isolated_client(p.client, p.cfg)
     if client is not None:
         try:
@@ -4157,10 +4371,14 @@ def run_calibrate(job: Job, opts: dict) -> None:
     t0 = time.monotonic()
     probe_ok = False
     probe_error = ""
+    job.target_model = str(getattr(cfg, "model", "") or "")
+    job.target_profile = profile_name
+    job.target_provider = str(getattr(cfg, "provider", "") or "")
     _emit_probe_event(
         root, cfg, run_id, "run_start",
         run_id=run_id, started_at=started_at, model=cfg.model,
         provider=cfg.provider, profile=profile_name, modality=modality)
+    job._run_starts = int(getattr(job, "_run_starts", 0) or 0) + 1
     try:
         if is_image:
             from .. import isolation as _isolation
@@ -4239,11 +4457,15 @@ def run_calibrate(job: Job, opts: dict) -> None:
             "profile": profile_name,
             "modality": modality,
             "ok": bool(probe_ok),
+            "stop_reason": ("completed" if probe_ok else "error"),
             "elapsed_s": elapsed_s,
         }
         if probe_error:
             finish["error"] = probe_error
+            if not probe_ok:
+                finish["stop_reason"] = "error"
         _emit_probe_event(root, cfg, run_id, "finish", **finish)
+        job._run_finishes = int(getattr(job, "_run_finishes", 0) or 0) + 1
 
 
 def run_calibrate_all(job: Job, opts: dict) -> None:
@@ -4315,6 +4537,7 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                 run_id=run_id, started_at=started_at, model=cfg.model,
                 provider=cfg.provider, profile=profile_name,
                 modality=modality)
+            job._run_starts = int(getattr(job, "_run_starts", 0) or 0) + 1
             try:
                 if is_img:
                     with STATE.lock:
@@ -4469,11 +4692,14 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                     "profile": profile_name,
                     "modality": modality,
                     "ok": bool(probe_ok),
+                    "stop_reason": ("completed" if probe_ok else "error"),
                     "elapsed_s": elapsed_s,
                 }
                 if probe_error:
                     finish["error"] = probe_error
                 _emit_probe_event(root, cfg, run_id, "finish", **finish)
+                job._run_finishes = int(
+                    getattr(job, "_run_finishes", 0) or 0) + 1
     except (CancelledError, KeyboardInterrupt):
         pass                    # spawn's handler reports the stop
     # Reload the freshly saved calibration into the shared project config so
@@ -4639,6 +4865,12 @@ def build_index(job: Job, summarise: bool = True) -> None:
     The structural build (`summarise=False`, the Quick Index default) never
     touches the model and finishes in seconds."""
     p = _project(need_index=False)
+    job.target_model = str(getattr(p.cfg, "model", "") or "")
+    job.target_profile = str(getattr(p.cfg, "active_profile", "") or "")
+    job.target_provider = str(getattr(p.cfg, "provider", "") or "")
+    _emit_run_start(str(getattr(job, "run_id", "") or ""), p.root, p.cfg, job,
+                    model=job.target_model, profile=job.target_profile,
+                    provider=job.target_provider)
     with session(p, job, interactive=False, lock=False) as feed:
         client = p.client
         # (obj, name, original_value, was_instance_attr). Class-method shadows

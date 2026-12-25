@@ -114,7 +114,7 @@ def log_event(root: Path, message: str, kind: str = "INFO") -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     p = run_log_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
-    text = safety.scrub(str(message or ""))
+    text = safety.redact_secrets_only(str(message or ""))
     with p.open("a", encoding="utf-8") as fh:
         fh.write(f"{ts}  {kind:<6} {text}\n")
 
@@ -640,10 +640,11 @@ def write_session(root: Path | None, task: str, steps: list[str], reply: str,
     d.mkdir(parents=True, exist_ok=True)
     auto_when = (when is None) or isinstance(when, _AutoStamp)
     when = when or stamp()
-    # Every persisted field passes the canonical union scrubber (WP-8101), so a
+    # Every persisted field passes the secret-only scrubber (WP-9704), so a
     # secret in the task text, a lookup line or the reply never lands in a
-    # session file unredacted.
-    _scrub = safety.scrub
+    # session file unredacted while the user's own filesystem paths stay
+    # readable and searchable locally.
+    _scrub = safety.redact_secrets_only
     scrubbed_task = _scrub(task)
     lines = [
         f"# {when}", "", f"**Task:** {scrubbed_task}", "", "## Lookups", "",

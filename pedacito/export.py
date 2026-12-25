@@ -44,9 +44,8 @@ def scrub(text: str, stats: dict | None = None, *,
     (a scanner finding)."""
     if not text:
         return text or ""
-    out = safety.redact(text)
-    if redact_paths:
-        out = safety.redact_private_paths(out)
+    out = (safety.redact_for_export(text) if redact_paths
+           else safety.redact_secrets_only(text))
     if stats is not None and out != text:
         stats["redacted"] = stats.get("redacted", 0) + 1
     for _ in range(_MAX_PASSES):

@@ -3814,6 +3814,8 @@ _SKIP_SCAN_DIRS = {
 # win over the generic assignment rule.
 _TOKEN_RULES = (
     ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{20,}")),
+    ("api_key", re.compile(
+        r"sk-(?:proj-|ant-|live-|or-v1-)?(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{8,}")),
     ("pypi_token", re.compile(r"pypi-[A-Za-z0-9_-]{20,}")),
     ("github_token", re.compile(
         r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}"

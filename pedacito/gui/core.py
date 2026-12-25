@@ -437,14 +437,16 @@ def _redact_queue_text(text) -> str:
 
 
 def _scrub_thread_text(text, root=None) -> str:
-    """Union secret scrub for a persisted thread message (SEC-05).
+    """Secret-only scrub for a persisted thread message (SEC-05, WP-9704).
 
-    `safety.scrub` runs `safety.redact` + `security.redact_secrets_in_text`,
-    so a persisted message can never leak a provider token, private key or
-    high-entropy assignment into `.pedacito/gui/threads/`.
+    `safety.redact_secrets_only` runs `safety.redact` +
+    `security.redact_secrets_in_text`, so a persisted message can never leak a
+    provider token, private key or high-entropy assignment into
+    `.pedacito/gui/threads/`, while the user's own filesystem paths stay
+    readable and searchable locally.
     """
     try:
-        return safety.scrub(str(text or ""), root=root)
+        return safety.redact_secrets_only(str(text or ""), root=root)
     except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
         logger.debug("Could not scrub GUI thread text: %s", exc)
         return str(text or "")
@@ -1062,6 +1064,14 @@ class Job:
         self.tool_timeline: list[dict] = []
         self.subagents: list[dict] = []
         self.stall_reset_at = 0.0
+        # WP-9704: effective target profile/model for per-run event markers
+        # (index/check/calibrate resolve these inside the job rather than
+        # inheriting a stale chat model) + matched start/finish counters.
+        self.target_model = ""
+        self.target_profile = ""
+        self.target_provider = ""
+        self._run_starts = 0
+        self._run_finishes = 0
         # Canonical terminal outcome of this job, set once the worker settles:
         # "success" | "failed" | "cancelled" | "partial" | "blocked" ("" while
         # still running). History, notifications and queue draining read this
@@ -3050,6 +3060,16 @@ class State:
                         new_turns.append((mid, role, text))
                 if not new_turns:
                     return
+                # WP-9704: every mirrored turn records the effective model and
+                # profile so sessions.db is never blank/model-less.
+                eff_cfg = self.cfg
+                eff_model = str(
+                    getattr(eff_cfg, "model", "") or
+                    getattr(self, "model_override", "") or "")
+                eff_profile = str(
+                    getattr(eff_cfg, "active_profile", "") or
+                    getattr(self, "profile_request", "") or
+                    rec.get("profile") or "")
                 raw_title = (str(rec.get("title") or "").strip()
                              or thread_title_from(new_turns[0][2]) or default_thread_title())
                 if rec.get("title_custom"):
@@ -3081,6 +3101,8 @@ class State:
                         init_meta: dict[str, Any] = {
                             "gui_tab_id": str(getattr(self, "session_id", "") or ""),
                             "gui_thread_id": str(tid or ""),
+                            "model": eff_model,
+                            "profile": eff_profile,
                         }
                         cur_st = self._current_persist_status()
                         if cur_st:
@@ -3098,6 +3120,8 @@ class State:
                         turn = store.append_turn(
                             sid, role, text,
                             branch_name=branch_name or None,
+                            model=eff_model,
+                            profile=eff_profile,
                         )
                         created_turns.append((mid, turn.turn_id))
             except Exception as exc:
@@ -3379,6 +3403,7 @@ class State:
             self.job = Job(self._job_counter, kind, title)
             self._sync_cfg_parent_store_id_locked()
             self.error, self.note = "", ""
+            self._clear_stall_locked()
             self.last_job_error, self.last_job_done = "", False
             self.last_job_terminal_status = ""
             self.updated_at = time.time()
@@ -3415,15 +3440,37 @@ class State:
                          title=title)
         return job
 
+    def _clear_stall_locked(self) -> bool:
+        """Drop any visible stall note and clear in-place stall rows.
+        Caller holds ``self.lock``. Returns True when something changed."""
+        changed = False
+        note = str(getattr(self, "note", "") or "")
+        if note.startswith("waiting on model / uncalibrated profile"):
+            self.note = ""
+            changed = True
+        for m in getattr(self, "messages", None) or []:
+            if m.get("kind") != "stall":
+                continue
+            if m.get("text") or not m.get("cleared"):
+                m["text"] = ""
+                m["cleared"] = True
+                mid = int(m.get("id", 0) or 0)
+                if mid:
+                    self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
+                changed = True
+        return changed
+
     def end_job(self, job: Job, error: str = "") -> None:
         settled = ""
         pending = bool(self.review_queue.pending_reviews())
+        stall_cleared = False
         with self.lock:
             job.active = False
             job.done_event.set()
             if self.job is not job:
                 return
             self.llm_call = {}      # no request outlives its job's indicator
+            stall_cleared = self._clear_stall_locked()
             if job.cancelled:
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
@@ -3479,6 +3526,8 @@ class State:
                 settled = "done"
         if settled:
             self._persist_session_status(settled)
+        if stall_cleared:
+            self.bus.publish("status")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root,
                          terminal_status=job.terminal_status)
@@ -3525,6 +3574,7 @@ class State:
             job.active = False
             job.done_event.set()
             self.llm_call = {}
+            stall_cleared = self._clear_stall_locked()
             self.rate_limit = None
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False
@@ -3556,6 +3606,8 @@ class State:
             lock_owner = job.lock_owner
             job.lock_root = None
             job.lock_owner = None
+        if stall_cleared:
+            self.bus.publish("status")
         if lock_owner is not None and lock_root is not None:
             try:
                 workspace.release_lock(lock_root, owner=lock_owner)
@@ -3902,6 +3954,9 @@ class State:
                     job.live_tok_per_sec = 0.0
                     job.stream_phase = ""
                     job.live_updated = time.time()
+                    # WP-9704: the stall clock starts when an LLM HTTP call is
+                    # actually in flight, never from job creation.
+                    job.stall_reset_at = job.live_updated
             self.bus.publish("status")
             return
         if kind == "call":
@@ -4671,6 +4726,11 @@ class State:
             self._perm_slots[slot_key] = slot
             self._refresh_pending_locked()
             job = self.job
+            if job is not None and job.active:
+                # WP-9704: entering a human permission wait (including the
+                # pre-run route-escalation confirmation) pauses/resets the
+                # stall clock immediately, not only on the next watchdog tick.
+                job.stall_reset_at = time.time()
         self.bus.publish("permission", request=dict(req))
         self._notify_permission(req)
         self._persist_session_status("waiting_permission")
@@ -4942,6 +5002,8 @@ class State:
             slot = {"event": threading.Event(), "answer": ""}
             self._answers[qid] = slot
             job = self.job
+            if job is not None and job.active:
+                job.stall_reset_at = time.time()
         msg = self.add_message("question", text, qid=qid, answered=False)
         with self.lock:
             self.question_mid = msg["id"]
@@ -4954,6 +5016,8 @@ class State:
         with self.lock:
             self._answers.pop(qid, None)
             self.question_mid = 0
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
         if not slot["event"].is_set():
             self.set_message(msg["id"], answered=True, answer="")
         self.bus.publish("status")
@@ -4967,6 +5031,9 @@ class State:
             return False
         slot["answer"] = text.strip()
         self.set_message(mid, answered=True, answer=slot["answer"])
+        with self.lock:
+            if self.job is not None and self.job.active:
+                self.job.stall_reset_at = time.time()
         slot["event"].set()
         return True
 
@@ -5121,6 +5188,8 @@ class State:
                 self.review = self.threads[self.thread_id]["_review"] = rv
                 self.review_queue.bind(rv)
                 self.last_job_done = False
+                if self.job is not None and self.job.active:
+                    self.job.stall_reset_at = time.time()
             self._save_review(rv)
             self._persist_session_status("waiting_review")
         self.bus.publish("review", id=rv.id)

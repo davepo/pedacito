@@ -938,17 +938,28 @@ class AcpServer:
         try:
             session = self._sessions.get(prompt.session_id)
             root = session["root"] if session else None
+            _cfg = None
+            if session:
+                _ctx = session.get("ctx") or session.get("session_ctx")
+                _cfg = session.get("cfg")
+                if _cfg is None and _ctx is not None:
+                    _cfg = getattr(_ctx, "cfg", None)
+            _model = str(getattr(_cfg, "model", "") or "")
+            _profile = str(getattr(_cfg, "active_profile", "") or "")
             with session_store.SessionStore(root) as store:
                 sid = prompt.session_id
                 record = store.get_session(sid)
                 if record is None:
                     first = (task.splitlines() or [""])[0][:200]
-                    record = store.create_session(session_id=sid, mode="acp",
-                                                  title=first)
+                    record = store.create_session(
+                        session_id=sid, mode="acp", title=first,
+                        metadata={"model": _model, "profile": _profile})
                 if task:
-                    store.append_turn(sid, "user", task)
+                    store.append_turn(sid, "user", task,
+                                      model=_model, profile=_profile)
                 if reply:
-                    store.append_turn(sid, "assistant", reply)
+                    store.append_turn(sid, "assistant", reply,
+                                      model=_model, profile=_profile)
         except Exception:
             pass
 

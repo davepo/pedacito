@@ -51,7 +51,12 @@ def test_cli_logs_exports_and_summary_cache_mask_secret_and_private_path(
     for name, body in surfaces.items():
         assert normal in body, name
         assert secret not in body, name
-        assert private not in body, name
+        if name in ("session", "log"):
+            # WP-9704: local transcripts/log keep the user's own filesystem
+            # paths readable; only shareable/outbound surfaces mask them.
+            assert private in body, name
+        else:
+            assert private not in body, name
 
     # Session export (JSON/HTML/MD) is scrubbed too.
     for fmt in ("md", "json", "html"):

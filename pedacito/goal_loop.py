@@ -723,6 +723,8 @@ def run_goal_loop(
                          f"{'green' if green else 'red'} "
                          f"(verifier {verifier_met})"),
                         checkpoint_id=final_checkpoint_id,
+                        model=str(getattr(cfg, "model", "") or ""),
+                        profile=str(getattr(cfg, "active_profile", "") or ""),
                         cost_usd=cost,
                         metadata={"goal_iteration": it, "deterministic_green": green,
                                   "verifier_met": verifier_met,

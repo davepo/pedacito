@@ -426,6 +426,23 @@ class _SessionEventAdapter:
         eff_sid = str(session_id or self._session_id)
         eff_seq = int(seq or 0)
         bus = self._bus
+        if bus is not None and getattr(bus, "closed", False):
+            bus = None
+        sess = session_ctx.current_session()
+        if sess is not None:
+            cur_bus = getattr(sess, "event_bus", None)
+            if cur_bus is not None and getattr(cur_bus, "closed", False):
+                cur_bus = None
+            # WP-9704: an adapter cached on a shared Agent across turns must
+            # follow the current run's bus once the previous bus closed; it can
+            # never write the previous run's session_id/run_id into a later
+            # run's finish event.
+            if bus is not None and cur_bus is not None and cur_bus is not bus:
+                bus = cur_bus
+            elif (bus is None and cur_bus is not None
+                  and (not self._session_id
+                       or self._session_id == sess.session_id)):
+                bus = cur_bus
         if bus is not None and not eff_seq:
             if not session_id or session_id == getattr(bus, "session_id", ""):
                 try:

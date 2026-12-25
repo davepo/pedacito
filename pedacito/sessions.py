@@ -408,8 +408,7 @@ def parse(text: str) -> dict:
 def usage_totals(root) -> dict:
     """LLM call counts, tokens and cost summed from the project's event logs.
     Numbers only, plus model names passed through the redaction pipeline."""
-    from . import events
-    from .export import scrub
+    from . import events, safety
     totals = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
               "cost": 0.0, "models": []}
     if root is None:
@@ -425,7 +424,7 @@ def usage_totals(root) -> dict:
         if rec.get("model"):
             models.add(str(rec["model"]))
     totals["cost"] = round(totals["cost"], 6)
-    totals["models"] = sorted(scrub(m) for m in models)
+    totals["models"] = sorted(safety.redact_secrets_only(m) for m in models)
     return totals
 
 
@@ -433,8 +432,7 @@ def timeline(root, *, limit: int = 0, query: str = "") -> list[dict]:
     """Session logs and checkpoints as one list, newest first, redacted.
     `query` keeps rows whose kind, id, title or detail contain it (case
     insensitive); `limit` keeps the newest N (0 keeps all)."""
-    from . import checkpoints
-    from .export import scrub
+    from . import checkpoints, safety
     rows: list[dict] = []
     for p in paths(root):
         try:
@@ -459,7 +457,7 @@ def timeline(root, *, limit: int = 0, query: str = "") -> list[dict]:
             })
     for row in rows:
         for key in ("id", "title", "detail"):
-            row[key] = scrub(row[key])
+            row[key] = safety.redact_secrets_only(row[key])
 
     def _key(row: dict) -> str:
         return re.sub(r"\D", "", row["time"])[:14].ljust(14, "0")

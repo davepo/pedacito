@@ -1185,12 +1185,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._store_sid = sess.session_id
                     self._store_title = sess.title
                     self._store_branch = sess.active_branch or "main"
+                _cfg = getattr(self, "cfg", None)
                 turn = store.append_turn(
                     self._store_sid,
                     role,
                     text,
                     branch_name=self._store_branch or None,
                     checkpoint_id=str(checkpoint_id or ""),
+                    model=str(getattr(_cfg, "model", "") or ""),
+                    profile=str(getattr(_cfg, "active_profile", "") or ""),
                 )
                 if getattr(turn, "branch_name", ""):
                     self._store_branch = str(turn.branch_name)
