@@ -2267,5 +2267,14 @@
   "tui.header.explicit_profile": "Explicit profile",
   "tui.header.dynamic_routing": "Dynamic routing: {mode}",
   "tui.error.predispatch_hint": "Fix the model policy, credentials or endpoint with /profile (or `pdc config`), then retry.",
-  "gui.header.explicit_profile_mode_title": "Your explicit profile '{name}' is in control (selected over '{mode}' policy routing): every dispatch uses this profile."
+  "gui.header.explicit_profile_mode_title": "Your explicit profile '{name}' is in control (selected over '{mode}' policy routing): every dispatch uses this profile.",
+  "settings.import.keep_default": "Keep current default (do not change)",
+  "settings.scan.keep_default_title": "Leave the existing default_profile unchanged when importing",
+  "settings.hosted.keep_default_title": "Leave the existing default_profile unchanged when importing",
+  "settings.provider.rescan": "Rescan & add models",
+  "settings.provider.rescan_title": "Reuse the saved credential and base URL to add more models from this hosted provider",
+  "settings.hosted.rescan_title": "Rescan & Add Models",
+  "settings.hosted.rescan_reuse": "Reusing the saved base URL and credential for this profile — no key re-entry needed.",
+  "settings.hosted.rescan_button": "Rescan",
+  "settings.policy.explicit_profile_note": "Explicit profile (default — uses the model you pick). Policy modes below are optional automatic routing tools."
 }

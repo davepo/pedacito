@@ -245,7 +245,8 @@ NVIDIA NIM, Hugging Face, DeepInfra, Nebius, SambaNova, Hyperbolic, Lambda,
 Perplexity y LiteLLM. Los runtimes locales incluyen LM Studio, Ollama, llama.cpp,
 vLLM, Lemonade/lemond, Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp y
 LocalAI. El diálogo Add Hosted Provider de la GUI conserva su subconjunto estable
-de siete entradas de alta rápida.
+de siete entradas de alta rápida (OpenAI, DeepSeek, Qwen/DashScope, Google
+Gemini, Mistral, OpenRouter y Strata).
 
 La coincidencia de host es exacta: una entrada coincide con su nombre de host o
 con un sufijo delimitado por puntos (`.example.com`, `*.example.com`), nunca con

@@ -337,11 +337,11 @@ TEMPLATE = '''\
 #   [agent]      tool opt-ins, budgets, and autonomous-loop settings
 #   [profiles.X] server/model-specific settings
 #
-# `[profiles.default]` is the fallback when no profile is named. Every key
-# there and in the sections above can be overridden by a profile. Select one
-# with --profile NAME, PEDACITO_PROFILE, or default_profile below.
+# A profile named by `default_profile` below is the default model. Every key
+# in the sections above can be overridden by a profile. Select one with
+# --profile NAME, PEDACITO_PROFILE, or default_profile below.
 #
-# MANDATORY for a local setup: base_url and model in [profiles.default].
+# MANDATORY for a local setup: base_url and model in your profile table.
 # vram_gb is a shared hardware setting below; override it inside a profile only
 # when that model runs on a different GPU. Hosted APIs do not need vram_gb.
 #
@@ -414,6 +414,7 @@ enforce_json_schema = true
 #                           # (sampling keys are stripped for hosted APIs)
 disable_thinking = false
 thinking_suffix = ""
+# step_reasoning_first = true
 # thinking_level = "default"
 # max_thinking_level = "high"
 # allow_orchestrator_thinking_override = true
@@ -718,6 +719,10 @@ interface_lock = true
 # were removed in v0.8.1 (no runtime reader); old files keep loading -- the
 # keys are accepted and ignored.
 
+# Background agents / daemon concurrency: how many agent runs one daemon /
+# parallel session group may run at once (validated 1..16).
+# max_parallel_sessions = 3
+
 # Project scaffolding (`pedacito new`).
 max_new_files = 24
 max_spec_chars = 60000
@@ -725,17 +730,10 @@ max_tokens_plan = 2000
 max_tokens_build = 8000
 
 [profiles.default]
-# The fallback profile. Replace these with your server and model.
+# Example profile: setup replaces this table with one named after your model.
 base_url = "http://localhost:1234/v1"
 model    = "google/gemma-3-27b"
 # modality = ""                 # text | image | audio | embedding (auto = "")
-
-# Every profile-overridable setting, commented at its built-in default.
-# Uncomment only the keys this profile needs; a profile beats [universal],
-# [indexing], and [agent].
-# vram_gb = 8                   # optional per-model hardware override
-# tier = ""                     # tiny | small | medium | large | hosted
-''' + _profile_override_comments() + '''
 
 # --- Local model example (Qwen) --------------------------------------------
 # [profiles.example_qwen]
@@ -1133,6 +1131,13 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # `tier` is a shortcut that applies a preset (tiny, small, medium, large,
 # hosted) underneath the keys you write explicitly. Without `tier`, Pedacito
 # guesses from the model name; set tier = "" to disable guessing.
+#
+# Every profile-overridable setting, commented at its built-in default:
+# vram_gb = 8                   # optional per-model hardware override
+# tier = ""                     # tiny | small | medium | large | hosted
+''' + _profile_override_comments() + '''
+
+
 ''' + _reference_setting_annotations()
 
 
@@ -1157,7 +1162,7 @@ def _is_claude_endpoint(base_url: str, model: str = "") -> bool:
 def interactive_setup(path: Path | None = None, force: bool = False,
                       stdin=input, stdout=None) -> Path:
     """Ask for server, model, hosted-or-local and VRAM, then write the starter
-    template with those values in [profiles.default].
+    template with a model-named profile selected as the default.
 
     An existing file is backed up to <path>.bak. The result is load()-checked
     before being written; raises ConfigError on bad answers."""
@@ -1262,40 +1267,20 @@ def interactive_setup(path: Path | None = None, force: bool = False,
             raise ConfigError(f"tier must be one of {', '.join(PRESET_TIERS)}, got {tier!r}")
         scan_extra = []
 
-    lines = [
-        'default_profile = "default"',
-        "",
-        "[profiles.default]",
-        f"base_url = {_toml_literal(base_url)}",
-        f"model    = {_toml_literal(model)}",
-        f"tier     = {_toml_literal(tier)}",
-    ]
+    from .. import config_editor
+    profile_name = config_editor.model_profile_name(model)
+    extra: dict = {}
     if api_key_env:
-        lines.append(f"api_key_env = {_toml_literal(api_key_env)}")
+        extra["api_key_env"] = api_key_env
     if hosted and not _is_claude_endpoint(base_url, model):
         # Most hosted APIs reject json_schema; Claude's OpenAI-compat endpoint
         # rejects json_object instead, so it must stay at the schema default.
-        lines.append('json_mode = "object"   # hosted APIs lack llama.cpp schemas')
-    body = TEMPLATE.replace(
-        '''[profiles.default]
-# The fallback profile. Replace these with your server and model.
-base_url = "http://localhost:1234/v1"
-model    = "google/gemma-3-27b"
-''',
-        "[profiles.default]\n" + "\n".join(lines[3:]) + "\n")
-    if not hosted:
-        body = body.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
-    # The starter selects the generated default profile explicitly; the
-    # reference template documents "" (the built-in default) instead.
-    body = body.replace('# default_profile = ""',
-                        'default_profile = "default"', 1)
-    # Fallback if the template shape changes: still write a valid file.
-    if body == TEMPLATE:
-        body = "\n".join(lines) + \
-            ("" if hosted else f"\n\n[universal]\nvram_gb = {vram_gb}\n")
+        extra["json_mode"] = "object"
+    body, profile_name = config_editor.starter_config_text(
+        base_url, model, profile_name=profile_name, tier=tier,
+        vram_gb=None if hosted else vram_gb, extra=extra, template=TEMPLATE)
 
     if scan_extra:
-        from .. import config_editor
         entries = [{"model": mid, "base_url": scan_url,
                     "server_label": scan_label,
                     "tier": _endpoints._guess_tier(mid, {"model": mid,
@@ -1326,8 +1311,9 @@ model    = "google/gemma-3-27b"
     say(f"Wrote {p}")
     if scan:
         say(f"  server   = {scan_label}  ({scan_url})")
-        say(f"  profiles = {len(scan_ids)} model(s); default = {scan_ids[0]}")
-        say(f"  vram_gb  = {vram_gb}")
+        say(f"  profiles = {len(scan_ids)} model(s); default = {profile_name}")
+        if not hosted:
+            say(f"  vram_gb  = {vram_gb}")
     else:
         say(f"  base_url = {base_url}")
         say(f"  model    = {model}")

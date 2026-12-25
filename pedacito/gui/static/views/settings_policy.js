@@ -3,6 +3,7 @@
 import { PDC } from '../app.js';
 
 const h = (...args) => PDC.h(...args);
+const t = (key, vars, fb) => (PDC.t ? PDC.t(key, vars, fb) : (fb !== undefined ? fb : key));
 const MODE_ORDER = ['economy', 'balanced', 'performance', 'fixed_model', 'hybrid', 'custom'];
 const MODE_LABELS = {
   economy: 'Economy',
@@ -354,7 +355,7 @@ function paintModeDetail(box, mode) {
     h('b', { text: 'Mode preview: ' + (spec.label || MODE_LABELS[mode] || mode || 'None') }),
     h('span', { class: 'muted small-text', text: mode ? (' (' + mode + ')') : '' })));
   if (!mode) {
-    box.appendChild(h('div', { class: 'muted small-text', text: 'No policy mode selected (legacy routing). Pick one of the six modes below.' }));
+    box.appendChild(h('div', { class: 'muted small-text', text: t('settings.policy.explicit_profile_note', null, 'Explicit profile (default — uses the model you pick). Policy modes below are optional automatic routing tools.') }));
     return;
   }
   function line(label, value) {
@@ -390,7 +391,7 @@ function paintResult(box) {
     const mode = POLICY.draft && POLICY.draft.mode;
     box.appendChild(h('div', { class: 'policy-kv muted', text: mode
       ? 'No saved resolution yet for this draft mode; press Preview policy.'
-      : 'No policy mode configured (legacy routing). Select one of the six modes to preview.' }));
+      : t('settings.policy.explicit_profile_note', null, 'Explicit profile (default — uses the model you pick). Policy modes below are optional automatic routing tools.') }));
   } else {
     const allowed = !!resolved.allowed;
     box.appendChild(h('div', { class: 'policy-kv' },
@@ -676,7 +677,7 @@ export function policyPanel(ctx) {
     else if (POLICY.message) msg = POLICY.message;
     else if (dirty) msg = 'Unsaved changes.';
     else if (POLICY.data && POLICY.data.mode) msg = 'Saved policy: ' + String(POLICY.data.mode) + '.';
-    else msg = 'No policy mode saved (legacy routing).';
+    else msg = t('settings.policy.explicit_profile_note', null, 'Explicit profile (default — uses the model you pick). Policy modes below are optional automatic routing tools.');
     statusEl.textContent = msg;
     statusEl.className = 'policy-status small-text ' + (
       POLICY.conflict || POLICY.error ? 'policy-bad'

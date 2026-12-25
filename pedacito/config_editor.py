@@ -1374,16 +1374,96 @@ def rename_profile(text: str, old_name: str, new_name: str) -> str:
     return out
 
 
-def new_user_config(base_url: str, model: str, vram_gb: int | None) -> str:
-    """The starter template with the connection filled in."""
-    text = config_mod.TEMPLATE
+PROFILE_NAME_MAX = 32
+PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+
+
+def sanitize_profile_name(raw_name: str) -> str:
+    """Sanitize a model-derived profile name while keeping a human `org/path`
+    slash (which is refused loudly on import instead of silently rewritten)."""
+    s = str(raw_name or "").strip().lower()
+    s = re.sub(r"[^a-z0-9_/-]+", "_", s)
+    s = re.sub(r"[-_]{2,}", lambda m: m.group(0)[0], s)
+    s = s.strip("-_")
+    while len(s) > 4 and s.endswith(("-gguf", "_gguf")):
+        s = s[: -len("-gguf")].strip("-_")
+    if len(s) > PROFILE_NAME_MAX:
+        s = s[:PROFILE_NAME_MAX].strip("-_")
+    return s
+
+
+def model_profile_name(model_id: str, taken=None, server_label: str = "") -> str:
+    """The sanitized, unique profile name derived from a model id.
+
+    Used by every first-run wizard and scan so a model never lands under the
+    generic legacy name `default`."""
+    taken_set = set(taken or ())
+    base = sanitize_profile_name(
+        short_name(model_id, taken_set, server_label)) or "model"
+    base = base.replace("/", "_").lstrip("-_")
+    if not base:
+        base = "model"
+    while base and not PROFILE_NAME_RE.fullmatch(base):
+        base = re.sub(r"[^A-Za-z0-9_-]+", "_", base).strip("-_")[:PROFILE_NAME_MAX]
+        if not base:
+            base = "model"
+            break
+    name = base
+    i = 2
+    while name in taken_set:
+        tail = "_%d" % i
+        name = base[:PROFILE_NAME_MAX - len(tail)].strip("-_") + tail
+        i += 1
+    return name
+
+
+def starter_config_text(
+    base_url: str,
+    model: str,
+    *,
+    profile_name: str = "",
+    tier: str = "",
+    vram_gb: int | None = None,
+    extra: dict | None = None,
+    template: str | None = None,
+) -> tuple[str, str]:
+    """Build a clean first-run config whose profile is named after the model.
+
+    The huge commented profile-key reference lives in REFERENCE_TEMPLATE, not
+    in the starter table, so the generated config stays compact. Returns
+    ``(text, profile_name)`` with ``default_profile`` pointing at the model
+    profile.
+    """
+    template = template if template is not None else config_mod.TEMPLATE
+    name = profile_name or model_profile_name(model)
     values: dict = {"base_url": base_url, "model": model}
-    text = set_values(text, values, profile="default")
+    if tier:
+        values["tier"] = tier
+    for k, v in (extra or {}).items():
+        if v is not None and v != "":
+            values[k] = v
+    lines = [f"[{table_name('profiles', name)}]"]
+    lines += [f"{k} = {literal(v)}" for k, v in values.items()]
+    marker = "[profiles.default]\n"
+    idx = template.find(marker)
+    if idx != -1:
+        end = template.find("\n\n", idx)
+        if end == -1:
+            end = len(template)
+        text = template[:idx] + "\n".join(lines) + template[end:]
+    else:
+        text = template.rstrip("\r\n") + "\n\n" + "\n".join(lines) + "\n"
+    text = set_values(text, {"default_profile": name})
     if vram_gb:
         text = set_values(text, {"vram_gb": int(vram_gb)})
-    # The starter picks the generated profile explicitly; the reference
-    # template documents the built-in "" default instead.
-    text = set_values(text, {"default_profile": "default"})
+    validate_text(text, "starter config")
+    return text, name
+
+
+def new_user_config(base_url: str, model: str, vram_gb: int | None) -> str:
+    """The starter template with a clean model-named profile."""
+    text, _name = starter_config_text(
+        base_url, model, tier="", vram_gb=vram_gb or None)
     return text
 
 
@@ -1785,7 +1865,7 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
         key = (_norm_url(base), model)
         if key in existing:
             continue
-        name = short_name(model, taken, entry.get("server_label", ""))
+        name = model_profile_name(model, taken, entry.get("server_label", ""))
         taken.add(name)
         existing[key] = name
         values: dict = {}
@@ -1819,7 +1899,8 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
                 values["context_tokens"] = entry["context_tokens"]
         skip_keys = ("tier", "vram_gb", "context_tokens") if is_image else ()
         for k in ("base_url", "model", "modality", "tier", "vram_gb",
-                  "provider", "api_key_env",
+                  "provider", "api_key", "api_key_env", "api_key_ref",
+                  "api_key_keyring",
                   "labels", "recipe",
                   "prompt_cache", "json_mode", "tool_mode"):
             if k in skip_keys:

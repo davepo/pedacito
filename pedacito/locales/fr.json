@@ -2267,5 +2267,14 @@
   "tui.header.explicit_profile": "Profil explicite",
   "tui.header.dynamic_routing": "Routage dynamique : {mode}",
   "tui.error.predispatch_hint": "Corrige la politique de modèles, les identifiants ou le point de terminaison avec /profile (ou `pdc config`), puis réessaie.",
-  "gui.header.explicit_profile_mode_title": "Ton profil explicite '{name}' a le contrôle (préféré au routage de politique '{mode}') : chaque envoi utilise ce profil."
+  "gui.header.explicit_profile_mode_title": "Ton profil explicite '{name}' a le contrôle (préféré au routage de politique '{mode}') : chaque envoi utilise ce profil.",
+  "settings.import.keep_default": "Conserver le profil par défaut actuel (ne pas modifier)",
+  "settings.scan.keep_default_title": "Laisser default_profile inchangé lors de l’import",
+  "settings.hosted.keep_default_title": "Laisser default_profile inchangé lors de l’import",
+  "settings.provider.rescan": "Analyser à nouveau et ajouter des modèles",
+  "settings.provider.rescan_title": "Réutiliser les identifiants et l’URL de base enregistrés pour ajouter d’autres modèles de ce fournisseur hébergé",
+  "settings.hosted.rescan_title": "Analyser à nouveau et ajouter des modèles",
+  "settings.hosted.rescan_reuse": "Réutilisation de l’URL de base et des identifiants enregistrés pour ce profil — aucune clé à ressaisir.",
+  "settings.hosted.rescan_button": "Analyser à nouveau",
+  "settings.policy.explicit_profile_note": "Profil explicite (par défaut — utilise le modèle que vous choisissez). Les modes de politique ci-dessous sont des outils facultatifs de routage automatique."
 }

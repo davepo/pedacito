@@ -251,7 +251,7 @@ def test_discovery_runtime_ids_come_from_the_same_registry():
 def test_settings_api_uses_the_registry_presets():
     assert settings_api.CLOUD_PROVIDERS == providers.provider_presets()
     assert [p["id"] for p in settings_api.CLOUD_PROVIDERS] == [
-        "anthropic", "openai", "deepseek", "qwen", "gemini", "openrouter",
+        "mistral", "openai", "deepseek", "qwen", "gemini", "openrouter",
         "strata"]
     for preset in settings_api.CLOUD_PROVIDERS:
         assert "api_key" not in preset

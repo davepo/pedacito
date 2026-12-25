@@ -47,7 +47,7 @@ Pedacito se comunica con cualquier servidor que tenga una API `/v1` compatible c
 - **Lemonade Server:** inicia el servidor y carga un modelo. Usa la URL base que
   muestra.
 - **llama.cpp:** inicia `llama-server` con tu modelo. Usa la URL que imprime.
-- **Una API alojada** (Claude, ChatGPT, DeepSeek, Qwen, Gemini, OpenRouter): necesitas
+- **Una API alojada** (ChatGPT, DeepSeek, Qwen, Gemini, Mistral, OpenRouter): necesitas
   una clave de API. Colócala en una variable de entorno, como `DEEPSEEK_API_KEY`, y
   Pedacito la lee desde ahí para que la clave no quede en tu archivo de configuración.
 
@@ -122,7 +122,7 @@ deshabilitado: la calibración es solo para modelos locales; los modelos alojado
 automáticamente los valores por defecto de la tabla del proveedor.
 
 **Desde un proveedor alojado.** En la misma pestaña (o **⚙ Settings → Providers & API Keys**), haz clic en **+ Add Hosted Provider**.
-Elige un preajuste: **Claude (Anthropic)**, **ChatGPT (OpenAI)**, **DeepSeek**,
+Elige un preajuste: **Mistral**, **ChatGPT (OpenAI)**, **DeepSeek**,
 **Qwen (DashScope)**, **Google Gemini** u **OpenRouter**. Guarda las claves en el llavero de tu SO como ranuras de credenciales con nombre (`api_key_ref` + `billing_mode`, inspeccionables con `pdc config --keys`), o
 indica la variable de entorno que la contiene. Pedacito se conecta al proveedor,
 lista sus modelos e importa los que marques, un perfil por cada uno.

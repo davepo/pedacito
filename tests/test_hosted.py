@@ -43,7 +43,10 @@ def test_interactive_setup_writes_api_key_env_not_a_secret(tmp_path, monkeypatch
     config_mod.interactive_setup(path=p, force=True, stdout=io.StringIO())
     raw = p.read_text(encoding="utf-8")
     assert 'api_key_env = "ANTHROPIC_KEY"' in raw
-    prof = tomllib.loads(raw)["profiles"]["default"]
+    parsed = tomllib.loads(raw)
+    assert parsed["default_profile"] == "claude-x"
+    assert "[profiles.default]" not in raw
+    prof = parsed["profiles"]["claude-x"]
     assert prof["api_key_env"] == "ANTHROPIC_KEY"
     assert "api_key" not in prof          # no raw secret written
 

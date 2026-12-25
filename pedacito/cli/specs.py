@@ -1467,6 +1467,12 @@ COMMAND_SPECS = [
         arg(("--api-key-env",), metavar="VAR",
             help="environment variable holding the API key "
                  "(hosted servers only)"),
+        arg(("--provider",), metavar="ID",
+            help="rescan an already-configured hosted provider (profile name "
+                 "or provider id), reusing its saved base_url and credential"),
+        arg(("--keep-default",), dest="keep_default", action="store_true",
+            help="keep the current default_profile (do not change it) when "
+                 "importing scanned models"),
         arg(("--match",), metavar="PATTERN",
             help="only consider models whose id matches (fnmatch)"),
         mutex(

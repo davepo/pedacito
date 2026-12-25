@@ -380,7 +380,7 @@ def test_announce_interactive_prints_numbered_choices(capsys):
 def test_run_setup_hosted_provider_writes_no_vram(monkeypatch, tmp_path):
     _isolate_hw(monkeypatch)
     target = tmp_path / "config.toml"
-    answers = iter(["2", "1", "", "DEEPSEEK_API_KEY", "y"])
+    answers = iter(["2", "3", "", "DEEPSEEK_API_KEY", "y"])
     res = setup_wizard.run_setup(
         config_path=target, input_fn=lambda prompt="": next(answers))
     assert res["ok"] is True
@@ -388,7 +388,9 @@ def test_run_setup_hosted_provider_writes_no_vram(monkeypatch, tmp_path):
     assert res["config"]["hosted"] is True
     assert res["calibration"]["skipped"] is True
     body = tomllib.loads(target.read_text(encoding="utf-8"))
-    prof = body["profiles"]["default"]
+    assert body["default_profile"] == "deepseek-chat"
+    assert "[profiles.default]" not in target.read_text(encoding="utf-8")
+    prof = body["profiles"]["deepseek-chat"]
     assert prof["tier"] == "hosted"
     assert prof["api_key_env"] == "DEEPSEEK_API_KEY"
     assert "vram_gb" not in prof
@@ -422,7 +424,8 @@ def test_interactive_setup_hosted_claude_skips_vram_and_json_mode(
     from pedacito.config import interactive_setup
     interactive_setup(target, force=False)
     body = tomllib.loads(target.read_text(encoding="utf-8"))
-    prof = body["profiles"]["default"]
+    assert body["default_profile"] == "claude-sonnet-4-5"
+    prof = body["profiles"]["claude-sonnet-4-5"]
     assert prof["tier"] == "hosted"
     assert prof["api_key_env"] == "ANTHROPIC_API_KEY"
     assert "vram_gb" not in prof
@@ -441,7 +444,8 @@ def test_interactive_setup_hosted_deepseek_writes_json_object(
     from pedacito.config import interactive_setup
     interactive_setup(target, force=False)
     body = tomllib.loads(target.read_text(encoding="utf-8"))
-    prof = body["profiles"]["default"]
+    assert body["default_profile"] == "deepseek-chat"
+    prof = body["profiles"]["deepseek-chat"]
     assert prof["tier"] == "hosted"
     assert "vram_gb" not in prof
     assert prof["json_mode"] == "object"  # non-Claude hosted API

@@ -1582,10 +1582,11 @@ def manual_setup_path(os_or_hw=None, *, rec=None, config_path=None,
                    or _RUNTIME_FIXED_URLS.get(
                        runtime, "http://127.0.0.1:11434/v1"))
     vram = rec_dict.get("vram_gb")
+    profile_name = config_editor.model_profile_name(model)
     lines = [
-        'default_profile = "default"',
+        f'default_profile = {config_editor.literal(profile_name)}',
         "",
-        "[profiles.default]",
+        f"[profiles.{profile_name}]",
         f"base_url = {config_editor.literal(base_url)}",
         f"model    = {config_editor.literal(model)}",
         f"tier     = {config_editor.literal(tier)}",
@@ -1829,42 +1830,26 @@ def _write_setup_config(
     }
     try:
         if not existing.strip():
-            text = config.TEMPLATE
-            # Replace the example [profiles.default] block cleanly if present.
-            sample = (
-                '[profiles.default]\n'
-                '# The fallback profile. Replace these with your server and model.\n'
-                'base_url = "http://localhost:1234/v1"\n'
-                'model    = "google/gemma-3-27b"\n'
-            )
-            lines = [
-                "[profiles.default]",
-                f"base_url = {config_editor.literal(base_url)}",
-                f"model    = {config_editor.literal(model)}",
-                f"tier     = {config_editor.literal(tier)}",
-            ]
-            if provider:
-                lines.append(f"provider = {config_editor.literal(provider)}")
-            lines.append(f"vram_gb  = {vram_gb}")
-            if sample in text:
-                text = text.replace(sample, "\n".join(lines) + "\n", 1)
-                text = text.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
-                text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
-                profile_name = "default"
-            else:
-                text = config_editor.upsert_profiles(text, [entry])
-                _flat, profiles = config_editor.validate_text(text, target.as_posix())
-                profile_name = next(iter(profiles), "default")
+            extra: dict = {"provider": provider} if provider else {}
+            text, profile_name = config_editor.starter_config_text(
+                base_url, model, tier=tier, vram_gb=vram_gb,
+                extra=extra, template=config.TEMPLATE)
         else:
             text = config_editor.upsert_profiles(existing, [entry])
             _flat, profiles = config_editor.validate_text(text, target.as_posix())
             norm_target = servers.normalize_url(base_url)
-            profile_name = "default"
+            profile_name = ""
             for pname, body in profiles.items():
                 p_url = str(body.get("base_url") or _flat.get("base_url") or "")
                 if str(body.get("model") or "") == model and servers.normalize_url(p_url) == norm_target:
                     profile_name = pname
                     break
+            if not profile_name:
+                profile_name = next(iter(profiles), "default")
+            current_default = str(_flat.get("default_profile") or "").strip()
+            if not current_default or current_default not in profiles:
+                text = config_editor.set_values(
+                    text, {"default_profile": profile_name})
 
         if offline:
             text = config_editor.set_values(
@@ -1908,7 +1893,7 @@ def _hosted_presets() -> tuple[dict, ...]:
 
 def _prompt_hosted_provider(ask_fn) -> dict:
     """Interactive step-1 Hosted Provider onboarding (CLI-02 / F-04): pick a
-    provider preset (DeepSeek, Gemini, Anthropic, OpenAI, Qwen/DashScope,
+    provider preset (Mistral, DeepSeek, Gemini, OpenAI, Qwen/DashScope,
     OpenRouter, or a custom OpenAI-compatible URL), a model, and an
     `api_key_env` or OS keyring credential slot -- never asking for GPU VRAM."""
     presets = _hosted_presets()
@@ -2022,42 +2007,31 @@ def _write_hosted_config(
 
     try:
         if not existing.strip():
-            text = config.TEMPLATE
-            sample = (
-                '[profiles.default]\n'
-                '# The fallback profile. Replace these with your server and model.\n'
-                'base_url = "http://localhost:1234/v1"\n'
-                'model    = "google/gemma-3-27b"\n'
-            )
-            lines = [
-                "[profiles.default]",
-                f"base_url = {config_editor.literal(base_url)}",
-                f"model    = {config_editor.literal(model)}",
-                'tier     = "hosted"',
-            ]
+            extra: dict = {}
             if provider:
-                lines.append(f"provider = {config_editor.literal(provider)}")
+                extra["provider"] = provider
             if api_key_env:
-                lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
+                extra["api_key_env"] = api_key_env
             elif api_key_ref:
-                lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
-            if sample in text:
-                text = text.replace(sample, "\n".join(lines) + "\n", 1)
-                text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
-                profile_name = "default"
-            else:
-                text = config_editor.upsert_profiles(text, [entry])
-                _flat, profiles = config_editor.validate_text(text, target.as_posix())
-                profile_name = next(iter(profiles), "default")
+                extra["api_key_ref"] = api_key_ref
+            text, profile_name = config_editor.starter_config_text(
+                base_url, model, tier="hosted", vram_gb=None,
+                extra=extra, template=config.TEMPLATE)
         else:
             text = config_editor.upsert_profiles(existing, [entry])
             _flat, profiles = config_editor.validate_text(text, target.as_posix())
-            profile_name = "default"
+            profile_name = ""
             for pname, body in profiles.items():
                 if str(body.get("model") or "") == model \
                         and str(body.get("base_url") or "") == base_url:
                     profile_name = pname
                     break
+            if not profile_name:
+                profile_name = next(iter(profiles), "default")
+            current_default = str(_flat.get("default_profile") or "").strip()
+            if not current_default or current_default not in profiles:
+                text = config_editor.set_values(
+                    text, {"default_profile": profile_name})
 
         if credential and isinstance(credential, dict) and credential.get("id"):
             text = config_editor._set_table_values(

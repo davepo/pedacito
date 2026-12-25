@@ -27,10 +27,10 @@ def test_setup_scan_adds_a_profile_per_model(tmp_path, monkeypatch):
     p = tmp_path / "config.toml"
     config_mod.interactive_setup(path=p, force=True, stdout=io.StringIO())
     data = tomllib.loads(p.read_text(encoding="utf-8"))
-    # the first model is the default; the rest get their own profiles
-    assert set(data["profiles"]) == {"default", "llama3-8b", "tiny-3b"}
-    assert data["default_profile"] == "default"
-    assert data["profiles"]["default"]["model"] == "qwen3:14b"
+    # the first model names the default profile; the rest get their own
+    assert set(data["profiles"]) == {"qwen3-14b", "llama3-8b", "tiny-3b"}
+    assert data["default_profile"] == "qwen3-14b"
+    assert data["profiles"]["qwen3-14b"]["model"] == "qwen3:14b"
     # the result loads cleanly
     cfg = config_mod.load(explicit=p, use_env=False, require_hardware=False,
                           warn_budgets=False)
@@ -56,7 +56,8 @@ def test_setup_single_model_still_works(tmp_path, monkeypatch):
     p = tmp_path / "config.toml"
     config_mod.interactive_setup(path=p, force=True, stdout=io.StringIO())
     data = tomllib.loads(p.read_text(encoding="utf-8"))
-    prof = data["profiles"]["default"]
+    assert data["default_profile"] == "qwen3-14b"
+    prof = data["profiles"]["qwen3-14b"]
     assert prof["model"] == "qwen3:14b"
 
 

@@ -139,7 +139,9 @@ def test_manual_setup_path_has_snippet_and_offline_commands():
     plan = setup_wizard.recommend_configuration(_hw())
     manual = setup_wizard.manual_setup_path(
         "linux", rec=plan["recommended"], offline_dir="/tmp/offline")
-    assert "[profiles.default]" in manual["config_snippet"]
+    assert "[profiles.qwen2_5-coder-7b]" in manual["config_snippet"]
+    assert 'default_profile = "qwen2_5-coder-7b"' in manual["config_snippet"]
+    assert "[profiles.default]" not in manual["config_snippet"]
     assert "qwen2.5-coder:7b" in manual["config_snippet"]
     assert "pdc config --check" in manual["verify_commands"]
     assert any("setup --offline" in c for c in manual["offline_commands"])

@@ -244,7 +244,8 @@ Together, Cerebras, Fireworks, MiniMax, Z.ai/GLM, NVIDIA NIM, Hugging Face,
 DeepInfra, Nebius, SambaNova, Hyperbolic, Lambda, Perplexity and LiteLLM. Local
 runtimes include LM Studio, Ollama, llama.cpp, vLLM, Lemonade/lemond,
 Strata/Avalon, MLX-LM, SGLang, TabbyAPI, KoboldCpp and LocalAI. The GUI's Add
-Hosted Provider dialog keeps its stable seven-entry quick-add subset.
+Hosted Provider dialog keeps its stable seven-entry quick-add subset (OpenAI,
+DeepSeek, Qwen/DashScope, Google Gemini, Mistral, OpenRouter and Strata).
 
 Host matching is exact: an entry matches its hostname or a dot-boundary suffix
 (`.example.com`, `*.example.com`), never a substring. `notapi.openai.com`,

@@ -47,7 +47,7 @@ Pedacito talks to any server with an OpenAI-compatible `/v1` API.
 - **Lemonade Server:** start the server and load a model. Use the base URL it
   shows.
 - **llama.cpp:** start `llama-server` with your model. Use the URL it prints.
-- **A hosted API** (Claude, ChatGPT, DeepSeek, Qwen, Gemini, OpenRouter): you need
+- **A hosted API** (ChatGPT, DeepSeek, Qwen, Gemini, Mistral, OpenRouter): you need
   an API key. Put it in an environment variable, such as `DEEPSEEK_API_KEY`, and
   Pedacito reads it from there so the key stays out of your config file.
 
@@ -123,7 +123,7 @@ disabled — calibration is only for local models; hosted models use
 provider-table defaults automatically.
 
 **From a hosted provider.** In the same tab (or **⚙ Settings → Providers & API Keys**), click **+ Add Hosted Provider**.
-Choose a preset: **Claude (Anthropic)**, **ChatGPT (OpenAI)**, **DeepSeek**,
+Choose a preset: **Mistral**, **ChatGPT (OpenAI)**, **DeepSeek**,
 **Qwen (DashScope)**, **Google Gemini**, or **OpenRouter**. Store keys in your OS keyring as named credential slots (`api_key_ref` + `billing_mode`, inspectable with `pdc config --keys`), or
 name the environment variable that holds it. Pedacito connects to the provider,
 lists its models, and imports the ones you tick, one profile each.

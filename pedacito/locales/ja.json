@@ -2267,5 +2267,14 @@
   "tui.header.explicit_profile": "明示的プロファイル",
   "tui.header.dynamic_routing": "動的ルーティング: {mode}",
   "tui.error.predispatch_hint": "/profile（または `pdc config`）でモデルポリシー・資格情報・エンドポイントを修正してから再試行してください。",
-  "gui.header.explicit_profile_mode_title": "明示的に選択したプロファイル '{name}' が制御権を持ちます（'{mode}' のポリシールーティング優先）。すべての送信はこのプロファイルを使用します。"
+  "gui.header.explicit_profile_mode_title": "明示的に選択したプロファイル '{name}' が制御権を持ちます（'{mode}' のポリシールーティング優先）。すべての送信はこのプロファイルを使用します。",
+  "settings.import.keep_default": "現在のデフォルトを維持（変更しない）",
+  "settings.scan.keep_default_title": "インポート時に既存の default_profile を変更しない",
+  "settings.hosted.keep_default_title": "インポート時に既存の default_profile を変更しない",
+  "settings.provider.rescan": "再スキャンしてモデルを追加",
+  "settings.provider.rescan_title": "保存済みの認証情報とベース URL を再利用して、このホスト型プロバイダーのモデルを追加します",
+  "settings.hosted.rescan_title": "再スキャンしてモデルを追加",
+  "settings.hosted.rescan_reuse": "このプロファイルに保存されたベース URL と認証情報を再利用します — キーの再入力は不要です。",
+  "settings.hosted.rescan_button": "再スキャン",
+  "settings.policy.explicit_profile_note": "明示プロファイル（既定 — 選択したモデルを使用）。以下のポリシーモードは任意の自動ルーティングツールです。"
 }

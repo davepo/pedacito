@@ -1132,7 +1132,7 @@ def create_hosted_config(
     """GUI first-run Hosted Provider onboarding (GUI-01 / N2): atomically
     verify (when requested), stage a named credential slot in the OS keyring
     if ``api_key`` is supplied, and write ``USER_CONFIG`` with a hosted
-    ``[profiles.default]`` WITHOUT ``vram_gb``. A plaintext key is never written
+    model-named profile WITHOUT ``vram_gb``. A plaintext key is never written
     to ``config.toml``, and any failure rolls back this attempt's staged
     credential and leaves no blocking ``config.toml``."""
     from .. import secrets_store
@@ -1178,30 +1178,16 @@ def create_hosted_config(
             raise ConfigError("The provider did not report that model ID. "
                               "Check the model name before saving.")
 
-    sample = (
-        '[profiles.default]\n'
-        '# The fallback profile. Replace these with your server and model.\n'
-        'base_url = "http://localhost:1234/v1"\n'
-        'model    = "google/gemma-3-27b"\n'
-    )
-    lines = [
-        "[profiles.default]",
-        f"base_url = {config_editor.literal(base_url)}",
-        f"model    = {config_editor.literal(model)}",
-        'tier     = "hosted"',
-    ]
+    extra: dict = {}
     if provider:
-        lines.append(f"provider = {config_editor.literal(provider)}")
+        extra["provider"] = provider
     if api_key_env:
-        lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
+        extra["api_key_env"] = api_key_env
     elif api_key_ref:
-        lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
-    text = config_mod.TEMPLATE
-    if sample in text:
-        text = text.replace(sample, "\n".join(lines) + "\n", 1)
-        text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
-    else:
-        text = "\n".join(lines) + "\n"
+        extra["api_key_ref"] = api_key_ref
+    text, _profile_name = config_editor.starter_config_text(
+        base_url, model, tier="hosted", vram_gb=None, extra=extra,
+        template=config_mod.TEMPLATE)
 
     if api_key:
         spec = {
@@ -2449,40 +2435,15 @@ _MAX_PROFILE_NAME = 32
 
 
 def _sanitize_profile_name(raw_name: str) -> str:
-    """Harden a profile name so version numbers survive the round trip.
-
-    Model ids carry things a profile name may not: `qwen3.8-27b` smuggles a
-    dot, `glm-4.7-flash:latest` a colon, `mistral@7b` an at-sign. Each run of
-    characters outside `[a-z 0-9 _ -]` becomes one `_` (`3.8` -> `3_8`), the
-    name is lower-cased, repeated and dangling separators are collapsed and
-    trimmed, a redundant `-gguf`/`_gguf` tail is dropped, and the result is
-    capped at `_MAX_PROFILE_NAME`. A `/` is deliberately left untouched: it
-    marks a name a human typed (an org path or a slip), and the import check
-    should refuse that loudly instead of guessing a rewrite.
-    """
-    s = str(raw_name or "").strip().lower()
-    s = re.sub(r"[^a-z0-9_/-]+", "_", s)
-    s = re.sub(r"[-_]{2,}", lambda m: m.group(0)[0], s)
-    s = s.strip("-_")
-    while len(s) > 4 and s.endswith(("-gguf", "_gguf")):
-        s = s[: -len("-gguf")].strip("-_")
-    if len(s) > _MAX_PROFILE_NAME:
-        s = s[:_MAX_PROFILE_NAME].strip("-_")
-    return s
+    """Harden a profile name so version numbers survive the round trip
+    (delegates to `config_editor.sanitize_profile_name`)."""
+    return config_editor.sanitize_profile_name(raw_name)
 
 
 def _suggest_profile_name(model_id: str, taken: set, label: str = "") -> str:
-    """The scan's suggested profile name: `config_editor.short_name`'s slug,
-    sanitized (version dots and all), and made unique with `_2`, `_3`, ... if
-    two ids collapse to the same slug."""
-    base = _sanitize_profile_name(config_editor.short_name(model_id, taken,
-                                                           label)) or "model"
-    name = base
-    i = 2
-    while name in taken:
-        tail = "_%d" % i
-        name = base[:_MAX_PROFILE_NAME - len(tail)].strip("-_") + tail
-        i += 1
+    """The scan's suggested profile name derived from the model id, made
+    unique against `taken` with `_2`, `_3`, ... on collisions."""
+    name = config_editor.model_profile_name(model_id, taken, label)
     taken.add(name)
     return name
 
@@ -2588,7 +2549,10 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
             models_out.append(row)
         servers_out.append({"provider": label, "base_url": base_url,
                             "models": rows})
-    return {"servers": servers_out, "models": models_out}
+    default_profile, keep_default = _default_profile_state("user")
+    return {"servers": servers_out, "models": models_out,
+            "default_profile": default_profile,
+            "keep_default": bool(keep_default)}
 
 
 def _read_config_text(path: Path) -> str:
@@ -2895,6 +2859,9 @@ def add_provider_preset(body: dict) -> dict:
     # rejects json_object and cannot cache).
     from .. import providers
     values.update(providers.profile_overrides(preset["base_url"], model))
+    preset_pid = str(preset.get("id") or "").strip().lower()
+    if preset_pid and providers.provider_by_id(preset_pid) is not None:
+        values["provider"] = preset_pid
     if api_key:
         values["api_key"] = api_key
     elif api_key_env:
@@ -2969,23 +2936,7 @@ def _clean_model_id(raw) -> str:
 
 
 def _probe_headers(preset_id: str, base_url: str, key: str) -> dict:
-    low_url = str(base_url or "").lower()
-    if (preset_id == "anthropic" or "anthropic.com" in low_url) \
-            and "/openai" not in low_url:
-        return {
-            "x-api-key": key,
-            "anthropic-version": _ANTHROPIC_VERSION,
-            "Accept": "application/json",
-        }
-    if (preset_id == "gemini" or "generativelanguage.googleapis.com" in low_url) \
-            and "/openai" not in low_url:
-        # Google's native /v1beta/models rejects Authorization: Bearer <API_KEY>
-        # with HTTP 401 (expects OAuth2 for Bearer); send x-goog-api-key only.
-        return {
-            "x-goog-api-key": key,
-            "Accept": "application/json",
-        }
-    return {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    return providers.probe_headers(preset_id, base_url, key)
 
 
 def _pos_int(val) -> int:
@@ -3093,6 +3044,20 @@ def _existing_profile_index(which: str) -> tuple[set, set]:
     imported = {(_norm_url(b.get("base_url", flat.get("base_url", ""))),
                  str(b.get("model") or "")) for b in profiles.values()}
     return set(profiles), imported
+
+
+def _default_profile_state(which: str = "user") -> tuple[str, bool]:
+    """The currently valid default profile name (if any) for keep-default UI."""
+    try:
+        flat, profiles = settings.validate_text(_read_text(config_path(which)))
+    except (ConfigError, OSError):
+        return "", False
+    dp = str(flat.get("default_profile") or "").strip()
+    if dp and dp in profiles:
+        return dp, True
+    if not dp and "default" in profiles:
+        return "default", True
+    return "", False
 
 
 def _provider_rows(items, base_url: str, taken: set, imported: set,
@@ -3260,26 +3225,146 @@ def probe_provider(body: dict) -> dict:
             model_catalog.refresh_catalog(force=False, cfg=cfg)
 
     if error:
+        default_profile, keep_default = _default_profile_state(which)
         return {
             "ok": False,
             "verified": False,
             "error": error,
             "base_url": base_url,
+            "preset": pid,
+            "default_profile": default_profile,
+            "keep_default": bool(keep_default),
             "models": _provider_rows(
                 [{"id": m} for m in (preset or {}).get("models", [])],
                 base_url, taken, imported, preset=preset,
             ),
         }
+    default_profile, keep_default = _default_profile_state(which)
     return {
         "ok": True,
         "verified": True,
         "base_url": base_url,
         "preset": pid,
+        "default_profile": default_profile,
+        "keep_default": bool(keep_default),
         "models": _provider_rows(
             items, base_url, taken, imported,
             preset=preset, native_meta=native_meta,
         ),
     }
+
+
+def rescan_provider(body: dict | None = None) -> dict:
+    """``POST /api/providers/rescan``: probe an already-configured hosted
+    provider by reusing its saved ``base_url`` and credential (env, keyring,
+    named slot or inline), never echoing the secret. Returns live model rows
+    with ``already_imported`` flags and the keep-default state."""
+    from .. import model_catalog
+
+    body = body or {}
+    which = "project" if str(body.get("file") or "user") == "project" else "user"
+    path = config_path(which)
+    try:
+        flat, profiles = settings.validate_text(_read_text(path))
+    except (ConfigError, OSError) as exc:
+        raise ConfigError(f"Cannot read {path}: {exc}") from exc
+    query = str(body.get("profile") or body.get("provider")
+                or body.get("provider_id") or "").strip()
+    found = providers.find_configured_profile(flat, profiles, query)
+    if found is None:
+        if query:
+            raise ConfigError(f"no configured hosted provider matches {query!r}")
+        raise ConfigError("No configured hosted provider to rescan.")
+    profile_name, profile_body, pid = found
+    base_url = str(body.get("base_url")
+                   or profile_body.get("base_url")
+                   or flat.get("base_url") or "").strip()
+    if not base_url:
+        raise ConfigError("That profile has no base_url to probe.")
+    if _url_origin(base_url) is None:
+        raise ConfigError("Provider base URL must use http or https.")
+    preset = None
+    for p in CLOUD_PROVIDERS:
+        if p["id"] == pid or p["base_url"].rstrip("/") == base_url.rstrip("/"):
+            preset = p
+            break
+    key = providers.resolve_profile_api_key(profile_body, flat)
+    if not key:
+        key = providers.resolve_profile_api_key(flat, flat)
+    if not key and preset and not any(
+            profile_body.get(k) for k in
+            ("api_key", "api_key_env", "api_key_ref", "api_key_keyring")):
+        key = os.environ.get(str(preset.get("api_key_env") or ""), "")
+    credential_source = "none"
+    if key:
+        if str(profile_body.get("api_key_ref") or "").strip():
+            credential_source = "named_credential"
+        elif str(profile_body.get("api_key_env") or "").strip():
+            credential_source = "env"
+        elif str(profile_body.get("api_key_keyring") or "").strip() \
+                or secrets_store_ref_is_keyring(str(profile_body.get("api_key") or "")):
+            credential_source = "keyring"
+        else:
+            credential_source = "inline"
+    taken, imported = _existing_profile_index(which)
+    error = ""
+    items: list = []
+    try:
+        r = requests.get(
+            base_url.rstrip("/") + "/models",
+            headers=_probe_headers(pid, base_url, key), timeout=8)
+        r.raise_for_status()
+        payload = r.json()
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("data") or payload.get("models") or []
+        if not isinstance(items, list):
+            items = []
+    except Exception as e:
+        error = f"{type(e).__name__}: {str(e)[:200]}"
+    native_meta: dict[str, dict] = {}
+    is_gemini = pid == "gemini" or "generativelanguage.googleapis.com" in base_url.lower()
+    if not error and is_gemini and "/openai" in base_url.lower():
+        native_meta = _probe_gemini_native_models(base_url, key)
+    with STATE.lock:
+        cfg = STATE.cfg
+    if not model_catalog.is_local_base_url(base_url) \
+            and model_catalog.catalog_enabled(cfg):
+        if model_catalog.read_cache(allow_stale=False) is None:
+            model_catalog.refresh_catalog(force=False, cfg=cfg)
+    default_profile, keep_default = _default_profile_state(which)
+    rows = _provider_rows(
+        items if not error else
+        [{"id": m} for m in (preset or {}).get("models", [])
+         if m not in imported],
+        base_url, taken, imported, preset=preset, native_meta=native_meta,
+    )
+    out = {
+        "ok": not error,
+        "verified": not error,
+        "error": error,
+        "base_url": base_url,
+        "preset": pid,
+        "provider": pid,
+        "profile": profile_name,
+        "default_profile": default_profile,
+        "keep_default": bool(keep_default),
+        "credential_source": credential_source,
+        "models": rows,
+    }
+    return out
+
+
+def secrets_store_ref_is_keyring(value: str) -> bool:
+    try:
+        from .. import secrets_store
+        return secrets_store.is_keyring_ref(value)
+    except Exception:
+        return False
+
+
+rescan_hosted_provider = rescan_provider
 
 
 def refresh_provider_catalog(body: dict | None = None) -> dict:
@@ -3480,7 +3565,7 @@ def import_hosted_models(body: dict) -> dict:
     preset = _preset_by_id(pid) if pid and pid != "custom" else None
     base_url = str(body.get("base_url")
                    or (preset or {}).get("base_url") or "").strip()
-    if not base_url:
+    if not base_url and not (body.get("reuse_profile") or body.get("profile")):
         raise ConfigError("Give the provider base URL first.")
     sels = body.get("models")
     if not isinstance(sels, list) or not sels:
@@ -3489,6 +3574,10 @@ def import_hosted_models(body: dict) -> dict:
     api_key_env = "" if api_key else (
         str(body.get("api_key_env") or "").strip()
         or str((preset or {}).get("api_key_env") or ""))
+    api_key_ref = str(body.get("api_key_ref") or "").strip()
+    api_key_keyring = str(body.get("api_key_keyring") or "").strip()
+    reuse_profile = str(body.get("reuse_profile") or body.get("profile")
+                        or "").strip()
     ctx = int((preset or {}).get("context_tokens") or 0)
     which = "project" if str(body.get("file") or "user") == "project" else "user"
     # SEC-02: refuse a plaintext API key aimed at the project config.
@@ -3500,6 +3589,35 @@ def import_hosted_models(body: dict) -> dict:
             "environment variable.")
     path = config_path(which)
     text = _read_config_text(path)
+    if reuse_profile:
+        existing_flat, existing_profiles = settings.validate_text(text)
+        src = existing_profiles.get(reuse_profile)
+        if not isinstance(src, dict):
+            raise ConfigError(f"no profile named {reuse_profile!r} to reuse")
+        if not base_url:
+            base_url = str(src.get("base_url")
+                           or existing_flat.get("base_url") or "").strip()
+        if not api_key and not api_key_env:
+            api_key = str(src.get("api_key") or "").strip()
+            api_key_env = str(src.get("api_key_env") or "").strip()
+            api_key_ref = str(src.get("api_key_ref") or "").strip()
+            api_key_keyring = str(src.get("api_key_keyring") or "").strip()
+        if not pid:
+            src_provider = str(src.get("provider") or "").strip().lower()
+            found_p = providers.find_configured_profile(
+                existing_flat, existing_profiles, reuse_profile)
+            pid = found_p[2] if found_p else src_provider
+            preset = next((p for p in CLOUD_PROVIDERS if p["id"] == pid),
+                          None)
+            if not base_url:
+                base_url = str((preset or {}).get("base_url") or "").strip()
+        if api_key and which == "project":
+            raise ConfigError(
+                "API keys are stored in your USER config only, never in a "
+                "project's .pedacito.toml. Rescan the provider in the user "
+                "config, or store the key in the OS keyring / environment.")
+    if not base_url:
+        raise ConfigError("Give the provider base URL first.")
     known = set(config_editor.profile_names(text))
     imported: list[str] = []
     skipped: list[str] = []
@@ -3508,7 +3626,13 @@ def import_hosted_models(body: dict) -> dict:
     # Avalon answer a public /health naming their service and context window;
     # use it so a local-MoE server is not forced into tier="hosted".
     from .. import servers as servers_mod
-    is_local = servers_mod.is_local_url(base_url)
+    # A loopback override of a named hosted preset (e.g. a local Mistral/
+    # Gemini mock or forward proxy) stays hosted; a custom loopback target
+    # keeps the local-runtime detection so Strata/Lemonade still classify.
+    preset_is_hosted = bool(
+        preset and preset.get("id") != "strata"
+        and preset.get("provider") != "strata")
+    is_local = servers_mod.is_local_url(base_url) and not preset_is_hosted
     local_provider = ""
     if is_local:
         root = servers_mod._root(base_url)
@@ -3575,7 +3699,10 @@ def import_hosted_models(body: dict) -> dict:
                 sel_ctx = ctx
             if sel_ctx > 0:
                 values["context_tokens"] = sel_ctx
-            if (preset or {}).get("provider") == "gemini":
+            preset_pid = str((preset or {}).get("id") or "").strip().lower()
+            if preset_pid and providers.provider_by_id(preset_pid) is not None:
+                values["provider"] = preset_pid
+            elif (preset or {}).get("provider") == "gemini":
                 values["provider"] = "gemini"
             # The provider table wins where a surface deviates from the generic
             # hosted default (Anthropic rejects json_object and cannot cache).
@@ -3584,6 +3711,10 @@ def import_hosted_models(body: dict) -> dict:
             values["api_key"] = api_key
         elif api_key_env:
             values["api_key_env"] = api_key_env
+        elif api_key_ref:
+            values["api_key_ref"] = api_key_ref
+        elif api_key_keyring:
+            values["api_key_keyring"] = api_key_keyring
         text = config_editor.add_profile(text, name, values)
         known.add(name)
         imported.append(name)
@@ -3607,4 +3738,6 @@ def import_hosted_models(body: dict) -> dict:
     out["preset"] = pid
     out["base_url"] = base_url
     out["uses_env"] = bool(api_key_env and not api_key)
+    if api_key_ref:
+        out["api_key_ref"] = api_key_ref
     return out

@@ -176,7 +176,9 @@ def test_playwright_prefill_replace_and_validate_before_save(gui, page):
     assert model.input_value() == "other:7b"
     form.locator("button.primary").click()
     page.wait_for_selector(".settings-modal .prow-name")
-    assert tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))["profiles"]["default"]["model"] == "other:7b"
+    parsed = tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))
+    assert parsed["default_profile"] == "other-7b"
+    assert parsed["profiles"]["other-7b"]["model"] == "other:7b"
 
 
 def test_playwright_mcp_edit_refresh_and_late_test_results(gui, page):

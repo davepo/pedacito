@@ -2267,5 +2267,14 @@
   "tui.header.explicit_profile": "Explizites Profil",
   "tui.header.dynamic_routing": "Dynamisches Routing: {mode}",
   "tui.error.predispatch_hint": "Korrigiere Modellrichtlinie, Zugangsdaten oder Endpoint mit /profile (oder `pdc config`) und versuche es erneut.",
-  "gui.header.explicit_profile_mode_title": "Dein explizites Profil '{name}' hat die Kontrolle (statt '{mode}'-Richtlinienrouting): jeder Versand verwendet dieses Profil."
+  "gui.header.explicit_profile_mode_title": "Dein explizites Profil '{name}' hat die Kontrolle (statt '{mode}'-Richtlinienrouting): jeder Versand verwendet dieses Profil.",
+  "settings.import.keep_default": "Aktuelles Standardprofil beibehalten (nicht ändern)",
+  "settings.scan.keep_default_title": "default_profile beim Import unverändert lassen",
+  "settings.hosted.keep_default_title": "default_profile beim Import unverändert lassen",
+  "settings.provider.rescan": "Erneut scannen & Modelle hinzufügen",
+  "settings.provider.rescan_title": "Gespeicherte Zugangsdaten und Basis-URL wiederverwenden, um weitere Modelle dieses gehosteten Anbieters hinzuzufügen",
+  "settings.hosted.rescan_title": "Erneut scannen & Modelle hinzufügen",
+  "settings.hosted.rescan_reuse": "Gespeicherte Basis-URL und Zugangsdaten dieses Profils werden wiederverwendet — kein erneutes Eingeben des Schlüssels nötig.",
+  "settings.hosted.rescan_button": "Erneut scannen",
+  "settings.policy.explicit_profile_note": "Explizites Profil (Standard — verwendet das von Ihnen gewählte Modell). Die Richtlinienmodi unten sind optionale Werkzeuge für automatisches Routing."
 }

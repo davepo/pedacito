@@ -815,7 +815,8 @@ def test_settings_first_run_creates_a_working_config(gui):
     assert status == 200 and body["user"]["exists"]
     assert gui.get("/api/state")[1]["needs_setup"] is False
     flat, profiles = config_mod._read(gui.cfg_path)
-    assert flat["vram_gb"] == 16 and profiles["default"]["model"] == "m"
+    assert flat["default_profile"] == "m"
+    assert flat["vram_gb"] == 16 and profiles["m"]["model"] == "m"
     # not twice
     assert gui.post("/api/settings/setup",
                     {"base_url": "u", "model": "m"})[0] == 400
@@ -833,7 +834,7 @@ def test_settings_set_profile_edits_keep_comments_and_make_a_backup(gui):
     _config(gui)
     before = gui.cfg_path.read_text(encoding="utf-8")
     status, body = gui.post("/api/settings/set", {
-        "file": "user", "profile": "default",
+        "file": "user", "profile": "m",
         "changes": {"model": "bigger", "tier": "medium", "api_key": "sk-secret"}})
     assert status == 200
     text = gui.cfg_path.read_text(encoding="utf-8")
@@ -841,14 +842,14 @@ def test_settings_set_profile_edits_keep_comments_and_make_a_backup(gui):
     assert 'tier = "medium"' in text
     assert "# Pedacito configuration." in text
     assert Path(str(gui.cfg_path) + ".bak").read_text(encoding="utf-8") == before
-    prof = body["user"]["profiles"]["default"]
+    prof = body["user"]["profiles"]["m"]
     assert prof["api_key"] == "" and "api_key" in prof["_secret_set"]   # masked
     # the structured views never carry it; only the raw editor shows the file
     assert "sk-secret" not in json.dumps(body["user"]["profiles"])
     assert "sk-secret" not in json.dumps(body["user"]["settings"])
     assert "sk-secret" not in json.dumps(body["resolved"])
     # a blank secret means "unchanged"
-    gui.post("/api/settings/set", {"file": "user", "profile": "default",
+    gui.post("/api/settings/set", {"file": "user", "profile": "m",
                                    "changes": {"api_key": ""}})
     assert 'api_key = "sk-secret"' in gui.cfg_path.read_text(encoding="utf-8")
 
@@ -860,7 +861,7 @@ def test_settings_invalid_values_are_rejected_and_the_file_is_untouched(gui):
         "file": "user", "changes": {"vram_gb": -4}})
     assert status == 400 and "positive whole number" in body["detail"]
     status, body = gui.post("/api/settings/set", {
-        "file": "user", "profile": "default", "changes": {"tier": "gigantic"}})
+        "file": "user", "profile": "m", "changes": {"tier": "gigantic"}})
     assert status == 400
     status, body = gui.post("/api/settings/set", {
         "file": "user", "changes": {"temprature": 1}})
@@ -878,7 +879,7 @@ def test_settings_profile_lifecycle(gui):
     status, body = gui.post("/api/settings/profile", {
         "file": "user", "action": "duplicate", "name": "fast2", "source": "fast"})
     assert status == 200
-    assert {"default", "fast", "fast2"} <= set(body["user"]["profiles"])
+    assert {"m", "fast", "fast2"} <= set(body["user"]["profiles"])
     assert body["user"]["profiles"]["fast2"]["model"] == "tiny"
     assert gui.post("/api/settings/profile", {
         "file": "user", "action": "create", "name": "fast", "values": {}})[0] == 400
@@ -894,7 +895,7 @@ def test_peek_lists_profiles_without_opening_the_project(gui):
     gui.post("/api/settings/profile", {"file": "user", "action": "create",
                                        "name": "fast", "values": {"model": "t"}})
     status, out = gui.post("/api/peek", {"path": str(gui.tmp)})
-    assert out["ok"] and {"default", "fast"} <= set(out["profiles"])
+    assert out["ok"] and {"m", "fast"} <= set(out["profiles"])
     assert gui.post("/api/peek", {"path": str(gui.tmp / "missing")})[1]["ok"] is False
     assert core.STATE.root is None                      # nothing was opened
 
@@ -1703,7 +1704,7 @@ def test_auto_applies_by_default_backs_up_and_lists_changed_files(
 # --- dual-GPU Scout + Architect (settings) ----------------------------------------
 
 def test_dual_gpu_scout_architect_pairing_updates_the_topbar_badge(gui):
-    _config(gui)                     # a user config with [profiles.default]
+    _config(gui)                     # a user config with [profiles.m]
     assert gui.post("/api/settings/profile", {
         "file": "user", "action": "create", "name": "architect",
         "values": {"base_url": "http://127.0.0.1:1/v1", "model": "arch-27b",

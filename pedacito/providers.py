@@ -21,6 +21,8 @@ socket.
 
 from __future__ import annotations
 
+import os
+
 import hashlib
 import json
 import threading
@@ -598,14 +600,15 @@ _LOCAL_LABEL_ALIASES = {
 # The GUI's long-standing quick-add list.  Keeping this subset stable avoids
 # surprising existing profiles while the full registry above stays available
 # to discovery, capability probing and documentation.
-_PRESET_IDS = ("anthropic", "openai", "deepseek", "qwen", "gemini",
+_PRESET_IDS = ("mistral", "openai", "deepseek", "qwen", "gemini",
                "openrouter", "strata")
 _PRESET_META = {
-    "anthropic": {"provider": "anthropic", "api_key_env": "ANTHROPIC_API_KEY",
-                  "suggest": "claude", "context_tokens": 200000,
-                  "models": ["claude-sonnet-4-5", "claude-haiku-4-5",
-                             "claude-opus-4-5", "claude-sonnet-4-6",
-                             "claude-opus-4-6"]},
+    "mistral": {"provider": "mistral", "api_key_env": "MISTRAL_API_KEY",
+                "label": "Mistral",
+                "suggest": "mistral", "context_tokens": 128000,
+                "models": ["mistral-large-latest", "mistral-medium-latest",
+                           "mistral-small-latest", "devstral-medium-latest",
+                           "magistral-medium-latest"]},
     "openai": {"provider": "openai", "api_key_env": "OPENAI_API_KEY",
                "label": "ChatGPT (OpenAI)",
                "suggest": "openai", "context_tokens": 400000,
@@ -626,8 +629,8 @@ _PRESET_META = {
     "openrouter": {"provider": "openai", "api_key_env": "OPENROUTER_API_KEY",
                    "suggest": "openrouter", "context_tokens": 200000,
                    "models": ["deepseek/deepseek-chat", "qwen/qwen3-coder",
-                              "anthropic/claude-sonnet-4-5",
-                              "google/gemini-2.5-pro"]},
+                              "google/gemini-2.5-pro",
+                              "mistralai/mistral-large-latest"]},
     "strata": {"provider": "strata", "api_key_env": "STRATA_API_KEY",
                "label": "Strata / Avalon (Local MoE)",
                "suggest": "strata", "context_tokens": 131072, "models": []},
@@ -889,6 +892,129 @@ def local_runtime_for_label(label: str) -> Provider | None:
 
 def is_local_runtime_label(label: str) -> bool:
     return local_runtime_for_label(label) is not None
+
+
+def probe_headers(provider_id: str, base_url: str, key: str) -> dict:
+    """Authentication headers for a provider's ``/models`` probe."""
+    low_url = str(base_url or "").lower()
+    pid = str(provider_id or "").strip().lower()
+    if (pid == "anthropic" or "anthropic.com" in low_url) \
+            and "/openai" not in low_url:
+        return {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "Accept": "application/json",
+        }
+    if (pid == "gemini"
+            or "generativelanguage.googleapis.com" in low_url) \
+            and "/openai" not in low_url:
+        return {"x-goog-api-key": key, "Accept": "application/json"}
+    return {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+
+
+def resolve_profile_api_key(body: dict, flat: dict | None = None) -> str:
+    """Resolve the saved credential for a profile without ever echoing it.
+
+    Honours ``api_key_env`` -> ``api_key_ref`` (named credential slot) ->
+    ``api_key_keyring`` -> inline ``api_key`` (including ``keyring:`` refs).
+    """
+    from . import secrets_store
+    body = body if isinstance(body, dict) else {}
+    flat = flat if isinstance(flat, dict) else {}
+    credentials = flat.get("credentials")
+    credentials = credentials if isinstance(credentials, dict) else {}
+    env = str(body.get("api_key_env") or "").strip()
+    if env:
+        val = os.environ.get(env, "")
+        if val:
+            return val
+    ref = str(body.get("api_key_ref") or "").strip()
+    if ref:
+        spec = credentials.get(ref)
+        try:
+            val = secrets_store.resolve_named_credential(
+                ref, spec if isinstance(spec, dict) else None)
+        except Exception:
+            val = ""
+        if val:
+            return val
+    kr = str(body.get("api_key_keyring") or "").strip()
+    if kr:
+        try:
+            val = secrets_store.resolve_keyring_ref(kr, allow_bare=True)
+        except Exception:
+            val = ""
+        if val:
+            return val
+    raw = str(body.get("api_key") or "")
+    if raw:
+        if secrets_store.is_keyring_ref(raw):
+            try:
+                return secrets_store.resolve_keyring_ref(raw)
+            except Exception:
+                return ""
+        return raw
+    return ""
+
+
+def find_configured_profile(
+    flat: dict | None, profiles: dict | None, query: str = "",
+) -> tuple[str, dict, str] | None:
+    """Find a configured profile by exact name or provider id/alias, or the
+    single configured hosted profile when ``query`` is empty.
+
+    Returns ``(profile_name, body, provider_id)`` or ``None``. Local runtime
+    profiles are skipped for provider-id matching."""
+    from .config import _endpoint_is_local
+    flat = flat if isinstance(flat, dict) else {}
+    profiles = profiles if isinstance(profiles, dict) else {}
+    items = [(str(n), b) for n, b in profiles.items() if isinstance(b, dict)]
+    q = str(query or "").strip()
+    ql = q.lower()
+
+    def _pid(body: dict) -> str:
+        prov = str(body.get("provider") or "").strip().lower()
+        if prov:
+            p = provider_by_id(prov)
+            if p is not None and p.id:
+                return p.id
+            if prov in _PROVIDER_ID_ALIASES:
+                return _PROVIDER_ID_ALIASES[prov]
+        base = str(body.get("base_url") or flat.get("base_url") or "")
+        p = provider_for(base)
+        return p.id if p.id else prov
+
+    if q:
+        for n, b in items:
+            if n == q:
+                return n, b, _pid(b)
+        for n, b in items:
+            if n.lower() == ql:
+                return n, b, _pid(b)
+    hosted = []
+    for n, b in items:
+        base = str(b.get("base_url") or flat.get("base_url") or "")
+        prov = str(b.get("provider") or "").strip().lower()
+        is_hosted = (
+            str(b.get("tier") or "").strip().lower() == "hosted"
+            or (bool(base) and not _endpoint_is_local(base, prov)))
+        if is_hosted:
+            hosted.append((n, b))
+    if not q:
+        if len(hosted) == 1:
+            n, b = hosted[0]
+            return n, b, _pid(b)
+        return None
+    alias_q = _PROVIDER_ID_ALIASES.get(ql, ql)
+    for n, b in hosted:
+        pid = _pid(b).lower()
+        if pid == ql or pid == alias_q:
+            return n, b, pid
+        base = str(b.get("base_url") or flat.get("base_url") or "")
+        p = provider_for(base)
+        if p.id and (p.id.lower() == ql or p.id.lower() == alias_q):
+            return n, b, p.id
+    return None
 
 
 def provider_presets() -> tuple[dict, ...]:

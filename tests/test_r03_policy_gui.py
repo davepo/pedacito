@@ -334,7 +334,7 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
                 if mode == "fixed_model":
                     assert "fixed_model_requires_pin" in panel.inner_text()
                     assert "no silent fallback" in panel.inner_text().lower()
-                    page.fill("#policyPin", "default")
+                    page.fill("#policyPin", "test-model")
                     with page.expect_response(
                             lambda r: r.url.endswith(
                                 "/api/settings/policy/preview")) as resp2:
@@ -344,7 +344,7 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
                 if mode == "custom":
                     page.fill("#policyRules", json.dumps([
                         {"when": {"min_cumulative_spend_usd": 0},
-                         "profile": "default", "name": "always"},
+                         "profile": "test-model", "name": "always"},
                     ]))
                     with page.expect_response(
                             lambda r: r.url.endswith(
@@ -370,7 +370,7 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
 
             # Save a mode + manual override; verify persistence and CAS update.
             page.check("#policyMode-performance")
-            page.fill("#policyOverride", "default")
+            page.fill("#policyOverride", "test-model")
             with page.expect_response(
                     lambda r: r.url.endswith("/api/settings/policy")) as saved:
                 page.click("#policySaveBtn")
@@ -381,12 +381,12 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
                 timeout=5000)
             got = gui.get("/api/settings/policy")[1]
             assert got["mode"] == "performance"
-            assert got["override"] == "default"
+            assert got["override"] == "test-model"
             assert got["resolved"]["allowed"] is True
             assert "manual_override" in got["resolved"]["decision"]["reasons"]
             cfg_text = gui.cfg_path.read_text(encoding="utf-8")
             assert 'model_policy_mode = "performance"' in cfg_text
-            assert 'model_policy_override = "default"' in cfg_text
+            assert 'model_policy_override = "test-model"' in cfg_text
             assert "Manual override retained" in panel.inner_text()
 
             # External change + Reload policy picks up hybrid state.
@@ -433,8 +433,8 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
             cfg._model_policy_store = store
             with core.STATE.lock:
                 core.STATE.cfg = cfg
-            endpoint = cfg.profiles["default"]["base_url"]
-            model = cfg.profiles["default"]["model"]
+            endpoint = cfg.profiles["test-model"]["base_url"]
+            model = cfg.profiles["test-model"]["model"]
             store.apply_documented(endpoint, model, "catalog", {
                 "price_input_per_mtok": 1.0,
                 "price_output_per_mtok": 2.0,

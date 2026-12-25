@@ -7,8 +7,10 @@ import {
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
   doImport, doScan, fmtCtx, fmtPricePair, fmtSize, groupRows, hcPicked, hcVisible,
-  loadUpdateState, normUrl, openHostedDialog, pickedRows, profileCalibrating,
-  routerCard, rowKey, sanitizeName, setPicks, wizard as renderWizard,
+  loadUpdateState, normUrl, openHostedDialog, openHostedRescan, pickedRows,
+  profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
+  wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
+  hcImportBody,
 } from './views/settings_providers.js';
 import {
   MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
@@ -829,11 +831,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
     var bad = list.filter(function (m) { return !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(m.profile_name); });
     if (bad.length) { PDC.toast('Profile names may use letters, digits, - and _: ' + bad.map(function (m) { return '"' + m.profile_name + '"'; }).join(', '), true); return; }
     HC.importing = true; hcRenderRows();
-    PDC.api('/api/providers/import', {
-      preset_id: HC.preset, base_url: String(HC.base).trim(),
-      api_key: HC.key, api_key_env: HC.env, file: 'user',
-      models: list
-    }).then(function (j) {
+    PDC.api('/api/providers/import', hcImportBody(list)).then(function (j) {
       HC.importing = false;
       HC.key = '';
       if (!j || !j.ok) {
@@ -925,6 +923,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         var sub = (p.model || '(no model set)') + (p.base_url ? ' @ ' + p.base_url : '');
         var cal = ((X.data && X.data.calibration) || {})[n] || {};
         var hosted = !!cal.is_hosted;
+        var rescanHosted = hosted || String(p.tier || '').toLowerCase() === 'hosted';
         var isImg = !!cal.is_image_model;
         var calibrating = profileCalibrating(n);
         var row = h('div', { class: 'prow' },
@@ -953,6 +952,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
             calibrating ? h('span', { class: 'muted small-text', text: t('settings.profile.calibrating', null, 'Calibrating\u2026') }) : null,
             n === defName ? h('button', { class: 'small ghost', disabled: true, text: t('settings.profile.default', null, 'Default') })
               : h('button', { class: 'small', text: t('settings.profile.set_default', null, 'Set default'), onclick: function () { setDefaultProfile(n); } }),
+            rescanHosted ? hostedRescanButton(n, hcRender) : null,
             h('button', { class: 'small', text: t('gui.rename', null, 'Rename'), title: t('settings.profile.rename_title', null, 'Rename this profile (the default-profile and role references follow it)'), onclick: function () { renameProfileNamed(n); } }),
             h('button', { class: 'small danger', text: t('gui.delete', null, 'Delete'), onclick: function () { delProfileNamed(n); } })));
         box.appendChild(row);
@@ -998,7 +998,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         title: t('settings.scan.close_title', null, 'Dismiss scanned models list'),
         text: '\u2715 ' + t('settings.scan.close', null, 'Close'),
         onclick: function () {
-          SCAN.rows = []; SCAN.pick = {}; SCAN.name = {}; SCAN.def = ''; SCAN.err = '';
+          SCAN.rows = []; SCAN.pick = {}; SCAN.name = {}; SCAN.def = ''; SCAN.err = ''; SCAN.defaultProfile = ''; SCAN.keepDefault = false;
           SCAN.collapsed = false; SCAN.collapsedGroups = {}; SCAN.apiKey = {};
           render();
         },
@@ -1068,6 +1068,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
           r.already_imported ? h('span', { class: 'tag', text: 'already imported' })
             : r.loaded ? h('span', { class: 'tag act', text: 'loaded' }) : null)));
     });
+    box.appendChild(h('div', { class: 'row', style: 'margin:8px 0 4px' }, importKeepDefaultControl('importdefault', SCAN.def === '', SCAN.defaultProfile, function () { SCAN.def = ''; render(); })));
     box.appendChild(h('table', { class: 'scan-table' }, h('thead', {}, head), tbody));
     box.appendChild(h('div', { class: 'row', style: 'margin-top:10px' },
       h('button', {
@@ -1468,6 +1469,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       adv, result,
       h('div', { class: 'row', style: 'margin-top:12px' },
         h('button', { id: 'savePending', class: 'primary', text: 'No changes', disabled: true, onclick: function () { commit(name); } }),
+        (cal.is_hosted || String(body.tier || '').toLowerCase() === 'hosted') && X.which === 'user' ? hostedRescanButton(name, hcRender) : null,
         h('button', { text: 'Test connection', onclick: function () {
           var url = X.pending.base_url !== undefined && X.pending.base_url !== null ? X.pending.base_url : (body.base_url || (X.data.resolved.base_url || {}).value || '');
           var key = X.pending.api_key || '';

@@ -9,6 +9,7 @@ const h = (...args) => PDC.h(...args);
 const SCAN = {
   busy: false, rows: [], err: '', custom: '', vram: '',
   pick: {}, name: {}, def: '', importing: false,
+  defaultProfile: '', keepDefault: false,
   collapsed: false, collapsedGroups: {}, apiKey: {},
 };
 
@@ -36,6 +37,7 @@ const HC = {
   preset: '', base: '', key: '', env: '', busy: false,
   refreshing: false, probed: false, verified: false, err: '',
   models: [], pick: {}, name: {}, def: '', search: '',
+  defaultProfile: '', keepDefault: false, rescanProfile: '',
   importing: false, modal: null, body: null,
 };
 
@@ -415,6 +417,7 @@ function hcApplyPreset() {
   HC.key = '';
   HC.err = ''; HC.probed = false; HC.verified = false; HC.models = [];
   HC.pick = {}; HC.name = {}; HC.def = ''; HC.search = '';
+  HC.defaultProfile = ''; HC.keepDefault = false; HC.rescanProfile = '';
   HC.base = p ? p.base_url : '';
   HC.env = p ? p.api_key_env : '';
 }
@@ -448,20 +451,25 @@ function hcPicked() {
 function hcSetPicks(on, hcRenderRows) {
   hcVisible().forEach((m) => { if (!m.already_imported) HC.pick[m.id] = on; });
   if (HC.def && !HC.pick[HC.def]) HC.def = '';
-  if (on && !HC.def) { const first = hcPicked()[0]; if (first) HC.def = first.id; }
+  if (on && !HC.def && !HC.keepDefault) {
+    const first = hcPicked()[0]; if (first) HC.def = first.id;
+  }
   hcRenderRows();
 }
 
 function hcProbe(hcRender) {
   if (HC.busy) return;
-  if (!String(HC.base || '').trim()) {
+  const rescan = !!HC.rescanProfile;
+  if (!rescan && !String(HC.base || '').trim()) {
     HC.err = 'Give the provider base URL first.'; hcRender(); return;
   }
   HC.busy = true; HC.err = ''; hcRender();
-  PDC.api('/api/providers/probe', {
-    preset_id: HC.preset, base_url: String(HC.base).trim(),
-    api_key: HC.key, api_key_env: HC.env, file: 'user',
-  }).then((j) => {
+  const url = rescan ? '/api/providers/rescan' : '/api/providers/probe';
+  const payload = rescan
+    ? { profile: HC.rescanProfile, file: 'user' }
+    : { preset_id: HC.preset, base_url: String(HC.base).trim(),
+        api_key: HC.key, api_key_env: HC.env, file: 'user' };
+  PDC.api(url, payload).then((j) => {
     if (!j) {
       HC.err = 'The GUI server did not answer.'; return;
     }
@@ -471,6 +479,7 @@ function hcProbe(hcRender) {
     HC.probed = true;
     HC.verified = !!j.ok;
     HC.err = j.ok ? '' : (j.error || j.detail || 'the provider rejected the key');
+    HB_MERGE(j);
     HC.models = (j.models || []).map((m) => {
       if (typeof m === 'string') {
         return { id: m, suggested_profile_name: sanitizeName(m.split('/').pop()) };
@@ -482,8 +491,10 @@ function hcProbe(hcRender) {
       HC.pick[m.id] = !m.already_imported;
       HC.name[m.id] = m.suggested_profile_name || sanitizeName(String(m.id).split('/').pop());
     });
-    const first = hcPicked()[0];
-    if (first) HC.def = first.id;
+    if (!HC.keepDefault) {
+      const first = hcPicked()[0];
+      if (first) HC.def = first.id;
+    }
   }).catch(() => {
     HC.err = 'The GUI server did not answer.';
   }).finally(() => {
@@ -492,38 +503,57 @@ function hcProbe(hcRender) {
   });
 }
 
+function HB_MERGE(j) {
+  if (j.base_url) HC.base = j.base_url;
+  if (j.profile) HC.rescanProfile = j.profile;
+  if (j.provider || j.preset) HC.preset = j.provider || j.preset;
+  HC.defaultProfile = j.default_profile || '';
+  HC.keepDefault = !!j.keep_default;
+}
+
 function buildHcRender(ctx) {
   if (!HC.body) return;
   const box = PDC.clear(HC.body);
   HC.rows = null;
-  const psel = h('select', {}, _presets().map((x) => h('option', { value: x.id, text: x.label }))
-    .concat([h('option', { value: 'custom', text: 'Custom OpenAI-Compatible\u2026' })]));
-  psel.value = HC.preset;
-  psel.addEventListener('change', () => { HC.preset = psel.value; hcApplyPreset(); ctx.hcRender(); });
-  const bIn = h('input', {
-    type: 'text', class: 'mono', value: HC.base, autocomplete: 'off',
-    spellcheck: false, placeholder: 'https://api.provider.com/v1',
-  });
-  bIn.addEventListener('input', () => { HC.base = bIn.value; });
-  const kIn = h('input', {
-    type: 'password', class: 'mono', value: HC.key, autocomplete: 'off',
-    placeholder: 'paste the API key \u2014 or leave blank to read it from the env var',
-  });
-  kIn.addEventListener('input', () => { HC.key = kIn.value; });
-  const eIn = h('input', {
-    type: 'text', class: 'mono', value: HC.env, autocomplete: 'off',
-    placeholder: 'env var holding the key, e.g. DEEPSEEK_API_KEY',
-  });
-  eIn.addEventListener('input', () => { HC.env = eIn.value.trim(); });
-  box.appendChild(h('div', { class: 'form hp-form' },
-    h('label', { text: 'Provider' }), psel,
-    h('label', { text: 'Base URL' }), bIn,
-    h('label', { text: 'API key' }), kIn,
-    h('label', { text: 'or env var' }), eIn));
+  if (HC.rescanProfile) {
+    box.appendChild(h('div', { class: 'form hp-form' },
+      h('div', {
+        class: 'note-box small-text',
+        text: t('settings.hosted.rescan_reuse', null,
+          'Reusing the saved base URL and credential for this profile \u2014 no key re-entry needed.'),
+      }),
+      h('div', { class: 'muted small-text mono', text: (HC.preset ? HC.preset + ' \u00b7 ' : '') + (HC.base || HC.rescanProfile) })));
+  } else {
+    const psel = h('select', {}, _presets().map((x) => h('option', { value: x.id, text: x.label }))
+      .concat([h('option', { value: 'custom', text: 'Custom OpenAI-Compatible\u2026' })]));
+    psel.value = HC.preset;
+    psel.addEventListener('change', () => { HC.preset = psel.value; hcApplyPreset(); ctx.hcRender(); });
+    const bIn = h('input', {
+      type: 'text', class: 'mono', value: HC.base, autocomplete: 'off',
+      spellcheck: false, placeholder: 'https://api.provider.com/v1',
+    });
+    bIn.addEventListener('input', () => { HC.base = bIn.value; });
+    const kIn = h('input', {
+      type: 'password', class: 'mono', value: HC.key, autocomplete: 'off',
+      placeholder: 'paste the API key \u2014 or leave blank to read it from the env var',
+    });
+    kIn.addEventListener('input', () => { HC.key = kIn.value; });
+    const eIn = h('input', {
+      type: 'text', class: 'mono', value: HC.env, autocomplete: 'off',
+      placeholder: 'env var holding the key, e.g. DEEPSEEK_API_KEY',
+    });
+    eIn.addEventListener('input', () => { HC.env = eIn.value.trim(); });
+    box.appendChild(h('div', { class: 'form hp-form' },
+      h('label', { text: 'Provider' }), psel,
+      h('label', { text: 'Base URL' }), bIn,
+      h('label', { text: 'API key' }), kIn,
+      h('label', { text: 'or env var' }), eIn));
+  }
   box.appendChild(h('div', { class: 'hp-foot' },
     h('button', {
       class: 'primary',
-      text: HC.busy ? 'Connecting\u2026' : 'Connect & Fetch Models',
+      text: HC.busy ? (HC.rescanProfile ? 'Rescanning\u2026' : 'Connecting\u2026')
+        : (HC.rescanProfile ? t('settings.hosted.rescan_button', null, 'Rescan') : 'Connect & Fetch Models'),
       disabled: HC.busy,
       onclick: () => hcProbe(ctx.hcRender),
     }),
@@ -559,7 +589,16 @@ function buildHcRender(ctx) {
     placeholder: 'filter models\u2026', spellcheck: false, autocomplete: 'off',
   });
   search.addEventListener('input', () => { HC.search = search.value; ctx.hcRenderRows(); });
-  box.appendChild(h('div', { class: 'hp-tools' }, search,
+  const keepRd = h('input', {
+    type: 'radio', name: 'hcdefault', checked: HC.def === '',
+    onchange: () => { HC.def = ''; ctx.hcRenderRows(); },
+  });
+  box.appendChild(h('div', { class: 'hp-tools' },
+    h('label', { class: 'chk', title: t('settings.hosted.keep_default_title', null, 'Leave the existing default_profile unchanged when importing') },
+      keepRd, ' ', t('settings.import.keep_default', null, 'Keep current default (do not change)')
+        + (HC.defaultProfile ? ' \u2014 ' + HC.defaultProfile : '')),
+    h('span', { class: 'grow' }),
+    search,
     h('button', { class: 'small ghost', text: 'Select All', onclick: () => hcSetPicks(true, ctx.hcRenderRows) }),
     h('button', { class: 'small ghost', text: 'Unselect All', onclick: () => hcSetPicks(false, ctx.hcRenderRows) }),
     h('span', { class: 'muted small-text', text: 'embedding / speech / moderation models are filtered out' })));
@@ -571,6 +610,7 @@ function buildHcRender(ctx) {
 
 function openHostedDialog(hcRender) {
   loadPresets();
+  HC.rescanProfile = '';
   hcSeed();
   HC.key = '';
   HC.body = h('div', { class: 'hp-wrap' });
@@ -578,6 +618,51 @@ function openHostedDialog(hcRender) {
   hcRender();
   const f = HC.modal.box && HC.modal.box.querySelector('.hp-search');
   if (f) f.focus();
+}
+
+function importKeepDefaultControl(name, checked, defaultProfile, onChange) {
+  return h('label', {
+    class: 'chk',
+    title: t('settings.scan.keep_default_title', null, 'Leave the existing default_profile unchanged when importing'),
+  },
+    h('input', { type: 'radio', name: name, checked: !!checked, onchange: onChange }),
+    ' ',
+    t('settings.import.keep_default', null, 'Keep current default (do not change)')
+      + (defaultProfile ? ' \u2014 ' + defaultProfile : ''));
+}
+
+function hostedRescanButton(profileName, hcRender) {
+  return h('button', {
+    class: 'small',
+    text: t('settings.provider.rescan', null, 'Rescan & add models'),
+    title: t('settings.provider.rescan_title', null, 'Reuse the saved credential and base URL to add more models from this hosted provider'),
+    onclick: function () { openHostedRescan(profileName, hcRender); },
+  });
+}
+
+function hcImportBody(list) {
+  return {
+    preset_id: HC.rescanProfile ? '' : HC.preset,
+    base_url: String(HC.base).trim(),
+    api_key: HC.rescanProfile ? '' : HC.key,
+    api_key_env: HC.rescanProfile ? '' : HC.env,
+    reuse_profile: HC.rescanProfile || '',
+    file: 'user',
+    models: list,
+  };
+}
+
+function openHostedRescan(profileName, hcRender) {
+  loadPresets();
+  HC.rescanProfile = profileName;
+  HC.preset = ''; HC.base = ''; HC.key = ''; HC.env = '';
+  HC.err = ''; HC.probed = false; HC.verified = false;
+  HC.models = []; HC.pick = {}; HC.name = {}; HC.def = ''; HC.search = '';
+  HC.defaultProfile = ''; HC.keepDefault = false;
+  HC.body = h('div', { class: 'hp-wrap' });
+  HC.modal = PDC.modal(t('settings.hosted.rescan_title', null, 'Rescan & Add Models'), HC.body, [{ label: 'Close' }], { wide: true });
+  hcRender();
+  hcProbe(hcRender);
 }
 
 // ----- scanner & calibration helpers -----------------------------------------
@@ -588,7 +673,9 @@ function groupRows(skey) { return SCAN.rows.filter((r) => normUrl(r.server_url) 
 function setPicks(rows, on, render) {
   rows.forEach((r) => { if (!r.already_imported) SCAN.pick[rowKey(r)] = on; });
   if (SCAN.def && !SCAN.pick[SCAN.def]) SCAN.def = '';
-  if (on && !SCAN.def) { const first = pickedRows()[0]; if (first) SCAN.def = rowKey(first); }
+  if (on && !SCAN.def && !SCAN.keepDefault) {
+    const first = pickedRows()[0]; if (first) SCAN.def = rowKey(first);
+  }
   render();
 }
 
@@ -753,6 +840,8 @@ function doScan(render) {
       return true;
     });
     SCAN.pick = {}; SCAN.name = {}; SCAN.def = '';
+    SCAN.defaultProfile = j.default_profile || '';
+    SCAN.keepDefault = !!j.keep_default;
     SCAN.rows.forEach((r) => {
       const k = rowKey(r);
       SCAN.pick[k] = !r.already_imported;
@@ -760,7 +849,7 @@ function doScan(render) {
     });
     if (!SCAN.rows.length) {
       SCAN.err = 'No server answered. Start LM Studio / Ollama / llama.cpp, or type its URL above (it must end in /v1 for OpenAI-style servers).';
-    } else {
+    } else if (!SCAN.keepDefault) {
       const first = SCAN.rows.filter((r) => SCAN.pick[rowKey(r)])[0];
       if (first) SCAN.def = rowKey(first);
     }
@@ -1646,6 +1735,7 @@ export {
   calibrateModal, checkUpdateNow, checkedAtText, credentialsTab, depsSection,
   doImport, doScan, fmtCtx, fmtPrice, fmtPricePair, fmtSize, groupRows,
   hcApplyPreset, hcPicked, hcPreset, hcProbe, hcSeed, hcSetPicks, hcVisible,
-  loadPresets, loadUpdateState, normUrl, openHostedDialog, pickedRows,
-  profileCalibrating, routerCard, rowKey, sanitizeName, setPicks, wizard,
+  loadPresets, loadUpdateState, normUrl, openHostedDialog, openHostedRescan,
+  pickedRows, profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
+  wizard, importKeepDefaultControl, hostedRescanButton, hcImportBody,
 };

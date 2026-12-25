@@ -909,10 +909,13 @@ def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dic
             bits.append("[image]")
         if m.get("size_bytes"):
             bits.append(f"{m['size_bytes'] / (1024 ** 3):.1f} GB")
+        if m.get("already_imported"):
+            bits.append("[already imported]")
         print("  " + "  ".join(bits))
     raw = _ask("Choose models (numbers, comma-separated, or 'all')", "all")
     if raw.strip().lower() in ("", "all"):
-        return models
+        fresh = [m for m in models if not m.get("already_imported")]
+        return fresh or models
     picks: set[int] = set()
     for part in raw.split(","):
         part = part.strip()
@@ -1120,11 +1123,136 @@ def _to_scan_entry(m: dict) -> dict:
                    # CFG-04: exact bytes so the persisted profile size feeds
                    # the tier and VRAM estimate without a 1-decimal rounding.
                    "size_bytes": m.get("size_bytes"),
+                   "api_key": m.get("api_key"),
                    "api_key_env": api_key_env,
+                   "api_key_ref": m.get("api_key_ref"),
+                   "api_key_keyring": m.get("api_key_keyring"),
                    "prompt_cache": m.get("prompt_cache"),
                    "json_mode": m.get("json_mode"),
                    "tool_mode": m.get("tool_mode")}
     return entry
+
+
+def _configured_provider_rows(args, query: str) -> dict | None:
+    """Resolve an already-configured hosted provider (by profile name or
+    provider id) and list its live models, flagging already-imported ones.
+    Reuses the saved base_url and credential without re-entering keys."""
+    from .. import providers
+
+    target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
+    try:
+        text = target.read_text(encoding="utf-8-sig")
+    except OSError:
+        print(f"No config file found at {target}; configure the provider first.",
+              file=sys.stderr)
+        return None
+    try:
+        flat, profiles = config_editor.validate_text(text, str(target))
+    except ConfigError as exc:
+        print(f"Cannot read {target}: {exc}", file=sys.stderr)
+        return None
+    found = providers.find_configured_profile(flat, profiles, query)
+    if found is None:
+        configured = [n for n, b in profiles.items()
+                      if isinstance(b, dict)
+                      and providers.find_configured_profile(flat, {n: b}, "")]
+        hint = ", ".join(configured) if configured else "none"
+        print(f"No configured hosted provider matches {query!r} "
+              f"(configured hosted profiles: {hint}).", file=sys.stderr)
+        return None
+    profile_name, body, pid = found
+    base_url = str(body.get("base_url") or flat.get("base_url") or "").strip()
+    if not base_url:
+        print(f"Profile {profile_name!r} has no base_url to probe.",
+              file=sys.stderr)
+        return None
+    key = providers.resolve_profile_api_key(body, flat)
+    if not key:
+        key = providers.resolve_profile_api_key(flat, flat)
+    preset = None
+    for p in providers.provider_presets():
+        if p["id"] == pid or p["base_url"].rstrip("/") == base_url.rstrip("/"):
+            preset = p
+            break
+    if not key and preset and not any(
+            body.get(k) for k in
+            ("api_key", "api_key_env", "api_key_ref", "api_key_keyring")):
+        key = os.environ.get(str(preset.get("api_key_env") or ""), "")
+    headers = providers.probe_headers(pid, base_url, key)
+    ids = discovery.list_models(base_url, headers=headers)
+    if not ids:
+        print(f"No live models returned by {base_url} "
+              f"(check the saved credential for profile {profile_name!r}).",
+              file=sys.stderr)
+        return None
+    imported = {
+        (discovery.normalize_url(str(b.get("base_url")
+                                     or flat.get("base_url") or "")),
+         str(b.get("model") or ""))
+        for b in profiles.values() if isinstance(b, dict)
+    }
+    skey = discovery.normalize_url(base_url)
+    rows: list[dict] = []
+    for mid in ids:
+        if not mid:
+            continue
+        rec = {
+            "id": mid,
+            "base_url": base_url,
+            "server_label": _host_label(base_url),
+            "provider": pid,
+            "tier": "hosted",
+            "api_key_env": str(body.get("api_key_env") or ""),
+            "api_key_ref": str(body.get("api_key_ref") or ""),
+            "api_key_keyring": str(body.get("api_key_keyring") or ""),
+            "api_key": str(body.get("api_key") or ""),
+            "already_imported": (skey, mid) in imported,
+        }
+        if not rec["api_key"]:
+            rec.pop("api_key", None)
+        rec.update(providers.profile_overrides(base_url, mid))
+        rows.append(rec)
+    return {"profile": profile_name, "provider": pid, "base_url": base_url,
+            "rows": rows}
+
+
+def _choose_default_profile(args, valid_default: str,
+                            candidates: list[str]) -> str:
+    """Choose the default pointer for an import. Existing valid default is
+    kept by default; `--keep-default` always keeps it; `--yes` never steals it
+    when one exists. With no existing default the first selected profile wins."""
+    if getattr(args, "keep_default", False):
+        return valid_default
+    if getattr(args, "provider", None):
+        return valid_default
+    if getattr(args, "yes", False):
+        return valid_default or (candidates[0] if candidates else "")
+    choices = list(candidates)
+    if valid_default:
+        lines = ["  0) Keep current default (do not change)"
+                 f" [{valid_default}]"]
+        lines += [f"  {i}) {name}" for i, name in enumerate(choices, 1)]
+    else:
+        lines = [f"  {i}) {name}" for i, name in enumerate(choices, 1)]
+    for line in lines:
+        print(line)
+    default_choice = "0" if valid_default else "1"
+    try:
+        raw = str(_ask("Default profile", default_choice) or "").strip()
+    except (EOFError, KeyboardInterrupt):
+        raw = default_choice
+    if raw.lower() in ("keep", "none", "0") or raw == "":
+        return valid_default if valid_default else (choices[0] if choices else "")
+    if raw in choices:
+        return raw
+    if raw.isdigit():
+        idx = int(raw) - (0 if valid_default else 1)
+        if valid_default and idx == 0:
+            return valid_default
+        j = idx if not valid_default else idx - 1
+        if 0 <= j < len(choices):
+            return choices[j]
+    return valid_default if valid_default else (choices[0] if choices else "")
 
 
 def _cmd_models_scan(args) -> int:
@@ -1132,50 +1260,82 @@ def _cmd_models_scan(args) -> int:
     pick models, write identity profiles (with a backup), then optionally
     calibrate the chosen models."""
     urls = list(getattr(args, "url", None) or [])
-    local_urls = [u for u in urls if not _is_hosted_url(u)]
-    hosted_urls = [u for u in urls if _is_hosted_url(u)]
-
-    auth = _scan_auth()
-    servers = discovery.discover_servers(timeout=2.0, urls=local_urls,
-                                         profile_urls=_profile_base_urls(),
-                                         auth=auth)
+    provider_query = str(getattr(args, "provider", "") or "").strip()
+    rescan_info = None
     selected: list[dict] = []
-    if servers:
-        for label, base_url, _ids in servers:
-            vram = _ask_vram(label, base_url, args)
-            models = discovery.describe_models(base_url, vram_gb=vram, auth=auth)
-            picked = _scan_filter(models, args)
-            chosen = picked if getattr(args, "yes", False) \
-                else _interactive_pick(label, base_url, picked)
-            for m in chosen:
-                m["server_label"] = label
-                m["vram_gb"] = vram
-                # The local-MoE/Lemonade runtimes are written as `provider` so
-                # the profile classifies (and routes) as its real daemon, not
-                # as a generic "custom" server.
-                if label in ("Strata", "Avalon", "Lemonade"):
-                    m["provider"] = label.lower()
-                if not m.get("tier"):
-                    m["tier"] = _guess_tier(
-                        m["id"], {"model": m["id"], "base_url": base_url,
-                                  "provider": m.get("provider", "")}) or ""
-            selected.extend(chosen)
-    elif not hosted_urls:
-        print("No local model servers answered.", file=sys.stderr)
-        print("  Start one (LM Studio, Ollama, Lemonade, llama.cpp) and re-run,"
-              " or pass --url to probe a specific address.", file=sys.stderr)
-        return 1
+    if provider_query:
+        rescan_info = _configured_provider_rows(args, provider_query)
+        if not rescan_info:
+            return 1
+        print(f"Rescanning {rescan_info['profile']} "
+              f"({rescan_info['base_url']}) — reusing saved credential.")
+        picked = _scan_filter(rescan_info["rows"], args)
+        chosen = picked if getattr(args, "yes", False) \
+            else _interactive_pick(rescan_info["profile"],
+                                   rescan_info["base_url"], picked)
+        selected = list(chosen)
+    else:
+        local_urls = [u for u in urls if not _is_hosted_url(u)]
+        hosted_urls = [u for u in urls if _is_hosted_url(u)]
 
-    hosted = _scan_hosted(args, hosted_urls)
-    if hosted_urls and not hosted:
-        return 1
-    selected += hosted
+        auth = _scan_auth()
+        servers = discovery.discover_servers(timeout=2.0, urls=local_urls,
+                                             profile_urls=_profile_base_urls(),
+                                             auth=auth)
+        if servers:
+            for label, base_url, _ids in servers:
+                vram = _ask_vram(label, base_url, args)
+                models = discovery.describe_models(base_url, vram_gb=vram, auth=auth)
+                picked = _scan_filter(models, args)
+                chosen = picked if getattr(args, "yes", False) \
+                    else _interactive_pick(label, base_url, picked)
+                for m in chosen:
+                    m["server_label"] = label
+                    m["vram_gb"] = vram
+                    # The local-MoE/Lemonade runtimes are written as `provider` so
+                    # the profile classifies (and routes) as its real daemon, not
+                    # as a generic "custom" server.
+                    if label in ("Strata", "Avalon", "Lemonade"):
+                        m["provider"] = label.lower()
+                    if not m.get("tier"):
+                        m["tier"] = _guess_tier(
+                            m["id"], {"model": m["id"], "base_url": base_url,
+                                      "provider": m.get("provider", "")}) or ""
+                selected.extend(chosen)
+        elif not hosted_urls:
+            print("No local model servers answered.", file=sys.stderr)
+            print("  Start one (LM Studio, Ollama, Lemonade, llama.cpp) and re-run,"
+                  " or pass --url to probe a specific address.", file=sys.stderr)
+            return 1
+
+        hosted = _scan_hosted(args, hosted_urls)
+        if hosted_urls and not hosted:
+            return 1
+        selected += hosted
 
     if not selected:
         print("No models matched the selection.", file=sys.stderr)
         return 1
 
     target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG
+    raw_existing = ""
+    if target.is_file():
+        try:
+            raw_existing = target.read_text(encoding="utf-8-sig")
+        except OSError:
+            raw_existing = ""
+    flat_before: dict = {}
+    profiles_before: dict = {}
+    if raw_existing.strip():
+        try:
+            flat_before, profiles_before = config_editor.validate_text(
+                raw_existing, str(target))
+        except ConfigError:
+            flat_before, profiles_before = {}, {}
+    explicit_default = str(flat_before.get("default_profile") or "").strip()
+    valid_default = explicit_default if explicit_default in profiles_before \
+        else ("default" if ("default" in profiles_before
+                            and not explicit_default) else "")
     text = _read_config_text(target)
     for m in selected:
         labels = m.get("labels")
@@ -1191,11 +1351,39 @@ def _cmd_models_scan(args) -> int:
                             else modelcard.vision_from_labels(labels)))
     entries = [_to_scan_entry(m) for m in selected]
     new = config_editor.upsert_profiles(text, entries)
+    # Resolve the selected model's profile names so keep-current-default only
+    # changes default_profile when the user actually picks a new model, and
+    # rescan never clobbers an existing default.
+    try:
+        flat_new, profiles_new = config_editor.validate_text(new, str(target))
+    except ConfigError:
+        flat_new, profiles_new = {}, {}
+    candidates: list[str] = []
+    for m in selected:
+        skey = discovery.normalize_url(str(m.get("base_url") or ""))
+        mid = str(m.get("id") or "")
+        for pname, body in profiles_new.items():
+            if not isinstance(body, dict):
+                continue
+            pkey = discovery.normalize_url(str(body.get("base_url")
+                                               or flat_new.get("base_url") or ""))
+            if pkey == skey and str(body.get("model") or "") == mid \
+                    and pname not in candidates:
+                candidates.append(pname)
+    chosen_default = _choose_default_profile(args, valid_default, candidates)
+    current_explicit = str(flat_new.get("default_profile") or "").strip()
+    if chosen_default and chosen_default != current_explicit:
+        if not (chosen_default == valid_default == "default"
+                and current_explicit == ""):
+            new = config_editor.set_values(
+                new, {"default_profile": chosen_default})
     if new == text:
         print("All selected models already have profiles.")
     else:
         _write_config_backup(target, new)
         print(f"Wrote {len(entries)} profile(s) to {target}")
+        if chosen_default:
+            print(f"Default profile: {chosen_default}")
 
     # Calibration: local only. Hosted provider models are never calibrated
     # -- they use the provider-table defaults automatically.

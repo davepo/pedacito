@@ -193,10 +193,10 @@ function loadI18n() {
 
 // Built-in hosted-provider catalog.
 PDC.FALLBACK_PROVIDER_CATALOG = [
-  { id: 'anthropic', label: 'Claude (Anthropic)', provider: 'anthropic',
-    base_url: 'https://api.anthropic.com/v1', api_key_env: 'ANTHROPIC_API_KEY',
-    suggest: 'claude', context_tokens: 200000,
-    models: ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5', 'claude-sonnet-4-6', 'claude-opus-4-6'] },
+  { id: 'mistral', label: 'Mistral', provider: 'mistral',
+    base_url: 'https://api.mistral.ai/v1', api_key_env: 'MISTRAL_API_KEY',
+    suggest: 'mistral', context_tokens: 128000,
+    models: ['mistral-large-latest', 'mistral-medium-latest', 'mistral-small-latest', 'devstral-medium-latest', 'magistral-medium-latest'] },
   { id: 'openai', label: 'ChatGPT (OpenAI)', provider: 'openai',
     base_url: 'https://api.openai.com/v1', api_key_env: 'OPENAI_API_KEY',
     suggest: 'openai', context_tokens: 400000,
@@ -216,7 +216,7 @@ PDC.FALLBACK_PROVIDER_CATALOG = [
   { id: 'openrouter', label: 'OpenRouter', provider: 'openai',
     base_url: 'https://openrouter.ai/api/v1', api_key_env: 'OPENROUTER_API_KEY',
     suggest: 'openrouter', context_tokens: 200000,
-    models: ['deepseek/deepseek-chat', 'qwen/qwen3-coder', 'anthropic/claude-sonnet-4-5', 'google/gemini-2.5-pro'] },
+    models: ['deepseek/deepseek-chat', 'qwen/qwen3-coder', 'google/gemini-2.5-pro', 'mistralai/mistral-large-latest'] },
   { id: 'strata', label: 'Strata / Avalon (Local MoE)', provider: 'strata',
     base_url: 'http://127.0.0.1:8080/v1', api_key_env: 'STRATA_API_KEY',
     suggest: 'strata', context_tokens: 131072, models: [] },

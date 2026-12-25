@@ -112,16 +112,18 @@ def test_interactive_setup_writes_profile_based_config(tmp_path, monkeypatch):
     p = tmp_path / "config.toml"
     config_mod.interactive_setup(path=p, force=True, stdout=io.StringIO())
     data = tomllib.loads(p.read_text(encoding="utf-8"))
-    assert data["default_profile"] == "default"
+    assert data["default_profile"] == "qwen-local"
     raw = p.read_text(encoding="utf-8")
     assert "[universal]" in raw and "[agent]" in raw
-    prof = data["profiles"]["default"]
+    assert "[profiles.qwen-local]" in raw
+    assert "[profiles.default]" not in raw
+    prof = data["profiles"]["qwen-local"]
     assert prof["base_url"] == "http://localhost:11434/v1"
     assert prof["model"] == "qwen-local"
     assert data["universal"]["vram_gb"] == 24
     cfg = config_mod.load(explicit=p, use_env=False,
                           require_hardware=False, warn_budgets=False)
-    assert cfg.active_profile == "default"
+    assert cfg.active_profile == "qwen-local"
     assert cfg.model == "qwen-local"
 
 

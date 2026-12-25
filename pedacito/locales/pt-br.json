@@ -2267,5 +2267,14 @@
   "tui.header.explicit_profile": "Perfil explícito",
   "tui.header.dynamic_routing": "Roteamento dinâmico: {mode}",
   "tui.error.predispatch_hint": "Corrija a política de modelos, as credenciais ou o endpoint com /profile (ou `pdc config`) e tente novamente.",
-  "gui.header.explicit_profile_mode_title": "Seu perfil explícito '{name}' está no controle (escolhido sobre o roteamento de política '{mode}'): cada envio usa este perfil."
+  "gui.header.explicit_profile_mode_title": "Seu perfil explícito '{name}' está no controle (escolhido sobre o roteamento de política '{mode}'): cada envio usa este perfil.",
+  "settings.import.keep_default": "Manter o padrão atual (não alterar)",
+  "settings.scan.keep_default_title": "Manter default_profile inalterado ao importar",
+  "settings.hosted.keep_default_title": "Manter default_profile inalterado ao importar",
+  "settings.provider.rescan": "Reescanear e adicionar modelos",
+  "settings.provider.rescan_title": "Reutilizar a credencial e a URL base salvas para adicionar mais modelos deste provedor hospedado",
+  "settings.hosted.rescan_title": "Reescanear e adicionar modelos",
+  "settings.hosted.rescan_reuse": "Reutilizando a URL base e a credencial salvas deste perfil — não é necessário digitar a chave novamente.",
+  "settings.hosted.rescan_button": "Reescanear",
+  "settings.policy.explicit_profile_note": "Perfil explícito (padrão — usa o modelo que você escolher). Os modos de política abaixo são ferramentas opcionais de roteamento automático."
 }

@@ -88,8 +88,10 @@ def test_template_validates_and_new_user_config_fills_connection():
     text = S.new_user_config("http://h:9/v1", "my-model", 16)
     flat, profiles = S.validate_text(text)
     assert flat["vram_gb"] == 16
-    assert profiles["default"]["model"] == "my-model"
-    assert profiles["default"]["base_url"] == "http://h:9/v1"
+    assert flat["default_profile"] == "my-model"
+    assert profiles["my-model"]["model"] == "my-model"
+    assert profiles["my-model"]["base_url"] == "http://h:9/v1"
+    assert "default" not in profiles
     assert "# Pedacito configuration." in text      # comments survive
 
 
@@ -278,22 +280,22 @@ def test_profiles_rename_endpoint_updates_references(gui):
         "values": {"base_url": "http://y/v1", "model": "tiny"}})[0] == 200
     assert gui.post("/api/settings/set", {"file": "user", "changes": {
         "default_profile": "fast",
-        "roles": {"planner": "fast", "worker": "default"}}})[0] == 200
+        "roles": {"planner": "fast", "worker": "m"}}})[0] == 200
     status, body = gui.post("/api/profiles/rename", {
         "file": "user", "old_name": "fast", "new_name": "quick"})
     assert status == 200 and body["ok"], body
     assert "quick" in body["user"]["profiles"]
     assert "fast" not in body["user"]["profiles"]
     assert body["renamed"] == {"from": "fast", "to": "quick"}
-    assert body["profiles"] == ["default", "quick"]
+    assert body["profiles"] == ["m", "quick"]
     text = gui.cfg_path.read_text(encoding="utf-8")
     assert "[profiles.quick]" in text and "[profiles.fast]" not in text
     assert 'model = "tiny"' in text
     assert re.search(r'^default_profile = "quick"', text, re.M)
-    assert 'planner = "quick"' in text and 'worker = "default"' in text
+    assert 'planner = "quick"' in text and 'worker = "m"' in text
     # STATE sees the new name immediately: the header dropdown's list too
     status, st = gui.get("/api/state")
-    assert st["profiles"] == ["default", "quick"]
+    assert st["profiles"] == ["m", "quick"]
     assert st["profile"] == "quick" and st["default_profile"] == "quick"
 
 
@@ -303,15 +305,15 @@ def test_profiles_rename_endpoint_validation(gui):
     assert gui.post("/api/profiles/rename",
                     {"old_name": "ghost", "new_name": "x"})[0] == 400
     assert gui.post("/api/profiles/rename",
-                    {"old_name": "default", "new_name": "default"})[0] == 400
+                    {"old_name": "m", "new_name": "m"})[0] == 400
     assert gui.post("/api/profiles/rename",
-                    {"old_name": "default", "new_name": "bad/name"})[0] == 400
+                    {"old_name": "m", "new_name": "bad/name"})[0] == 400
     assert gui.post("/api/profiles/rename",
-                    {"old_name": "default", "new_name": ""})[0] == 400
+                    {"old_name": "m", "new_name": ""})[0] == 400
     assert gui.cfg_path.read_text(encoding="utf-8") == before
     # version dots are sanitized like the import endpoint
     status, body = gui.post("/api/profiles/rename", {
-        "old_name": "default", "new_name": "qwen3.8"})
+        "old_name": "m", "new_name": "qwen3.8"})
     assert status == 200 and "qwen3_8" in body["user"]["profiles"], body
     text = gui.cfg_path.read_text(encoding="utf-8")
     assert "[profiles.qwen3_8]" in text
@@ -563,7 +565,7 @@ def test_autotune_apply_writes_universal_settings(gui):
     assert "max_read_tokens = 800" in text
     assert "max_total_model_calls = 25" in text
     assert "incremental_edit_loop = true" in text
-    assert "[profiles.default]" in text   # the profiles themselves survive
+    assert "[profiles.m]" in text   # the profiles themselves survive
     S.validate_text(text)
     # the live config sees the new budgets at once
     _status, p = gui.get("/api/settings")
@@ -640,24 +642,24 @@ def test_profile_reasoning_overrides_persist(gui):
     edit-loop keys land inside [profiles.*], not the universal layer."""
     _config(gui)
     status, body = gui.post("/api/settings/set", {
-        "file": "user", "profile": "default",
+        "file": "user", "profile": "m",
         "changes": {"disable_thinking": True, "step_reasoning_first": False,
                     "prompt_pack": "tiny", "best_of": 2}})
     assert status == 200 and body["ok"], body
     text = gui.cfg_path.read_text(encoding="utf-8")
-    seg = text[text.index("[profiles.default]"):]
+    seg = text[text.index("[profiles.m]"):]
     assert "disable_thinking = true" in seg
     assert "step_reasoning_first = false" in seg
     assert 'prompt_pack = "tiny"' in seg
     assert "best_of = 2" in seg
     _status, p = gui.get("/api/settings")
-    prof = p["user"]["profiles"]["default"]
+    prof = p["user"]["profiles"]["m"]
     assert prof["disable_thinking"] is True and prof["prompt_pack"] == "tiny"
     # the universal layer kept its own value (the profile override wins)
     assert p["user"]["settings"]["disable_thinking"] is False
     # an invalid enum override is refused with the schema's own error
     status, j = gui.post("/api/settings/set", {
-        "file": "user", "profile": "default",
+        "file": "user", "profile": "m",
         "changes": {"prompt_pack": "giant"}})
     assert status == 400 and "prompt_pack must be one of" in j["detail"]
 
@@ -728,7 +730,7 @@ def test_provider_presets_endpoint_lists_the_major_clouds(gui):
     status, j = gui.get("/api/providers/presets")
     assert status == 200 and j["ok"] is True      # envelope the UI accepts
     assert [p["id"] for p in j["presets"]] == [
-        "anthropic", "openai", "deepseek", "qwen", "gemini", "openrouter",
+        "mistral", "openai", "deepseek", "qwen", "gemini", "openrouter",
         "strata"]
     for p in j["presets"]:
         # the keys static/app.js's PDC.FALLBACK_PROVIDER_CATALOG mirrors: the
@@ -751,38 +753,46 @@ def test_provider_presets_endpoint_lists_the_major_clouds(gui):
         else:
             assert p["base_url"].startswith("https://")       # real hosted endpoints
             assert p["models"]                            # curated ids, none empty
-    anthropic = [p for p in j["presets"] if p["id"] == "anthropic"][0]
-    assert anthropic["base_url"] == "https://api.anthropic.com/v1"
-    assert anthropic["models"][0] == "claude-sonnet-4-5"
+    mistral = [p for p in j["presets"] if p["id"] == "mistral"][0]
+    assert mistral["label"] == "Mistral"
+    assert mistral["base_url"] == "https://api.mistral.ai/v1"
+    assert mistral["api_key_env"] == "MISTRAL_API_KEY"
+    assert mistral["models"][0] == "mistral-large-latest"
+    assert all(p["id"] != "anthropic" for p in j["presets"])
+    assert all("anthropic" not in m.lower()
+               for p in j["presets"] for m in p["models"])
 
 
 def test_add_preset_creates_a_ready_hosted_profile(gui):
     status, j = gui.post("/api/providers/add", {
-        "preset_id": "anthropic", "model": "claude-sonnet-4-5",
+        "preset_id": "mistral", "model": "mistral-large-latest",
         "api_key": "sk-proxy-session-123", "set_default": True})
-    assert status == 200 and j["ok"] and j["added"] == "claude_sonnet"
-    assert j["uses_env"] is False and j["preset"] == "anthropic"
+    assert status == 200 and j["ok"] and j["added"] == "mistral_large_latest"
+    assert j["uses_env"] is False and j["preset"] == "mistral"
     body = tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))
-    assert body["default_profile"] == "claude_sonnet"          # set_default honored
-    prof = body["profiles"]["claude_sonnet"]
-    assert prof["base_url"] == "https://api.anthropic.com/v1"
-    assert prof["model"] == "claude-sonnet-4-5"
+    assert body["default_profile"] == "mistral_large_latest"   # set_default honored
+    prof = body["profiles"]["mistral_large_latest"]
+    assert prof["base_url"] == "https://api.mistral.ai/v1"
+    assert prof["model"] == "mistral-large-latest"
     assert prof["api_key"] == "sk-proxy-session-123"
     assert "api_key_env" not in prof                           # a pasted key clears the env
     assert prof["tier"] == "hosted"
-    assert prof["context_tokens"] == 200000
+    assert prof["context_tokens"] == 128000
     assert prof["max_read_tokens"] == 3000                     # cloud gather budgets
-    # Anthropic's native-surface quirks come from the provider table
-    assert prof["json_mode"] == "schema"
-    assert prof["prompt_cache"] == "explicit"
-    assert "tool_mode" not in prof                # forced native tool_choice is accepted
+    assert prof["json_mode"] == "object"
+    assert prof["prompt_cache"] == "implicit"
     # STATE reloaded: the profile is selectable right away, no restart
     _status, st = gui.get("/api/state")
-    assert st["profile"] == "claude_sonnet"
-    assert st["model"] == "claude-sonnet-4-5"
-    assert "claude_sonnet" in st["profiles"]
+    assert st["profile"] == "mistral_large_latest"
+    assert st["model"] == "mistral-large-latest"
+    assert "mistral_large_latest" in st["profiles"]
     # the settings payload came back too (the modal refreshes from it)
-    assert "claude_sonnet" in j["user"]["profiles"]
+    assert "mistral_large_latest" in j["user"]["profiles"]
+    # Anthropic is no longer a preset; an existing custom endpoint profile
+    # still works with the provider registry/transport.
+    status, refused = gui.post("/api/providers/add", {
+        "preset_id": "anthropic", "model": "claude-sonnet-4-5"})
+    assert status == 400 and "unknown provider preset" in refused["detail"]
 
 
 def test_add_preset_uses_env_var_and_suggests_a_friendly_name(gui):
@@ -817,7 +827,7 @@ def test_add_preset_uses_env_var_and_suggests_a_friendly_name(gui):
 def test_add_preset_refuses_bad_requests_without_writing(gui):
     status, j = gui.post("/api/providers/add", {"preset_id": "bogus"})
     assert status == 400 and j["ok"] is False
-    assert "unknown provider preset" in j["detail"] and "anthropic" in j["detail"]
+    assert "unknown provider preset" in j["detail"] and "mistral" in j["detail"]
     status, j = gui.post("/api/providers/add", {
         "preset_id": "openai", "profile_name": "!!!"})
     assert status == 400 and j["ok"] is False
@@ -1017,17 +1027,16 @@ def test_probe_reads_the_key_from_the_named_env_var(gui, monkeypatch):
         srv.shutdown()
 
 
-def test_probe_speaks_anthropic_authentication(gui):
-    srv, seen = _hosted_server()
-    try:
-        base = "http://127.0.0.1:%d/v1" % srv.server_address[1]
-        status, j = gui.post("/api/providers/probe", {
-            "preset_id": "anthropic", "base_url": base, "api_key": "sk-good"})
-        assert status == 200 and j["ok"]
-        assert seen[0]["x_api_key"] == "sk-good"          # Claude's spelling
-        assert seen[0]["anthropic_version"] == "2023-06-01"
-    finally:
-        srv.shutdown()
+def test_custom_anthropic_endpoint_keeps_its_authentication_headers(gui):
+    headers = settings_api._probe_headers(
+        "custom", "https://api.anthropic.com/v1", "sk-good")
+    assert headers["x-api-key"] == "sk-good"            # Claude's spelling
+    assert headers["anthropic-version"] == "2023-06-01"
+    # The preset itself was removed from the onboarding catalog.
+    status, j = gui.post("/api/providers/probe", {
+        "preset_id": "anthropic", "base_url": "https://api.anthropic.com/v1",
+        "api_key": "sk-good"})
+    assert status == 400 and "unknown provider preset" in j["detail"]
 
 
 def test_probe_reports_failures_but_stays_importable(gui):

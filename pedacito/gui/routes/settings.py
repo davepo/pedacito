@@ -1309,6 +1309,16 @@ def _provider_import(q, body):
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
+@post("/api/providers/rescan")
+def _provider_rescan(q, body):
+    """Rescan an already-configured hosted provider by reusing its saved
+    base_url and credential (never re-entering or echoing the key)."""
+    try:
+        return 200, settings_api.rescan_provider(body or {})
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+
+
 @post("/api/providers/refresh")
 def _provider_refresh(q, body):
     """Force-refresh the cached models.dev provider catalog (model_catalog.json)."""

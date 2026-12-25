@@ -234,8 +234,9 @@ def test_setup_hosted_atomic_n2_invalid_key_rollback_and_retry(gui, monkeypatch)
         assert st == 200 and body["ok"] is True, body
         assert gui.cfg_path.exists()
         parsed = tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))
-        assert parsed["profiles"]["default"]["api_key_ref"] == "custom:first_run"
-        assert "vram_gb" not in parsed["profiles"]["default"]
+        assert parsed["default_profile"] == "gpt-4o-mini"
+        assert parsed["profiles"]["gpt-4o-mini"]["api_key_ref"] == "custom:first_run"
+        assert "vram_gb" not in parsed["profiles"]["gpt-4o-mini"]
         assert "sk-good" not in gui.cfg_path.read_text(encoding="utf-8")
         assert kr_store[("pedacito", "credential:custom:first_run")] == "sk-good"
         assert any(s["method"] == "GET" for s in seen)
@@ -305,7 +306,7 @@ def test_inplace_settings_reload_preserves_review_plan_and_project_overrides_w09
     # Edit model -> client IS swapped, review & plan_path STILL preserved
     st, body = gui.post("/api/settings/set", {
         "file": "user",
-        "profile": "default",
+        "profile": "qwen3-8b",
         "changes": {"model": "qwen3-14b"},
     })
     assert st == 200 and body["ok"] is True
@@ -363,7 +364,7 @@ def test_w091_raw_toml_revision_check_before_restore_secrets(gui, monkeypatch):
     # Store a secret in user config
     st, _ = gui.post("/api/settings/set", {
         "file": "user",
-        "profile": "default",
+        "profile": "qwen3-8b",
         "changes": {"api_key": "sk-original-secret"},
     })
     assert st == 200
@@ -462,7 +463,8 @@ def test_playwright_first_run_hosted_wizard_n2_rollback_retry_and_success(gui, m
                 page.wait_for_selector(".settings-modal .prow-name", state="visible", timeout=5000)
                 assert gui.cfg_path.exists()
                 parsed = tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))
-                assert parsed["profiles"]["default"]["api_key_ref"] == "custom:first_run"
+                assert parsed["default_profile"] == "gpt-4o-mini"
+                assert parsed["profiles"]["gpt-4o-mini"]["api_key_ref"] == "custom:first_run"
                 assert kr_store[("pedacito", "credential:custom:first_run")] == "sk-good"
 
                 # Verify /api/state reflects setup complete
