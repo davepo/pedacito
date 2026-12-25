@@ -871,16 +871,18 @@ def _seed_hygiene(proj: Path, *, git_available: bool):
                            status="active")
         store.create_folder("Hygiene")
     (dot / "worktrees" / "linkedw").mkdir(parents=True)
-    (dot / "worktrees" / "linkedw" / "keep.txt").write_text("keep me\n")
+    (dot / "worktrees" / "linkedw" / "keep.txt").write_text("keep me\n",
+                                                             encoding="utf-8")
     (dot / "worktrees" / "orphan").mkdir(parents=True)
-    (dot / "worktrees" / "orphan" / "junk.txt").write_text("x" * 200)
+    (dot / "worktrees" / "orphan" / "junk.txt").write_text("x" * 200,
+                                                           encoding="utf-8")
     dirty_ok = False
     if git_available:
         dirtyw = dot / "worktrees" / "dirtyonly"
         dirtyw.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(dirtyw)], check=True,
                        capture_output=True)
-        (dirtyw / "untracked.txt").write_text("dirty\n")
+        (dirtyw / "untracked.txt").write_text("dirty\n", encoding="utf-8")
         dirty_ok = True
     old_log = _make_scratch(proj, "old.log", days=10)
     fresh_log = _make_scratch(proj, "fresh.log", days=0)

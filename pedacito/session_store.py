@@ -1988,7 +1988,9 @@ class SessionStore(SQLiteStore):
                 self._conn.commit()
             except BaseException:
                 # Any failed upgrade restores the pre-migration backup so the
-                # database is never left with half-applied schema changes.
+                # database is never left with half-applied schema changes, and
+                # always releases the connection so Windows temp cleanup cannot
+                # hit a locked sessions.db after migration failure.
                 if backup_path is not None:
                     self._restore_pre_v5(backup_path)
                 else:
@@ -1996,6 +1998,13 @@ class SessionStore(SQLiteStore):
                         self._conn.rollback()
                     except sqlite3.Error:
                         pass
+                    try:
+                        if self._conn is not None:
+                            self._conn.close()
+                    except sqlite3.Error:
+                        pass
+                    self._conn = None
+                    self._closed = True
                 raise
 
     def _refresh_session_columns(self) -> None:
@@ -2257,17 +2266,35 @@ class SessionStore(SQLiteStore):
                 "UPDATE sessions SET parent_session_id = ?"
                 " WHERE session_id = ?",
                 (self._redact(parent)[:128], sid))
-        # worktree_path from branches.worktree_path when the session has none
-        self._conn.execute(
-            "UPDATE sessions SET worktree_path = COALESCE(("
-            " SELECT b.worktree_path FROM branches b"
-            " WHERE b.session_id = sessions.session_id"
-            " AND b.worktree_path <> ''"
-            " ORDER BY (b.branch_name = sessions.active_branch) DESC,"
-            " b.created_at ASC LIMIT 1), '')"
-            " WHERE worktree_path = '' AND EXISTS ("
-            " SELECT 1 FROM branches b WHERE b.session_id = sessions.session_id"
-            " AND b.worktree_path <> '')")
+        # worktree_path from branches.worktree_path when the session has none.
+        # Done row-by-row with bound parameters (portable across SQLite
+        # versions: no qualified outer UPDATE target inside a subquery).
+        wt_rows = self._conn.execute(
+            "SELECT s.session_id, s.active_branch FROM sessions s"
+            " WHERE s.worktree_path = '' AND EXISTS ("
+            " SELECT 1 FROM branches b WHERE b.session_id = s.session_id"
+            " AND b.worktree_path <> '')"
+        ).fetchall()
+        for row in wt_rows:
+            sid = str(row["session_id"] or "")
+            active_branch = str(row["active_branch"] or "")
+            best = self._conn.execute(
+                "SELECT b.worktree_path FROM branches b"
+                " WHERE b.session_id = ? AND b.worktree_path <> ''"
+                " ORDER BY (b.branch_name = ?) DESC, b.created_at ASC"
+                " LIMIT 1",
+                (sid, active_branch)).fetchone()
+            if best is None:
+                continue
+            wt_path = str(best["worktree_path"] or "")
+            if not wt_path:
+                continue
+            self._conn.execute(
+                "UPDATE sessions SET worktree_path = ?,"
+                " worktree_status = CASE WHEN worktree_status = ''"
+                " THEN 'active' ELSE worktree_status END"
+                " WHERE session_id = ?",
+                (wt_path, sid))
         self._conn.execute(
             "UPDATE sessions SET worktree_status = 'active'"
             " WHERE worktree_path <> '' AND worktree_status = ''")
@@ -6106,7 +6133,8 @@ def _worktree_dirty(child: Path) -> bool:
         import subprocess
         proc = subprocess.run(
             ["git", "-C", str(child), "status", "--porcelain"],
-            capture_output=True, text=True, timeout=15, check=False)
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=15, check=False)
         if proc.returncode == 0:
             return bool(proc.stdout.strip())
     except Exception:
