@@ -2511,12 +2511,24 @@ class State:
             self._msg_revs[self._mid] = 1
             snap = dict(msg)
             rec = self.threads.get(self.thread_id)
+            pending_title = ""
+            title_rec = None
+            title_root = self.root
             if role == "user" and rec is not None and \
                     not rec.get("title_custom") and \
                     not any(m["role"] == "user" for m in self.messages[:-1]):
                 title = thread_title_from(text)
                 if title:
-                    rec["title"] = _scrub_thread_text(title, self.root)
+                    rec["title"] = title
+                    pending_title = title
+                    title_rec = rec
+        if pending_title and title_rec is not None:
+            safe_title = _scrub_thread_text(pending_title, title_root)
+            if safe_title != pending_title:
+                with self.lock:
+                    if (title_rec.get("title") == pending_title
+                            and not title_rec.get("title_custom")):
+                        title_rec["title"] = safe_title
         self.bus.publish("msg_new", msg=snap)
         # a whole new message is always worth persisting; only streaming
         # appends (`append_message`) ride the throttle
@@ -2615,6 +2627,11 @@ class State:
         for m in msgs:
             m.pop("turn_id", None)
             m.pop("session_store_id", None)
+        safe_named = ""
+        if title:
+            named = thread_title_from(title)
+            if named:
+                safe_named = _scrub_thread_text(named, self.root)
         with self.lock:
             rec = self.threads.get(self.thread_id)
             if rec is None:
@@ -2632,10 +2649,8 @@ class State:
                 if mid:
                     self._msg_revs[mid] = self._msg_revs.get(mid, 0) + 1
             rec["messages"].extend(msgs)      # IS self.messages (attached)
-            if title and not rec.get("title_custom"):
-                named = thread_title_from(title)
-                if named:
-                    rec["title"] = _scrub_thread_text(named, self.root)
+            if safe_named and not rec.get("title_custom"):
+                rec["title"] = safe_named
         self.save_active_thread(force=True)
         self.bus.publish("status")
 
@@ -2679,6 +2694,11 @@ class State:
                 title = sess.title
         except Exception as exc:
             return {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        safe_target_title = ""
+        if title:
+            safe_target_title = _scrub_thread_text(
+                thread_title_from(title) or title[:THREAD_TITLE_CHARS],
+                self.root)
         # Flush the outgoing thread before switching away, unless it is an
         # untouched blank thread (avoid littering disk with empty JSONs).
         with self.lock:
@@ -2787,10 +2807,8 @@ class State:
                     if card.get("role") == "review" and not card.get("outcome"):
                         new_msgs.append(dict(card, id=len(new_msgs) + 1))
             target_rec["messages"][:] = new_msgs
-            if title and not target_rec.get("title_custom"):
-                target_rec["title"] = _scrub_thread_text(
-                    thread_title_from(title) or title[:THREAD_TITLE_CHARS],
-                    self.root)
+            if safe_target_title and not target_rec.get("title_custom"):
+                target_rec["title"] = safe_target_title
             target_rec["session_store_id"] = sess.session_id
             target_rec["session_store_branch"] = target_branch
             target_rec["mirrored_max_id"] = len(new_msgs)
@@ -2956,10 +2974,19 @@ class State:
                 self._scrub_cache.clear()
             self._scrub_cache[cache_key] = (stamp, row)
             msgs.append(row)
+        title_raw = str(snap["title"] or "")
+        title_key = (tid, "title")
+        title_stamp = (0, root_key, len(title_raw), title_raw)
+        cached_title = self._scrub_cache.get(title_key)
+        if cached_title is not None and cached_title[0] == title_stamp:
+            safe_title = cached_title[1]
+        else:
+            safe_title = _scrub_thread_text(title_raw, root)
+            self._scrub_cache[title_key] = (title_stamp, safe_title)
         failure = snap["last_turn_failure"]
         return {
             "id": tid,
-            "title": _scrub_thread_text(snap["title"], root),
+            "title": safe_title,
             "created_at": snap["created_at"],
             "updated_at": snap["updated_at"],
             "profile": snap["profile"],
@@ -3206,12 +3233,13 @@ class State:
             title = title[:THREAD_RENAME_CHARS].rstrip()
         if not title:
             return None
+        root = self.root
+        title = _scrub_thread_text(title, root)
         with self.lock:
             rec = self.threads.get(tid)
             if rec is None:
                 return None
             root = self.root
-            title = _scrub_thread_text(title, root)
             rec["title"] = title
             rec["title_custom"] = True
             snap = self._snapshot_thread_locked(rec)
@@ -3224,8 +3252,7 @@ class State:
         """The project's threads for the switcher, newest updated first.
         Caller holds `self.lock`."""
         items = [{
-            "id": rec["id"],
-            "title": _scrub_thread_text(rec.get("title", ""), self.root),
+            "id": rec["id"], "title": rec.get("title", ""),
             "created_at": rec["created_at"], "updated_at": rec["updated_at"],
             "profile": rec.get("profile", ""),
             "title_custom": bool(rec.get("title_custom")),
@@ -6523,9 +6550,7 @@ class SessionRegistry:
             tab_status = live_st or normalize_session_status(attn)
             rows.append({
                 "session_id": st.session_id,
-                "title": _scrub_thread_text(
-                    st.title or str(thread.get("title") or "") or st.session_id,
-                    st.root),
+                "title": st.title or str(thread.get("title") or "") or st.session_id,
                 "root": str(st.root) if st.root is not None else "",
                 "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
                 "model": str(getattr(cfg, "model", "") or "") if cfg else "",

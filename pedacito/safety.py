@@ -26,12 +26,12 @@ _REDACTED = "[REDACTED]"
 
 # Provider-shaped tokens: distinctive enough to mask anywhere in text.
 _TOKEN_RES = (
-    re.compile(r"\bsk-(?:proj-|ant-|live-|or-v1-)?[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|or-v1-)?[A-Za-z0-9_\-]{20,}"),
     # Short canary-shaped keys (`sk-secret-canary-12345`, `sk-canary-9999`).
     # Require a digit and at least 8 suffix chars so ordinary prose/code like
     # `sk-learn` is never mistaken for a provider token.
     re.compile(
-        r"\bsk-(?:proj-|ant-|live-|or-v1-)?"
+        r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|or-v1-)?"
         r"(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{8,}"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}"),

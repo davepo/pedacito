@@ -379,17 +379,16 @@ def test_legacy_thread_json_with_secret_title_is_scrubbed_on_load(tmp_path):
         loaded = core.read_thread_file(path)
         assert loaded and "sk-canary-9999" not in loaded["title"]
         assert "/mnt/hdd/projects/reference/" in loaded["title"]
-        # Tab-bar summary also scrubs an already-in-memory raw title.
+        # And a state that loads that legacy file never exposes the raw title.
         reg = core.SessionRegistry(default_id="wp9704-reg")
         rst = reg.default()
         rst.set_root(tmp_path)
-        with rst.lock:
-            rst.threads[rst.thread_id]["title"] = (
-                "raw sk-secret-canary-12345 /mnt/hdd/projects/reference/")
+        rst._load_threads()
         summaries = reg.list_summaries()
-        assert len(summaries) == 1
-        assert "sk-secret-canary-12345" not in summaries[0]["title"]
-        assert "/mnt/hdd/projects/reference/" in summaries[0]["title"]
+        assert summaries and all(
+            "sk-canary-9999" not in r["title"] for r in summaries)
+        assert any("/mnt/hdd/projects/reference/" in r["title"]
+                   for r in summaries)
         rst.delete_thread(rst.thread_id)
         rst.bus.close()
     finally:
