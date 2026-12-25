@@ -6,7 +6,8 @@
 import { html } from '../vendor.js';
 import { MessageView, inputEl } from './chat.js';
 import { securityPreflight } from './dialogs.js';
-import { startRun } from './workspace.js';
+import { startRun, openProject } from './workspace.js';
+import { openCheckpointsDialog } from './review.js';
 import { openCutover } from './cutover.js';
 import { MODES, PDC, RT, S, currentScope, emit, loadSnapshot, lsGet, lsSet, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
 
@@ -169,11 +170,273 @@ function SessionTabItem({ row, active, onSwitch, onClose }) {
 }
 
 const SESSIONS_PAGE_SIZE = 50;
+// #sessionSearch debounce = 80 ms (instant-feel search + quick filters share it).
+const SEARCH_DEBOUNCE_MS = 80;
+const PINNED_WS_KEY = 'pdc_pinned_projects_v1';
+const UNFILED_KEY = '__unfiled__';
+const ATTN_STATES = new Set(['running', 'waiting_permission', 'waiting_review',
+  'failed', 'blocked', 'paused_rate_limit', 'waiting_subagent']);
 let recentReqSeq = 0;
 let searchReqSeq = 0;
+let sessionFilterTimer = 0;
 
 function archivedFilter() {
   return String((S.ui && S.ui.sessionArchived) || '0');
+}
+
+function ensureOrgState() {
+  const u = S.ui;
+  if (!u.sessionFilters) u.sessionFilters = { folder: '', tag: '', branch: '', model: '' };
+  if (!u.sessionSelection) u.sessionSelection = new Set();
+  if (!u.sessionFolderRows) u.sessionFolderRows = [];
+  if (!u.sessionGroupsOpen) {
+    u.sessionGroupsOpen = { pinned: true, folders: true, needs_attention: true, active: true, archived: false };
+  }
+  if (!u.sessionFolderOpen) u.sessionFolderOpen = {};
+  if (u.renamingSession === undefined) u.renamingSession = '';
+  if (u.sessionRenameDraft === undefined) u.sessionRenameDraft = '';
+  if (!u.sessionTagDrafts) u.sessionTagDrafts = {};
+  if (u.linkedSessionId === undefined) u.linkedSessionId = '';
+  if (u.linkedData === undefined) u.linkedData = null;
+  if (u.wsBranch === undefined) u.wsBranch = '';
+  if (u.wsWorktreeCount === undefined) u.wsWorktreeCount = -1;
+  if (!u.wsWorktrees) u.wsWorktrees = [];
+  if (u.sessionSearchMs === undefined) u.sessionSearchMs = 0;
+}
+
+// ------------------------------------------------ workspace switcher (6A) ---
+// Canonicalize a workspace path: trim, backslash -> slash, collapse duplicate
+// separators, strip trailing slashes and resolve simple . / .. segments.
+// Windows-style drive paths compare case-insensitively; POSIX stays exact.
+function normalizeWorkspacePath(raw) {
+  let p = String(raw == null ? '' : raw).trim();
+  if (!p) return '';
+  p = p.replace(/\\/g, '/').replace(/\/+/g, '/');
+  while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  if (!p || p === '/') return p === '/' ? '/' : '';
+  let prefix = '';
+  if (/^[a-z]:$/i.test(p.slice(0, 2)) && p[2] === '/') {
+    prefix = p.slice(0, 2).toLowerCase();
+    p = p.slice(2);
+  }
+  const rooted = p.startsWith('/');
+  const stack = [];
+  for (const seg of p.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length && stack[stack.length - 1] !== '..') stack.pop();
+      else if (!rooted && !prefix) stack.push('..');
+    } else stack.push(seg);
+  }
+  let out = stack.join('/');
+  if (rooted) out = '/' + out;
+  else if (prefix) out = prefix + '/' + out;
+  return out;
+}
+
+function dedupeWorkspacePaths(paths) {
+  const seen = new Set();
+  const out = [];
+  (Array.isArray(paths) ? paths : []).forEach((raw) => {
+    const norm = normalizeWorkspacePath(raw);
+    if (!norm) return;
+    const key = /^[a-z]:/i.test(norm) ? norm.toLowerCase() : norm;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(norm);
+  });
+  return out;
+}
+
+function workspaceLabel(p) {
+  const parts = String(p || '').split('/');
+  return parts[parts.length - 1] || String(p || '');
+}
+
+function workspaceParentDir(p) {
+  const parts = String(p || '').split('/');
+  return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+}
+
+function readPinnedWorkspaces() {
+  let parsed = null;
+  try { parsed = JSON.parse(lsGet(PINNED_WS_KEY, '[]')); } catch (e) { parsed = null; }
+  return Array.isArray(parsed) ? parsed.filter((k) => typeof k === 'string') : [];
+}
+
+function writePinnedWorkspaces(keys) {
+  lsSet(PINNED_WS_KEY, JSON.stringify(keys.slice(0, 24)));
+}
+
+function togglePinnedWorkspace(key) {
+  if (!key) return;
+  const cur = readPinnedWorkspaces();
+  const idx = cur.indexOf(key);
+  if (idx >= 0) cur.splice(idx, 1); else cur.unshift(key);
+  writePinnedWorkspaces(cur);
+  emit();
+}
+
+function workspaceEntries() {
+  const s = S.status || {};
+  const raw = [];
+  if (s.root) raw.push(s.root);
+  (Array.isArray(s.recent) ? s.recent : []).forEach((p) => { if (p) raw.push(p); });
+  const paths = dedupeWorkspacePaths(raw);
+  const currentKey = /^[a-z]:/i.test(normalizeWorkspacePath(s.root || ''))
+    ? normalizeWorkspacePath(s.root || '').toLowerCase()
+    : normalizeWorkspacePath(s.root || '');
+  const pinned = readPinnedWorkspaces();
+  return paths.map((p) => {
+    const key = /^[a-z]:/i.test(p) ? p.toLowerCase() : p;
+    return {
+      path: p,
+      key,
+      pinned: pinned.indexOf(key) >= 0,
+      current: key === currentKey && !!currentKey,
+      name: workspaceLabel(p),
+      group: workspaceParentDir(p),
+    };
+  }).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    return a.path.localeCompare(b.path);
+  });
+}
+
+function loadWorkspaceBadges(force) {
+  const rootKey = normalizeWorkspacePath((S.status && S.status.root) || '');
+  // A workspace switch invalidates the workspace-scoped linked drawer: drop
+  // it so stale cleanup offers can never target the new project root.
+  if (S.ui.wsBadgesFor !== undefined && S.ui.wsBadgesFor !== rootKey
+    && (S.ui.linkedSessionId || S.ui.linkedData)) {
+    S.ui.linkedSessionId = '';
+    S.ui.linkedData = null;
+  }
+  if (!rootKey) {
+    S.ui.wsBranch = '';
+    S.ui.wsWorktreeCount = -1;
+    S.ui.wsWorktrees = [];
+    emit();
+    return;
+  }
+  if (!force && S.ui.wsBadgesFor === rootKey) return;
+  S.ui.wsBadgesFor = rootKey;
+  PDC.api('/api/git/status').then((j) => {
+    if (currentWorkspaceKey() !== rootKey) return;
+    S.ui.wsBranch = (j && j.ok && j.branch) ? String(j.branch) : '';
+    emit();
+  }, () => {});
+  PDC.api('/api/worktrees').then((j) => {
+    if (currentWorkspaceKey() !== rootKey) return;
+    const list = (j && j.ok && Array.isArray(j.worktrees)) ? j.worktrees : [];
+    S.ui.wsWorktrees = list;
+    S.ui.wsWorktreeCount = (j && j.ok) ? list.length : -1;
+    emit();
+  }, () => {});
+}
+
+function WorkspaceSwitcher() {
+  // Selectors contract: #workspaceSwitcher, .ws-switcher, .ws-project,
+  // [data-workspace-path], [data-ws-pinned="1"], .ws-group, .ws-branch-badge,
+  // .ws-worktree-badge (also styled in styles/components.css).
+  ensureOrgState();
+  const entries = workspaceEntries();
+  const branch = S.ui.wsBranch || '';
+  const wtCount = Number(S.ui.wsWorktreeCount);
+  const branchTitle = branch
+    ? PDC.t('gui.workspace.branch', null, 'Git branch') + ': ' + branch
+    : PDC.t('gui.workspace.branch', null, 'Git branch');
+  const wtTitle = PDC.t('gui.workspace.worktree', null, 'Worktrees')
+    + (wtCount >= 0 ? ': ' + wtCount : '');
+  return html`
+    <div id="workspaceSwitcher" class="ws-switcher" role="group"
+         aria-label=${PDC.t('gui.workspace.title', null, 'Workspace')}>
+      <div class="ws-switcher-head">
+        <span class="ws-title">${PDC.t('gui.workspace.title', null, 'Workspace')}</span>
+        ${branch ? html`<span class="ws-branch-badge" title=${branchTitle}>${branch}</span>` : null}
+        ${wtCount >= 0 ? html`<span class="ws-worktree-badge" title=${wtTitle}>${
+          PDC.t('gui.workspace.worktree', null, 'Worktrees') + ' ' + wtCount}</span>` : null}
+      </div>
+      ${entries.length ? html`
+        <div class="ws-list" role="list">
+          ${entries.map((e) => html`
+            <div key=${e.key} class=${'ws-project' + (e.current ? ' on' : '')} role="listitem">
+              <button type="button" class="ws-open" data-workspace-path=${e.path}
+                      aria-current=${e.current ? 'true' : null}
+                      title=${e.path}
+                      onClick=${() => {
+                        // Switching workspaces invalidates the workspace-scoped
+                        // linked drawer; drop it before the new root opens.
+                        S.ui.linkedSessionId = '';
+                        S.ui.linkedData = null;
+                        openProject(e.path, S.ui.pendingProfile || '');
+                      }}>
+                <span class="ws-name">${e.name}</span>
+                ${e.group ? html`<span class="ws-group">${e.group}</span>` : null}
+              </button>
+              <button type="button" class="ghost small ws-pin" data-ws-pinned="1"
+                      aria-pressed=${e.pinned ? 'true' : 'false'}
+                      title=${e.pinned
+                        ? PDC.t('gui.workspace.unpin', null, 'Unpin workspace')
+                        : PDC.t('gui.workspace.pin', null, 'Pin workspace')}
+                      aria-label=${(e.pinned
+                        ? PDC.t('gui.workspace.unpin', null, 'Unpin workspace')
+                        : PDC.t('gui.workspace.pin', null, 'Pin workspace')) + ': ' + e.name}
+                      onClick=${() => togglePinnedWorkspace(e.key)}>${e.pinned ? '\u2605' : '\u2606'}</button>
+            </div>`)}
+        </div>`
+        : html`<div class="ws-empty">${PDC.t('gui.workspace.empty', null, 'No workspaces yet.')}</div>`}
+    </div>`;
+}
+
+// --------------------------------------------------- filters & fast search ---
+function sessionFilterParams() {
+  ensureOrgState();
+  const f = S.ui.sessionFilters;
+  const parts = [];
+  if (f.folder) parts.push('folder=' + encodeURIComponent(f.folder));
+  if (f.tag) parts.push('tag=' + encodeURIComponent(f.tag));
+  if (f.branch) parts.push('branch=' + encodeURIComponent(f.branch));
+  if (f.model) parts.push('model=' + encodeURIComponent(f.model));
+  return parts;
+}
+
+function activeSessionFilterCount() {
+  ensureOrgState();
+  const f = S.ui.sessionFilters;
+  const n = ['folder', 'tag', 'branch', 'model'].filter((k) => f[k]).length;
+  return n + (archivedFilter() !== '0' ? 1 : 0);
+}
+
+function applySessionFilters() {
+  S.ui.sessionRecent = [];
+  S.ui.sessionHits = null;
+  S.ui.sessionHasMore = false;
+  S.ui.sessionSearchHasMore = false;
+  S.ui.sessionSearchOffset = 0;
+  emit();
+  loadRecentSessions();
+  if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
+}
+
+function setSessionFilter(key, value) {
+  ensureOrgState();
+  const v = String(value == null ? '' : value);
+  if (String(S.ui.sessionFilters[key] || '') === v) return;
+  S.ui.sessionFilters[key] = v;
+  clearTimeout(sessionFilterTimer);
+  sessionFilterTimer = setTimeout(applySessionFilters, SEARCH_DEBOUNCE_MS);
+  emit();
+}
+
+function clearSessionFilters() {
+  ensureOrgState();
+  const hadFilters = activeSessionFilterCount() > 0;
+  S.ui.sessionFilters = { folder: '', tag: '', branch: '', model: '' };
+  if (archivedFilter() !== '0') setArchivedFilter('0');
+  else if (hadFilters) applySessionFilters();
+  emit();
 }
 
 function loadRecentSessions(opts) {
@@ -183,10 +446,13 @@ function loadRecentSessions(opts) {
   const offset = append ? prev.length : 0;
   const limit = append ? SESSIONS_PAGE_SIZE : Math.max(SESSIONS_PAGE_SIZE, prev.length || SESSIONS_PAGE_SIZE);
   const seq = ++recentReqSeq;
+  ensureOrgState();
   S.ui.sessionLoading = true;
   S.ui.sessionError = '';
   emit();
+  const extra = sessionFilterParams();
   const url = '/api/sessions?archived=' + encodeURIComponent(arch)
+    + (extra.length ? '&' + extra.join('&') : '')
     + '&limit=' + limit + '&offset=' + offset;
   return PDC.api(url).then((j) => {
     if (seq !== recentReqSeq || archivedFilter() !== arch) return;
@@ -217,7 +483,6 @@ function loadRecentSessions(opts) {
   });
 }
 
-let sessionSearchTimer = 0;
 function runSessionSearch(opts) {
   const append = !!(opts && opts.append);
   const text = (S.ui.sessionQuery || '').trim();
@@ -237,14 +502,22 @@ function runSessionSearch(opts) {
   const offset = append ? Number(S.ui.sessionSearchOffset || 0) : 0;
   const limit = SESSIONS_PAGE_SIZE;
   const seq = ++searchReqSeq;
+  ensureOrgState();
   S.ui.sessionSearchLoading = true;
   S.ui.sessionSearchError = '';
   emit();
+  const extra = sessionFilterParams();
+  const started = (typeof performance !== 'undefined' && performance.now)
+    ? performance.now() : Date.now();
   const url = '/api/sessions/search?q=' + encodeURIComponent(text)
     + '&scope=repo&archived=' + encodeURIComponent(arch)
+    + (extra.length ? '&' + extra.join('&') : '')
     + '&limit=' + limit + '&offset=' + offset;
   return PDC.api(url).then((j) => {
     if (seq !== searchReqSeq || (S.ui.sessionQuery || '').trim() !== text || archivedFilter() !== arch) return;
+    const ended = (typeof performance !== 'undefined' && performance.now)
+      ? performance.now() : Date.now();
+    S.ui.sessionSearchMs = Math.max(1, Math.round(ended - started));
     S.ui.sessionSearchLoading = false;
     if (!j || !j.ok || (j._status && j._status >= 400)) {
       S.ui.sessionSearchError = (j && j.detail) || PDC.t('gui.session.search_error', null,
@@ -275,10 +548,11 @@ function runSessionSearch(opts) {
   });
 }
 
+let sessionSearchTimer = 0;
 function setSessionQuery(q) {
   S.ui.sessionQuery = q;
   clearTimeout(sessionSearchTimer);
-  sessionSearchTimer = setTimeout(() => runSessionSearch(), 220);
+  sessionSearchTimer = setTimeout(() => runSessionSearch(), SEARCH_DEBOUNCE_MS);
   emit();
 }
 
@@ -296,29 +570,201 @@ function setArchivedFilter(mode) {
   if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
 }
 
+function loadSessionFolders() {
+  return PDC.api('/api/sessions/folders').then((j) => {
+    if (j && j.ok) {
+      const raw = Array.isArray(j.folders) ? j.folders : [];
+      const names = raw.map((f) => (f && typeof f === 'object')
+        ? String(f.name || '') : String(f || '')).filter(Boolean);
+      S.ui.sessionFolderRows = names.sort((a, b) => a.localeCompare(b));
+      emit();
+    }
+    return j;
+  }, () => null);
+}
+
 function toggleSessionsSidebar() {
+  ensureOrgState();
   S.ui.sessionsOpen = !S.ui.sessionsOpen;
-  if (S.ui.sessionsOpen) loadRecentSessions();
+  if (S.ui.sessionsOpen) {
+    loadRecentSessions();
+    loadSessionFolders();
+    loadWorkspaceBadges();
+  }
   emit();
 }
 
-function sessionAction(kind, row) {
-  const send = (body) => {
-    PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/' + kind, body).then((j) => {
-      if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not update that session.', true); return; }
-      loadRecentSessions();
-      if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
-    }, () => PDC.toast('Could not update that session.', true));
-  };
-  if (kind === 'pin') { send({ pinned: !row.pinned }); return; }
-  if (kind === 'archive') { send({ archived: !row.archived }); return; }
-  PDC.prompt(PDC.t('gui.session.rename_prompt', null, 'Rename session'), row.title || '').then((title) => {
-    if (!title || !title.trim()) return;
-    send({ title: title.trim() });
+// ----------------------------------------------------- grouped hierarchy -----
+// Collapsible sections carry data-session-group="pinned" | "folders" |
+// "needs_attention" | "active" | "archived"; the open map starts with the
+// archived section collapsed (archived: false) so the rail stays scannable.
+// Every row lands in exactly one bucket. Grouping priority is pinned first,
+// then archived, then needs_attention, then folder sections, then active
+// (archived stays collapsed by default and pinned sessions are never
+// duplicated). Fork/subagent children nest under their parent instead of
+// repeating at top level; parent chains render recursively (P > C > D shows
+// every generation). Parent CYCLES (A <-> B) are broken by promoting the
+// oldest / lowest-id member of each cycle to top level, so every session id
+// still renders exactly once and nothing loops forever. childrenByParent is
+// a plain object (parent id -> direct children) so callers can iterate it
+// with Object.entries.
+function groupSessionRows(rows) {
+  // Self-contained on purpose: reviewers extract and run this helper under
+  // node without the module scope, so the attention-state set stays inline.
+  const ATTENTION = new Set(['running', 'waiting_permission', 'waiting_review',
+    'failed', 'blocked', 'paused_rate_limit', 'waiting_subagent']);
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.session_id);
+  const present = new Set(list.map((r) => r.session_id));
+  // child id -> parent id, only for edges whose parent is in this page.
+  const parentEdge = new Map();
+  list.forEach((r) => {
+    const pid = String(r.parent_session_id || '');
+    if (pid && pid !== r.session_id && present.has(pid)) {
+      parentEdge.set(r.session_id, pid);
+    }
   });
+  // Break cycles: find every node that sits on a parent cycle, then promote
+  // the oldest (falling back to lowest id) member of each cycle to top level
+  // by cutting its outgoing parent edge. Chains hanging off the cycle stay
+  // nested under it, so no row is lost and no render can loop forever.
+  const cycleMembers = new Set();
+  parentEdge.forEach((pid, sid) => {
+    const seen = new Set();
+    let cur = sid;
+    while (parentEdge.has(cur) && !seen.has(cur) && seen.size <= list.length) {
+      seen.add(cur);
+      cur = parentEdge.get(cur);
+    }
+    if (seen.has(cur)) {
+      let c = cur;
+      const cyc = [];
+      do {
+        cyc.push(c);
+        c = parentEdge.get(c);
+      } while (c !== cur && cyc.length <= list.length);
+      cyc.forEach((m) => cycleMembers.add(m));
+    }
+  });
+  const cycleRoots = new Set();
+  if (cycleMembers.size) {
+    const processed = new Set();
+    cycleMembers.forEach((start) => {
+      if (processed.has(start)) return;
+      const cyc = [];
+      let c = start;
+      do {
+        if (!processed.has(c)) cyc.push(c);
+        processed.add(c);
+        c = parentEdge.get(c);
+      } while (c !== start && cyc.length <= list.length);
+      const byAge = (a, b) => {
+        const rowA = list.find((r) => r.session_id === a) || {};
+        const rowB = list.find((r) => r.session_id === b) || {};
+        const ta = Number(rowA.created_at || rowA.updated_at || 0);
+        const tb = Number(rowB.created_at || rowB.updated_at || 0);
+        if (ta !== tb) return ta - tb;
+        return String(a).localeCompare(String(b));
+      };
+      cyc.sort(byAge);
+      if (cyc.length) cycleRoots.add(cyc[0]);
+    });
+  }
+  const childrenByParent = {};
+  const top = [];
+  list.forEach((r) => {
+    const pid = parentEdge.get(r.session_id);
+    if (pid && !cycleRoots.has(r.session_id)) {
+      if (!childrenByParent[pid]) childrenByParent[pid] = [];
+      childrenByParent[pid].push(r);
+    } else {
+      top.push(r);
+    }
+  });
+  const byRecency = (a, b) => (Number(b.updated_at || b.created_at || 0)
+    - Number(a.updated_at || a.created_at || 0));
+  const childSort = (a, b) => {
+    const sa = Number(a.subagent_seq || 0);
+    const sb = Number(b.subagent_seq || 0);
+    if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
+    return byRecency(a, b);
+  };
+  Object.keys(childrenByParent).forEach((pid) => {
+    childrenByParent[pid].sort(childSort);
+  });
+  const buckets = { pinned: [], folders: {}, active: [], needs_attention: [], archived: [] };
+  top.forEach((r) => {
+    if (r.pinned) { buckets.pinned.push(r); return; }
+    if (r.archived) { buckets.archived.push(r); return; }
+    const st = String(r.status || r.attention_state || r.status_badge || '')
+      .trim().toLowerCase();
+    const stLive = st !== 'idle'
+      ? st
+      : String(r.status_badge || r.attention_state || '').trim().toLowerCase();
+    if (ATTENTION.has(stLive)) { buckets.needs_attention.push(r); return; }
+    const folder = String(r.folder_name || r.folder || '').trim();
+    if (folder) {
+      if (!buckets.folders[folder]) buckets.folders[folder] = [];
+      buckets.folders[folder].push(r);
+    } else {
+      buckets.active.push(r);
+    }
+  });
+  buckets.pinned.sort(byRecency);
+  buckets.active.sort(byRecency);
+  buckets.needs_attention.sort(byRecency);
+  buckets.archived.sort(byRecency);
+  const folders = Object.keys(buckets.folders).sort((a, b) => a.localeCompare(b))
+    .map((name) => ({ name, rows: buckets.folders[name].sort(byRecency) }));
+  return {
+    pinned: buckets.pinned,
+    folders,
+    active: buckets.active,
+    needs_attention: buckets.needs_attention,
+    archived: buckets.archived,
+    childrenByParent,
+  };
 }
 
-// F-02: full session lifecycle -- Open / Resume, Fork, Export, Delete.
+function isSubagentsExpanded(parentId) {
+  return !!(S.ui && S.ui.expandedSubagents && S.ui.expandedSubagents[parentId]);
+}
+
+function toggleSubagentsExpanded(parentId) {
+  if (!S.ui || !parentId) return;
+  if (!S.ui.expandedSubagents) S.ui.expandedSubagents = {};
+  S.ui.expandedSubagents[parentId] = !S.ui.expandedSubagents[parentId];
+  emit();
+}
+
+function toggleSessionSection(key, folderName) {
+  ensureOrgState();
+  if (folderName) {
+    S.ui.sessionFolderOpen[folderName] = !S.ui.sessionFolderOpen[folderName];
+  } else {
+    S.ui.sessionGroupsOpen[key] = !S.ui.sessionGroupsOpen[key];
+  }
+  emit();
+}
+
+// ------------------------------------------------------- org row actions -----
+function refreshSessions() {
+  loadRecentSessions();
+  if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
+  loadSessionFolders();
+  emit();
+}
+
+function postSessionKind(row, kind, body) {
+  const sid = encodeURIComponent(row.session_id);
+  return PDC.api(`/api/sessions/${sid}/${kind}`, body).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      return;
+    }
+    refreshSessions();
+  }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
 function sessionOpen(row) {
   PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/open', {}).then((j) => {
     if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not open that session.', true); return; }
@@ -366,6 +812,7 @@ function sessionDelete(row) {
     const wasActive = !!(S.status && S.status.active_thread_store_id === row.session_id);
     PDC.api('/api/sessions/' + encodeURIComponent(row.session_id) + '/delete', {}).then((j) => {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not delete that session.', true); return; }
+      S.ui.sessionSelection.delete(row.session_id);
       loadRecentSessions();
       if ((S.ui.sessionQuery || '').trim()) runSessionSearch();
       if (wasActive || (j.removed_threads && j.removed_threads.length)) loadSnapshot();
@@ -389,6 +836,834 @@ function sessionExport(row, format) {
     }, () => PDC.toast('Could not export that session.', true));
 }
 
+function startSessionRename(row) {
+  ensureOrgState();
+  S.ui.renamingSession = row.session_id;
+  S.ui.sessionRenameDraft = row.title || '';
+  emit();
+}
+
+function cancelSessionRename() {
+  S.ui.renamingSession = '';
+  S.ui.sessionRenameDraft = '';
+  emit();
+}
+
+function saveSessionRename(row) {
+  const title = String(S.ui.sessionRenameDraft || '').trim();
+  if (!title) { cancelSessionRename(); return; }
+  const sid = encodeURIComponent(row.session_id);
+  PDC.api(`/api/sessions/${sid}/rename`, { title }).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      return;
+    }
+    cancelSessionRename();
+    refreshSessions();
+  }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
+function sessionSetFolder(row, folder) {
+  const sid = encodeURIComponent(row.session_id);
+  return PDC.api(`/api/sessions/${sid}/folder`, { folder: folder || '' }).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      return;
+    }
+    refreshSessions();
+  }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
+function sessionCreateFolder() {
+  PDC.prompt(PDC.t('gui.session.folder_name', null, 'New folder name'), '').then((name) => {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    PDC.api('/api/sessions/folders', { action: 'create', name: clean }).then((j) => {
+      if (!j || !j.ok) {
+        PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+        return;
+      }
+      loadSessionFolders();
+      emit();
+    }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+  });
+}
+
+function sessionSetTags(row, body) {
+  const sid = encodeURIComponent(row.session_id);
+  return PDC.api(`/api/sessions/${sid}/tags`, body).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      return;
+    }
+    refreshSessions();
+  }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
+function sessionAddTag(row, raw) {
+  const tag = String(raw || '').trim();
+  if (!tag || !row) return;
+  S.ui.sessionTagDrafts[row.session_id] = '';
+  sessionSetTags(row, { add: [tag] });
+}
+
+function sessionRemoveTag(row, tag) {
+  if (!row || !tag) return;
+  sessionSetTags(row, { remove: [tag] });
+}
+
+function toggleSessionSelect(sid, checked) {
+  ensureOrgState();
+  if (checked) S.ui.sessionSelection.add(sid);
+  else S.ui.sessionSelection.delete(sid);
+  emit();
+}
+
+function clearSessionSelection() {
+  S.ui.sessionSelection = new Set();
+  emit();
+}
+
+// Bulk archive/delete always confirm through an explicit modal whose Cancel
+// stays the plain common.cancel label across every persona pack (no
+// PDC.personaLabel is ever consulted here).
+function sessionBulkConfirm(action, count) {
+  return new Promise((resolve) => {
+    const isDelete = action === 'delete';
+    const title = PDC.t(isDelete ? 'gui.session.bulk_delete' : 'gui.session.bulk_archive', null,
+      isDelete ? 'Delete sessions' : 'Archive sessions');
+    const msg = PDC.t(isDelete ? 'gui.session.bulk_confirm_delete' : 'gui.session.bulk_confirm_archive',
+      { count },
+      isDelete
+        ? 'Permanently delete {count} selected sessions? This cannot be undone.'
+        : 'Archive {count} selected sessions?');
+    // PDC.modal takes plain DOM children (not preact vnodes), so build the
+    // body with the DOM helper.
+    PDC.modal(title, PDC.h('p', { text: msg, style: 'white-space:pre-wrap;margin:0' }), [
+      { label: PDC.t('common.cancel', null, 'Cancel'), noPersona: true, onclick: () => resolve(false) },
+      { label: title, danger: isDelete, noPersona: true, onclick: () => resolve(true) },
+    ], { narrow: true, onClose: () => resolve(false) });
+  });
+}
+
+function sessionBulk(action) {
+  ensureOrgState();
+  const ids = Array.from(S.ui.sessionSelection);
+  if (!ids.length) return;
+  sessionBulkConfirm(action, ids.length).then((ok) => {
+    if (!ok) return;
+    PDC.api('/api/sessions/bulk', { action: action, session_ids: ids }).then((j) => {
+      if (!j || !j.ok) {
+        PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+        return;
+      }
+      S.ui.sessionSelection = new Set();
+      refreshSessions();
+    }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+  });
+}
+
+// ------------------------------------ linked worktrees & checkpoints drawer ---
+function findSessionRow(sid) {
+  const pools = [S.ui.sessionRecent, S.ui.sessionHits];
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    const hit = pool.find((r) => r && r.session_id === sid);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// The linked drawer is workspace-scoped: every async step captures the root
+// key it started under and ignores responses that arrive after a workspace
+// switch, so stale worktree/checkpoint data can never offer cleanup against
+// the new project root.
+function currentWorkspaceKey() {
+  return normalizeWorkspacePath((S.status && S.status.root) || '');
+}
+
+function closeLinkedDrawer() {
+  S.ui.linkedSessionId = '';
+  S.ui.linkedData = null;
+  emit();
+}
+
+function openLinkedDrawer(sid) {
+  ensureOrgState();
+  const rootKey = currentWorkspaceKey();
+  S.ui.linkedSessionId = sid;
+  S.ui.linkedData = { sid: sid, rootKey: rootKey, row: findSessionRow(sid),
+    worktrees: [], checkpoints: [], loading: true, error: '' };
+  emit();
+  // Refresh the session rows first: worktree links and statuses can change
+  // between the last list load and this drawer opening.
+  loadRecentSessions().then(() => {
+    if (!S.ui.linkedData || S.ui.linkedData.sid !== sid
+      || S.ui.linkedData.rootKey !== rootKey || currentWorkspaceKey() !== rootKey) return;
+    S.ui.linkedData.row = findSessionRow(sid);
+    fetchLinkedData(sid, rootKey);
+  }, () => fetchLinkedData(sid, rootKey));
+}
+
+function fetchLinkedData(sid, rootKey) {
+  const stale = () => (!S.ui.linkedData || S.ui.linkedData.sid !== sid
+    || S.ui.linkedData.rootKey !== rootKey || currentWorkspaceKey() !== rootKey);
+  PDC.api('/api/worktrees').then((j) => {
+    if (stale()) return;
+    S.ui.linkedData.worktrees = (j && j.ok && Array.isArray(j.worktrees)) ? j.worktrees : [];
+    if (j && !j.ok) S.ui.linkedData.error = String(j.detail || '');
+    S.ui.linkedData.loading = false;
+    emit();
+  }, () => {
+    if (stale()) return;
+    S.ui.linkedData.loading = false;
+    S.ui.linkedData.error = PDC.t('errors.connection_failed', null, 'Connection failed.');
+    emit();
+  });
+  PDC.api('/api/checkpoints').then((j) => {
+    if (stale()) return;
+    S.ui.linkedData.checkpoints = (j && j.ok && Array.isArray(j.checkpoints)) ? j.checkpoints : [];
+    S.ui.linkedData.loading = false;
+    emit();
+  }, () => {
+    if (stale()) return;
+    S.ui.linkedData.loading = false;
+    S.ui.linkedData.error = PDC.t('errors.connection_failed', null, 'Connection failed.');
+    emit();
+  });
+}
+
+function toggleLinkedDrawer(sid) {
+  ensureOrgState();
+  if (S.ui.linkedSessionId === sid) { closeLinkedDrawer(); return; }
+  openLinkedDrawer(sid);
+}
+
+function baseName(p) {
+  return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+}
+
+function worktreesForSession(row, worktrees) {
+  if (!row || !Array.isArray(worktrees)) return [];
+  const base = baseName(row.worktree_path || '');
+  if (!base) return [];
+  return worktrees.filter((wt) => !!wt && (wt.name === base || baseName(wt.path) === base));
+}
+
+function checkpointsForSession(row, checkpoints) {
+  if (!row || !Array.isArray(checkpoints)) return [];
+  const sid = String(row.session_id || '');
+  const head = String(row.head_turn_id || '');
+  return checkpoints.filter((cp) => !!cp && (
+    String(cp.session_id || '') === sid
+    || (!!head && String(cp.root_task_id || '') === head)
+    || String(cp.root_task_id || '') === sid));
+}
+
+function cpStamp(cp) {
+  const raw = cp && (cp.timestamp || cp.time || cp.ts || cp.created_at);
+  const n = Date.parse(String(raw || ''));
+  if (Number.isFinite(n)) return formatSessionTime(n / 1000);
+  return String(raw || '');
+}
+
+// One-click safe cleanup: a dry-run diff preview first, then an explicit
+// confirm modal with a plain Cancel; the delete itself never runs without
+// that preview + confirmation.
+function worktreeCleanup(wt) {
+  if (!wt || !wt.name) return;
+  const wtName = encodeURIComponent(wt.name);
+  PDC.api(`/api/worktrees/${wtName}/diff`).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      return;
+    }
+    const files = Array.isArray(j.files_changed) ? j.files_changed : [];
+    const commits = Array.isArray(j.commits) ? j.commits : [];
+    const preview = PDC.t('gui.session.cleanup_preview', { count: files.length },
+      files.length === 1 ? 'Dry run: 1 file changed' : 'Dry run: {count} files changed')
+      + (commits.length ? ' \u00b7 ' + commits.length + ' commit(s)' : '');
+    // Dry-run preview body (plain DOM: PDC.modal does not take vnodes).
+    const body = PDC.h('div', { class: 'wt-cleanup-preview' },
+      PDC.h('p', { text: PDC.t('gui.session.cleanup_confirm', { name: wt.name },
+        'Remove worktree "' + wt.name + '" and delete its branch?'),
+        style: 'margin:0 0 6px' }),
+      PDC.h('p', { text: preview, class: 'small-text', style: 'margin:0 0 6px' }),
+      files.length ? PDC.h('pre', {
+        class: 'wt-preview-files',
+        text: files.slice(0, 20).join('\n') + (files.length > 20 ? '\n\u2026' : ''),
+      }) : null,
+      j.dirty ? PDC.h('p', { class: 'wt-dirty-warn',
+        text: PDC.t('gui.session.cleanup_dirty_warn', null,
+          'This worktree has uncommitted changes; git may refuse a non-forced removal.') }) : null);
+    PDC.modal(PDC.t('gui.session.cleanup', null, 'Clean up') + ': ' + wt.name, body, [
+      { label: PDC.t('common.cancel', null, 'Cancel'), noPersona: true, onclick: () => {} },
+      { label: PDC.t('gui.session.cleanup', null, 'Clean up'), danger: true, noPersona: true,
+        onclick: () => {
+          PDC.api(`/api/worktrees/${wtName}/delete`, { force: false, delete_branch: true }).then((res) => {
+            if (!res || !res.ok) {
+              PDC.toast((res && res.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+              return;
+            }
+            PDC.toast(PDC.t('gui.session.cleanup_done', null, 'Worktree removed.'));
+            loadWorkspaceBadges(true);
+            if (S.ui.linkedSessionId) openLinkedDrawer(S.ui.linkedSessionId);
+            emit();
+          }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+        } },
+    ], { narrow: true });
+  }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
+function LinkedDrawer() {
+  const d = S.ui.linkedData;
+  if (!d || !d.sid) return null;
+  const row = d.row || findSessionRow(d.sid);
+  const wts = worktreesForSession(row, d.worktrees);
+  const cps = checkpointsForSession(row, d.checkpoints);
+  const projectCps = cps.length ? [] : (d.checkpoints || []).slice(0, 8);
+  const linkedLabel = PDC.t('gui.session.linked_title', null, 'Linked worktrees & checkpoints');
+  const nothing = PDC.t('gui.session.no_linked', null, 'Nothing is linked to this session yet.');
+  return html`
+    <div id="sessLinkedDrawer" class="sess-linked-drawer" role="region"
+         aria-label=${linkedLabel}>
+      <div class="sess-drawer-head">
+        <span class="sess-drawer-title">${linkedLabel}</span>
+        <button type="button" class="ghost small sess-drawer-close"
+                aria-label=${PDC.t('common.close', null, 'Close')}
+                onClick=${closeLinkedDrawer}>\u2715</button>
+      </div>
+      ${d.loading ? html`<div class="muted small-text">${PDC.t('gui.session.loading', null, 'Loading\u2026')}</div>` : null}
+      ${d.error ? html`<div class="note-box err small-text">${d.error}</div>` : null}
+      <div class="sess-drawer-sec">
+        <b>${PDC.t('gui.session.linked_worktree', null, 'Worktrees')}</b>
+        ${wts.length ? wts.map((wt) => html`
+          <div class="wt-row" key=${wt.name}>
+            <span class="wt-name" title=${wt.path || wt.name}>${wt.name}</span>
+            ${wt.branch ? html`<span class="sess-pill">${wt.branch}</span>` : null}
+            ${wt.dirty ? html`<span class="attn attn-waiting_permission" title="dirty">dirty</span>` : null}
+            <button type="button" class="ghost small wt-cleanup-btn" data-wt-name=${wt.name}
+                    onClick=${() => worktreeCleanup(wt)}>${PDC.t('gui.session.cleanup', null, 'Clean up')}</button>
+          </div>`)
+        : html`<div class="muted small-text">${nothing}</div>`}
+      </div>
+      <div class="sess-drawer-sec">
+        <b>${PDC.t('gui.session.linked_checkpoint', null, 'Checkpoints')}</b>
+        ${(cps.length ? cps : projectCps).map((cp) => html`
+          <div class="cp-row" key=${cp.id}>
+            <span class="ellip" title=${cp.label || cp.id}>${cp.label || cp.id}</span>
+            <span class="cp-id">${cp.id}</span>
+            <span class="sess-time">${cpStamp(cp)}</span>
+          </div>`)}
+        ${!cps.length && projectCps.length ? html`
+          <div class="muted small-text">${PDC.t('gui.session.no_linked', null, nothing)}</div>` : null}
+        ${!cps.length && !projectCps.length ? html`
+          <div class="muted small-text">${nothing}</div>` : null}
+        <button type="button" class="ghost small sess-cp-open"
+                onClick=${() => openCheckpointsDialog()}>${
+          PDC.t('gui.session.linked_checkpoint', null, 'Checkpoints')}</button>
+      </div>
+    </div>`;
+}
+
+// ------------------------------------------------------------- row & rail ----
+function formatSessionTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (v) => (v < 10 ? '0' + v : String(v));
+  return pad(d.getMonth() + 1) + '/' + pad(d.getDate())
+    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function sessionStatusMeta(status) {
+  let s = String(status || '').trim().toLowerCase();
+  if (s === 'cancelled' || s === 'canceled') s = 'stopped';
+  else if (s === 'error') s = 'failed';
+  else if (s === 'complete' || s === 'completed' || s === 'success') s = 'done';
+  switch (s) {
+    case 'running':
+      return {
+        glyph: '\u25cf',
+        cls: 'st-running',
+        label: PDC.t('gui.session.status_running', null, 'Running'),
+      };
+    case 'waiting_subagent':
+      return {
+        glyph: '\u21c4',
+        cls: 'st-waiting_subagent',
+        label: PDC.t('gui.session.status_waiting_subagent', null, 'Waiting for subagent'),
+      };
+    case 'waiting_permission':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_waiting_permission', null, 'Waiting for permission'),
+      };
+    case 'waiting_review':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_waiting_review', null, 'Waiting for review'),
+      };
+    case 'paused_rate_limit':
+      return {
+        glyph: '\u23f8',
+        cls: 'st-waiting',
+        label: PDC.t('gui.session.status_paused_rate_limit', null, 'Paused (rate limit cooldown)'),
+      };
+    case 'done':
+      return {
+        glyph: '\u2713',
+        cls: 'st-done',
+        label: PDC.t('gui.session.status_done', null, 'Complete'),
+      };
+    case 'stopped':
+      return {
+        glyph: '\u25a0',
+        cls: 'st-stopped',
+        label: PDC.t('gui.session.status_stopped', null, 'Stopped'),
+      };
+    case 'failed':
+      return {
+        glyph: '\u2715',
+        cls: 'st-failed',
+        label: PDC.t('gui.session.status_failed', null, 'Failed'),
+      };
+    default:
+      return {
+        glyph: '\u25cb',
+        cls: 'st-idle',
+        label: PDC.t('gui.session.status_idle', null, 'Idle'),
+      };
+  }
+}
+
+// The attention state: live status first, but a non-idle persisted badge
+// (status_badge / attention_state) wins over a bare 'idle' status.
+function sessionAttentionState(row) {
+  for (const key of ['status', 'attention_state', 'status_badge']) {
+    const v = String((row && row[key]) || '').trim().toLowerCase();
+    if (v && v !== 'idle') return v;
+  }
+  return String((row && row.status) || '').trim().toLowerCase();
+}
+
+function sessionAttnBadge(row) {
+  const state = sessionAttentionState(row);
+  const label = ATTN_LABELS[state];
+  if (!label) return null;
+  return html`<span class=${'attn sess-attn attn-' + state} title=${state}>${label}</span>`;
+}
+
+function sessionModelBadge(row) {
+  const model = String(row.model || row.subagent_model || '').trim();
+  const profile = String(row.profile || '').trim();
+  if (model && profile && profile !== model) return profile + '/' + model;
+  return model || profile;
+}
+
+function folderOf(row) {
+  return String((row && (row.folder_name || row.folder)) || '').trim();
+}
+
+function folderOptions(row) {
+  const names = new Set(S.ui.sessionFolderRows || []);
+  const cur = folderOf(row);
+  if (cur) names.add(cur);
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+}
+
+function onSessionListKeyDown(e) {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const container = e.currentTarget;
+  if (!container || !container.querySelectorAll) return;
+  const stops = Array.prototype.slice.call(container.querySelectorAll('.sess-row-main'))
+    .filter((el) => el.offsetParent !== null);
+  if (!stops.length) return;
+  const idx = stops.indexOf(document.activeElement);
+  if (idx < 0) return;
+  e.preventDefault();
+  const delta = e.key === 'ArrowDown' ? 1 : -1;
+  const target = stops[(idx + delta + stops.length) % stops.length];
+  try { target.focus({ preventScroll: false }); } catch (err) { target.focus(); }
+}
+
+// Nested child rows render their own children recursively so deep parent
+// chains (P > C > D > ...) show every generation; `depth` keeps the recursion
+// bounded and drives the nesting indent class.
+const MAX_CHILD_NESTING_DEPTH = 12;
+
+function renderChildRow(row, depth, childrenByParent) {
+  const st = sessionStatusMeta(row.status);
+  const isSub = !!row.is_subagent;
+  const level = Math.max(0, Math.min(Number(depth) || 0, MAX_CHILD_NESTING_DEPTH));
+  const kids = (childrenByParent && childrenByParent[row.session_id]) || [];
+  const kidRows = (level < MAX_CHILD_NESTING_DEPTH && kids.length)
+    ? kids.map((c) => renderChildRow(c, level + 1, childrenByParent))
+    : [];
+  return html`
+    <div key=${row.session_id}
+         class=${'sess-row sess-child' + (isSub ? ' is-subagent' : ' sess-fork')
+           + (row.archived ? ' archived' : '') + (level ? ' sess-depth-' + level : '')}
+         role="listitem" data-parent-id=${row.parent_session_id}
+         data-session-id=${row.session_id}
+         data-nesting-depth=${level}>
+      <div class="sess-row-main" role="button" tabIndex="0"
+           title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
+           onClick=${() => sessionOpen(row)}
+           onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
+        <div class="sess-row-title">
+          <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
+          ${isSub ? html`<span class="sess-pill sess-pill-sub">${PDC.t('gui.session.subagent_pill', null, 'subagent')}</span>` : null}
+          ${row.subagent_role ? html`<span class="sess-pill sess-pill-role">${row.subagent_role}</span>` : null}
+          ${sessionModelBadge(row) ? html`<span class="sess-pill sess-pill-model">${sessionModelBadge(row)}</span>` : null}
+          ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
+          <span class="sess-row-name">${row.title || row.session_id}</span>
+          <span class="sess-pill sess-turns">${PDC.t('gui.session.turn_count', { count: Number(row.turn_count || 0) }, String(Number(row.turn_count || 0)))}</span>
+        </div>
+        ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
+      </div>
+      <div class="sess-row-actions">
+        <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
+        <button class="ghost small" onClick=${() => sessionExport(row, 'md')}>${PDC.t('gui.session.export', null, 'Export')}</button>
+        <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
+      </div>
+      ${kidRows.length ? html`
+        <div class="sess-children" data-parent-id=${row.session_id} role="list">
+          ${kidRows}
+        </div>` : null}
+    </div>`;
+}
+
+function renderSessionRow(row, children, childrenByParent) {
+  ensureOrgState();
+  const sid = String(row.session_id);
+  const st = sessionStatusMeta(row.status);
+  const tsLabel = formatSessionTime(row.updated_at || row.created_at);
+  const model = sessionModelBadge(row);
+  const folder = folderOf(row);
+  const tags = Array.isArray(row.tags) ? row.tags : [];
+  const attn = sessionAttnBadge(row);
+  const turnCount = Number(row.turn_count || 0);
+  const forkReason = forkSessionReason(row);
+  const active = !!(S.status && S.status.active_thread_store_id === sid);
+  const selected = S.ui.sessionSelection.has(sid);
+  const renaming = S.ui.renamingSession === sid;
+  const kids = Array.isArray(children) ? children : [];
+  const kidsOpen = kids.length > 0 && isSubagentsExpanded(sid);
+  const orphan = !!row.is_subagent;
+  const rowMain = html`
+    <div class="sess-row-main" role="button" tabIndex="0"
+         aria-current=${active ? 'true' : null}
+         title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
+         onClick=${() => sessionOpen(row)}
+         onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
+      <div class="sess-row-title">
+        <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
+        ${row.pinned ? html`<span class="sess-pill">${PDC.t('gui.session.groups_pinned', null, 'Pinned')}</span>` : null}
+        <span class="sess-row-name">${row.title || sid}</span>
+        ${model ? html`<span class="sess-pill sess-pill-model" title=${model}>${model}</span>` : null}
+        ${row.git_branch ? html`<span class="sess-pill sess-branch-badge" title=${row.git_branch}>${row.git_branch}</span>` : null}
+        ${attn}
+        <span class="sess-pill sess-turns" title=${PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}>${
+          PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}</span>
+        ${folder ? html`<span class="sess-pill sess-pill-folder">${folder}</span>` : null}
+        ${tags.map((tg) => html`
+          <span class="sess-tag-chip" key=${tg}>
+            <span class="sess-tag-name">${tg}</span>
+            <button type="button" class="sess-tag-remove" data-session-id=${sid} data-tag=${tg}
+                    aria-label=${PDC.t('gui.session.tag_remove', { tag: tg }, 'Remove tag {tag}')}
+                    title=${PDC.t('gui.session.tag_remove', { tag: tg }, 'Remove tag {tag}')}
+                    onClick=${() => sessionRemoveTag(row, tg)}>\u00d7</button>
+          </span>`)}
+        ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
+        ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
+      </div>
+      ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
+    </div>`;
+  const rowActions = html`
+    <div class="sess-row-actions">
+      <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
+      <button class="ghost small" disabled=${!!forkReason}
+              title=${forkReason || PDC.t('gui.session.fork', null, 'Fork')}
+              onClick=${() => sessionFork(row)}>${PDC.t('gui.session.fork', null, 'Fork')}</button>
+      <button class="ghost small" onClick=${() => sessionExport(row, 'md')}>${PDC.t('gui.session.export', null, 'Export')}</button>
+      <button class="ghost small sess-act-pin" aria-pressed=${row.pinned ? 'true' : 'false'}
+              onClick=${() => postSessionKind(row, 'pin', { pinned: !row.pinned })}>${
+        row.pinned ? PDC.t('gui.session.unpin', null, 'Unpin') : PDC.t('gui.session.pin', null, 'Pin')}</button>
+      <button class="ghost small sess-act-archive" onClick=${() => postSessionKind(row, 'archive', { archived: !row.archived })}>${
+        row.archived ? PDC.t('gui.session.unarchive', null, 'Unarchive') : PDC.t('gui.session.archive', null, 'Archive')}</button>
+      <button class="ghost small sess-act-rename" onClick=${() => startSessionRename(row)}>${
+        PDC.t('gui.session.rename', null, 'Rename')}</button>
+      <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
+      <button type="button" class="ghost small sess-linked-btn" data-linked-session=${sid}
+              aria-expanded=${S.ui.linkedSessionId === sid ? 'true' : 'false'}
+              title=${PDC.t('gui.session.linked_title', null, 'Linked worktrees & checkpoints')}
+              onClick=${() => toggleLinkedDrawer(sid)}>\u2194</button>
+    </div>`;
+  const orgLine = html`
+    <div class="sess-row-org">
+      ${renaming ? html`
+        <input type="text" class="sess-rename-input" data-session-id=${sid} value=${S.ui.sessionRenameDraft}
+               aria-label=${PDC.t('gui.session.rename', null, 'Rename')}
+               onInput=${(e) => { S.ui.sessionRenameDraft = e.target.value; emit(); }}
+               onKeyDown=${(e) => {
+                 if (e.key === 'Enter') { e.preventDefault(); saveSessionRename(row); }
+                 if (e.key === 'Escape') cancelSessionRename();
+               }} />
+        <button type="button" class="small sess-rename-save" onClick=${() => saveSessionRename(row)}>${
+          PDC.t('gui.session.save', null, 'Save')}</button>
+        <button type="button" class="ghost small" onClick=${() => cancelSessionRename()}>${
+          PDC.t('gui.session.cancel', null, 'Cancel')}</button>` : null}
+      <select class="sess-folder-select" data-session-id=${sid}
+              aria-label=${PDC.t('gui.session.move_folder', null, 'Move to folder')}
+              onChange=${(e) => sessionSetFolder(row, e.target.value)}>
+        <option value="">${PDC.t('gui.session.unfiled', null, 'Unfiled')}</option>
+        ${folderOptions(row).map((name) => html`
+          <option key=${name} value=${name} selected=${name === folder}>${name}</option>`)}
+      </select>
+      <button type="button" class="ghost small sess-folder-new"
+              title=${PDC.t('gui.session.folder_new', null, 'New folder')}
+              onClick=${() => sessionCreateFolder()}>+</button>
+      <input type="text" class="sess-tag-input" data-session-id=${sid}
+             value=${S.ui.sessionTagDrafts[sid] || ''}
+             placeholder=${PDC.t('gui.session.tag_add', null, 'Add tag')}
+             aria-label=${PDC.t('gui.session.tag_add', null, 'Add tag')}
+             onInput=${(e) => { S.ui.sessionTagDrafts[sid] = e.target.value; emit(); }}
+             onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); sessionAddTag(row, e.target.value); } }} />
+      <button type="button" class="ghost small sess-tag-add" onClick=${() => sessionAddTag(row, S.ui.sessionTagDrafts[sid])}>${
+        PDC.t('gui.session.tag_add', null, 'Add tag')}</button>
+    </div>`;
+  const inner = html`
+    ${orphan ? null : html`
+      <input type="checkbox" class="sess-select" data-session-id=${sid}
+             aria-label=${PDC.t('gui.session.select_session', null, 'Select session')}
+             checked=${selected}
+             onChange=${(e) => toggleSessionSelect(sid, e.target.checked)} />`}
+    ${rowMain}
+    ${rowActions}
+    ${orgLine}`;
+  const rowEl = html`
+    <div key=${sid}
+         class=${'sess-row' + (orphan ? ' is-subagent is-orphan' : '')
+           + (row.archived ? ' archived' : '')}
+         role="listitem" data-session-id=${sid}>
+      ${inner}
+    </div>`;
+  if (!kids.length) return rowEl;
+  return html`
+    <div key=${sid} class="sess-group" data-parent-id=${sid}>
+      ${rowEl}
+      <div class="sess-sub-bar">
+        <button type="button"
+                class="ghost small sess-sub-toggle"
+                aria-expanded=${kidsOpen ? 'true' : 'false'}
+                data-parent-id=${sid}
+                onClick=${() => toggleSubagentsExpanded(sid)}>
+          ${'\u21b3 ' + PDC.t('gui.session.subagents_count', { count: kids.length },
+            kids.length === 1 ? '1 subagent' : (kids.length + ' subagents'))}
+        </button>
+      </div>
+      ${kidsOpen ? html`
+        <div class="sess-children" data-parent-id=${sid}>
+          ${kids.map((c) => renderChildRow(c, 0, childrenByParent))}
+        </div>` : null}
+    </div>`;
+}
+
+function sessionSection(opts) {
+  const bodyId = opts.id + '-rows';
+  const headId = opts.id + '-head';
+  return html`
+    <section key=${opts.id} class="sess-section" role="group"
+             data-session-group=${opts.groupKey}
+             data-folder=${opts.dataFolder === undefined ? null : opts.dataFolder}
+             aria-labelledby=${headId}>
+      <button type="button" class="sess-group-head" id=${headId}
+              aria-expanded=${opts.open ? 'true' : 'false'} aria-controls=${bodyId}
+              title=${opts.title || ''}
+              onClick=${opts.onToggle}>
+        <span class="sess-caret" aria-hidden="true">${opts.open ? '\u25be' : '\u25b8'}</span>
+        <span class="sess-group-title">${opts.label}</span>
+        <span class="sess-group-count">${opts.rows.length}</span>
+      </button>
+      ${opts.open ? html`
+        <div class="sess-rows" id=${bodyId} role="list">
+          ${opts.rows.map(opts.renderRow)}
+        </div>` : null}
+    </section>`;
+}
+
+function SessionsSidebar() {
+  ensureOrgState();
+  const query = S.ui.sessionQuery || '';
+  const searching = !!query.trim();
+  const arch = archivedFilter();
+  const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
+  const groups = groupSessionRows(rows);
+  const loading = searching ? !!S.ui.sessionSearchLoading : !!S.ui.sessionLoading;
+  const err = searching ? (S.ui.sessionSearchError || '') : (S.ui.sessionError || '');
+  const hasMore = searching ? !!S.ui.sessionSearchHasMore : !!S.ui.sessionHasMore;
+  const total = searching ? Number(S.ui.sessionSearchTotal || rows.length) : Number(S.ui.sessionTotal || rows.length);
+  const emptyText = searching
+    ? PDC.t('gui.session.no_hits', null, 'No matching sessions.')
+    : arch === 'only'
+      ? PDC.t('gui.session.no_archived', null, PDC.lang === 'es' ? 'No hay sesiones archivadas.' : 'No archived sessions.')
+      : PDC.t('gui.session.none', null, 'No saved sessions yet.');
+  const renderTop = (row) => renderSessionRow(row,
+    groups.childrenByParent[row.session_id] || [], groups.childrenByParent);
+  const hasFolderSections = groups.folders.length > 0;
+  const sections = [];
+  if (groups.pinned.length) {
+    sections.push(sessionSection({
+      id: 'sessGrpPinned', groupKey: 'pinned', label: PDC.t('gui.session.groups_pinned', null, 'Pinned'),
+      rows: groups.pinned, open: !!S.ui.sessionGroupsOpen.pinned,
+      onToggle: () => toggleSessionSection('pinned'), renderRow: renderTop,
+    }));
+  }
+  groups.folders.forEach((f) => {
+    sections.push(sessionSection({
+      id: 'sessGrpFolder-' + encodeURIComponent(f.name), groupKey: 'folders', dataFolder: f.name,
+      label: f.name, rows: f.rows,
+      open: S.ui.sessionFolderOpen[f.name] !== false,
+      onToggle: () => toggleSessionSection('folders', f.name), renderRow: renderTop,
+    }));
+  });
+  if (groups.active.length) {
+    sections.push(sessionSection({
+      id: hasFolderSections ? 'sessGrpUnfiled' : 'sessGrpActive',
+      groupKey: hasFolderSections ? 'folders' : 'active',
+      dataFolder: hasFolderSections ? UNFILED_KEY : undefined,
+      label: hasFolderSections
+        ? PDC.t('gui.session.unfiled', null, 'Unfiled')
+        : PDC.t('gui.session.groups_active', null, 'Active'),
+      rows: groups.active,
+      open: hasFolderSections
+        ? S.ui.sessionFolderOpen[UNFILED_KEY] !== false
+        : !!S.ui.sessionGroupsOpen.active,
+      onToggle: () => toggleSessionSection(
+        hasFolderSections ? 'folders' : 'active', hasFolderSections ? UNFILED_KEY : ''),
+      renderRow: renderTop,
+    }));
+  }
+  if (groups.needs_attention.length) {
+    sections.push(sessionSection({
+      id: 'sessGrpAttn', groupKey: 'needs_attention',
+      label: PDC.t('gui.session.groups_needs_attention', null, 'Needs Attention'),
+      rows: groups.needs_attention, open: !!S.ui.sessionGroupsOpen.needs_attention,
+      onToggle: () => toggleSessionSection('needs_attention'), renderRow: renderTop,
+    }));
+  }
+  if (groups.archived.length) {
+    // The archived rail starts collapsed (archived: false); any explicit
+    // archived filter opens it so unarchive flows stay reachable.
+    const archivedOpen = arch !== '0' ? true : !!S.ui.sessionGroupsOpen.archived;
+    sections.push(sessionSection({
+      id: 'sessGrpArchived', groupKey: 'archived',
+      label: PDC.t('gui.session.groups_archived', null, 'Archived'),
+      rows: groups.archived, open: archivedOpen,
+      title: PDC.t('gui.session.archived_collapsed', null, 'Archived sessions are collapsed by default.'),
+      onToggle: () => toggleSessionSection('archived'), renderRow: renderTop,
+    }));
+  }
+  const filterBtn = (val, label) => html`
+    <button type="button"
+            class=${'ghost small' + (arch === val ? ' primary' : '')}
+            aria-pressed=${arch === val ? 'true' : 'false'}
+            data-archived-filter=${val}
+            onClick=${() => setArchivedFilter(val)}>${label}</button>`;
+  const filterCount = activeSessionFilterCount();
+  const selCount = S.ui.sessionSelection.size;
+  return html`
+    <div class="sess-side" id="sessionSide">
+      <${WorkspaceSwitcher} />
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <input type="search" class="sess-search grow" id="sessionSearch" value=${query}
+               placeholder=${PDC.t('gui.session.search_hint', null, 'Search title, tag, branch, model and content')}
+               aria-label=${PDC.t('gui.session.search', null, 'Search saved sessions')}
+               oninput=${(e) => setSessionQuery(e.target.value)} />
+        <span data-session-chip="archived" class="row" role="group" style="gap:4px"
+              id="sessionArchivedFilter" aria-label=${PDC.t('gui.session.filter_label', null, 'Session filter')}>
+          ${filterBtn('0', PDC.t('gui.session.filter_active', null, PDC.lang === 'es' ? 'Activas' : 'Active'))}
+          ${filterBtn('only', PDC.t('gui.session.filter_archived', null, PDC.lang === 'es' ? 'Archivadas' : 'Archived'))}
+          ${filterBtn('1', PDC.t('gui.session.filter_all', null, PDC.lang === 'es' ? 'Todas' : 'All'))}
+        </span>
+        <button type="button" class="ghost small" id="cutoverOpen"
+                onClick=${() => openCutover()}>${PDC.t('gui.cutover.open', null, 'Cutover')}</button>
+      </div>
+      <div class="sess-search-meta">
+        <span class="muted small-text">${PDC.t('gui.session.search_hint', null, 'Search title, tag, branch, model and content')}</span>
+        ${searching && S.ui.sessionSearchMs ? html`
+          <span class="sess-search-ms" id="sessionSearchMs">${S.ui.sessionSearchMs} ms</span>` : null}
+      </div>
+      <div class="sess-chips" id="sessionChips" role="group"
+           aria-label=${PDC.t('gui.session.filters', null, 'Filters')}>
+        <select class="sess-chip-folder" data-session-chip="folder"
+                aria-label=${PDC.t('gui.session.filter_folder', null, 'Folder')}
+                onChange=${(e) => setSessionFilter('folder', e.target.value)}>
+          <option value="">${PDC.t('gui.session.filter_folder', null, 'Folder')}</option>
+          ${(S.ui.sessionFolderRows || []).map((name) => html`
+            <option key=${name} value=${name} selected=${S.ui.sessionFilters.folder === name}>${name}</option>`)}
+          <option value=${UNFILED_KEY} selected=${S.ui.sessionFilters.folder === UNFILED_KEY}>${
+            PDC.t('gui.session.unfiled', null, 'Unfiled')}</option>
+        </select>
+        <input type="text" class="sess-chip-tag" data-session-chip="tag" value=${S.ui.sessionFilters.tag || ''}
+               placeholder=${PDC.t('gui.session.filter_tag', null, 'Tag')}
+               aria-label=${PDC.t('gui.session.filter_tag', null, 'Tag')}
+               oninput=${(e) => setSessionFilter('tag', e.target.value)} />
+        <input type="text" class="sess-chip-branch" data-session-chip="branch" value=${S.ui.sessionFilters.branch || ''}
+               placeholder=${PDC.t('gui.session.filter_branch', null, 'Branch')}
+               aria-label=${PDC.t('gui.session.filter_branch', null, 'Branch')}
+               oninput=${(e) => setSessionFilter('branch', e.target.value)} />
+        <input type="text" class="sess-chip-model" data-session-chip="model" value=${S.ui.sessionFilters.model || ''}
+               placeholder=${PDC.t('gui.session.filter_model', null, 'Model')}
+               aria-label=${PDC.t('gui.session.filter_model', null, 'Model')}
+               oninput=${(e) => setSessionFilter('model', e.target.value)} />
+        ${filterCount ? html`<span class="sess-filter-summary" id="sessionFilterSummary">${filterCount}</span>` : null}
+        <button type="button" class="ghost small" id="sessionFiltersClear"
+                onClick=${() => clearSessionFilters()}>${PDC.t('gui.session.clear_filters', null, 'Clear filters')}</button>
+      </div>
+      ${selCount ? html`
+        <div id="sessionBulkBar" class="sess-bulkbar" role="toolbar"
+             aria-label=${PDC.t('gui.session.bulk_archive', null, 'Archive sessions')}>
+          <span class="sess-bulk-count">${PDC.t('gui.session.selected_count', { count: selCount }, selCount + ' selected')}</span>
+          <button type="button" id="sessionBulkArchive" class="small"
+                  onClick=${() => sessionBulk('archive')}>${PDC.t('gui.session.bulk_archive', null, 'Archive sessions')}</button>
+          <button type="button" id="sessionBulkDelete" class="small danger"
+                  onClick=${() => sessionBulk('delete')}>${PDC.t('gui.session.bulk_delete', null, 'Delete sessions')}</button>
+          <button type="button" id="sessionBulkClear" class="ghost small"
+                  onClick=${() => clearSessionSelection()}>${PDC.t('gui.session.bulk_clear', null, 'Clear')}</button>
+        </div>` : null}
+      ${S.ui.linkedSessionId ? html`<${LinkedDrawer} />` : null}
+      <div class="sess-list" id="sessionList" onKeyDown=${onSessionListKeyDown}>
+        ${loading && !rows.length ? html`<div class="muted small-text" id="sessionLoading">${
+          PDC.t('gui.session.loading', null, PDC.lang === 'es' ? 'Cargando sesiones\u2026' : 'Loading sessions\u2026')
+        }</div>` : null}
+        ${err ? html`
+          <div class="note-box err small-text row" id="sessionError" style="gap:8px;align-items:center">
+            <span class="grow">${err}</span>
+            <button class="small" id="sessionRetryBtn"
+                    onClick=${() => (searching ? runSessionSearch() : loadRecentSessions())}>${
+              PDC.t('gui.retry', null, PDC.lang === 'es' ? 'Reintentar' : 'Retry')
+            }</button>
+          </div>` : null}
+        ${!loading && !err && !rows.length ? html`<div class="muted small-text" id="sessionEmpty">${emptyText}</div>` : null}
+        ${sections}
+        ${hasMore ? html`
+          <div class="row" style="justify-content:center;padding-top:4px">
+            <button class="ghost small" id="sessionLoadMore" disabled=${loading}
+                    onClick=${() => (searching ? runSessionSearch({ append: true }) : loadRecentSessions({ append: true }))}>${
+              loading
+                ? PDC.t('gui.session.loading', null, PDC.lang === 'es' ? 'Cargando\u2026' : 'Loading\u2026')
+                : PDC.t('gui.session.load_more', { shown: rows.length, total: total },
+                    (PDC.lang === 'es' ? 'Cargar m\u00e1s' : 'Load more') + ' (' + rows.length + '/' + total + ')')
+            }</button>
+          </div>` : null}
+      </div>
+    </div>`;
+}
 // ---- in-thread search + per-message actions (F-02 / WP-9104) ---------------
 function messageSearchText(m) {
   return (String(m.text || '') + ' ' + String(m.head || '') + ' '
@@ -556,263 +1831,4 @@ function SearchMessageList() {
     </div>`;
 }
 
-function isSubagentsExpanded(parentId) {
-  return !!(S.ui && S.ui.expandedSubagents && S.ui.expandedSubagents[parentId]);
-}
-
-function toggleSubagentsExpanded(parentId) {
-  if (!S.ui || !parentId) return;
-  if (!S.ui.expandedSubagents) S.ui.expandedSubagents = {};
-  S.ui.expandedSubagents[parentId] = !S.ui.expandedSubagents[parentId];
-  emit();
-}
-
-function formatSessionTime(ts) {
-  const n = Number(ts);
-  if (!Number.isFinite(n) || n <= 0) return '';
-  const d = new Date(n * 1000);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (v) => (v < 10 ? '0' + v : String(v));
-  return pad(d.getMonth() + 1) + '/' + pad(d.getDate())
-    + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
-}
-
-function sessionStatusMeta(status) {
-  let s = String(status || '').trim().toLowerCase();
-  if (s === 'cancelled' || s === 'canceled') s = 'stopped';
-  else if (s === 'error') s = 'failed';
-  else if (s === 'complete' || s === 'completed' || s === 'success') s = 'done';
-  switch (s) {
-    case 'running':
-      return {
-        glyph: '\u25cf',
-        cls: 'st-running',
-        label: PDC.t('gui.session.status_running', null, 'Running'),
-      };
-    case 'waiting_subagent':
-      return {
-        glyph: '\u21c4',
-        cls: 'st-waiting_subagent',
-        label: PDC.t('gui.session.status_waiting_subagent', null, 'Waiting for subagent'),
-      };
-    case 'waiting_permission':
-      return {
-        glyph: '\u23f8',
-        cls: 'st-waiting',
-        label: PDC.t('gui.session.status_waiting_permission', null, 'Waiting for permission'),
-      };
-    case 'waiting_review':
-      return {
-        glyph: '\u23f8',
-        cls: 'st-waiting',
-        label: PDC.t('gui.session.status_waiting_review', null, 'Waiting for review'),
-      };
-    case 'paused_rate_limit':
-      return {
-        glyph: '\u23f8',
-        cls: 'st-waiting',
-        label: PDC.t('gui.session.status_paused_rate_limit', null, 'Paused (rate limit cooldown)'),
-      };
-    case 'done':
-      return {
-        glyph: '\u2713',
-        cls: 'st-done',
-        label: PDC.t('gui.session.status_done', null, 'Complete'),
-      };
-    case 'stopped':
-      return {
-        glyph: '\u25a0',
-        cls: 'st-stopped',
-        label: PDC.t('gui.session.status_stopped', null, 'Stopped'),
-      };
-    case 'failed':
-      return {
-        glyph: '\u2715',
-        cls: 'st-failed',
-        label: PDC.t('gui.session.status_failed', null, 'Failed'),
-      };
-    default:
-      return {
-        glyph: '\u25cb',
-        cls: 'st-idle',
-        label: PDC.t('gui.session.status_idle', null, 'Idle'),
-      };
-  }
-}
-
-function groupSessionRows(rows) {
-  const list = Array.isArray(rows) ? rows : [];
-  const parentIds = new Set();
-  list.forEach((r) => {
-    if (r && r.session_id && !r.is_subagent) parentIds.add(r.session_id);
-  });
-  const childrenByParent = new Map();
-  const topRows = [];
-  list.forEach((r) => {
-    if (!r) return;
-    if (r.is_subagent && r.parent_session_id && parentIds.has(r.parent_session_id)) {
-      let arr = childrenByParent.get(r.parent_session_id);
-      if (!arr) { arr = []; childrenByParent.set(r.parent_session_id, arr); }
-      arr.push(r);
-    } else {
-      topRows.push(r);
-    }
-  });
-  childrenByParent.forEach((arr) => {
-    arr.sort((a, b) => {
-      const sa = Number(a.subagent_seq || 0);
-      const sb = Number(b.subagent_seq || 0);
-      if (sa > 0 && sb > 0 && sa !== sb) return sa - sb;
-      return Number(a.created_at || a.updated_at || 0)
-        - Number(b.created_at || b.updated_at || 0);
-    });
-  });
-  return { topRows, childrenByParent };
-}
-
-function renderSubagentRow(row, isOrphan) {
-  const tsLabel = formatSessionTime(row.updated_at || row.created_at);
-  const st = sessionStatusMeta(row.status);
-  return html`
-    <div key=${row.session_id}
-         class=${'sess-row is-subagent' + (isOrphan ? ' is-orphan' : '') + (row.archived ? ' archived' : '')}>
-      <div class="sess-row-main" role="button" tabindex="0"
-           title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
-           onClick=${() => sessionOpen(row)}
-           onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
-        <div class="sess-row-title">
-          <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
-          <span class="sess-pill sess-pill-sub">${PDC.t('gui.session.subagent_pill', null, 'subagent')}</span>
-          ${row.subagent_role ? html`<span class="sess-pill sess-pill-role">${row.subagent_role}</span>` : null}
-          ${row.subagent_model ? html`<span class="sess-pill sess-pill-model">${row.subagent_model}</span>` : null}
-          ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
-          <span class="sess-row-name">${row.title || row.session_id}</span>
-          ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
-        </div>
-        ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
-      </div>
-      <div class="sess-row-actions">
-        <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
-        <button class="ghost small" onClick=${() => sessionExport(row, 'md')}>${PDC.t('gui.session.export', null, 'Export')}</button>
-        <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
-      </div>
-    </div>`;
-}
-
-function SessionsSidebar() {
-  const query = S.ui.sessionQuery || '';
-  const searching = !!query.trim();
-  const arch = archivedFilter();
-  const rows = searching ? (S.ui.sessionHits || []) : (S.ui.sessionRecent || []);
-  const { topRows, childrenByParent } = groupSessionRows(rows);
-  const loading = searching ? !!S.ui.sessionSearchLoading : !!S.ui.sessionLoading;
-  const err = searching ? (S.ui.sessionSearchError || '') : (S.ui.sessionError || '');
-  const hasMore = searching ? !!S.ui.sessionSearchHasMore : !!S.ui.sessionHasMore;
-  const total = searching ? Number(S.ui.sessionSearchTotal || rows.length) : Number(S.ui.sessionTotal || rows.length);
-  const emptyText = searching
-    ? PDC.t('gui.session.no_hits', null, 'No matching sessions.')
-    : arch === 'only'
-      ? PDC.t('gui.session.no_archived', null, PDC.lang === 'es' ? 'No hay sesiones archivadas.' : 'No archived sessions.')
-      : PDC.t('gui.session.none', null, 'No saved sessions yet.');
-  const filterBtn = (val, label) => html`
-    <button type="button"
-            class=${'ghost small' + (arch === val ? ' primary' : '')}
-            aria-pressed=${arch === val ? 'true' : 'false'}
-            data-archived-filter=${val}
-            onClick=${() => setArchivedFilter(val)}>${label}</button>`;
-  return html`
-    <div class="sess-side" id="sessionSide">
-      <div class="row" style="gap:6px;flex-wrap:wrap">
-        <input type="search" class="sess-search grow" id="sessionSearch" value=${query}
-               placeholder=${PDC.t('gui.session.search', null, 'Search saved sessions')}
-               oninput=${(e) => setSessionQuery(e.target.value)} />
-        <div class="row" id="sessionArchivedFilter" role="group" aria-label=${PDC.t('gui.session.filter_label', null, 'Session filter')} style="gap:4px">
-          ${filterBtn('0', PDC.t('gui.session.filter_active', null, PDC.lang === 'es' ? 'Activas' : 'Active'))}
-          ${filterBtn('only', PDC.t('gui.session.filter_archived', null, PDC.lang === 'es' ? 'Archivadas' : 'Archived'))}
-          ${filterBtn('1', PDC.t('gui.session.filter_all', null, PDC.lang === 'es' ? 'Todas' : 'All'))}
-        </div>
-        <button type="button" class="ghost small" id="cutoverOpen"
-                onClick=${() => openCutover()}>${PDC.t('gui.cutover.open', null, 'Cutover')}</button>
-      </div>
-      <div class="sess-list">
-        ${loading && !rows.length ? html`<div class="muted small-text" id="sessionLoading">${
-          PDC.t('gui.session.loading', null, PDC.lang === 'es' ? 'Cargando sesiones\u2026' : 'Loading sessions\u2026')
-        }</div>` : null}
-        ${err ? html`
-          <div class="note-box err small-text row" id="sessionError" style="gap:8px;align-items:center">
-            <span class="grow">${err}</span>
-            <button class="small" id="sessionRetryBtn"
-                    onClick=${() => (searching ? runSessionSearch() : loadRecentSessions())}>${
-              PDC.t('gui.retry', null, PDC.lang === 'es' ? 'Reintentar' : 'Retry')
-            }</button>
-          </div>` : null}
-        ${!loading && !err && !rows.length ? html`<div class="muted small-text" id="sessionEmpty">${emptyText}</div>` : null}
-        ${topRows.map((row) => {
-          if (row.is_subagent) return renderSubagentRow(row, true);
-          const forkReason = forkSessionReason(row);
-          const children = childrenByParent.get(row.session_id) || [];
-          const expanded = children.length > 0 && isSubagentsExpanded(row.session_id);
-          const tsLabel = formatSessionTime(row.updated_at || row.created_at);
-          const st = sessionStatusMeta(row.status);
-          const parentRow = html`
-            <div key=${row.session_id} class=${'sess-row' + (row.archived ? ' archived' : '')}>
-              <div class="sess-row-main" role="button" tabindex="0"
-                   title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
-                   onClick=${() => sessionOpen(row)}
-                   onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
-                <div class="sess-row-title">
-                  <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
-                  ${row.pinned ? html`<span class="sess-pill">pinned</span>` : null}
-                  ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
-                  <span class="sess-row-name">${row.title || row.session_id}</span>
-                  ${row.git_branch ? html`<span class="sess-pill">${row.git_branch}</span>` : null}
-                  ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
-                </div>
-                ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
-              </div>
-              <div class="sess-row-actions">
-                <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
-                <button class="ghost small" disabled=${!!forkReason} title=${forkReason || PDC.t('gui.session.fork', null, 'Fork')}
-                        onClick=${() => sessionFork(row)}>${PDC.t('gui.session.fork', null, 'Fork')}</button>
-                <button class="ghost small" onClick=${() => sessionExport(row, 'md')}>${PDC.t('gui.session.export', null, 'Export')}</button>
-                <button class="ghost small" onClick=${() => sessionAction('pin', row)}>${row.pinned ? 'Unpin' : 'Pin'}</button>
-                <button class="ghost small" onClick=${() => sessionAction('rename', row)}>Rename</button>
-                <button class="ghost small" onClick=${() => sessionAction('archive', row)}>${row.archived ? 'Unarchive' : 'Archive'}</button>
-                <button class="ghost small danger" onClick=${() => sessionDelete(row)}>${PDC.t('gui.session.delete', null, 'Delete')}</button>
-              </div>
-            </div>`;
-          if (!children.length) return parentRow;
-          return html`
-            <div key=${row.session_id} class="sess-group">
-              ${parentRow}
-              <div class="sess-sub-bar">
-                <button type="button"
-                        class="ghost small sess-sub-toggle"
-                        aria-expanded=${expanded ? 'true' : 'false'}
-                        data-parent-id=${row.session_id}
-                        onClick=${() => toggleSubagentsExpanded(row.session_id)}>
-                  ${'\u21b3 ' + PDC.t('gui.session.subagents_count', { count: children.length },
-                    children.length === 1 ? '1 subagent' : (children.length + ' subagents'))}
-                </button>
-              </div>
-              ${expanded ? html`
-                <div class="sess-children" data-parent-id=${row.session_id}>
-                  ${children.map((c) => renderSubagentRow(c, false))}
-                </div>` : null}
-            </div>`;
-        })}
-        ${hasMore ? html`
-          <div class="row" style="justify-content:center;padding-top:4px">
-            <button class="ghost small" id="sessionLoadMore" disabled=${loading}
-                    onClick=${() => (searching ? runSessionSearch({ append: true }) : loadRecentSessions({ append: true }))}>${
-              loading
-                ? PDC.t('gui.session.loading', null, PDC.lang === 'es' ? 'Cargando\u2026' : 'Loading\u2026')
-                : PDC.t('gui.session.load_more', { shown: rows.length, total: total },
-                    (PDC.lang === 'es' ? 'Cargar m\u00e1s' : 'Load more') + ' (' + rows.length + '/' + total + ')')
-            }</button>
-          </div>` : null}
-      </div>
-    </div>`;
-}
-
-export { ATTN_LABELS, SearchMessageList, SessionTabItem, SessionsSidebar, attentionBadge, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, sessionStatusMeta, threadScopeKey, toggleSessionsSidebar, writeScopedDraft };
+export { ATTN_LABELS, LinkedDrawer, SearchMessageList, SessionTabItem, SessionsSidebar, WorkspaceSwitcher, attentionBadge, clearScopedDraft, clearSessionFilters, clearSessionSelection, closeGuiSession, dedupeWorkspacePaths, ensureOrgState, groupSessionRows, loadRecentSessions, loadSessionFolders, loadWorkspaceBadges, normalizeWorkspacePath, persistSessionDrafts, pruneScopedMap, readPinnedWorkspaces, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, sessionBulk, sessionStatusMeta, setSessionFilter, threadScopeKey, toggleSessionsSidebar, workspaceEntries, writePinnedWorkspaces, writeScopedDraft };
