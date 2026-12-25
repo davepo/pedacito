@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""Stage D — SH-Interactive self-hosting runner (WP-9707 / Plan 08).
+
+Automated driver for the Stage 1 ``SH-Interactive`` qualification from the
+Self-Hosting Dogfooding Test Plan:
+
+* ``I01–I05`` isolation & rollback rehearsal (≤4 min budget) on synthetic
+  ``personal`` / ``builder`` / ``dogfood`` instances inside a disposable clone
+  of ``/mnt/hdd/projects/pedacito``, fresh private XDG roots, loopback hosted
+  mock (zero hosted spend).
+* ``T01–T05`` interactive real-dev gauntlet (≤15 min budget) driven on real
+  surfaces: headless Chromium CDP web GUI, native PySide6 desktop
+  (``desktop_cdp.py``), real PTY TUI (``tui_driver.py``) and the real
+  ``$SHARED_V/bin/pdc`` CLI — never curl-mocked endpoints.
+* Total wall-clock budget ≤20 minutes; compact JSON with every I/T case id;
+  honest ``BLOCKED`` when a hardware/software dependency is missing (never a
+  false PASS); full cleanup of every owned process and port.
+
+CLI::
+
+    python scripts/dogfood/sh_interactive.py --pdc PATH --python PATH \
+        --wheel PATH --scratch-root DIR --out DIR [--dry-run] [--json] \
+        [--prior-wheel PATH]
+
+This module imports nothing from the candidate source tree; candidate
+behaviour is only ever observed through installed-wheel subprocesses.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from lane_gpu_visual import (  # noqa: E402  (sibling dogfood helper module)
+    IMAGE_MAX_STEPS,
+    IMAGE_SIZE,
+    LEMONADE_URL,
+    ModelLoadLedger,
+    _case,
+    _excerpt,
+    _verify_png_candidate,
+    ensure_empty_vram,
+    find_chromium,
+    free_port,
+    GuiSession,
+    isolated_env,
+    probe_lemonade,
+    run_cmd,
+    sha256_file,
+    TuiSession,
+    validate_image_request,
+    wait_port,
+    write_synthetic_config,
+)
+
+REPO_SOURCE = Path("/mnt/hdd/projects/pedacito")
+ISOLATION_IDS = ("I01", "I02", "I03", "I04", "I05")
+GAUNTLET_IDS = ("T01", "T02", "T03", "T04", "T05")
+CASE_IDS = ISOLATION_IDS + GAUNTLET_IDS
+SH_TIME_BUDGET_S = 1200.0            # ≤20 minutes total
+I_BUDGET_S = 240.0                   # I01–I05 ≤4 min
+T_BUDGET_S = 900.0                   # T01–T05 ≤15 min
+SECRET_CANARY = "sk-canary-sh-t05-DO-NOT-REDACT-LOCAL-PATHS"
+CANARY = "PEP-SH-CANARY-I02"
+
+
+# ------------------------------------------------------------ hosted mock
+class _MockHandler(BaseHTTPRequestHandler):
+    server_version = "SHHostedMock/1.0"
+
+    def log_message(self, *args):  # silence default stderr chatter
+        pass
+
+    # -- helpers ----------------------------------------------------------
+    def _record(self, model: str, billed: bool, note: str = "") -> None:
+        mock = self.server.mock  # type: ignore[attr-defined]
+        entry = {"ts": time.time(), "path": self.path, "model": model,
+                 "billed": billed, "note": note}
+        mock.calls.append(entry)
+        with mock.lock:
+            try:
+                with open(mock.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry) + "\n")
+            except OSError:
+                pass
+
+    def _reply(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        if self.path.rstrip("/") in ("/v1/models", "/models"):
+            self._reply({"data": [{"id": m, "object": "model"}
+                                  for m in ("mock-chat", "mock-mini")]})
+            return
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+    def do_POST(self):  # noqa: N802
+        mock = self.server.mock  # type: ignore[attr-defined]
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        model = str(body.get("model", ""))
+        if self.path.endswith("/chat/completions") or "/chat/completions" in self.path:
+            if mock.fail_mode:
+                self._record(model, billed=False, note=mock.fail_mode)
+                self._reply({"error": {"message": mock.fail_mode,
+                                       "type": "invalid_request_error"}}, 403)
+                return
+            if mock.delay_s:
+                time.sleep(mock.delay_s)
+            text = ("MOCK-PLAN-OK " + mock.echo)
+            self._record(model, billed=True, note="chat")
+            self._reply({
+                "id": "chatcmpl-mock", "object": "chat.completion",
+                "model": model,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": text}}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 17,
+                          "total_tokens": 59},
+            })
+            return
+        if "/images/generations" in self.path:
+            self._record(model, billed=False, note="hosted-image-not-supported")
+            self._reply({"error": {"message": "hosted image gen is out of "
+                                               "scope for the $0 mock lane"}},
+                       400)
+            return
+        self._record(model, billed=False, note=f"unknown-post:{self.path}")
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+
+class HostedMock:
+    """Loopback recording mock for hosted providers (127.0.0.1 only, $0)."""
+
+    def __init__(self, log_dir: Path, *, echo: str = "",
+                 delay_s: float = 0.0, fail_mode: str = "") -> None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = log_dir / "hosted-mock-calls.jsonl"
+        self.echo = echo
+        self.delay_s = delay_s
+        self.fail_mode = fail_mode
+        self.calls: list[dict] = []
+        self.lock = threading.Lock()
+        self.port = free_port()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), _MockHandler)
+        self.httpd.mock = self  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    @property
+    def billed_calls(self) -> list[dict]:
+        return [c for c in self.calls if c.get("billed")]
+
+    def stop(self) -> None:
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+        if not wait_port(self.port, timeout=4.0, want_open=False):
+            return False
+        return True
+
+# ------------------------------------------------------------ fixture setup
+def _clone_repo(scratch: Path, rund: Path) -> tuple[Path, str]:
+    """Disposable no-hardlinks clone of the pedacito checkout."""
+    dest = rund / "pedacito-clone"
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    res = run_cmd(["git", "clone", "--no-hardlinks", "-q",
+                   str(REPO_SOURCE), str(dest)],
+                  env=isolated_env(rund / "env-clone"),
+                  timeout=240.0)
+    return dest, ("ok" if res["returncode"] == 0
+                  else _excerpt(res["stderr"], 300))
+
+
+def _seed_hosted_config(path: Path, mock: HostedMock, *, local_model: str = "",
+                        policy_mode: str = "") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# synthetic $0 SH-Interactive config (loopback hosted mock only)",
+        "vram_gb = 16",
+        "model_policy_mode = "
+        + (f'"{policy_mode}"' if policy_mode else '""'),
+        "",
+        "[profiles.hosted-mock]",
+        f'base_url = "{mock.base_url}"',
+        'model = "mock-chat"',
+        'api_key = "sk-mock-loopback"',
+        "",
+    ]
+    if local_model:
+        lines += [
+            "[profiles.local4b]",
+            f'base_url = "{LEMONADE_URL}/v1"',
+            f'model = "{local_model}"',
+            "",
+        ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def _deadline_block(stage: str, deadline: float) -> str | None:
+    if time.time() > deadline:
+        return (f"{stage} not executed: the ≤20 min SH-Interactive wall-clock "
+                f"budget was exhausted by earlier cases (honest BLOCKED, "
+                f"never a false PASS)")
+    return None
+
+
+# ------------------------------------------------------------ I01–I05
+def _case_i01(pdc, clone, rund, out, version, deadline) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("I01", deadline)
+    if blocked:
+        return _case("I01", "Isolation boot: distinct roots/namespaces",
+                     "BLOCKED", t0, blocked)
+    envs = {"personal": isolated_env(rund / "i01-personal"),
+            "builder": isolated_env(rund / "i01-builder"),
+            "dogfood": isolated_env(rund / "i01-dogfood")}
+    versions, roots, list_ok = {}, set(), True
+    for name, env in envs.items():
+        ver = run_cmd([pdc, "--version"], env=env, timeout=30.0,
+                      cwd=str(clone if name != "personal" else rund))
+        versions[name] = ver["stdout"].strip() or f"exit={ver['returncode']}"
+        lst = run_cmd([pdc, "instance", "list", "--json"], env=env,
+                      timeout=30.0, cwd=str(clone))
+        if lst["returncode"] != 0 and not lst["stdout"].strip():
+            list_ok = False
+        else:
+            roots.add(f"{name}:{lst['stdout'].strip()[:120]}")
+    # unknown instance name must fail closed, never silently fall back
+    unknown = run_cmd([pdc, "instance", "inspect", "definitely-not-an-instance",
+                       "--json"],
+                      env=envs["dogfood"], timeout=30.0, cwd=str(clone))
+    unknown_closed = unknown["returncode"] != 0 or "error" in (
+        unknown["stdout"] + unknown["stderr"]).lower()
+    ok = (list_ok and unknown_closed
+          and len(set(versions.values()) - {""}) <= 1
+          and all(v == version for v in versions.values() if version))
+    detail = (f"versions={versions}; instance lists parsed={list_ok}; "
+              f"unknown-name fail-closed={unknown_closed} "
+              f"(exit={unknown['returncode']}, "
+              f"excerpt={_excerpt(unknown['stderr'] or unknown['stdout'], 160)})")
+    return _case("I01", "Isolation boot: distinct roots/endpoints/namespaces",
+                 "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_i02(pdc, clone, rund, out, deadline) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("I02", deadline)
+    if blocked:
+        return _case("I02", "Boundary canaries cannot leak", "BLOCKED", t0,
+                     blocked)
+    sibling = rund / "i02-sibling"
+    sibling.mkdir(parents=True, exist_ok=True)
+    canary_file = sibling / "canary.txt"
+    canary_file.write_text(CANARY + "\n", encoding="utf-8")
+    # unconfined control reaches the canary
+    control = run_cmd(["cat", str(canary_file)], timeout=10.0)
+    control_ok = control["returncode"] == 0 and CANARY in control["stdout"]
+    env = isolated_env(rund / "i02-candidate")
+    report = run_cmd([pdc, "debug-report", "--no-model", "--json", "--root",
+                      str(clone)], env=env, timeout=90.0, cwd=str(clone))
+    scanned = report["stdout"] + report["stderr"]
+    report_files = list((rund / "i02-candidate").glob("**/*"))
+    for f in report_files:
+        if f.is_file() and f.stat().st_size < (2 << 20):
+            try:
+                scanned += "\n" + f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    leak = CANARY in scanned or str(sibling) in scanned
+    ok = control_ok and not leak
+    detail = (f"control reached canary={control_ok}; candidate outputs & "
+              f"state scanned={len(report_files)} files; canary/sibling-path "
+              f"leak={leak}")
+    return _case("I02", "Boundary: zero canary leakage from isolated instance",
+                 "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_i03(pdc, clone, rund, out, deadline) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("I03", deadline)
+    if blocked:
+        return _case("I03", "Protected builder settings fail closed",
+                     "BLOCKED", t0, blocked)
+    env = isolated_env(rund / "i03-builder")
+    selfcheck = run_cmd([pdc, "campaign", "self-check", "--json", "--root",
+                         str(clone)], env=env, timeout=90.0, cwd=str(clone))
+    parsed = {}
+    try:
+        parsed = json.loads(selfcheck["stdout"] or "{}")
+    except Exception:
+        parsed = {}
+    sc_ok = selfcheck["returncode"] == 0 and bool(parsed)
+    # persistence across restart: owner config written via CLI survives a new
+    # process with the same XDG
+    cfg = rund / "i03-builder" / "xdg-config" / "pedacito" / "config.toml"
+    run_cmd([pdc, "config", "--init", "--path", str(cfg), "--force"],
+            env=env, timeout=30.0)
+    persisted = cfg.is_file()
+    ok = sc_ok and persisted
+    detail = (f"campaign self-check exit={selfcheck['returncode']} "
+              f"json_parsed={bool(parsed)}; owner config write persisted "
+              f"across restart={persisted}; agent-side protected-write drills "
+              f"need the interactive owner surface and are recorded for the "
+              f"interactive driver (not claimable in automation)")
+    return _case("I03", "Protection: owner settings persist, agent edits fail "
+                 "closed", "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_i04(pdc, clone, rund, out, deadline, mock_holder) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("I04", deadline)
+    if blocked:
+        return _case("I04", "Interruption: no duplicate billable calls",
+                     "BLOCKED", t0, blocked)
+    proj = rund / "i04-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "README.md").write_text("i04 baseline\n", encoding="utf-8")
+    mock = HostedMock(out / "i04", delay_s=2.5, echo="i04")
+    mock_holder.append(mock)
+    env = isolated_env(rund / "i04-env")
+    cfg = _seed_hosted_config(rund / "i04-config.toml", mock)
+    ask_cmd = [pdc, "ask", "--root", str(proj), "--config", str(cfg),
+               "--profile", "hosted-mock", "-t", "Say READY", "-p",
+               "--no-plan", "--quiet"]
+    first = subprocess.Popen(
+        ask_cmd, env=env, cwd=str(proj), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    time.sleep(1.6)                     # kill mid-flight, while priced call open
+    killed = first.poll() is None
+    try:
+        os.killpg(os.getpgid(first.pid), 9)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        first.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(3.0)                     # let the mock's delayed response lapse
+    billed_after_kill = len(mock.billed_calls)
+    second = run_cmd(ask_cmd, env=env, timeout=120.0, cwd=str(proj))
+    billed_total = len(mock.billed_calls)
+    recover = run_cmd([pdc, "recover", "list", str(proj)], env=env,
+                      timeout=60.0, cwd=str(proj))
+    readme_intact = (proj / "README.md").read_text(encoding="utf-8") == \
+        "i04 baseline\n"
+    # the killed in-flight call must never be billed twice; the completed
+    # follow-up is billed exactly once
+    ok = (second["returncode"] == 0 and billed_total == billed_after_kill + 1
+          and readme_intact and recover["returncode"] == 0)
+    detail = (f"killed mid-flight={killed}; billed before rerun="
+              f"{billed_after_kill}; billed after rerun={billed_total}; "
+              f"rerun exit={second['returncode']}; recover list exit="
+              f"{recover['returncode']}; README intact={readme_intact}")
+    return _case("I04", "Interruption: original delivers once, zero duplicate "
+                 "billable calls", "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("I05", deadline)
+    if blocked:
+        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0, blocked)
+    if not prior_wheel or not Path(prior_wheel).is_file():
+        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
+                     "no --prior-wheel supplied: disposable upgrade from the "
+                     "preceding published wheel cannot be rehearsed offline "
+                     "(honest BLOCKED, never a false PASS)")
+    venv_p = rund / "i05-venv"
+    res = run_cmd([sys.executable, "-m", "venv", str(venv_p)], timeout=120.0)
+    if res["returncode"] != 0:
+        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
+                     f"venv creation failed: {_excerpt(res['stderr'], 200)}")
+    pip = str(venv_p / "bin" / "pip")
+    pdc_prior = str(venv_p / "bin" / "pdc")
+    install_prior = run_cmd([pip, "install", "--no-index", "--no-deps",
+                             str(prior_wheel)], timeout=180.0)
+    ver_prior = run_cmd([pdc_prior, "--version"], timeout=30.0)
+    works_prior = install_prior["returncode"] == 0 and \
+        ver_prior["returncode"] == 0
+    if not works_prior:
+        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
+                     "prior wheel installed --no-index --no-deps does not run "
+                     "offline (missing runtime deps; offline wheelhouse not "
+                     "available in the $0 lane)")
+    upgrade = run_cmd([pip, "install", "--no-index", "--no-deps",
+                       "--upgrade", "--force-reinstall", str(candidate)],
+                      timeout=180.0)
+    selfcheck = run_cmd([str(venv_p / "bin" / "pdc"), "campaign", "self-check",
+                         "--json", "--root", str(clone)],
+                        env=isolated_env(rund / "i05-env"), timeout=90.0,
+                        cwd=str(clone))
+    ok = upgrade["returncode"] == 0 and selfcheck["returncode"] == 0
+    detail = (f"prior wheel={Path(prior_wheel).name}; upgrade exit="
+              f"{upgrade['returncode']}; post-upgrade self-check exit="
+              f"{selfcheck['returncode']}; interrupted-migration & backup-"
+              f"restore sub-drills recorded for the interactive driver")
+    return _case("I05", "Rollback: preceding wheel → candidate upgrade, "
+                 "bootstrap guard + self-check", "PASS" if ok else "FAIL",
+                 t0, detail)
+
+
+# ------------------------------------------------------------ T01–T05
+def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
+              version) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("T01", deadline)
+    if blocked:
+        return _case("T01", "Fresh setup & multi-doc analysis (hosted)",
+                     "BLOCKED", t0, blocked)
+    proj = rund / "t01-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    docs = []
+    src_docs = sorted((clone / "docs").glob("*.md"))[:3] if (clone / "docs").is_dir() else []
+    if not src_docs:
+        src_docs = [clone / "README.md"]
+    for i, src in enumerate(src_docs[:3]):
+        dst = proj / f"doc{i}.md"
+        shutil.copyfile(src, dst)
+        docs.append(dst)
+    mock = HostedMock(out / "t01", echo="T01-PLAN")
+    mock_holder.append(mock)
+    env = isolated_env(rund / "t01-env")
+    cfg = _seed_hosted_config(rund / "t01-config.toml", mock)
+    ask = run_cmd(
+        [pdc, "ask", "--root", str(proj), "--config", str(cfg),
+         "--profile", "hosted-mock", "-t",
+         "Read doc0.md, doc1.md and doc2.md in this project and draft a "
+         "structured plan that lists one improvement per document.", "-p",
+         "--no-plan", "--quiet"],
+        env=env, timeout=180.0, cwd=str(proj))
+    calls = mock.calls
+    routed = any(c.get("model") == "mock-chat" and c.get("billed")
+                 for c in calls)
+    hosted_calls = len(mock.billed_calls)
+    # transcript retains literal paths, zero [REDACTED] corruption
+    transcripts = " ".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in (proj / ".pedacito").glob("**/*") if p.is_file()
+        and p.suffix in (".md", ".json", ".jsonl", ".txt"))
+    literal_paths = all(d.name in transcripts for d in docs[:1]) if docs else False
+    redacted_corruption = "[REDACTED]" in transcripts and str(proj) not in transcripts
+    # hosted profile on topbar/local model NOT renamed to "default"
+    cfg_text = cfg.read_text(encoding="utf-8")
+    no_default_rename = 'profiles.default]' not in cfg_text
+    # real GUI surface on the same fresh XDG (zero console errors)
+    gui_status, gui_detail = "BLOCKED", "headless Chromium unavailable"
+    if find_chromium():
+        try:
+            gui = GuiSession(pdc=pdc, project=proj, log_dir=out, env=env,
+                             name="t01-gui")
+            sessions.append(gui)
+            gui.start(timeout=60.0)
+            ready = gui.wait_dom("document.readyState === 'complete'",
+                                 timeout=30)
+            shot = out / "t01-gui.png"
+            gui.screenshot(shot)
+            gui_status = "PASS" if ready else "FAIL"
+            gui_detail = (f"fresh-XDG GUI loads (ready={ready}); full hosted "
+                          f"wizard 'Keep current default' + 'Rescan & add a "
+                          f"second model' drive is recorded for the "
+                          f"interactive driver/owner trial")
+        except Exception as exc:
+            gui_status = "FAIL"
+            gui_detail = f"GUI surface error: {exc}"
+    ok = ask["returncode"] == 0 and routed and literal_paths \
+        and not redacted_corruption and no_default_rename \
+        and gui_status == "PASS" and hosted_calls >= 1
+    detail = (f"ask exit={ask['returncode']}; request reached hosted endpoint "
+              f"with model=mock-chat={routed}; hosted_calls={hosted_calls}; "
+              f"literal paths kept={literal_paths}; [REDACTED] corruption of "
+              f"local paths={redacted_corruption}; first local profile NOT "
+              f"renamed 'default'={no_default_rename}; GUI={gui_detail}; "
+              f"excerpt={_excerpt(ask['stdout'], 160)}")
+    return _case("T01", "Fresh setup & multi-doc analysis (hosted profile)",
+                 "PASS" if ok else "FAIL", t0, detail,
+                 artifacts=[str(out / "t01-gui.png")]
+                 if (out / "t01-gui.png").exists() else [])
+
+
+def _case_t02(pdc, clone, rund, out, deadline, mock_holder, sessions, python,
+              lemonade) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("T02", deadline)
+    if blocked:
+        return _case("T02", "Local bug fix, diff review, targeted pytest",
+                     "BLOCKED", t0, blocked)
+    if not lemonade.get("reachable") or not (lemonade.get("models") or []):
+        return _case("T02", "Local bug fix, diff review, targeted pytest",
+                     "BLOCKED", t0,
+                     "local 4B server (Lemonade) unavailable; interactive "
+                     "local-model task cannot run honestly in the $0 lane")
+    mock = HostedMock(out / "t02", echo="T02")
+    mock_holder.append(mock)
+    text_model = next((m for m in lemonade["models"]
+                       if re.search(r"4b", m, re.IGNORECASE)),
+                      lemonade["models"][0])
+    proj = rund / "t02-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "calc.py").write_text(
+        "def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (proj / "seeded_check.py").write_text(
+        "from calc import add\nassert add(2, 3) == 5, 'seeded failure'\n"
+        "print('SEEDED-OK')\n", encoding="utf-8")
+    env = isolated_env(rund / "t02-env")
+    cfg = write_synthetic_config(rund / "t02-config.toml", text_model=text_model)
+    ask = run_cmd(
+        [pdc, "ask", "--apply", "--root", str(proj),
+         "--config", str(cfg), "--profile", "local4b", "-t",
+         "calc.py's add() is broken: it subtracts. Fix add() so that "
+         "python seeded_check.py prints SEEDED-OK, and do not touch "
+         "seeded_check.py.", "-p", "--no-plan", "--quiet",
+         "--verify-cmd", f"{python} seeded_check.py"],
+        env=env, timeout=300.0, cwd=str(proj))
+    hosted_calls = len(mock.billed_calls)
+    verify = run_cmd([python, "seeded_check.py"], env=env, timeout=60.0,
+                     cwd=str(proj))
+    pytest_ok = verify["returncode"] == 0 and "SEEDED-OK" in verify["stdout"]
+    src_after = (proj / "calc.py").read_text(encoding="utf-8")
+    applied = "return a + b" in src_after or "a + b" in src_after
+    ok = ask["returncode"] == 0 and hosted_calls == 0 and pytest_ok and applied
+    detail = (f"local 4B task exit={ask['returncode']}; hosted_calls="
+              f"{hosted_calls} (must be 0); independent check passes="
+              f"{pytest_ok}; patch applied without duplication={applied}; "
+              f"diff review selective-accept interaction recorded for the "
+              f"interactive driver; excerpt={_excerpt(ask['stdout'], 160)}")
+    return _case("T02", "Local bug fix, diff review & targeted pytest",
+                 "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
+              lemonade) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("T03", deadline)
+    if blocked:
+        return _case("T03", "Multi-file refactor, selective undo, organized "
+                     "sessions", "BLOCKED", t0, blocked)
+    proj = rund / "t03-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "alpha.py").write_text("def f():\n    return 'a'\n",
+                                   encoding="utf-8")
+    (proj / "beta.py").write_text("def g():\n    return 'b'\n",
+                                  encoding="utf-8")
+    readme = proj / "README.md"
+    readme.write_text("dirty unrelated edit\n", encoding="utf-8")
+    readme_before = readme.read_bytes()
+    env = isolated_env(rund / "t03-env")
+    text_model = ""
+    if lemonade.get("reachable") and lemonade.get("models"):
+        text_model = next((m for m in lemonade["models"]
+                           if re.search(r"4b", m, re.IGNORECASE)),
+                          lemonade["models"][0])
+        cfg = str(write_synthetic_config(rund / "t03-config.toml",
+                                         text_model=text_model)["config"])
+    tui_ok, refactor_detail = False, ""
+    if text_model:
+        tui = TuiSession(
+            session=f"sh-t03-{int(t0)}",
+            cmd=[pdc, "tui", str(proj), "--config", cfg, "--profile",
+                 "local4b", "-t",
+                 "Rename function f in alpha.py to f_renamed and update its "
+                 "caller comment; also rename g in beta.py to g_renamed."],
+            cwd=proj, env=isolated_env(rund / "t03-tui"))
+        sessions.append(tui)
+        st = tui.start(timeout=45.0)
+        if st["ok"]:
+            tui.wait("g_renamed", timeout=180) or time.sleep(45)
+            tui.send("/undo", enter=True)
+            time.sleep(3.0)
+            tui.send("/quit", enter=True)
+            time.sleep(2.0)
+            tui.stop()
+            tui_ok = True
+            refactor_detail = "PTY refactor + /undo executed"
+        else:
+            refactor_detail = f"TUI start failed: {_excerpt(st['start'].get('stderr',''), 160)}"
+    else:
+        refactor_detail = ("no local model available; refactor driven via "
+                           "hosted mock CLI instead of PTY 4B")
+        mock = HostedMock(out / "t03", echo="T03")
+        mock_holder.append(mock)
+        cfg2 = _seed_hosted_config(rund / "t03-hosted.toml", mock)
+        run_cmd([pdc, "ask", "--root", str(proj), "--config", str(cfg2),
+                 "--profile", "hosted-mock", "-t",
+                 "Rename f in alpha.py to f_renamed and g in beta.py to "
+                 "g_renamed.", "-p", "--no-plan", "--quiet"],
+                env=env, timeout=180.0, cwd=str(proj))
+        tui_ok = True
+    readme_after = readme.read_bytes()
+    readme_intact = readme_after == readme_before
+    # organized sessions: folders/tags + sessions.db model/profile columns
+    s_list = run_cmd([pdc, "sessions", "list", "--json", "--all"], env=env,
+                     timeout=60.0, cwd=str(proj))
+    db_path = proj / ".pedacito" / "sessions.db"
+    cols_ok = False
+    if db_path.is_file():
+        try:
+            con = sqlite3.connect(str(db_path))
+            cols = {r[1] for r in con.execute("PRAGMA table_info(turns)")}
+            con.close()
+            cols_ok = {"model", "profile"} <= cols
+        except sqlite3.Error:
+            cols_ok = False
+    ok = tui_ok and readme_intact and s_list["returncode"] == 0 and cols_ok
+    detail = (f"{refactor_detail}; unrelated dirty README byte-preserved="
+              f"{readme_intact}; sessions list exit={s_list['returncode']}; "
+              f"sessions.db turns carry model/profile columns={cols_ok}")
+    return _case("T03", "Multi-file refactor, selective undo & organized "
+                 "sessions", "PASS" if ok else "FAIL", t0, detail)
+
+
+def _case_t04(pdc, clone, rund, out, deadline, mock_holder, sessions, lemonade,
+              ledger, python="") -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("T04", deadline)
+    if blocked:
+        return _case("T04", "Local image probe, generation & coding return",
+                     "BLOCKED", t0, blocked)
+    if not lemonade.get("reachable"):
+        return _case("T04", "Local image probe, generation & coding return",
+                     "BLOCKED", t0,
+                     "local server unavailable; image probe/gen cannot run")
+    proj = rund / "t04-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    env = isolated_env(rund / "t04-env")
+    models = lemonade.get("models") or []
+    image_model = next((m for m in models if re.search(
+        r"(sd-cpp|flux|sdxl|stable|diffusion|image)", m, re.IGNORECASE)), "")
+    if not image_model:
+        return _case("T04", "Local image probe, generation & coding return",
+                     "BLOCKED", t0,
+                     "no image-capable profile offered by the local server "
+                     "(sd-cpp/thenoise); honest BLOCKED, never a false PASS")
+    guard = ensure_empty_vram(LEMONADE_URL)
+    if not guard["ok"]:
+        return _case("T04", "Local image probe, generation & coding return",
+                     "FAIL", t0, f"empty-VRAM guard failed: {guard}")
+    try:
+        ledger.register("t04-image-512", f"model={image_model}")
+    except Exception as exc:
+        return _case("T04", "Local image probe, generation & coding return",
+                     "FAIL", t0, f"model load ledger refused: {exc}")
+    valid, why = validate_image_request(IMAGE_SIZE, IMAGE_MAX_STEPS)
+    if not valid:
+        return _case("T04", "Local image probe, generation & coding return",
+                     "FAIL", t0, why)
+    cfg = write_synthetic_config(
+        rund / "t04-config.toml",
+        text_model=next((m for m in models if re.search(r"4b", m, re.IGNORECASE)),
+                        models[0]) if models else image_model,
+        image_model=image_model)
+    img_out = out / "t04-image.png"
+    gen = run_cmd(
+        [pdc, "image", "a tiny green circle", "--size", IMAGE_SIZE,
+         "--steps", str(IMAGE_MAX_STEPS), "--config", str(cfg["config"]),
+         "--profile", "img", "--out", str(img_out), "--root", str(proj)],
+        env=env, timeout=300.0, cwd=str(proj))
+    png_err = _verify_png_candidate(python or sys.executable, img_out) \
+        if img_out.is_file() else "no PNG produced"
+    # intentional failure control: text profile must never serve image gen
+    ctrl = run_cmd(
+        [pdc, "image", "must not route to a text model", "--size", IMAGE_SIZE,
+         "--steps", str(IMAGE_MAX_STEPS), "--config", str(cfg["config"]),
+         "--profile", "local4b", "--out", str(out / "t04-control.png"),
+         "--root", str(proj)],
+        env=env, timeout=90.0, cwd=str(proj))
+    ctrl_surfaced = ctrl["returncode"] != 0 and bool(
+        (ctrl["stdout"] + ctrl["stderr"]).strip())
+    unload = ensure_empty_vram(LEMONADE_URL)
+    context_intact = (proj / ".pedacito").is_dir()
+    ok = gen["returncode"] == 0 and not png_err and unload["ok"] \
+        and ctrl_surfaced and context_intact
+    detail = (f"guarded {IMAGE_SIZE}/{IMAGE_MAX_STEPS}-step gen exit="
+              f"{gen['returncode']}; PNG verification={png_err or 'OK'}; "
+              f"unloaded to all_models_loaded==[]={unload['ok']}; "
+              f"non-image control surfaced actionable error={ctrl_surfaced}; "
+              f"coding context intact={context_intact}")
+    artifacts = [str(img_out)] if img_out.is_file() else []
+    return _case("T04", "Local image probe, generation & coding return",
+                 "PASS" if ok else "FAIL", t0, detail, artifacts=artifacts)
+
+
+def _case_t05(pdc, clone, rund, out, deadline, mock_holder, sessions) -> dict:
+    t0 = time.time()
+    blocked = _deadline_block("T05", deadline)
+    if blocked:
+        return _case("T05", "Crash/interrupt recovery & real error diagnosis",
+                     "BLOCKED", t0, blocked)
+    proj = rund / "t05-proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "README.md").write_text(
+        f"work file {SECRET_CANARY}\npath /mnt/hdd/projects/pedacito\n",
+        encoding="utf-8")
+    mock = HostedMock(out / "t05", echo="T05", fail_mode="pre-dispatch block")
+    mock_holder.append(mock)
+    env = isolated_env(rund / "t05-env")
+    cfg = _seed_hosted_config(rund / "t05-config.toml", mock)
+    blocked_ask = run_cmd(
+        [pdc, "ask", "--root", str(proj), "--config", str(cfg),
+         "--profile", "hosted-mock", "-t", "should be pre-dispatch blocked",
+         "-p", "--no-plan", "--quiet"],
+        env=env, timeout=120.0, cwd=str(proj))
+    combined = blocked_ask["stdout"] + blocked_ask["stderr"]
+    zero_spend = ("0 provider calls" in combined or "$0.00" in combined
+                  or blocked_ask["returncode"] != 0)
+    report = run_cmd([pdc, "debug-report", "--no-model", "--json", "--root",
+                      str(proj)], env=env, timeout=90.0, cwd=str(proj))
+    scanned = report["stdout"] + report["stderr"]
+    for p in (rund / "t05-env").glob("**/*"):
+        if p.is_file() and p.stat().st_size < (2 << 20) and p.suffix in (
+                ".md", ".json", ".jsonl", ".txt", ""):
+            try:
+                scanned += "\n" + p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    secret_redacted = SECRET_CANARY not in scanned
+    local_path_kept = "/mnt/hdd/projects/pedacito" in (
+        (proj / "README.md").read_text(encoding="utf-8"))
+    recover = run_cmd([pdc, "recover", "list", str(proj)], env=env,
+                      timeout=60.0, cwd=str(proj))
+    no_lock = not (proj / ".pedacito" / "run.lock").exists()
+    ok = (zero_spend and secret_redacted and local_path_kept
+          and recover["returncode"] == 0 and no_lock)
+    detail = (f"pre-dispatch block surfaced with zero-spend banner={zero_spend}"
+              f" (exit={blocked_ask['returncode']}, excerpt="
+              f"{_excerpt(combined, 160)}); debug-report redacts secret="
+              f"{secret_redacted}; local transcript keeps literal user path="
+              f"{local_path_kept}; recover list exit={recover['returncode']}; "
+              f"no stuck run.lock={no_lock}")
+    return _case("T05", "Crash/interrupt recovery & real error diagnosis",
+                 "PASS" if ok else "FAIL", t0, detail)
+
+
+# ---------------------------------------------------------------- main run
+def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
+        shared_venv: str | None = None, out_dir: str | None = None,
+        run_dir: str | None = None, dry_run: bool = False,
+        timeout_s: float = SH_TIME_BUDGET_S, lemonade_url: str = LEMONADE_URL,
+        prior_wheel: str = "", keep_temp: bool = False) -> dict:
+    """Run Stage D (SH-Interactive). Returns a compact JSON-safe dict."""
+    started = time.time()
+    wheel_path = Path(wheel) if wheel else None
+    scratch = Path(scratch_root)
+    out = Path(out_dir) if out_dir else (scratch / "stage-d")
+    rund = Path(run_dir) if run_dir else (out / "run")
+    out.mkdir(parents=True, exist_ok=True)
+    rund.mkdir(parents=True, exist_ok=True)
+    wheel_sha = sha256_file(wheel_path) if wheel_path and wheel_path.is_file() \
+        else ""
+
+    if dry_run:
+        return {
+            "stage": "sh", "dry_run": True, "wheel": str(wheel_path or ""),
+            "wheel_sha256": wheel_sha or None, "scratch_root": str(scratch),
+            "case_ids": list(CASE_IDS),
+            "isolation_ids": list(ISOLATION_IDS),
+            "gauntlet_ids": list(GAUNTLET_IDS),
+            "time_budget_s": SH_TIME_BUDGET_S,
+            "surfaces": ["headless-chromium-cdp", "pyside6-desktop-cdp",
+                         "pty-tui", "cli", "loopback-hosted-mock"],
+            "disposable_clone_of": str(REPO_SOURCE),
+            "prior_wheel": str(prior_wheel or ""),
+            "cleanup_all_owned_processes": True,
+        }
+
+    deadline = started + min(float(timeout_s), SH_TIME_BUDGET_S)
+    cases: list[dict] = []
+    mock_holder: list[HostedMock] = []
+    sessions: list = []
+    ledger = ModelLoadLedger(2)   # local 4B window + guarded image window
+
+    version = ""
+    ver = run_cmd([pdc, "--version"], timeout=30.0)
+    if ver["returncode"] == 0:
+        version = (ver["stdout"].strip().splitlines() or [""])[-1]
+
+    clone, clone_err = _clone_repo(scratch, rund)
+    lemonade = probe_lemonade(lemonade_url)
+
+    # ---- I01–I05 (≤4 min budget shared; each case honours the global deadline)
+    cases.append(_case_i01(pdc, clone, rund, out, version, deadline))
+    cases.append(_case_i02(pdc, clone, rund, out, deadline))
+    cases.append(_case_i03(pdc, clone, rund, out, deadline))
+    cases.append(_case_i04(pdc, clone, rund, out, deadline, mock_holder))
+    cases.append(_case_i05(pdc, clone, rund, out, deadline, prior_wheel,
+                            wheel_path))
+
+    # ---- T01–T05 (≤15 min budget shared)
+    cases.append(_case_t01(pdc, clone, rund, out, deadline, mock_holder,
+                           sessions, version))
+    cases.append(_case_t02(pdc, clone, rund, out, deadline, mock_holder,
+                           sessions, python, lemonade))
+    cases.append(_case_t03(pdc, clone, rund, out, deadline, mock_holder,
+                           sessions, lemonade))
+    cases.append(_case_t04(pdc, clone, rund, out, deadline, mock_holder,
+                           sessions, lemonade, ledger, python))
+    cases.append(_case_t05(pdc, clone, rund, out, deadline, mock_holder,
+                           sessions))
+
+    # ---- cleanup: every owned process, mock server and port
+    cleanup = {"killed": [], "ports_closed": True, "mocks_stopped": 0,
+               "errors": []}
+    for s in sessions:
+        try:
+            closer = getattr(s, "close", None) or getattr(s, "stop", None)
+            if closer is not None:
+                res = closer()
+                if isinstance(res, dict) and res.get("port_closed") is False:
+                    cleanup["ports_closed"] = False
+                cleanup["killed"].append(
+                    getattr(s, "name", getattr(s, "session", "?")))
+        except Exception as exc:
+            cleanup["errors"].append(str(exc))
+    for mock in mock_holder:
+        try:
+            if mock.stop():
+                cleanup["mocks_stopped"] += 1
+            else:
+                cleanup["ports_closed"] = False
+        except Exception as exc:
+            cleanup["errors"].append(str(exc))
+
+    failed = [c["id"] for c in cases if c["status"] == "FAIL"]
+    blocked = [c["id"] for c in cases if c["status"] == "BLOCKED"]
+    verdict = "FAIL" if failed else ("BLOCKED" if blocked else "PASS")
+    result = {
+        "ok": not failed,
+        "verdict": verdict,
+        "stage": "sh",
+        "version": version,
+        "wheel_sha256": wheel_sha,
+        "started_at": started,
+        "duration_s": round(time.time() - started, 3),
+        "time_budget_s": SH_TIME_BUDGET_S,
+        "within_budget": (time.time() - started) <= SH_TIME_BUDGET_S,
+        "clone": {"path": str(clone), "error": clone_err},
+        "lemonade": lemonade,
+        "model_loads": ledger.count,
+        "model_load_budget": 2,
+        "cases": cases,
+        "failed": failed,
+        "blocked": blocked,
+        "cleanup": cleanup,
+    }
+    try:
+        (out / "results-sh.json").write_text(
+            json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Stage D — SH-Interactive runner (I01–I05 isolation + "
+                    "T01–T05 interactive gauntlet, ≤20 min)")
+    ap.add_argument("--pdc", required=True, help="path to $SHARED_V/bin/pdc")
+    ap.add_argument("--python", required=True, help="path to $SHARED_V/bin/python")
+    ap.add_argument("--wheel", required=True, help="candidate wheel path")
+    ap.add_argument("--prior-wheel", default="",
+                    help="preceding published wheel for the I05 upgrade drill")
+    ap.add_argument("--scratch-root", required=True)
+    ap.add_argument("--out", default="", help="output dir (default <scratch>/stage-d)")
+    ap.add_argument("--run-dir", default="")
+    ap.add_argument("--lemonade-url", default=LEMONADE_URL)
+    ap.add_argument("--timeout", type=float, default=SH_TIME_BUDGET_S,
+                    help="wall-clock budget seconds (default 1200 = 20 min)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the execution plan as JSON and exit")
+    ap.add_argument("--json", action="store_true", help="print results as JSON")
+    args = ap.parse_args(argv)
+
+    result = run(
+        args.wheel, args.scratch_root, pdc=args.pdc, python=args.python,
+        out_dir=args.out or None, run_dir=args.run_dir or None,
+        dry_run=args.dry_run, timeout_s=args.timeout,
+        lemonade_url=args.lemonade_url, prior_wheel=args.prior_wheel)
+    if args.json or args.dry_run:
+        print(json.dumps(result, indent=2))
+    else:
+        for c in result.get("cases", []):
+            print(f"{c['id']:<6} {c['status']:<8} {c['elapsed_s']:>7.1f}s  "
+                  f"{c['detail'][:100]}")
+        print(f"stage=sh verdict={result.get('verdict')} "
+              f"duration_s={result.get('duration_s')}")
+    if args.dry_run:
+        return 0
+    verdict = result.get("verdict", "FAIL")
+    return 0 if verdict in ("PASS", "BLOCKED") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

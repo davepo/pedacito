@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""WP-9707 Fast-Track shared preflight and stage dispatcher.
+
+Implements the Plan 08 / 15-round fast-track contract:
+  * disk-backed scratch + free-space refusal (never falls back to /tmp)
+  * exact wheel SHA-256 verification
+  * ONE immutable read-only shared venv reused across all lanes
+  * Gate 0 fail-fast, Stage B parallel non-GPU lanes, optional C/D helpers
+  * negative-control injection stopping before Stage B
+
+Only Python's standard library is used.  Candidate code is never imported
+from the source tree; every candidate interaction runs through subprocesses
+from the installed wheel in the shared venv.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+STAGES = ("preflight", "gate0", "lanes", "gpu", "sh", "all")
+DEFAULT_MIN_FREE_GB = 15.0
+MAX_LANES_TIMEOUT_S = 1080.0
+EVIDENCE_STORE = Path(
+    "/mnt/hdd/projects/reference/dogfood-regression-evidence/evidence.py"
+)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# Hosted credential variables stripped from every isolated child environment.
+_HOSTED_ENV_KEYS = (
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DASHSCOPE_API_KEY",
+    "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "GROQ_API_KEY",
+    "XAI_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY",
+    "MOONSHOT_API_KEY", "PERPLEXITY_API_KEY", "COHERE_API_KEY",
+)
+_STRIP_ENV_KEYS = (
+    "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTHONSTARTUP",
+    "PYTHONUSERBASE", "PYTHONEXECUTABLE", "CONDA_PREFIX",
+)
+_FORBIDDEN_FSTYPES = frozenset({
+    "tmpfs", "ramfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2",
+    "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "pstore",
+    "efivarfs", "autofs", "rpc_pipefs", "nsfs", "bpf",
+})
+
+
+def sha256_file(path: Path | str) -> str:
+    """Return the lowercase SHA-256 digest of *path*."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _existing_ancestor(path: Path) -> Path:
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _mount_for(path: Path) -> tuple[str, str]:
+    """Return (mountpoint, fstype) for the filesystem holding *path*."""
+    probe = _existing_ancestor(path).resolve()
+    best_mp = "/"
+    best_fs = ""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(
+            encoding="utf-8", errors="replace").splitlines()
+        for line in lines:
+            left, sep, right = line.partition(" - ")
+            if not sep:
+                continue
+            fields = left.split()
+            if len(fields) < 5:
+                continue
+            mp = fields[4].replace("\\040", " ")
+            try:
+                if os.path.commonpath([str(probe), mp]) != mp:
+                    continue
+            except ValueError:
+                continue
+            rfields = right.split()
+            if not rfields:
+                continue
+            fstype = rfields[0]
+            if len(mp) >= len(best_mp) and (
+                    best_fs == "" or len(mp) > len(best_mp)
+                    or str(probe).startswith(mp)):
+                best_mp, best_fs = mp, fstype
+    except OSError:
+        try:
+            for line in Path("/proc/mounts").read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                fields = line.split()
+                if len(fields) < 3:
+                    continue
+                mp, fstype = fields[1].replace("\\040", " "), fields[2]
+                if str(probe) == mp or str(probe).startswith(
+                        mp.rstrip("/") + "/") or mp == "/":
+                    if len(mp) >= len(best_mp):
+                        best_mp, best_fs = mp, fstype
+        except OSError:
+            pass
+    return best_mp, best_fs
+
+
+def free_gb(path: Path | str) -> float:
+    """Available space in GiB on the filesystem that will hold *path*."""
+    probe = _existing_ancestor(Path(path))
+    try:
+        st = os.statvfs(probe)
+    except OSError:
+        return 0.0
+    return (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+
+
+def is_disk_backed(path: Path | str) -> bool:
+    """True when *path* is on a persistent disk-backed filesystem."""
+    _mp, fstype = _mount_for(Path(path))
+    return fstype.lower() not in _FORBIDDEN_FSTYPES
+
+
+def check_scratch(path: Path | str, min_free_gb: float = DEFAULT_MIN_FREE_GB
+                  ) -> dict:
+    """Validate the scratch root and return a compact summary.
+
+    Raises RuntimeError with an actionable message when the target is not
+    disk-backed or has less than *min_free_gb* GiB available.  Never falls
+    back to /tmp.
+    """
+    target = Path(path).expanduser()
+    mount, fstype = _mount_for(target)
+    available = free_gb(target)
+    info = {
+        "scratch_root": str(target.resolve()) if target.exists()
+        else str(target.absolute()),
+        "disk_backed": fstype.lower() not in _FORBIDDEN_FSTYPES,
+        "fstype": fstype,
+        "mountpoint": mount,
+        "free_gb": round(available, 3),
+        "min_free_gb": float(min_free_gb),
+    }
+    if not info["disk_backed"]:
+        raise RuntimeError(
+            f"refusing scratch root {target}: filesystem {fstype!r} at "
+            f"{mount} is not disk-backed (never fall back to /tmp)")
+    if available < float(min_free_gb):
+        raise RuntimeError(
+            f"refusing scratch root {target}: {available:.2f} GiB free "
+            f"< required {float(min_free_gb):.2f} GiB")
+    return info
+
+
+def _run(cmd: list[str], *, env: dict[str, str] | None = None,
+         cwd: Path | str | None = None, timeout: float = 60.0,
+         input_text: str | None = None) -> dict:
+    """Run a command with its own process group and hard timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+        close_fds=True,
+    )
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+        rc = proc.returncode
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            out, err = "", ""
+        rc = -9
+    return {
+        "rc": rc, "stdout": out or "", "stderr": err or "",
+        "timed_out": timed_out, "cmd": list(cmd),
+    }
+
+
+def _candidate_interpreters() -> list[str]:
+    seen: list[str] = []
+    candidates: list[str] = []
+    if os.environ.get("PEDACITO_SHARED_PYTHON"):
+        candidates.append(os.environ["PEDACITO_SHARED_PYTHON"])
+    candidates.extend([
+        sys.executable, "python3", "python3.12", "python3.11",
+        str(Path.home() / ".local/bin/python3.12"),
+        "/usr/bin/python3.12", "/usr/bin/python3.11",
+    ])
+    for cand in candidates:
+        if not cand:
+            continue
+        resolved = shutil.which(cand) if not os.path.isabs(cand) else cand
+        if not resolved or not Path(resolved).exists():
+            continue
+        try:
+            real = str(Path(resolved).resolve())
+        except OSError:
+            real = resolved
+        if real not in seen:
+            seen.append(real)
+    return seen
+
+
+def _wheelhouses() -> list[Path]:
+    out: list[Path] = []
+    env_wh = os.environ.get("PEDACITO_WHEELHOUSE") or os.environ.get(
+        "WHEELHOUSE")
+    if env_wh:
+        out.append(Path(env_wh).expanduser())
+    out.extend([
+        Path("/tmp/opencode/wp9615-wheelhouse"),
+        Path("/tmp/opencode/wheelhouse"),
+    ])
+    cache = Path.home() / ".cache" / "pedacito-wheelhouse"
+    out.append(cache)
+    dedup: list[Path] = []
+    for p in out:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp.is_dir() and rp not in dedup:
+            dedup.append(rp)
+    return dedup
+
+
+def _isolated_env(shared_venv: Path | None = None, *,
+                  home: Path | None = None, tmpdir: Path | None = None,
+                  round_dir: Path | None = None,
+                  evidence_dir: str = "") -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _STRIP_ENV_KEYS:
+            continue
+        if key in _HOSTED_ENV_KEYS:
+            continue
+        if key.startswith("PEDACITO_"):
+            continue
+        env[key] = value
+    if home is not None:
+        env["HOME"] = str(home)
+        env["XDG_CONFIG_HOME"] = str(home / ".config")
+        env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+        env["XDG_DATA_HOME"] = str(home / ".local" / "share")
+        env["XDG_CACHE_HOME"] = str(home / ".cache")
+    if tmpdir is not None:
+        env["TMPDIR"] = str(tmpdir)
+    if round_dir is not None:
+        env["ROUND_DIR"] = str(round_dir)
+    if evidence_dir:
+        env["EVIDENCE_DIR"] = str(evidence_dir)
+    env["HTTP_PROXY"] = "http://127.0.0.1:9"
+    env["HTTPS_PROXY"] = "http://127.0.0.1:9"
+    env["ALL_PROXY"] = "http://127.0.0.1:9"
+    env["http_proxy"] = env["HTTP_PROXY"]
+    env["https_proxy"] = env["HTTPS_PROXY"]
+    env["all_proxy"] = env["ALL_PROXY"]
+    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    env["no_proxy"] = env["NO_PROXY"]
+    env["PEDACITO_CHECK_FOR_UPDATES"] = "0"
+    env["PEDACITO_AUTO_REFRESH_MODEL_CATALOG"] = "0"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONSAFEPATH"] = "1"
+    env["PIP_NO_INDEX"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if shared_venv is not None:
+        bindir = str(Path(shared_venv) / "bin")
+        env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _venv_readonly(vroot: Path) -> bool:
+    try:
+        if vroot.stat().st_mode & 0o222:
+            return False
+        for dirpath, dirnames, filenames in os.walk(vroot):
+            dp = Path(dirpath)
+            if dp.stat().st_mode & 0o222:
+                return False
+            for name in dirnames:
+                if (dp / name).stat().st_mode & 0o222:
+                    return False
+            for name in filenames:
+                p = dp / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    if p.stat().st_mode & 0o222:
+                        return False
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return True
+
+
+def _lock_readonly(vroot: Path) -> None:
+    # Portability-safe equivalent of `chmod -R a-w`: remove write bits for
+    # owner/group/other on every real file/directory (symlinks skipped),
+    # deepest entries first so directories stay traversable by us while locking.
+    for dirpath, dirnames, filenames in os.walk(vroot, topdown=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            try:
+                if p.is_symlink():
+                    continue
+                mode = p.stat().st_mode & 0o7777
+                os.chmod(p, mode & ~0o222)
+            except OSError:
+                pass
+        for name in dirnames:
+            p = dp / name
+            try:
+                if p.is_symlink():
+                    continue
+                mode = p.stat().st_mode & 0o7777
+                os.chmod(p, mode & ~0o222)
+            except OSError:
+                pass
+        try:
+            mode = dp.stat().st_mode & 0o7777
+            os.chmod(dp, mode & ~0o222)
+        except OSError:
+            pass
+
+
+def _identity_check(venv: Path, expected_version: str,
+                    expected_sha256: str) -> dict:
+    """Verify candidate identity inside the venv, never from the source tree."""
+    py = venv / "bin" / "python"
+    code = r"""
+import importlib.metadata as md, json, pathlib, sys
+d = md.distribution("pedacito")
+import pedacito
+p = pathlib.Path(pedacito.__file__).resolve()
+vroot = pathlib.Path(sys.argv[1]).resolve()
+info = {
+  "version": d.version,
+  "package_path": str(p),
+  "inside_venv": p.is_relative_to(vroot),
+  "sys_executable": sys.executable,
+  "python_version": sys.version.split()[0],
+}
+try:
+    direct = json.loads(d.read_text("direct_url.json") or "{}")
+except Exception as exc:
+    direct = {"error": f"{type(exc).__name__}: {exc}"}
+info["direct_url"] = direct
+hashes = ((direct.get("archive_info") or {}).get("hashes") or {})
+info["direct_url_sha256"] = str(hashes.get("sha256") or "")
+print(json.dumps(info, sort_keys=True))
+"""
+    env = _isolated_env()
+    res = _run([str(py), "-I", "-c", code, str(venv)],
+               env=env, cwd=Path("/"), timeout=45)
+    if res["rc"] != 0:
+        raise RuntimeError(
+            f"shared venv identity check failed: {res['stderr'][-800:]}")
+    try:
+        info = json.loads(res["stdout"].strip().splitlines()[-1])
+    except Exception as exc:
+        raise RuntimeError(f"shared venv identity JSON parse failed: {exc}")
+    if not info.get("inside_venv"):
+        raise RuntimeError(
+            f"candidate package resolved outside shared venv: "
+            f"{info.get('package_path')}")
+    if expected_version and info.get("version") != expected_version:
+        raise RuntimeError(
+            f"shared venv version {info.get('version')!r} != expected "
+            f"{expected_version!r}")
+    if expected_sha256:
+        actual_direct = str(info.get("direct_url_sha256") or "")
+        if actual_direct != expected_sha256:
+            raise RuntimeError(
+                "shared venv direct_url.json sha256 "
+                f"{actual_direct or '(missing)'} != expected {expected_sha256}")
+    return info
+
+
+def _deps_ok(venv: Path, python_exe: str) -> tuple[bool, str]:
+    code = (
+        "import importlib\n"
+        "mods = ['requests','tree_sitter','tree_sitter_language_pack',"
+        "'pytest','ruff']\n"
+        "missing=[]\n"
+        "for m in mods:\n"
+        "    try: importlib.import_module(m)\n"
+        "    except Exception as e: missing.append(m+':'+type(e).__name__)\n"
+        "print(','.join(missing))\n"
+        "raise SystemExit(0 if not missing else 1)\n"
+    )
+    res = _run([str(venv / "bin" / "python"), "-c", code],
+               env=_isolated_env(), cwd=Path("/"), timeout=30)
+    return res["rc"] == 0, res["stdout"].strip() or res["stderr"].strip()
+
+
+def _venv_pdc_ok(venv: Path, expected_version: str) -> tuple[bool, str]:
+    pdc = venv / "bin" / "pdc"
+    py = venv / "bin" / "python"
+    res = _run([str(pdc), "--version"], env=_isolated_env(venv),
+               cwd=Path("/"), timeout=30)
+    out = (res["stdout"] + "\n" + res["stderr"]).strip()
+    if res["rc"] != 0:
+        return False, out
+    if expected_version and expected_version not in out:
+        return False, f"version mismatch: {out}"
+    # Verify the launcher actually points at this venv's interpreter.
+    try:
+        shebang = pdc.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        shebang = ""
+    if shebang.startswith("#!"):
+        interp = shebang[2:].strip().split()[0]
+        if interp not in (str(py), str(py.resolve())):
+            return False, f"pdc shebang {interp!r} does not match {py}"
+    return True, out
+
+
+def _install_offline_deps(venv: Path, wheelhouses: list[Path]) -> list[str]:
+    installed: list[str] = []
+    py = venv / "bin" / "python"
+    for wh in wheelhouses:
+        if not wh.is_dir():
+            continue
+        res = _run(
+            [str(py), "-m", "pip", "install", "--no-index",
+             "--find-links", str(wh), "--disable-pip-version-check",
+             "--no-input", "requests", "tree-sitter",
+             "tree-sitter-language-pack", "pytest", "ruff"],
+            env=_isolated_env(), cwd=Path("/"), timeout=120)
+        if res["rc"] == 0:
+            installed.append(str(wh))
+            break
+    return installed
+
+
+def _build_shared_venv(wheel: Path, wheel_sha: str, scratch: Path,
+                       expected_version: str, target: Path | None = None
+                       ) -> dict:
+    sha12 = wheel_sha[:12]
+    vroot = target or (scratch / f"shared-venv-{sha12}")
+    used_python = ""
+    wheelhouses_used: list[str] = []
+    if vroot.exists():
+        # Reuse: verify identity/permissions; repair write bits defensively.
+        repaired = False
+        if not _venv_readonly(vroot):
+            _lock_readonly(vroot)
+            repaired = True
+        ident = _identity_check(vroot, expected_version, wheel_sha)
+        pdc_ok, pdc_out = _venv_pdc_ok(vroot, expected_version)
+        if not pdc_ok:
+            raise RuntimeError(
+                f"existing shared venv {vroot} failed pdc --version: {pdc_out}")
+        deps_ok, deps_msg = _deps_ok(vroot, "")
+        if not deps_ok:
+            raise RuntimeError(
+                f"existing shared venv {vroot} is missing runtime deps: "
+                f"{deps_msg}")
+        if not _venv_readonly(vroot):
+            raise RuntimeError(f"shared venv {vroot} is not read-only")
+        return {
+            "shared_venv": str(vroot), "created": False,
+            "repaired_permissions": repaired,
+            "locked_readonly": True, "identity": ident,
+            "version": ident.get("version", ""),
+            "pdc": str(vroot / "bin" / "pdc"),
+            "python": str(vroot / "bin" / "python"),
+            "pdc_version_output": pdc_out,
+        }
+
+    if vroot.exists():
+        shutil.rmtree(vroot, ignore_errors=True)
+    last_error = ""
+    for py in _candidate_interpreters():
+        if vroot.exists():
+            # Previous attempt may have left a partial directory.
+            for dirpath, dirnames, filenames in os.walk(vroot):
+                try:
+                    os.chmod(dirpath, 0o755)
+                except OSError:
+                    pass
+            shutil.rmtree(vroot, ignore_errors=True)
+        res = _run([py, "-m", "venv", "--system-site-packages", str(vroot)],
+                   env=_isolated_env(), cwd=Path("/"), timeout=90)
+        if res["rc"] != 0:
+            last_error = f"{py}: venv failed: {res['stderr'][-400:]}"
+            continue
+        vpy = vroot / "bin" / "python"
+        if not vpy.exists():
+            last_error = f"{py}: venv missing python"
+            continue
+        pip_res = _run(
+            [str(vpy), "-m", "pip", "install", "--no-index", "--no-deps",
+             "--disable-pip-version-check", "--no-input", str(wheel)],
+            env=_isolated_env(), cwd=Path("/"), timeout=120)
+        if pip_res["rc"] != 0:
+            last_error = f"{py}: wheel install failed: {pip_res['stderr'][-600:]}"
+            continue
+        deps_ok, deps_msg = _deps_ok(vroot, py)
+        if not deps_ok:
+            used = _install_offline_deps(vroot, _wheelhouses())
+            wheelhouses_used.extend(used)
+            deps_ok, deps_msg = _deps_ok(vroot, py)
+        if not deps_ok:
+            last_error = f"{py}: runtime deps unavailable: {deps_msg}"
+            continue
+        try:
+            ident = _identity_check(vroot, expected_version, wheel_sha)
+        except Exception as exc:
+            last_error = f"{py}: {exc}"
+            continue
+        pdc_ok, pdc_out = _venv_pdc_ok(vroot, expected_version)
+        if not pdc_ok:
+            last_error = f"{py}: pdc --version failed: {pdc_out}"
+            continue
+        _lock_readonly(vroot)
+        if not _venv_readonly(vroot):
+            last_error = f"{py}: could not lock {vroot} read-only"
+            continue
+        used_python = py
+        return {
+            "shared_venv": str(vroot), "created": True,
+            "repaired_permissions": False,
+            "locked_readonly": True, "identity": ident,
+            "version": ident.get("version", ""),
+            "pdc": str(vroot / "bin" / "pdc"),
+            "python": str(vroot / "bin" / "python"),
+            "base_python": used_python,
+            "wheelhouses_used": wheelhouses_used,
+            "pdc_version_output": pdc_out,
+        }
+    raise RuntimeError(
+        "could not build a working shared venv from the wheel. "
+        + (last_error or "no candidate Python interpreter succeeded"))
+
+
+def _allocate_evidence(version: str, wheel_sha: str, case_id: str,
+                       *, disabled: bool) -> tuple[str, str]:
+    """Best-effort evidence allocation; never fails the run."""
+    if disabled:
+        return "", ""
+    assigned = os.environ.get("ASSIGNED_EVIDENCE_DIR", "").strip()
+    if assigned:
+        return assigned, ""
+    store = Path(os.environ.get("PEDACITO_EVIDENCE_STORE", str(EVIDENCE_STORE)))
+    try:
+        if not store.is_file():
+            return "", f"evidence store missing: {store}"
+        if not os.access(store.parent, os.W_OK):
+            return "", f"evidence library not writable: {store.parent}"
+        res = _run(
+            [sys.executable, str(store), "start", version, "rounds",
+             wheel_sha, case_id],
+            env=_isolated_env(), cwd=Path("/"), timeout=20)
+        if res["rc"] == 0 and res["stdout"].strip():
+            return res["stdout"].strip().splitlines()[-1].strip(), ""
+        return "", (res["stderr"] or res["stdout"]).strip()[-300:]
+    except Exception as exc:  # noqa: BLE001 - evidence must never break a run
+        return "", f"{type(exc).__name__}: {exc}"
+
+
+def preflight(wheel: Path | str, scratch_root: Path | str, *,
+              expected_version: str = "",
+              expected_sha256: str = "",
+              min_free_gb: float = DEFAULT_MIN_FREE_GB,
+              shared_venv: Path | str | None = None,
+              run_dir: Path | str | None = None,
+              stage: str = "preflight",
+              no_evidence: bool = False) -> dict:
+    """Verify scratch/wheel, build or reuse the shared venv, allocate dirs."""
+    wheel_path = Path(wheel).expanduser().resolve()
+    if not wheel_path.is_file():
+        raise RuntimeError(f"wheel not found: {wheel_path}")
+    scratch = Path(scratch_root).expanduser().resolve()
+    scratch_meta = check_scratch(scratch, min_free_gb=min_free_gb)
+    scratch.mkdir(parents=True, exist_ok=True)
+    actual_sha = sha256_file(wheel_path)
+    if expected_sha256:
+        exp = expected_sha256.strip().lower()
+        if actual_sha != exp:
+            raise RuntimeError(
+                f"wheel SHA-256 mismatch: actual {actual_sha} != expected {exp}")
+    venv_target = None
+    if shared_venv:
+        venv_target = Path(shared_venv).expanduser().resolve()
+    venv_info = _build_shared_venv(
+        wheel_path, actual_sha, scratch, expected_version, venv_target)
+    version = str(venv_info.get("version") or "")
+    if expected_version and version != expected_version:
+        raise RuntimeError(
+            f"candidate version {version!r} != expected {expected_version!r}")
+    # A successful direct pdc --version also checks the venv is writable-free.
+    deps_ok, deps_msg = _deps_ok(Path(venv_info["shared_venv"]), "")
+    if not deps_ok:
+        raise RuntimeError(f"runtime dependencies missing: {deps_msg}")
+    if run_dir:
+        rdir = Path(run_dir).expanduser().resolve()
+    else:
+        rdir = scratch / f"run-{actual_sha[:12]}"
+    round_dir = rdir / "round"
+    rdir.mkdir(parents=True, exist_ok=True)
+    round_dir.mkdir(parents=True, exist_ok=True)
+    case_id = "R01" if stage in ("gate0", "preflight", "all") else (
+        "fast-run" if stage == "lanes" else stage)
+    evidence_dir, evidence_error = _allocate_evidence(
+        version, actual_sha, case_id, disabled=bool(no_evidence))
+    info = {
+        "ok": True,
+        "stage": "preflight",
+        "version": version,
+        "expected_version": expected_version,
+        "wheel": str(wheel_path),
+        "wheel_sha256": actual_sha,
+        "expected_sha256": expected_sha256,
+        "scratch_root": str(scratch),
+        "free_gb": scratch_meta["free_gb"],
+        "min_free_gb": scratch_meta["min_free_gb"],
+        "disk_backed": scratch_meta["disk_backed"],
+        "fstype": scratch_meta["fstype"],
+        "shared_venv": venv_info["shared_venv"],
+        "venv_version": version,
+        "venv_created": bool(venv_info.get("created")),
+        "venv_readonly": bool(venv_info.get("locked_readonly")),
+        "venv_identity": venv_info.get("identity") or {},
+        "pdc": venv_info["pdc"],
+        "python": venv_info["python"],
+        "round_dir": str(round_dir),
+        "run_dir": str(rdir),
+        "evidence_dir": evidence_dir,
+        "evidence_error": evidence_error,
+        "hosted_spend": 0,
+    }
+    return info
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True,
+                              default=str) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _summary_table(result: dict) -> str:
+    lines: list[str] = []
+    lines.append(
+        f"{'CASE':<36} {'LANE':<8} {'OK':<5} {'ELAPSED':>8}  DETAIL")
+    rows: list[dict] = []
+    if result.get("stage") == "gate0":
+        rows = result.get("cases") or []
+    elif result.get("stage") == "lanes":
+        rows = result.get("cases") or []
+    elif result.get("stage") == "all":
+        for stage_res in result.get("stages") or []:
+            for c in stage_res.get("cases") or []:
+                cc = dict(c)
+                cc.setdefault("lane", stage_res.get("stage", ""))
+                rows.append(cc)
+    for c in rows:
+        detail = str(c.get("detail") or "").replace("\n", " ")[:96]
+        lines.append(
+            f"{str(c.get('id', '')):<36} {str(c.get('lane', result.get('stage', ''))):<8} "
+            f"{'PASS' if c.get('ok') else 'FAIL':<5} "
+            f"{float(c.get('elapsed_s', 0.0)):>7.1f}s  {detail}")
+    return "\n".join(lines)
+
+
+def _import_sibling(name: str):
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    return __import__(name)
+
+
+def _call_stage_fn(module, fn_name: str, args: tuple, kwargs: dict):
+    fn = getattr(module, fn_name, None)
+    if not callable(fn):
+        raise RuntimeError(f"{module.__name__}.{fn_name} is unavailable")
+    try:
+        import inspect
+        sig = inspect.signature(fn)
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values())
+        if not accepts_kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **kwargs)
+
+
+def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
+    """Run the requested stage(s) with fail-fast semantics."""
+    started = time.time()
+    pf = preflight(
+        args.wheel, args.scratch_root,
+        expected_version=args.expected_version or "",
+        expected_sha256=args.expected_sha256 or "",
+        min_free_gb=args.min_free_gb,
+        shared_venv=args.shared_venv,
+        run_dir=args.run_dir,
+        stage=args.stage,
+        no_evidence=bool(args.no_evidence),
+    )
+    stage = args.stage
+    if not isinstance(pf, dict):
+        pf = {"ok": True}
+    raw_run_dir = pf.get("run_dir")
+    if raw_run_dir:
+        run_dir = Path(raw_run_dir).expanduser().resolve()
+    elif args.run_dir:
+        run_dir = Path(args.run_dir).expanduser().resolve()
+    else:
+        fallback_sha = str(pf.get("wheel_sha256") or "")
+        if not fallback_sha:
+            try:
+                fallback_sha = sha256_file(args.wheel)
+            except Exception:
+                fallback_sha = "unknown"
+        run_dir = (Path(args.scratch_root).expanduser().resolve()
+                   / f"run-{fallback_sha[:12]}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results_root = run_dir / "results.json"
+    shared_venv = pf.get("shared_venv")
+    pf_pdc = str(pf.get("pdc") or (
+        str(Path(shared_venv) / "bin" / "pdc") if shared_venv else ""))
+    pf_python = str(pf.get("python") or (
+        str(Path(shared_venv) / "bin" / "python") if shared_venv
+        else sys.executable))
+    pf_version = str(pf.get("version") or args.expected_version or "")
+    pf_sha = str(pf.get("wheel_sha256") or "")
+    if not pf_sha:
+        try:
+            pf_sha = sha256_file(args.wheel)
+        except Exception:
+            pf_sha = ""
+    pf_evidence = str(pf.get("evidence_dir") or "")
+    if stage == "preflight":
+        if args.json:
+            print(json.dumps(pf, sort_keys=True, indent=2))
+        else:
+            print(json.dumps(pf, sort_keys=True, indent=2))
+        return 0, pf
+
+    gate0_mod = None
+    lanes_mod = None
+
+    def _run_gate0() -> dict:
+        nonlocal gate0_mod
+        if gate0_mod is None:
+            gate0_mod = _import_sibling("gate0")
+        res = _call_stage_fn(
+            gate0_mod, "run_gate0", (),
+            dict(
+                wheel=str(args.wheel),
+                scratch_root=str(Path(args.scratch_root).expanduser().resolve()),
+                shared_venv=shared_venv,
+                pdc=pf_pdc, python=pf_python,
+                run_dir=str(run_dir),
+                evidence_dir=pf_evidence,
+                timeout_s=float(args.gate0_timeout),
+                expected_version=args.expected_version or pf_version,
+                expected_sha256=args.expected_sha256 or pf_sha,
+                negative_control=args.negative_control or "",
+            ))
+        # gate0 writes results-gate0.json itself; mirror at stable path.
+        _write_json(run_dir / "results-gate0.json", res)
+        return res
+
+    def _run_lanes() -> dict:
+        nonlocal lanes_mod
+        if lanes_mod is None:
+            lanes_mod = _import_sibling("lanes_nongpu")
+        timeout_s = min(float(args.lanes_timeout), MAX_LANES_TIMEOUT_S)
+        res = _call_stage_fn(
+            lanes_mod, "run_lanes", (),
+            dict(
+                pdc=pf_pdc, python=pf_python,
+                scratch_root=str(Path(args.scratch_root).expanduser().resolve()),
+                timeout_s=timeout_s,
+                out_dir=str(run_dir),
+                wheel_sha256=pf_sha,
+                version=pf_version,
+            ))
+        _write_json(run_dir / "results-lanes.json", res)
+        return res
+
+    def _run_helper(module_name: str, fn_name: str, out_name: str) -> dict:
+        try:
+            mod = _import_sibling(module_name)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False, "stage": out_name.replace("results-", "").replace(
+                    ".json", ""),
+                "cases": [], "first_failure": {
+                    "detail": f"{module_name} unavailable: {exc}"},
+                "error": f"{module_name} unavailable: {exc}",
+            }
+        res = _call_stage_fn(
+            mod, fn_name, (),
+            dict(
+                wheel=str(args.wheel),
+                scratch_root=str(Path(args.scratch_root).expanduser().resolve()),
+                pdc=pf_pdc, python=pf_python,
+                shared_venv=shared_venv,
+                out_dir=str(run_dir), run_dir=str(run_dir),
+                evidence_dir=pf_evidence,
+                expected_version=args.expected_version or pf_version,
+                expected_sha256=args.expected_sha256 or pf_sha,
+            ))
+        if not isinstance(res, dict):
+            res = {"ok": bool(res), "cases": []}
+        _write_json(run_dir / out_name, res)
+        return res
+
+    if stage == "gate0":
+        res = _run_gate0()
+        _write_json(run_dir / "results.json", res)
+        if args.json:
+            print(json.dumps(res, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(res))
+            print(f"results: {run_dir / 'results-gate0.json'}")
+        return (0 if res.get("ok") else 1), res
+
+    if stage == "lanes":
+        res = _run_lanes()
+        _write_json(run_dir / "results.json", res)
+        if args.json:
+            print(json.dumps(res, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(res))
+            print(f"results: {run_dir / 'results-lanes.json'}")
+        return (0 if res.get("ok") else 1), res
+
+    if stage == "gpu":
+        res = _run_helper("lane_gpu_visual", "run", "results-gpu.json")
+        _write_json(run_dir / "results.json", res)
+        if args.json:
+            print(json.dumps(res, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(res))
+        return (0 if res.get("ok") else 1), res
+
+    if stage == "sh":
+        res = _run_helper("sh_interactive", "run", "results-sh.json")
+        _write_json(run_dir / "results.json", res)
+        if args.json:
+            print(json.dumps(res, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(res))
+        return (0 if res.get("ok") else 1), res
+
+    # stage == "all"
+    all_result: dict[str, Any] = {
+        "ok": False,
+        "stage": "all",
+        "version": pf_version,
+        "wheel_sha256": pf_sha,
+        "started_at": started,
+        "negative_control": args.negative_control or "",
+        "stage_b_started": False,
+        "stages": [],
+        "cases": [],
+        "first_failure": None,
+    }
+    gate_res = _run_gate0()
+    all_result["stages"].append(gate_res)
+    all_result["cases"].extend(gate_res.get("cases") or [])
+    if not gate_res.get("ok"):
+        all_result["ok"] = False
+        all_result["first_failure"] = gate_res.get("first_failure") or {
+            "id": "gate0", "detail": "Gate 0 failed"}
+        all_result["duration_s"] = round(time.time() - started, 3)
+        # Explicit marker proving Stage B never started.
+        _write_json(run_dir / "stage_b_not_started.json", {
+            "stage_b_started": False,
+            "gate0_ok": False,
+            "first_failure": all_result["first_failure"],
+            "negative_control": args.negative_control or "",
+        })
+        _write_json(results_root, all_result)
+        if args.json:
+            print(json.dumps(all_result, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(all_result))
+            print("Stage B NOT started: Gate 0 failed.")
+            print(f"results: {results_root}")
+        return 1, all_result
+
+    all_result["stage_b_started"] = True
+    lanes_res = _run_lanes()
+    all_result["stages"].append(lanes_res)
+    all_result["cases"].extend(lanes_res.get("cases") or [])
+    gpu_res = _run_helper("lane_gpu_visual", "run", "results-gpu.json")
+    all_result["stages"].append(gpu_res)
+    sh_res = _run_helper("sh_interactive", "run", "results-sh.json")
+    all_result["stages"].append(sh_res)
+    all_cases = list(all_result["cases"])
+    for c in gpu_res.get("cases") or []:
+        all_cases.append(c)
+    for c in sh_res.get("cases") or []:
+        all_cases.append(c)
+    all_result["cases"] = all_cases
+    all_result["ok"] = bool(
+        gate_res.get("ok") and lanes_res.get("ok")
+        and gpu_res.get("ok") and sh_res.get("ok"))
+    if not all_result["ok"]:
+        for res in (lanes_res, gpu_res, sh_res):
+            if not res.get("ok"):
+                all_result["first_failure"] = res.get("first_failure") or {
+                    "id": res.get("stage", "stage"),
+                    "detail": res.get("error") or "stage failed"}
+                break
+    all_result["duration_s"] = round(time.time() - started, 3)
+    _write_json(results_root, all_result)
+    if args.json:
+        print(json.dumps(all_result, sort_keys=True, indent=2))
+    else:
+        print(_summary_table(all_result))
+        print(f"results: {results_root}")
+    return (0 if all_result["ok"] else 1), all_result
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="WP-9707 fast-track dogfooding preflight and stage runner")
+    ap.add_argument("--wheel", required=True, help="candidate .whl path")
+    ap.add_argument("--stage", choices=STAGES, default="preflight")
+    ap.add_argument("--scratch-root", required=True)
+    ap.add_argument("--expected-version", default="")
+    ap.add_argument("--expected-sha256", default="")
+    ap.add_argument("--min-free-gb", type=float,
+                    default=DEFAULT_MIN_FREE_GB)
+    ap.add_argument("--shared-venv", default=None)
+    ap.add_argument("--run-dir", default=None)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--no-evidence", action="store_true")
+    ap.add_argument("--negative-control", choices=("", "s1", "s2"),
+                    default="")
+    ap.add_argument("--lanes-timeout", type=float,
+                    default=MAX_LANES_TIMEOUT_S)
+    ap.add_argument("--gate0-timeout", type=float, default=600.0)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = ap.parse_args([str(a) for a in raw_argv])
+    try:
+        rc, _res = execute_stages(args)
+        return int(rc)
+    except Exception as exc:  # noqa: BLE001 - CLI must fail cleanly
+        payload = {"ok": False, "stage": args.stage,
+                   "error": str(exc), "error_type": type(exc).__name__}
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(f"fast_runner: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
