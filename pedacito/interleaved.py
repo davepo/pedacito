@@ -3142,8 +3142,17 @@ class _Loop:
         fields.setdefault("turn", self.result.turns)
         if kind == "finish" and getattr(self.cfg, "_gui_job_run", None) is not None:
             # GUI runs emit exactly one terminal `finish` from the job wrapper;
-            # each interleaved task keeps its details as `task_finish`.
+            # each interleaved task keeps its details as `task_finish`, and
+            # the job retains the task verdict for that terminal finish.
             kind = "task_finish"
+            _gui_job = getattr(self.cfg, "_gui_job_run", None)
+            try:
+                _gui_job.last_task_ok = bool(fields.get("ok"))
+                _gui_job.last_task_stop_reason = str(
+                    fields.get("stop_reason") or "")
+                _gui_job.last_task_error = str(fields.get("error") or "")
+            except Exception:
+                pass
         if kind == "edit_staged" and self._action_recorder is not None:
             self._finish_staged_edit(fields)
         if self.on_event is not None:

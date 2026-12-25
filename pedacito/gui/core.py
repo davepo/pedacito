@@ -1078,6 +1078,9 @@ class Job:
         self.target_provider = ""
         self._run_starts = 0
         self._run_finishes = 0
+        self.last_task_ok: bool | None = None
+        self.last_task_stop_reason = ""
+        self.last_task_error = ""
         # Canonical terminal outcome of this job, set once the worker settles:
         # "success" | "failed" | "cancelled" | "partial" | "blocked" ("" while
         # still running). History, notifications and queue draining read this
@@ -4258,7 +4261,7 @@ class State:
                        gate=str(f.get("gate") or ""),
                        message=str(f.get("message") or "")[:300],
                        rolled_back=bool(f.get("rolled_back")))
-        elif kind == "finish":
+        elif kind in ("finish", "task_finish"):
             rec.update(ok=bool(f.get("ok")),
                        stop_reason=str(f.get("stop_reason") or ""),
                        summary=str(f.get("summary") or "")[:600],

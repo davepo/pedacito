@@ -1701,11 +1701,22 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             # One canonical terminal outcome (W089): a nonzero Auto exit was
             # already stored on `job.terminal_status` by run_auto; here the
             # cancelled/error handlers above fill the rest, and end_job's
-            # fallback covers a plain clean return.
+            # fallback covers a plain clean return. A failed interleaved task
+            # returns a TaskResult(ok=False) without raising; keep that honest
+            # verdict on the job so the terminal finish event matches.
             if not job.terminal_status:
-                job.terminal_status = (
-                    "cancelled" if job.cancelled else
-                    "failed" if err else "success")
+                if (getattr(job, "last_task_ok", None) is False
+                        and not job.cancelled):
+                    job.terminal_status = "failed"
+                    if not job.stop_reason:
+                        job.stop_reason = (
+                            str(getattr(job, "last_task_stop_reason", "") or "")
+                            or str(getattr(job, "last_task_error", "") or "")
+                            or "failed")
+                else:
+                    job.terminal_status = (
+                        "cancelled" if job.cancelled else
+                        "failed" if err else "success")
             if job.terminal_status != "success" or not _pending_review_open(target_state):
                 _uninterruptible(_notify_job, job, err, run_cfg,
                                  Path(str(root or "")).name, sid)
@@ -5431,6 +5442,15 @@ def run_task(job: Job, opts: dict) -> None:
                                apply=apply, review=reviewing,
                                images=images or None)
             job.checkpoint_id = str(getattr(tr, "checkpoint_id", "") or "")
+            if (getattr(tr, "ok", None) is False
+                    and not job.cancelled and not job.terminal_status):
+                job.terminal_status = "failed"
+                if not job.stop_reason:
+                    job.stop_reason = (
+                        str(getattr(job, "last_task_stop_reason", "") or "")
+                        or str(getattr(tr, "terminal_error", "") or "")
+                        or str(getattr(tr, "budget_reason", "") or "")
+                        or "task failed")
             # Check Stop right after the commit window (R1 cooperative Stop):
             # an atomic batch already in flight finishes safely (never
             # interrupted mid-transaction), but the outcome must be reported

@@ -461,7 +461,47 @@ def test_gui_interleaved_task_finish_becomes_task_finish():
     loop.on_event = None
     loop._action_recorder = None
     loop.result = types.SimpleNamespace(turns=1)
-    loop.emit("finish", ok=True, stop_reason="finish", summary="done",
-              model="m", provider="p", profile="prof")
+    fake_job = core.Job(1, "task", "t")
+    loop.cfg._gui_job_run = fake_job
+    loop.emit("finish", ok=False, stop_reason="no_progress", summary="done",
+              model="m", provider="p", profile="prof", error="stuck")
     assert emitted and emitted[-1][0] == "task_finish"
     assert emitted[-1][1]["model"] == "m"
+    assert fake_job.last_task_ok is False
+    assert fake_job.last_task_stop_reason == "no_progress"
+    # State keeps task_finish diagnostics in the interleaved feed.
+    st = core.State(session_id="wp9704-taskfinish", load_global_threads=False)
+    st._note_interleaved("task_finish", emitted[-1][1])
+    assert st.interleaved[-1]["kind"] == "task_finish"
+    assert st.interleaved[-1]["ok"] is False
+    assert st.interleaved[-1]["stop_reason"] == "no_progress"
+
+
+def test_failed_task_result_makes_terminal_finish_ok_false(tmp_path):
+    st = core.State(session_id="wp9704-finish-verdict",
+                    load_global_threads=False)
+    st.root = tmp_path
+    cfg = Config()
+    cfg.model = "model-v"
+    cfg.active_profile = "profile-v"
+    cfg.provider = "provider-v"
+    st.cfg = cfg
+    st.client = types.SimpleNamespace(close=lambda: None)
+    try:
+        def failed_task(job):
+            job.last_task_ok = False
+            job.last_task_stop_reason = "no_progress"
+            job.last_task_error = "stuck"
+        job = jobs.spawn("task", "fail-verdict", failed_task, _target_state=st)
+        assert job is not None and job.thread is not None
+        job.thread.join(10)
+        assert _wait_until(lambda: not job.active)
+    finally:
+        st.root = None
+    finishes = [r for r in _event_records(tmp_path)
+                if r.get("kind") == "finish"
+                and r.get("run_id") == job.run_id]
+    assert len(finishes) == 1
+    assert finishes[0]["ok"] is False
+    assert finishes[0]["stop_reason"] == "no_progress"
+    assert finishes[0]["model"] == "model-v"
