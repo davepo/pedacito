@@ -187,6 +187,9 @@ Pedacito TUI commands
   /checkout ID              restore the whole workspace from a checkpoint
                             (a unique id prefix works)
   /tree [ID]                render the branching session tree (SessionStore)
+  /sessions                 grouped session browser: type to filter, Tab/g
+                            cycles folder/tag/status, Enter opens, p pin,
+                            a archive, Esc closes
   /context [list|import ID] list session pins, or pin a closed session's
                             bounded distilled summary as session:ID
   /queue [list|add TEXT|edit N TEXT|cancel N|clear]
@@ -398,6 +401,9 @@ Comandos de Pedacito TUI
   /undo                     restaurar el estado anterior a la última ejecución
   /checkout ID              restaurar el espacio de trabajo desde un checkpoint
   /tree [ID]                mostrar el árbol de sesiones con ramas (SessionStore)
+  /sessions                 navegador agrupado de sesiones: escribe para filtrar,
+                            Tab/g alterna carpeta/etiqueta/estado, Enter abre,
+                            p fija, a archiva, Esc cierra
   /context [list|import ID] listar pines o importar el resumen destilado
                             de una sesión cerrada como session:ID
   /queue [list|add|edit|cancel|clear]
@@ -3288,6 +3294,11 @@ class CommandsMixin:
             self._undo(force="--force" in arg.split(),
                        selective="--selective" in arg.split())
             self.refresh_diff_pane()
+            return
+        if cmd == "sessions":
+            # WP-9705: the grouped /sessions browser (read-only listing with
+            # explicit pin/archive writes only).
+            self._toggle_sessions_browser()
             return
         if cmd == "tree":
             self._tree(arg)

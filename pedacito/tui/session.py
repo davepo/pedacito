@@ -36,6 +36,15 @@ from .render import RenderMixin
 # their SessionStore id and may be opened from the Ctrl+K switcher.
 TUI_DEFAULT_SESSION_ID = "tui-current"
 SWITCHER_MAX_ROWS = 60
+# WP-9705 (Slice 5C): the /sessions grouped browser. It lists only the
+# current project's SessionStore (read-only) with explicit pin/archive
+# writes; caps keep the store query and the frame render bounded.
+SESSIONS_BROWSER_MAX_ROWS = 200
+SESSIONS_BROWSER_GROUPS = ("folder", "tag", "status")
+# Attention states that promote a session into the "Needs Attention"
+# section of the status grouping (live state or store status badge).
+SESSIONS_BROWSER_BAD_ATTENTION = (
+    "failed", "waiting_permission", "blocked", "stale", "paused")
 # How often an open live /diff pane re-reads the working tree while idle.
 DIFF_PANE_REFRESH_S = 2.0
 # F-02: persistent command history lives at <root>/.pedacito/tui_history.
@@ -843,6 +852,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._switcher_query = ""
         self._switcher_index = 0
         self._switcher_items: list[dict] = []
+        # WP-9705 (Slice 5C): /sessions grouped browser overlay state
+        # (separate from the Ctrl+K switcher on purpose).
+        self._sessions_browser_open = False
+        self._sessions_browser_query = ""
+        self._sessions_browser_index = 0
+        self._sessions_browser_scroll = 0
+        self._sessions_browser_view_rows = 10
+        self._sessions_browser_group_by = "folder"
+        self._sessions_browser_items: list[dict] = []
+        self._sessions_browser_count = 0
         # CORE-05: one durable SessionStore session per TUI session, mirroring
         # every user/assistant turn so `pdc tree` / `/resume` / the GUI sidebar
         # see TUI conversations (instead of a RAM-only transcript lost on exit).
@@ -1065,6 +1084,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                    row: int | None = None) -> bool:
         if (str(key) in ("WHEEL_UP", "WHEEL_DOWN")
                 and not getattr(self, "_switcher_open", False)
+                and not getattr(self, "_sessions_browser_open", False)
                 and not getattr(self, "btw_open", False)
                 and not getattr(self, "how_open", False)):
             m = self._layout_metrics()
@@ -4140,6 +4160,429 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
         return True
 
+    # --- WP-9705 /sessions grouped browser (Slice 5C) ------------------------
+    @staticmethod
+    def _sessions_browser_record_row(rec, stats: dict) -> dict:
+        """One flat display row from a SessionRecord, tolerating stores that
+        predate the v5 org fields (getattr everywhere)."""
+        sid = str(getattr(rec, "session_id", "") or "")
+        st = stats.get(sid) or {}
+        metadata = getattr(rec, "metadata", None) or {}
+        return {
+            "session_id": sid,
+            "title": str(getattr(rec, "title", "") or sid),
+            "git_branch": str(getattr(rec, "git_branch", "") or ""),
+            "pinned": bool(getattr(rec, "pinned", False)),
+            "archived": bool(getattr(rec, "archived", False)),
+            "folder": str(getattr(rec, "folder_name", None)
+                          or getattr(rec, "folder", "") or ""),
+            "tags": tuple(str(t) for t in (getattr(rec, "tags", None) or ())),
+            "parent": str(getattr(rec, "parent_session_id", "") or ""),
+            "model": str(st.get("model") or metadata.get("model") or ""),
+            "turn_count": _as_int(st.get("turn_count"), -1),
+            "status_badge": str(st.get("status_badge")
+                                or getattr(rec, "status_badge", "") or ""),
+            "worktree_status": str(st.get("worktree_status")
+                                   or getattr(rec, "worktree_status", "") or ""),
+            "attention": "idle",
+            "fts": False,
+        }
+
+    @staticmethod
+    def _sessions_browser_hit_row(hit, stats: dict) -> dict:
+        """A minimal row for an FTS-only SearchHit (beyond the list cap)."""
+        sid = str(getattr(hit, "session_id", "") or "")
+        st = stats.get(sid) or {}
+        return {
+            "session_id": sid,
+            "title": str(getattr(hit, "title", "") or sid),
+            "git_branch": str(getattr(hit, "git_branch", "") or ""),
+            "pinned": bool(getattr(hit, "pinned", False)),
+            "archived": bool(getattr(hit, "archived", False)),
+            "folder": str(getattr(hit, "folder_name", None)
+                          or getattr(hit, "folder", "") or ""),
+            "tags": tuple(str(t) for t in (getattr(hit, "tags", None) or ())),
+            "parent": str(getattr(hit, "parent_session_id", "") or ""),
+            "model": str(st.get("model") or getattr(hit, "model", "") or ""),
+            "turn_count": _as_int(st.get("turn_count")
+                                  or getattr(hit, "turn_count", None), -1),
+            "status_badge": str(st.get("status_badge")
+                                or getattr(hit, "status_badge", "") or ""),
+            "worktree_status": str(st.get("worktree_status")
+                                   or getattr(hit, "worktree_status", "") or ""),
+            "attention": "idle",
+            "fts": True,
+        }
+
+    def _sessions_browser_load(self, query: str) -> list[dict]:
+        """Read-only load of this project's SessionStore sessions (no
+        cross-project access), plus session_stats and FTS hits for `query`.
+        A read on a store without the v5 fields still works. The listing
+        opens the store `read_only` per the WP-9705 contract, so merely
+        opening /sessions never runs DDL or creates `.pedacito/`; the
+        pin/archive toggle opens a writable store only at the mutation."""
+        from .. import session_store
+        rows: dict[str, dict] = {}
+        try:
+            with session_store.SessionStore(self.root, read_only=True) as store:
+                stats: dict = {}
+                stats_fn = getattr(store, "session_stats", None)
+                if callable(stats_fn):
+                    try:
+                        stats = dict(stats_fn() or {})
+                    except Exception:
+                        stats = {}
+                for rec in (store.list_sessions(
+                        limit=SESSIONS_BROWSER_MAX_ROWS,
+                        include_archived=True) or ()):
+                    row = self._sessions_browser_record_row(rec, stats)
+                    if row["session_id"]:
+                        rows[row["session_id"]] = row
+                q = str(query or "").strip()
+                if q:
+                    # Contract: FTS via store.search whenever the query is
+                    # nonempty; failures fall back to the substring filter.
+                    try:
+                        for hit in (store.search(
+                                q, limit=SESSIONS_BROWSER_MAX_ROWS) or ()):
+                            sid = str(getattr(hit, "session_id", "") or "")
+                            if not sid:
+                                continue
+                            if sid in rows:
+                                rows[sid]["fts"] = True
+                            else:
+                                rows[sid] = self._sessions_browser_hit_row(
+                                    hit, stats)
+                    except Exception:
+                        pass
+        except Exception:
+            return []
+        return list(rows.values())
+
+    def _sessions_browser_row_attention(self, row: dict) -> str:
+        """Live attention state for a listed session (its own state when
+        active, else the saved per-session UI state)."""
+        sid = str(row.get("session_id") or "")
+        if sid and sid == self._active_session_id:
+            try:
+                return self._session_attention(local=True)
+            except Exception:
+                return "idle"
+        entry = self._session_ui_state.get(sid) or {}
+        return str(entry.get("attention", "idle") or "idle")
+
+    @staticmethod
+    def _sessions_browser_row_attention_bad(row: dict) -> bool:
+        if str(row.get("attention") or "") in SESSIONS_BROWSER_BAD_ATTENTION:
+            return True
+        badge = str(row.get("status_badge") or "").strip().lower()
+        return bool(badge) and badge not in ("ok", "active", "running", "done")
+
+    @staticmethod
+    def _sessions_browser_family_order(rows: list[dict]) -> list[tuple[dict, int]]:
+        """Parents first with their fork/children directly beneath them
+        (depth 1); chained descendants and children whose parent lives in
+        another section stay indented by parent_session_id."""
+        ids = {r["session_id"] for r in rows}
+        out: list[tuple[dict, int]] = []
+        placed: set[str] = set()
+        # Roots first (parent not listed in this section), each followed by
+        # its immediate children in store order.
+        for row in rows:
+            sid = row["session_id"]
+            if sid in placed or (row["parent"] and row["parent"] in ids):
+                continue
+            out.append((row, 0))
+            placed.add(sid)
+            for child in rows:
+                if (child["parent"] == sid
+                        and child["session_id"] not in placed):
+                    out.append((child, 1))
+                    placed.add(child["session_id"])
+        # Everything left: deeper descendants and cross-section orphans.
+        for row in rows:
+            sid = row["session_id"]
+            if sid in placed:
+                continue
+            out.append((row, 1 if row["parent"] else 0))
+            placed.add(sid)
+        return out
+
+    def _sessions_browser_sections(self, rows: list[dict]) -> list[dict]:
+        """Ordered, deduplicated sections per contract: `Pinned`, user
+        folders (or tag groups), `Active` (needs-attention ahead of plain in
+        status grouping), `Archived` last. Each item is
+        {"kind": "header", "label": ...} or {"kind": "row", ...+depth}."""
+        lang = self.lang
+        mode = (self._sessions_browser_group_by
+                if self._sessions_browser_group_by in SESSIONS_BROWSER_GROUPS
+                else "folder")
+        pinned = [r for r in rows if r["pinned"] and not r["archived"]]
+        rest = [r for r in rows if not (r["pinned"] and not r["archived"])]
+        archived = [r for r in rest if r["archived"]]
+        live = [r for r in rest if not r["archived"]]
+
+        groups: list[tuple[str, list[dict]]] = []
+        if pinned:
+            groups.append((i18n.t("tui.sessions.section.pinned", lang=lang),
+                           pinned))
+        if mode == "status":
+            attention = [r for r in live
+                         if self._sessions_browser_row_attention_bad(r)]
+            plain = [r for r in live
+                     if not self._sessions_browser_row_attention_bad(r)]
+            if attention:
+                groups.append((i18n.t("tui.sessions.section.attention",
+                                      lang=lang), attention))
+            if plain:
+                groups.append((i18n.t("tui.sessions.section.active",
+                                      lang=lang), plain))
+        elif mode == "tag":
+            tag_map: dict[str, list[dict]] = {}
+            untagged: list[dict] = []
+            for row in live:
+                tags = [t for t in row["tags"] if t.strip()]
+                if tags:
+                    for tag in tags:
+                        tag_map.setdefault(tag, []).append(row)
+                else:
+                    untagged.append(row)
+            for tag in sorted(tag_map):
+                groups.append((tag, tag_map[tag]))
+            if untagged:
+                groups.append((i18n.t("tui.sessions.section.untagged",
+                                      lang=lang), untagged))
+        else:
+            folder_map: dict[str, list[dict]] = {}
+            active: list[dict] = []
+            for row in live:
+                folder = row["folder"].strip()
+                if folder:
+                    folder_map.setdefault(folder, []).append(row)
+                else:
+                    active.append(row)
+            for name in sorted(folder_map, key=str.casefold):
+                groups.append((name, folder_map[name]))
+            if active:
+                groups.append((i18n.t("tui.sessions.section.active",
+                                      lang=lang), active))
+
+        items: list[dict] = []
+        for label, group_rows in groups:
+            fam = self._sessions_browser_family_order(group_rows)
+            items.append({"kind": "header", "label": str(label),
+                          "count": len(fam)})
+            for row, depth in fam:
+                row = dict(row)
+                row["kind"] = "row"
+                row["depth"] = depth
+                items.append(row)
+        # Archived is last and collapsed (header + count only); a filter
+        # query expands it so archived sessions stay reachable/searchable.
+        if archived:
+            items.append({"kind": "header",
+                          "label": i18n.t("tui.sessions.section.archived",
+                                          lang=lang),
+                          "count": len(archived)})
+            if self._sessions_browser_query.strip():
+                for row, depth in self._sessions_browser_family_order(archived):
+                    row = dict(row)
+                    row["kind"] = "row"
+                    row["depth"] = depth
+                    items.append(row)
+        return items
+
+    def _sessions_browser_refresh(self, keep_sid: str = "") -> None:
+        """Reload from the store, rebuild sections and keep the selection on
+        `keep_sid` when given (pin/archive)."""
+        query = self._sessions_browser_query.strip()
+        rows = self._sessions_browser_load(query)
+        q_low = query.casefold()
+        if q_low:
+            filtered = []
+            for row in rows:
+                hay = " ".join((row["title"], row["folder"], row["git_branch"],
+                                row["model"],
+                                " ".join(row["tags"]))).casefold()
+                if q_low in hay or row.get("fts"):
+                    filtered.append(row)
+            rows = filtered
+        for row in rows:
+            row["attention"] = self._sessions_browser_row_attention(row)
+        self._sessions_browser_count = len(rows)
+        items = self._sessions_browser_sections(rows)
+        kept = False
+        if keep_sid:
+            for i, item in enumerate(items):
+                if (item.get("kind") == "row"
+                        and item.get("session_id") == keep_sid):
+                    self._sessions_browser_index = i
+                    kept = True
+                    break
+        if not kept:
+            idx = self._sessions_browser_index
+            if idx < 0 or idx >= len(items) \
+                    or items[idx].get("kind") != "row":
+                idx = min(idx, max(0, len(items) - 1))
+                while idx < len(items) and items[idx].get("kind") != "row":
+                    idx += 1
+                if idx >= len(items):
+                    idx = max(0, len(items) - 1)
+                    while idx > 0 and items[idx].get("kind") != "row":
+                        idx -= 1
+                self._sessions_browser_index = idx
+        self._sessions_browser_items = items
+        self._dirty = True
+
+    def _sessions_browser_set_query(self, query: str) -> None:
+        self._sessions_browser_query = str(query or "")
+        self._sessions_browser_index = 0
+        self._sessions_browser_scroll = 0
+        self._sessions_browser_refresh()
+
+    def _sessions_browser_cycle_group(self) -> None:
+        cur = (self._sessions_browser_group_by
+               if self._sessions_browser_group_by in SESSIONS_BROWSER_GROUPS
+               else "folder")
+        self._sessions_browser_group_by = SESSIONS_BROWSER_GROUPS[
+            (SESSIONS_BROWSER_GROUPS.index(cur) + 1) % len(SESSIONS_BROWSER_GROUPS)]
+        self._sessions_browser_scroll = 0
+        self._sessions_browser_refresh()
+
+    def _sessions_browser_selected(self) -> dict | None:
+        items = self._sessions_browser_items
+        idx = self._sessions_browser_index
+        if 0 <= idx < len(items) and items[idx].get("kind") == "row":
+            return items[idx]
+        return None
+
+    def _sessions_browser_move(self, delta: int) -> None:
+        """Move over selectable rows (headers are skipped), wrapping."""
+        items = self._sessions_browser_items
+        if not items or not any(i.get("kind") == "row" for i in items):
+            self._dirty = True
+            return
+        n = len(items)
+        idx = self._sessions_browser_index if 0 <= self._sessions_browser_index < n else 0
+        step = 1 if int(delta) >= 0 else -1
+        moved = 0
+        while moved < n:
+            idx = (idx + step) % n
+            moved += 1
+            if items[idx].get("kind") == "row":
+                self._sessions_browser_index = idx
+                return
+
+    def _sessions_browser_page(self, direction: int) -> None:
+        step = max(1, int(getattr(self, "_sessions_browser_view_rows", 10)) - 1)
+        for _ in range(step):
+            self._sessions_browser_move(step if direction > 0 else -step)
+
+    def _sessions_browser_accept(self) -> None:
+        row = self._sessions_browser_selected()
+        self._close_sessions_browser()
+        if row is None:
+            return
+        sid = str(row.get("session_id") or "")
+        title = str(row.get("title") or sid)
+        if sid and sid != self._active_session_id:
+            self._hot_swap_session(sid, title)
+
+    def _sessions_browser_toggle(self, field: str) -> None:
+        """Explicit write path: `p` toggles pin, `a` toggles archive on the
+        selected session (the only mutations the browser performs)."""
+        row = self._sessions_browser_selected()
+        if row is None:
+            return
+        sid = str(row.get("session_id") or "")
+        if not sid:
+            return
+        from .. import safety
+        from .. import session_store
+        try:
+            with session_store.SessionStore(self.root) as store:
+                if field == "pinned":
+                    new_val = not bool(row.get("pinned"))
+                    rec = store.set_pinned(sid, new_val)
+                    key = ("tui.sessions.pin.done" if new_val
+                           else "tui.sessions.unpin.done")
+                elif field == "archived":
+                    new_val = not bool(row.get("archived"))
+                    rec = store.set_archived(sid, new_val)
+                    key = ("tui.sessions.archive.done" if new_val
+                           else "tui.sessions.unarchive.done")
+                else:
+                    return
+        except Exception as exc:
+            self._append(i18n.t("tui.sessions.action.failed", lang=self.lang,
+                                error=safety.redact(str(exc))), "error")
+            return
+        if rec is None:
+            self._append(i18n.t("tui.sessions.action.failed", lang=self.lang,
+                                error=f"no session {sid}"), "error")
+            return
+        self._append(i18n.t(key, lang=self.lang,
+                            id=_untrusted_text(sid)[:20]), "system")
+        self._sessions_browser_refresh(keep_sid=sid)
+
+    def _open_sessions_browser(self) -> None:
+        self._save_session_ui()
+        self.picker_open = False
+        self.picker_items = []
+        self._sessions_browser_open = True
+        self._sessions_browser_query = ""
+        self._sessions_browser_index = 0
+        self._sessions_browser_scroll = 0
+        self._sessions_browser_refresh()
+
+    def _close_sessions_browser(self) -> None:
+        self._save_session_ui()
+        self._sessions_browser_open = False
+        self._sessions_browser_query = ""
+        self._sessions_browser_index = 0
+        self._sessions_browser_scroll = 0
+        self._sessions_browser_items = []
+        self._dirty = True
+
+    def _toggle_sessions_browser(self) -> bool:
+        if self._sessions_browser_open:
+            self._close_sessions_browser()
+        else:
+            self._open_sessions_browser()
+        return self._sessions_browser_open
+
+    def _sessions_browser_handle_key(self, key: str) -> bool:
+        """The browser is modal: every key is consumed while it is open."""
+        if key in ("ESC", "CTRL_C"):
+            self._close_sessions_browser()
+        elif key == "ENTER":
+            self._sessions_browser_accept()
+        elif key == "UP":
+            self._sessions_browser_move(-1)
+        elif key == "DOWN":
+            self._sessions_browser_move(1)
+        elif key in ("WHEEL_UP", "SHIFT_UP"):
+            self._sessions_browser_move(-3)
+        elif key in ("WHEEL_DOWN", "SHIFT_DOWN"):
+            self._sessions_browser_move(3)
+        elif key in ("PAGE_UP", "CTRL_U"):
+            self._sessions_browser_page(-1)
+        elif key in ("PAGE_DOWN", "CTRL_D"):
+            self._sessions_browser_page(1)
+        elif key in ("TAB", "g"):
+            self._sessions_browser_cycle_group()
+        elif key == "p":
+            self._sessions_browser_toggle("pinned")
+        elif key == "a":
+            self._sessions_browser_toggle("archived")
+        elif key == "BACKSPACE":
+            self._sessions_browser_set_query(self._sessions_browser_query[:-1])
+        elif len(key) == 1 and key >= " ":
+            self._sessions_browser_set_query(
+                self._sessions_browser_query + key)
+        self._dirty = True
+        return True
+
     def _close_any_overlay(self) -> bool:
         """Close whichever overlay/popup is open (Esc priority, WP-9107).
 
@@ -4147,6 +4590,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         caller can keep Esc from falling through to task cancellation."""
         if getattr(self, "_switcher_open", False):
             self._close_session_switcher()
+            return True
+        if getattr(self, "_sessions_browser_open", False):
+            self._close_sessions_browser()
             return True
         if getattr(self, "slash_popup_open", False):
             self._slash_popup_dismiss()

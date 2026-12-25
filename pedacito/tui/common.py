@@ -117,7 +117,7 @@ _SLASH_COMMANDS = [
     "/theme", "/lang", "/persona", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
-    "/tree", "/branch", "/switch", "/fork", "/clone", "/rewind",
+    "/tree", "/sessions", "/branch", "/switch", "/fork", "/clone", "/rewind",
     "/context", "/queue", "/worktree",
     "/git",
     "/update", "/reload",

@@ -578,6 +578,11 @@ class InputMixin:
         if self._switcher_open:
             self._switcher_set_query(self._switcher_query + cleaned.replace("\n", " "))
             return self.input_buf
+        if getattr(self, "_sessions_browser_open", False):
+            self._sessions_browser_set_query(
+                self._sessions_browser_query
+                + cleaned.replace("\n", " "))
+            return self.input_buf
         if cleaned:
             self._insert_text(cleaned)
         return self.input_buf
@@ -1129,6 +1134,8 @@ class InputMixin:
         key = str(key)
         if getattr(self, "_switcher_open", False):
             return self._switcher_handle_key(key)
+        if getattr(self, "_sessions_browser_open", False):
+            return self._sessions_browser_handle_key(key)
         # Ephemeral /how and /btw overlays scroll independently of the main
         # transcript (PgUp/PgDn, arrows and mouse wheel) while open.
         if (getattr(self, "btw_open", False) or getattr(self, "how_open", False)):

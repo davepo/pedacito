@@ -15,7 +15,7 @@ from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
 from .. import themes as themes_mod
-from .common import MAX_PROMPT_ROWS, _CLEAR, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _char_width, _compact_tokens, _display_width, _headless_rows, _meter, _untrusted_text, _wrap_ansi_text, sr_encode, sr_plain, sr_rows, sr_tag
+from .common import MAX_PROMPT_ROWS, _CLEAR, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _char_width, _compact_tokens, _display_width, _headless_rows, _meter, _safe_glyph, _untrusted_text, _wrap_ansi_text, sr_encode, sr_plain, sr_rows, sr_tag
 from .diff import apply_semantic_style, resolve_semantic_style, style_unified_diff_line
 
 # Scripted (--headless) rows wrap at --width when one is given, else at this
@@ -3423,6 +3423,8 @@ class RenderMixin:
                              max_rows: int | None = None) -> list[str]:
         if self._perm_waiting or self._modal_ready.is_set():
             return []
+        if getattr(self, "_sessions_browser_open", False):
+            return self._sessions_browser_popup_lines(width, max_rows=max_rows)
         if self._switcher_open:
             return self._switcher_popup_lines(width, max_rows=max_rows)
         if self.picker_open and self.picker_items:
@@ -3637,6 +3639,138 @@ class RenderMixin:
             lines.append(self._style(cut, "accent" if selected else "muted",
                                      bold=selected))
         return lines
+
+    def _sessions_browser_badge(self, row: dict) -> str:
+        """One compact status badge per row: archived > store status_badge >
+        live attention > FTS hit. Never wider than 14 cells."""
+        if row.get("archived"):
+            return "[archived]"
+        badge = _untrusted_text(str(row.get("status_badge") or "")).strip()
+        if badge:
+            return f"[{badge[:12]}]"
+        attention = str(row.get("attention") or "")
+        if attention and attention != "idle":
+            mapped = self._attention_badge(attention)
+            if mapped:
+                return mapped
+        if row.get("fts"):
+            return "[fts]"
+        return ""
+
+    def _sessions_browser_popup_lines(self, width: int,
+                                      max_rows: int | None = None) -> list[str]:
+        """WP-9705 (Slice 5C): the /sessions grouped browser — a full-height
+        overlay over the current project's SessionStore with ordered sections
+        (Pinned, folders/tags, Active, Archived last), fork/child indenting,
+        badges, a live filter line and a localized footer of controls. Rows
+        are column-aligned so badges and turn counts never clip or shift."""
+        cap = max(10, int(width) - 1)
+        rows_avail = max(4, int(max_rows) if max_rows else 20)
+        view_rows = max(1, rows_avail - 2)  # header + footer
+        self._sessions_browser_view_rows = view_rows
+        items = list(getattr(self, "_sessions_browser_items", ()) or ())
+        query = str(getattr(self, "_sessions_browser_query", "") or "")
+        mode = str(getattr(self, "_sessions_browser_group_by", "folder") or "folder")
+        mode_label = i18n.t(f"tui.sessions.mode.{mode}", lang=self.lang) or mode
+        count = int(getattr(self, "_sessions_browser_count", 0) or 0)
+        head = i18n.t("tui.sessions.title", lang=self.lang, count=count,
+                      mode=mode_label, query=query)
+
+        # --- first pass: shared column widths over every visible row -------
+        badge_w = 0
+        turns_w = 0
+        for item in items:
+            if item.get("kind") != "row":
+                continue
+            badge_w = max(badge_w, _display_width(self._sessions_browser_badge(item)))
+            n = _as_int(item.get("turn_count"), -1)
+            if n >= 0:
+                turns_w = max(turns_w, len(f"{n}t"))
+
+        # --- second pass: one display line per item (items stay parallel) --
+        body: list[tuple[bool, str]] = []
+        active_sid = str(getattr(self, "_active_session_id", "") or "")
+        store_sid = str(getattr(self, "_store_sid", "") or "")
+        fork_glyph = _safe_glyph("\u21b3 ", "-> ")
+        for pos, item in enumerate(items):
+            if item.get("kind") == "header":
+                label = " ".join(_untrusted_text(str(item.get("label") or "")).splitlines())
+                body.append((False, f"  {label} ({int(item.get('count') or 0)})"))
+                continue
+            row = item
+            selected = pos == int(getattr(self, "_sessions_browser_index", 0) or 0)
+            current = str(row.get("session_id") or "") in (active_sid, store_sid)
+            marker = ("\u25b8 " if selected
+                      else ("\u00b7 " if current else "  "))
+            pin = "*" if row.get("pinned") else " "
+            lead = "  " + marker + pin + " "
+            if _as_int(row.get("depth"), 0):
+                lead += "  " + fork_glyph
+            badge = self._sessions_browser_badge(row)
+            badge_field = (_fit_cell(badge, badge_w) + " ") if badge_w else ""
+            n = _as_int(row.get("turn_count"), -1)
+            turns_txt = f"{n}t" if n >= 0 else ""
+            turns_field = turns_txt.rjust(turns_w) if turns_w else ""
+            avail_left = cap - ((turns_w + 1) if turns_w else 0)
+            base_w = _display_width(lead + badge_field)
+            title_budget = max(8, avail_left - base_w - 1)
+            info = ""
+            if row.get("git_branch"):
+                info += f" [{row['git_branch']}]"
+            if row.get("model"):
+                info += " {" + str(row["model"])[:18] + "}"
+            info_budget = (max(0, min(len(info), title_budget // 3))
+                           if info else 0)
+            title_text = _ellipsis_cell(
+                " ".join(_untrusted_text(str(row.get("title") or "")).splitlines()),
+                max(8, title_budget - ((info_budget + 1) if info_budget else 0)))
+            text = lead + badge_field + title_text
+            info_text = (_ellipsis_cell(_untrusted_text(info), info_budget)
+                         if info_budget > 2 else "")
+            if info_text:
+                text += " " + info_text
+            text = _fit_cell(text, avail_left)
+            if turns_field:
+                text += " " + turns_field
+            body.append((True, text))
+
+        # --- scrolling window keeping the selection visible ----------------
+        total = len(body)
+        idx = max(0, min(int(getattr(self, "_sessions_browser_index", 0) or 0),
+                         max(0, total - 1)))
+        scroll = int(getattr(self, "_sessions_browser_scroll", 0) or 0)
+        if idx < scroll:
+            scroll = idx
+        elif idx >= scroll + view_rows:
+            scroll = idx - view_rows + 1
+        scroll = max(0, min(scroll, max(0, total - view_rows)))
+        self._sessions_browser_scroll = scroll
+        window = body[scroll:scroll + view_rows]
+
+        # --- assemble the full-height overlay ------------------------------
+        lines = [self._style(_clip_cell(f"  {head}_", cap), "accent", bold=True)]
+        if not items:
+            msg = (i18n.t("tui.sessions.no_match", lang=self.lang, query=query)
+                   if query.strip()
+                   else i18n.t("tui.sessions.empty", lang=self.lang))
+            lines.append(self._style(_clip_cell("  " + msg, cap), "muted"))
+            view_rows -= 1
+        for pos in range(view_rows):
+            if pos < len(window):
+                is_row, text = window[pos]
+                if not is_row:
+                    lines.append(self._style(
+                        _clip_cell(text, cap), "accent", bold=True))
+                else:
+                    sel = (scroll + pos) == idx
+                    lines.append(self._style(
+                        _clip_cell(text, cap),
+                        "accent" if sel else "muted", bold=sel))
+            else:
+                lines.append("")
+        footer = i18n.t("tui.sessions.footer", lang=self.lang)
+        lines.append(self._style(_ellipsis_cell("  " + footer, cap), "muted"))
+        return lines[:rows_avail]
 
     # --- picker overlay ----------------------------------------------------
     def _picker_popup_lines(self, width: int) -> list[str]:

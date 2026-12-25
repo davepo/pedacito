@@ -1535,8 +1535,8 @@
   },
   {
     "name": "sessions",
-    "usage": "pedacito sessions [list|search|rename|pin|unpin|archive|unarchive|gc|prune-worktrees|worktree] [TARGET] [VALUE] [--json]",
-    "summary": "Find and manage SessionStore sessions: list (default), full-text search (-q / --search), rename, pin, unpin, archive, unarchive, retention gc, prune-worktrees and worktree diff|merge|cherry-pick|delete. With no action it lists the live daemon/background sessions, as `pedacito agents list`. Exits 0 with an empty list when no daemon is running.",
+    "usage": "pedacito sessions [list|search|rename|pin|unpin|archive|unarchive|gc|prune-worktrees|worktree|folder|tag|bulk] [TARGET] [VALUE] [EXTRA...] [--group-by|--group folder|project|status|tag] [--folder NAME] [--tag TAG] [--model MODEL] [--json]",
+    "summary": "Find and manage SessionStore sessions: list (default) with filters and folder/project/status/tag grouping, full-text search (-q / --search), rename, pin, unpin, archive, unarchive, folder set|clear|list|create|rename|delete, tag add|rm|list, bulk archive|unarchive|delete|pin|unpin, retention gc --dry-run/--apply with .pedacito worktree/artifact hygiene, prune-worktrees and worktree diff|merge|cherry-pick|delete. Plain list/search --json keeps {\"sessions\": [...]}; grouped output adds groups. With no action it lists saved sessions merged with live daemon/background state and reports cleanly when no daemon is running.",
     "keywords": [
       "sessions",
       "daemon sessions",
@@ -1545,11 +1545,23 @@
       "search sessions",
       "find session",
       "session search",
+      "group sessions",
+      "group by folder",
+      "session folder",
+      "session folders",
+      "session tag",
+      "session tags",
+      "folder list",
+      "tag add",
+      "bulk archive",
+      "bulk delete",
       "pin session",
       "archive session",
       "rename session",
       "session gc",
       "retention",
+      "hygiene cleanup",
+      "model filter",
       "prune worktrees",
       "worktree merge",
       "cherry-pick",
@@ -1560,20 +1572,53 @@
       "pedacito sessions",
       "pedacito sessions --json",
       "pedacito sessions list --archived --limit 50",
+      "pedacito sessions list --group-by folder --project . --json",
+      "pedacito sessions list --group status --folder Work --tag urgent --model qwen",
       "pedacito sessions search \"flaky test\" --scope all",
       "pedacito sessions search -q \"retry budget\" --branch main",
+      "pedacito sessions search \"flaky test\" --folder Work --tag urgent --model qwen",
       "pedacito sessions list --from-pr 123",
       "pedacito sessions rename SESSION_ID \"Auth refactor\"",
       "pedacito sessions pin SESSION_ID",
+      "pedacito sessions archive SESSION_ID --json",
+      "pedacito sessions folder set SESSION_ID Work",
+      "pedacito sessions folder clear SESSION_ID",
+      "pedacito sessions folder list --json",
+      "pedacito sessions tag add SESSION_ID urgent backend",
+      "pedacito sessions tag rm SESSION_ID urgent",
+      "pedacito sessions tag list SESSION_ID",
       "pedacito sessions gc --dry-run",
+      "pedacito sessions gc --dry-run --json",
+      "pedacito sessions gc --apply --json",
+      "pedacito sessions bulk archive --ids SESSION_ID",
       "pedacito sessions prune-worktrees --dry-run",
       "pedacito sessions worktree diff NAME",
       "pedacito sessions worktree merge NAME --target-branch main"
     ],
     "flags": [
       {
+        "flag": "list [--group-by|--group folder|project|status|tag]",
+        "help": "list saved sessions grouped by folder, project, status or tag; grouped human output prints headings and grouped JSON includes groups alongside sessions"
+      },
+      {
         "flag": "search TEXT | -q, --search TEXT",
-        "help": "full-text search over session content and titles"
+        "help": "full-text search over session content and titles plus folder/tags/branch/model; honors --folder, --tag, --model, --branch and --archived filters"
+      },
+      {
+        "flag": "--group, --group-by folder|project|status|tag",
+        "help": "group session listings by folder, project, status (Pinned/Needs Attention/Active/Archived) or tag"
+      },
+      {
+        "flag": "--folder NAME",
+        "help": "only sessions in this folder (empty string = unfiled)"
+      },
+      {
+        "flag": "--tag TAG",
+        "help": "only sessions with this tag"
+      },
+      {
+        "flag": "--model MODEL",
+        "help": "only sessions that used this model"
       },
       {
         "flag": "--scope repo|worktrees|all",
@@ -1600,7 +1645,7 @@
         "help": "max sessions to show (default 20)"
       },
       {
-        "flag": "pin|unpin|archive|unarchive ID",
+        "flag": "pin|unpin|archive|unarchive ID [--json]",
         "help": "mark or unmark one session; pinned sessions are never archived or compacted"
       },
       {
@@ -1608,8 +1653,28 @@
         "help": "change a session title"
       },
       {
-        "flag": "gc [--dry-run]",
-        "help": "apply the retention rules; --dry-run reports only"
+        "flag": "folder set SESSION_ID NAME | folder clear SESSION_ID | folder list [--json] | folder create NAME | folder rename OLD NEW | folder delete NAME",
+        "help": "organize sessions into folders; folder list --json returns folders with counts"
+      },
+      {
+        "flag": "tag add SESSION_ID TAG... | tag rm SESSION_ID TAG... | tag list SESSION_ID",
+        "help": "add, remove or list normalized tags on a session"
+      },
+      {
+        "flag": "bulk archive|unarchive|delete|pin|unpin --ids ID [ID...]",
+        "help": "apply one action to several session ids in the current project store"
+      },
+      {
+        "flag": "--ids ID [ID...]",
+        "help": "bulk: session ids for bulk archive/unarchive/delete/pin/unpin"
+      },
+      {
+        "flag": "gc [--dry-run] [--apply]",
+        "help": "apply the retention and .pedacito hygiene rules (default or --apply); --dry-run mutates nothing and reports only; JSON adds hygiene_cleanup worktree/artifact counts"
+      },
+      {
+        "flag": "--apply",
+        "help": "gc: explicitly apply retention and hygiene cleanup (same as the default)"
       },
       {
         "flag": "--archive-days N",
@@ -1621,7 +1686,7 @@
       },
       {
         "flag": "--scratch-days N",
-        "help": "gc: prune .pedacito/scratch/*.log older than N days (0 disables)"
+        "help": "gc: prune .pedacito/scratch/*.log and stale hygiene artifacts older than N days (0 disables)"
       },
       {
         "flag": "prune-worktrees [--dry-run] [--force]",
@@ -1661,8 +1726,12 @@
       }
     ],
     "notes": [
-      "bare `pedacito sessions` is the same as `pedacito agents list`",
-      "search uses an SQLite FTS5 index over redacted turns and titles",
+      "bare `pedacito sessions` lists saved sessions merged with live daemon/background state and reports when no daemon is running",
+      "plain list/search `--json` keeps the strict `{\"sessions\": [...]}` contract; `--group-by`/`--group` adds `groups` (key, label, count, sessions) alongside `sessions`",
+      "`folder` supports set, clear, list, create, rename and delete; `tag` supports add, rm and list; both persist in SessionStore v5",
+      "search uses an SQLite FTS5 index over redacted turns and titles and matches folders, tags, branch and model with zero cross-project leakage at the default repo scope",
+      "gc default and --apply preserve existing JSON keys and add hygiene_cleanup (worktrees/artifacts); --dry-run performs zero mutations",
+      "bulk archive/unarchive/delete/pin/unpin only touches ids present in the current project store",
       "merge and cherry-pick refuse a dirty main checkout and a diff that holds secrets, and abort and restore the main checkout on conflict",
       "retention is controlled by session_auto_archive_days, session_tool_output_gc_days and scratch_max_age_days"
     ],

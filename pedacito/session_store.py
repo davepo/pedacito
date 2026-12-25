@@ -26,12 +26,14 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
+import shutil
 import sqlite3
 import time
 import unicodedata
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -48,7 +50,7 @@ _SESSION_STORE_ERRORS = (
 
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # WP-8102: `PRAGMA user_version` marker, stamped on open so a reopened DB can
 # be told apart from a pre-FTS5 one independently of the table layout
 # (`schema_meta.schema_version`).
@@ -137,10 +139,26 @@ _MODEL_PROVIDER_PREFIX_RE = re.compile(
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
+_REDACTED_MARKER_RE = re.compile(r"\[\s*REDACTED\s*\]", re.I)
+
+
+def _strip_redaction_markers(text: str) -> str:
+    """Remove ``[REDACTED]`` corruption from titles and collapse spaces."""
+    s = _REDACTED_MARKER_RE.sub(" ", str(text or ""))
+    return " ".join(s.split())
+
+
+def _is_path_token(token: str) -> bool:
+    return "/" in token or "\\" in token
+
+
 def clean_session_title(text: str, max_len: int = 48) -> str:
     """Collapse whitespace, strip common prompt boilerplate / goal wrappers,
-    and cleanly truncate at a word boundary with ``…`` to ``<= max_len`` chars.
+    remove ``[REDACTED]`` corruption, and cleanly truncate at a word boundary
+    with ``…`` to ``<= max_len`` chars.
 
+    Truncation never cuts inside a path-like token (a token containing ``/`` or
+    ``\\``); a whole title that is one long path falls back to its basename.
     Passing ``max_len <= 0`` returns the cleaned single-line title without
     truncation.
     """
@@ -172,6 +190,9 @@ def clean_session_title(text: str, max_len: int = 48) -> str:
     s = " ".join(raw.split())
     if not s:
         return ""
+    s = _strip_redaction_markers(s)
+    if not s:
+        return ""
     # Iteratively strip leading boilerplate phrases while keeping non-empty text.
     changed = True
     while changed:
@@ -189,15 +210,53 @@ def clean_session_title(text: str, max_len: int = 48) -> str:
     if max_len == 1:
         return "…"
     budget = max_len - 1
-    head = s[:budget]
-    if len(s) > budget and not s[budget].isspace():
-        cut = head.rfind(" ")
-        if cut >= max(1, budget // 2):
-            head = head[:cut]
-    head = head.rstrip(" ,;:-/\\|·")
+    if s[budget].isspace():
+        head = s[:budget]
+    else:
+        token_start = s.rfind(" ", 0, budget) + 1
+        token_end = s.find(" ", budget)
+        if token_end == -1:
+            token_end = len(s)
+        token = s[token_start:token_end]
+        if _is_path_token(token):
+            if token_start == 0:
+                # Whole title (or its leading token) is one long path: use the
+                # basename instead of chopping in the middle of the path.
+                base = token.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                base = base or token
+                if token_end == len(s) and len(base) <= max_len:
+                    return base
+                head = base if len(base) <= budget else base[:budget]
+            else:
+                head = s[:token_start].rstrip(" ,;:-|·")
+        else:
+            cut = s.rfind(" ", 0, budget)
+            if cut >= max(1, budget // 2):
+                head = s[:cut]
+            else:
+                head = s[:budget]
+    head = head.rstrip(" ,;:-|·")
     if not head:
         head = s[:budget].rstrip()
     return head[:budget] + "…"
+
+
+def derive_session_title(text: str, fallback: str = "",
+                         max_len: int = 48) -> str:
+    """Return a meaningful, clean single-line session title.
+
+    Strips boilerplate/newlines/``[REDACTED]`` via :func:`clean_session_title`,
+    uses ``fallback`` when the text yields nothing, and finally falls back to
+    ``"Session"`` so a derived title is never empty.
+    """
+    cleaned = clean_session_title(text, max_len=0)
+    if not cleaned:
+        cleaned = clean_session_title(fallback, max_len=0) if fallback else ""
+    if not cleaned:
+        cleaned = "Session"
+    if max_len and max_len > 0 and len(cleaned) > max_len:
+        return clean_session_title(cleaned, max_len=max_len)
+    return cleaned
 
 
 def short_model_tag(model_id: str, profile_name: str = "") -> str:
@@ -345,6 +404,17 @@ class SessionRecord:
     archived: bool = False
     git_branch: str = ""
     pr_url: str = ""
+    # --- v0.9.7 / schema v5 organization fields ---
+    folder_name: str = ""
+    tags: tuple[str, ...] = ()
+    parent_session_id: str = ""
+    worktree_path: str = ""
+    worktree_status: str = ""
+    status_badge: str = ""
+
+    @property
+    def folder(self) -> str:
+        return self.folder_name
 
 
 @dataclass(frozen=True)
@@ -363,6 +433,14 @@ class SearchHit:
     snippet: str          # bounded, redacted inline preview (<= 200 chars)
     rank: float           # BM25 rank (lower is better); 0.0 on LIKE fallback
     metadata: dict[str, Any] = field(default_factory=dict)
+    # --- v0.9.7 / schema v5 additive fields ---
+    folder_name: str = ""
+    tags: tuple[str, ...] = ()
+    model: str = ""
+    parent_session_id: str = ""
+    worktree_path: str = ""
+    worktree_status: str = ""
+    status_badge: str = ""
 
 
 @dataclass(frozen=True)
@@ -1740,7 +1818,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     head_turn_id TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}'
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    folder_name TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    worktree_status TEXT NOT NULL DEFAULT '',
+    status_badge TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS session_folders (
+    name TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS branches (
@@ -1849,6 +1939,7 @@ class SessionStore(SQLiteStore):
         # switch, foreign_keys, secure_delete) via SQLiteStore.
         super().__init__(db_path, read_only=read_only)
         self._fts5_enabled = True
+        self._session_columns: set[str] = set()
         if self._read_only:
             # A read-only open runs NO DDL, NO migrations, NO FTS backfill and
             # NO file creation. When the database does not exist at all the
@@ -1858,35 +1949,146 @@ class SessionStore(SQLiteStore):
             if self._missing:
                 self._fts5_enabled = False
                 return
+            self._refresh_session_columns()
             self._detect_fts_read_only()
             return
         with self._lock:
-            self._conn.executescript(_SCHEMA_SQL)
-            prev = self._conn.execute(
-                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-            ).fetchone()
+            had_schema = self._db_has_existing_schema()
+            pre_version = self._read_schema_version() if had_schema else 0
+            backup_path: Path | None = None
+            if had_schema and pre_version < SCHEMA_VERSION:
+                backup_path = self._backup_pre_v5()
             try:
-                prev_version = int(prev[0]) if prev else 0
-            except (TypeError, ValueError):
-                prev_version = 0
-            self._migrate(prev_version)
+                self._conn.executescript(_SCHEMA_SQL)
+                prev = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                try:
+                    prev_version = int(prev[0]) if prev else 0
+                except (TypeError, ValueError):
+                    prev_version = 0
+                self._migrate(prev_version)
+                self._refresh_session_columns()
+                row = self._conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if row is None or str(row[0]) != str(SCHEMA_VERSION):
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO schema_meta(key, value) "
+                        "VALUES (?, ?)",
+                        ("schema_version", str(SCHEMA_VERSION)))
+                # Stamp the user_version marker only when it differs: writing it
+                # unconditionally dirties page 1 (bumping the file-change counter)
+                # on every open, so a read-only inspection -- `sessions gc
+                # --dry-run`, a reopen, anything that opens the store without
+                # changing a row -- would alter the DB bytes (DF-022).
+                uv = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if int(uv or 0) != USER_VERSION:
+                    self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
+                self._conn.commit()
+            except BaseException:
+                # Any failed upgrade restores the pre-migration backup so the
+                # database is never left with half-applied schema changes.
+                if backup_path is not None:
+                    self._restore_pre_v5(backup_path)
+                else:
+                    try:
+                        self._conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+
+    def _refresh_session_columns(self) -> None:
+        self._session_columns = set()
+        if self._conn is None:
+            return
+        try:
+            self._session_columns = {
+                str(row[1]) for row in self._conn.execute(
+                    "PRAGMA table_info(sessions)").fetchall()
+            }
+        except sqlite3.Error:
+            self._session_columns = set()
+
+    def _has_session_column(self, name: str) -> bool:
+        return name in self._session_columns
+
+    def _db_has_existing_schema(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name IN ('sessions', 'schema_meta') LIMIT 1"
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def _read_schema_version(self) -> int:
+        try:
+            if self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name = 'schema_meta'").fetchone() is None:
+                return 0
             row = self._conn.execute(
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'"
             ).fetchone()
-            if row is None or str(row[0]) != str(SCHEMA_VERSION):
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO schema_meta(key, value) "
-                    "VALUES (?, ?)",
-                    ("schema_version", str(SCHEMA_VERSION)))
-            # Stamp the user_version marker only when it differs: writing it
-            # unconditionally dirties page 1 (bumping the file-change counter)
-            # on every open, so a read-only inspection -- `sessions gc
-            # --dry-run`, a reopen, anything that opens the store without
-            # changing a row -- would alter the DB bytes (DF-022).
-            uv = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if int(uv or 0) != USER_VERSION:
-                self._conn.execute(f"PRAGMA user_version = {USER_VERSION}")
-            self._conn.commit()
+            return int(row[0]) if row else 0
+        except (sqlite3.Error, TypeError, ValueError):
+            return 0
+
+    def _backup_pre_v5(self) -> Path:
+        """Write a 0600 sqlite backup of the DB before schema v5 DDL."""
+        backup_path = self._db_path.with_name(self._db_path.name + ".v4.bak")
+        tmp_path = backup_path.with_name(backup_path.name + ".tmp")
+        try:
+            try:
+                self._conn.commit()
+            except sqlite3.Error:
+                pass
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            dst = sqlite3.connect(str(tmp_path))
+            try:
+                self._conn.backup(dst)
+                dst.commit()
+            finally:
+                dst.close()
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, backup_path)
+            os.chmod(backup_path, 0o600)
+            return backup_path
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+    def _restore_pre_v5(self, backup_path: Path) -> None:
+        """Restore the pre-migration backup after a failed upgrade."""
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except sqlite3.Error:
+            pass
+        self._conn = None
+        for suffix in ("", "-wal", "-shm"):
+            path = Path(str(self._db_path) + suffix)
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+        try:
+            shutil.copyfile(backup_path, self._db_path)
+            os.chmod(self._db_path, 0o600)
+            if not self._db_path.exists():
+                self._db_path.write_bytes(backup_path.read_bytes())
+        except OSError as exc:
+            logger.debug("Could not restore pre-v5 session backup: %s", exc)
+        self._closed = True
 
     def _detect_fts_read_only(self) -> None:
         """Whether the existing database carries a usable ``turns_fts``
@@ -1954,6 +2156,8 @@ class SessionStore(SQLiteStore):
         branch_cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(branches)").fetchall()}
         for name, decl in (
+            ("worktree_path", "TEXT NOT NULL DEFAULT ''"),
+            ("worktree_branch", "TEXT NOT NULL DEFAULT ''"),
             ("checkpoint_id", "TEXT NOT NULL DEFAULT ''"),
             ("model", "TEXT NOT NULL DEFAULT ''"),
             ("strategy", "TEXT NOT NULL DEFAULT ''"),
@@ -1969,15 +2173,32 @@ class SessionStore(SQLiteStore):
             self._conn.execute(
                 "ALTER TABLE compaction_archives ADD COLUMN"
                 " root_task_json TEXT NOT NULL DEFAULT '{}'")
+        added_v5_columns = any(
+            name not in cols for name in (
+                "folder_name", "tags_json", "parent_session_id",
+                "worktree_path", "worktree_status", "status_badge",
+            )
+        )
         for name, decl in (
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ("git_branch", "TEXT NOT NULL DEFAULT ''"),
             ("pr_url", "TEXT NOT NULL DEFAULT ''"),
+            ("folder_name", "TEXT NOT NULL DEFAULT ''"),
+            ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("parent_session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("worktree_path", "TEXT NOT NULL DEFAULT ''"),
+            ("worktree_status", "TEXT NOT NULL DEFAULT ''"),
+            ("status_badge", "TEXT NOT NULL DEFAULT ''"),
         ):
             if name not in cols:
                 self._conn.execute(
                     f"ALTER TABLE sessions ADD COLUMN {name} {decl}")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS session_folders ("
+            " name TEXT PRIMARY KEY,"
+            " sort_order INTEGER NOT NULL DEFAULT 0,"
+            " created_at REAL NOT NULL DEFAULT 0)")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_pinned_updated"
             " ON sessions(pinned DESC, updated_at DESC)")
@@ -1987,6 +2208,19 @@ class SessionStore(SQLiteStore):
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_archived"
             " ON sessions(archived)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_folder"
+            " ON sessions(folder_name)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_parent"
+            " ON sessions(parent_session_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_worktree"
+            " ON sessions(worktree_path)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_status_badge"
+            " ON sessions(status_badge)")
+        self._backfill_v5(prev_version, columns_added=added_v5_columns)
         try:
             self._create_fts()
             # WP-8102: backfill by row count, not just `prev_version < 2`, so a
@@ -1997,6 +2231,75 @@ class SessionStore(SQLiteStore):
         except sqlite3.OperationalError:
             self._fts5_enabled = False
             self._drop_fts()
+
+    def _backfill_v5(self, prev_version: int = 0,
+                     columns_added: bool = False) -> None:
+        """Additive v5 backfills: parent worktree/title linkage (idempotent).
+
+        Parent/worktree scans only run during a real pre-v5 upgrade or when
+        the v5 columns were just added (e.g. a partially-upgraded v5 DB), so
+        reopening an already-v5 store does not scan all metadata JSON.
+        """
+        if prev_version >= SCHEMA_VERSION and not columns_added:
+            return
+        # parent_session_id from metadata parent_store_id / parent_session_id
+        rows = self._conn.execute(
+            "SELECT session_id, metadata_json FROM sessions"
+            " WHERE parent_session_id = ''").fetchall()
+        for row in rows:
+            sid = str(row["session_id"] or "")
+            meta = self._loads(row["metadata_json"])
+            parent = str(meta.get("parent_store_id")
+                         or meta.get("parent_session_id") or "").strip()
+            if not parent or parent == sid:
+                continue
+            self._conn.execute(
+                "UPDATE sessions SET parent_session_id = ?"
+                " WHERE session_id = ?",
+                (self._redact(parent)[:128], sid))
+        # worktree_path from branches.worktree_path when the session has none
+        self._conn.execute(
+            "UPDATE sessions SET worktree_path = COALESCE(("
+            " SELECT b.worktree_path FROM branches b"
+            " WHERE b.session_id = sessions.session_id"
+            " AND b.worktree_path <> ''"
+            " ORDER BY (b.branch_name = sessions.active_branch) DESC,"
+            " b.created_at ASC LIMIT 1), '')"
+            " WHERE worktree_path = '' AND EXISTS ("
+            " SELECT 1 FROM branches b WHERE b.session_id = sessions.session_id"
+            " AND b.worktree_path <> '')")
+        self._conn.execute(
+            "UPDATE sessions SET worktree_status = 'active'"
+            " WHERE worktree_path <> '' AND worktree_status = ''")
+        # Clean empty / [REDACTED]-corrupted titles from first user turn
+        # during the v4 -> v5 upgrade (never overwrite later explicit titles).
+        if prev_version >= SCHEMA_VERSION:
+            return
+        bad_rows = self._conn.execute(
+            "SELECT session_id, title FROM sessions"
+            " WHERE trim(title) = '' OR upper(title) LIKE '%[REDACTED]%'"
+        ).fetchall()
+        for row in bad_rows:
+            sid = str(row["session_id"] or "")
+            old_title = str(row["title"] or "")
+            turn = self._conn.execute(
+                "SELECT content FROM turns WHERE session_id = ?"
+                " AND role = 'user' ORDER BY seq ASC, rowid ASC LIMIT 1",
+                (sid,)).fetchone()
+            src = str(turn["content"]) if turn is not None else ""
+            fallback = clean_session_title(old_title, max_len=0)
+            if not fallback:
+                fallback = "Session"
+            candidate = (derive_session_title(self._redact(src),
+                                              fallback=fallback, max_len=48)
+                         if src else derive_session_title(
+                             fallback, fallback="Session", max_len=48))
+            candidate = derive_session_title(candidate, fallback="Session",
+                                             max_len=48)
+            if candidate != old_title:
+                self._conn.execute(
+                    "UPDATE sessions SET title = ? WHERE session_id = ?",
+                    (candidate, sid))
 
     def _backfill_fts(self) -> int:
         """Populate ``turns_fts`` from any ``turns`` rows that predate the FTS
@@ -2170,9 +2473,44 @@ class SessionStore(SQLiteStore):
             return "{}"
 
     @staticmethod
+    def _parse_tags(raw: Any) -> tuple[str, ...]:
+        """Parse a tags JSON column / sequence into a normalized tuple."""
+        if raw is None:
+            return ()
+        if isinstance(raw, (list, tuple, set)):
+            values = list(raw)
+        else:
+            text = str(raw).strip()
+            if not text:
+                return ()
+            try:
+                parsed = json.loads(text)
+                values = parsed if isinstance(parsed, list) else [parsed]
+            except (ValueError, TypeError):
+                return ()
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in values:
+            tag = " ".join(str(item or "").split()).strip()
+            if not tag:
+                continue
+            tag = tag[:40]
+            key = tag.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(tag)
+            if len(out) >= 32:
+                break
+        return tuple(out)
+
+    @staticmethod
     def _session_from_row(row: sqlite3.Row | None) -> SessionRecord | None:
         if row is None:
             return None
+        keys = set(row.keys())
+        tags = SessionStore._parse_tags(
+            row["tags_json"] if "tags_json" in keys else "[]")
         return SessionRecord(
             session_id=str(row["session_id"]),
             project_root=str(row["project_root"]),
@@ -2182,11 +2520,23 @@ class SessionStore(SQLiteStore):
             head_turn_id=str(row["head_turn_id"]) if row["head_turn_id"] else None,
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
-            metadata=SessionStore._loads(row["metadata_json"]),
-            pinned=bool(row["pinned"]) if "pinned" in row.keys() else False,
-            archived=bool(row["archived"]) if "archived" in row.keys() else False,
-            git_branch=str(row["git_branch"]) if "git_branch" in row.keys() else "",
-            pr_url=str(row["pr_url"]) if "pr_url" in row.keys() else "",
+            metadata=SessionStore._loads(
+                row["metadata_json"] if "metadata_json" in keys else "{}"),
+            pinned=bool(row["pinned"]) if "pinned" in keys else False,
+            archived=bool(row["archived"]) if "archived" in keys else False,
+            git_branch=str(row["git_branch"]) if "git_branch" in keys else "",
+            pr_url=str(row["pr_url"]) if "pr_url" in keys else "",
+            folder_name=(str(row["folder_name"] or "")
+                         if "folder_name" in keys else ""),
+            tags=tags,
+            parent_session_id=(str(row["parent_session_id"] or "")
+                               if "parent_session_id" in keys else ""),
+            worktree_path=(str(row["worktree_path"] or "")
+                           if "worktree_path" in keys else ""),
+            worktree_status=(str(row["worktree_status"] or "")
+                             if "worktree_status" in keys else ""),
+            status_badge=(str(row["status_badge"] or "")
+                          if "status_badge" in keys else ""),
         )
 
     @staticmethod
@@ -2261,34 +2611,63 @@ class SessionStore(SQLiteStore):
         sid = str(session_id or "").strip() or new_session_id()
         root_posix = "" if self.root is None else self.root.as_posix()
         now = _now()
+        meta_raw = metadata if isinstance(metadata, dict) else {}
         raw_title = str(title or "").strip()
-        if "\n" in raw_title or "\r" in raw_title:
-            raw_title = " ".join(raw_title.split())
-        title = self._redact(raw_title)
+        if raw_title:
+            if "\n" in raw_title or "\r" in raw_title:
+                raw_title = " ".join(raw_title.split())
+            title_clean = self._redact(raw_title)
+        else:
+            title_clean = ""
+            for key in ("task", "brief", "prompt"):
+                value = meta_raw.get(key)
+                if isinstance(value, str) and value.strip():
+                    title_clean = derive_session_title(
+                        self._redact(value), fallback="", max_len=48)
+                    break
         branch = str(git_branch or "").strip()
         # Best-effort current-branch detection (outside `self._lock`: git is a
         # subprocess and must never run while the store lock is held).
         if not branch and self.root is not None:
             branch = self._detect_git_branch()
         pr = self._redact(str(pr_url or "").strip())
+        parent_sid = self._redact(str(
+            meta_raw.get("parent_store_id")
+            or meta_raw.get("parent_session_id") or "").strip())[:128]
+        if parent_sid == sid:
+            parent_sid = ""
+        worktree_path = str(meta_raw.get("worktree_path") or "").strip()[:2048]
+        worktree_status = "active" if worktree_path else ""
         with self.write_transaction():
-            self._create_session_tx(sid, root_posix, title, mode, branch, pr,
-                                    now, self._redact_json(metadata), pinned)
+            self._create_session_tx(
+                sid, root_posix, title_clean, mode, branch, pr,
+                now, self._redact_json(metadata), pinned,
+                parent_session_id=parent_sid,
+                worktree_path=worktree_path,
+                worktree_status=worktree_status)
         return self.get_session(sid)  # type: ignore[return-value]
 
     def _create_session_tx(self, sid: str, root_posix: str, title: str,
                            mode: str, branch: str, pr: str, now: float,
-                           metadata_json: str, pinned: bool) -> None:
+                           metadata_json: str, pinned: bool, *,
+                           folder_name: str = "", tags_json: str = "[]",
+                           parent_session_id: str = "",
+                           worktree_path: str = "",
+                           worktree_status: str = "",
+                           status_badge: str = "") -> None:
         """INSERT the session + default branch rows (caller holds a
         ``write_transaction``)."""
         self._conn.execute(
             "INSERT OR IGNORE INTO sessions"
             "(session_id, project_root, title, mode, active_branch,"
             " head_turn_id, created_at, updated_at, metadata_json,"
-            " pinned, archived, git_branch, pr_url)"
-            " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
+            " pinned, archived, git_branch, pr_url, folder_name, tags_json,"
+            " parent_session_id, worktree_path, worktree_status, status_badge)"
+            " VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
             (sid, root_posix, title, mode, _DEFAULT_BRANCH, now, now,
-             metadata_json, 1 if pinned else 0, branch, pr))
+             metadata_json, 1 if pinned else 0, branch, pr, folder_name,
+             tags_json, parent_session_id, worktree_path, worktree_status,
+             status_badge))
         self._conn.execute(
             "INSERT OR IGNORE INTO branches"
             "(session_id, branch_name, head_turn_id, parent_branch,"
@@ -2342,12 +2721,23 @@ class SessionStore(SQLiteStore):
 
     def list_sessions(self, *, limit: int = 20, mode: str = "",
                       include_archived: bool = False, pinned_only: bool = False,
-                      git_branch: str = "", pr_url: str = "") -> list[SessionRecord]:
-        """Sessions ordered by ``pinned DESC, updated_at DESC, rowid DESC``."""
+                      git_branch: str = "", pr_url: str = "",
+                      folder: str | None = None, tag: str = "",
+                      model: str = "",
+                      parent_session_id: str | None = None,
+                      include_children: bool = True) -> list[SessionRecord]:
+        """Sessions ordered by ``pinned DESC, updated_at DESC, rowid DESC``.
+
+        Additive v5 filters: ``folder`` (``""`` means unfiled; ``None`` = no
+        filter), ``tag``, ``model`` and ``parent_session_id``. Missing v5
+        columns on a read-only v4 database are tolerated.
+        """
         limit = max(0, int(limit or 20))
         mode = str(mode or "").strip()
         branch = str(git_branch or "").strip()
         pr = str(pr_url or "").strip()
+        tag_filter = self._clean_tag(tag).casefold() if str(tag or "").strip() else ""
+        model_filter = str(model or "").strip().casefold()
         where: list[str] = []
         params: list[Any] = []
         if mode:
@@ -2363,16 +2753,569 @@ class SessionStore(SQLiteStore):
         if pr:
             where.append("pr_url = ?")
             params.append(pr)
+        if folder is not None:
+            wanted_folder = self._clean_folder_name(folder)
+            if self._has_session_column("folder_name"):
+                where.append("folder_name = ?")
+                params.append(wanted_folder)
+            elif wanted_folder:
+                return []
+        if parent_session_id is not None:
+            wanted_parent = str(parent_session_id or "").strip()
+            if self._has_session_column("parent_session_id"):
+                where.append("parent_session_id = ?")
+                params.append(wanted_parent)
+            elif wanted_parent:
+                return []
+        if not include_children and self._has_session_column("parent_session_id"):
+            where.append("(parent_session_id = '' OR parent_session_id IS NULL)")
+        if tag_filter and not self._has_session_column("tags_json"):
+            return []
+        if model_filter and self._missing:
+            return []
         sql = "SELECT * FROM sessions"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+        defer_limit = bool(tag_filter or model_filter)
+        if not defer_limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        elif self._conn is not None:
+            sql += " LIMIT ?"
+            params.append(100000)
         if self._missing:
             return []
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [s for s in (self._session_from_row(r) for r in rows) if s is not None]
+        records = [s for s in (self._session_from_row(r) for r in rows)
+                   if s is not None]
+        if tag_filter:
+            records = [
+                s for s in records
+                if tag_filter in {t.casefold() for t in s.tags}
+            ]
+        if model_filter:
+            stats = self.session_stats([s.session_id for s in records])
+            records = [
+                s for s in records
+                if self._model_matches(
+                    ((stats.get(s.session_id) or {}).get("model")
+                     or str(s.metadata.get("model") or "")),
+                    model_filter)
+            ]
+        if defer_limit:
+            records = records[:limit]
+        return records
+
+    def _model_matches(self, model: str, wanted: str) -> bool:
+        candidate = str(model or "").strip().casefold()
+        needle = str(wanted or "").strip().casefold()
+        if not needle:
+            return True
+        if not candidate:
+            return False
+        if needle in candidate:
+            return True
+        short = short_model_tag(model).casefold()
+        return bool(short and (needle in short or short in needle))
+
+    def _clean_folder_name(self, value: Any) -> str:
+        text = " ".join(str(value or "").split()).strip()
+        if not text:
+            return ""
+        text = self._redact(text)
+        text = _strip_redaction_markers(text)
+        return text[:64].strip()
+
+    def _clean_tag(self, value: Any) -> str:
+        text = " ".join(str(value or "").split()).strip()
+        if not text:
+            return ""
+        text = self._redact(text)
+        text = _strip_redaction_markers(text)
+        return text[:40].strip()
+
+    def _clean_tags(self, tags: Any) -> tuple[str, ...]:
+        if isinstance(tags, str):
+            values: list[Any] = [tags]
+        elif isinstance(tags, (list, tuple, set)):
+            values = list(tags)
+        else:
+            values = []
+        out: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            tag = self._clean_tag(value)
+            if not tag:
+                continue
+            key = tag.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(tag)
+            if len(out) >= 32:
+                break
+        return tuple(out)
+
+    def _tag_values(self, session_id: str) -> tuple[str, ...]:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing or not self._has_session_column("tags_json"):
+            return ()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tags_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+        if row is None:
+            return ()
+        return self._parse_tags(row["tags_json"])
+
+    # -- v5 organization: folders, tags, parent/worktree/status, bulk -------
+    def set_folder(self, session_id: str, folder_name: str | None
+                   ) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        folder = self._clean_folder_name(folder_name)
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "UPDATE sessions SET folder_name = ?, updated_at = ?"
+                " WHERE session_id = ?", (folder, _now(), sid))
+            if not cur.rowcount:
+                return None
+            if folder:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) AS m"
+                    " FROM session_folders").fetchone()
+                next_order = int(row["m"] or 0) + 1 if row else 1
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO session_folders"
+                    "(name, sort_order, created_at) VALUES (?, ?, ?)",
+                    (folder, next_order, _now()))
+        return self.get_session(sid)
+
+    def _folder_names_locked(self) -> list[str]:
+        names: list[str] = []
+        try:
+            rows = self._conn.execute(
+                "SELECT name FROM session_folders"
+                " ORDER BY sort_order ASC, name COLLATE NOCASE ASC").fetchall()
+            names = [str(r["name"]) for r in rows if str(r["name"] or "")]
+        except sqlite3.Error:
+            names = []
+        if self._has_session_column("folder_name"):
+            try:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT folder_name FROM sessions"
+                    " WHERE folder_name <> ''"
+                    " ORDER BY folder_name COLLATE NOCASE ASC").fetchall()
+                for r in rows:
+                    name = str(r["folder_name"])
+                    if name and name not in names:
+                        names.append(name)
+            except sqlite3.Error:
+                pass
+        return names
+
+    def list_folders(self) -> list[str]:
+        if self._missing:
+            return []
+        with self._lock:
+            return self._folder_names_locked()
+
+    def folder_counts(self) -> list[dict[str, Any]]:
+        if self._missing:
+            return []
+        names: list[str] = []
+        counts: dict[str, int] = {}
+        with self._lock:
+            names = self._folder_names_locked()
+            if self._has_session_column("folder_name"):
+                try:
+                    rows = self._conn.execute(
+                        "SELECT folder_name, COUNT(*) AS n FROM sessions"
+                        " WHERE folder_name <> '' GROUP BY folder_name"
+                    ).fetchall()
+                    counts = {str(r["folder_name"]): int(r["n"]) for r in rows}
+                except sqlite3.Error:
+                    counts = {}
+        return [{"name": name, "count": int(counts.get(name, 0))}
+                for name in names]
+
+    def create_folder(self, name: str) -> bool:
+        folder = self._clean_folder_name(name)
+        if not folder or self._missing:
+            return False
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m"
+                " FROM session_folders").fetchone()
+            next_order = int(row["m"] or 0) + 1 if row else 1
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO session_folders"
+                "(name, sort_order, created_at) VALUES (?, ?, ?)",
+                (folder, next_order, _now()))
+        return bool(cur.rowcount) or folder in self.list_folders()
+
+    def rename_folder(self, old: str, new: str) -> bool:
+        old_name = self._clean_folder_name(old)
+        new_name = self._clean_folder_name(new)
+        if not old_name or not new_name or self._missing:
+            return False
+        if old_name == new_name:
+            return old_name in self.list_folders()
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT sort_order, created_at FROM session_folders"
+                " WHERE name = ?", (old_name,)).fetchone()
+            moved = 0
+            if self._has_session_column("folder_name"):
+                cur = self._conn.execute(
+                    "UPDATE sessions SET folder_name = ?, updated_at = ?"
+                    " WHERE folder_name = ?", (new_name, _now(), old_name))
+                moved = int(cur.rowcount or 0)
+            if row is None and not moved:
+                return False
+            if row is not None:
+                self._conn.execute(
+                    "DELETE FROM session_folders WHERE name = ?", (old_name,))
+            self._conn.execute(
+                "INSERT OR IGNORE INTO session_folders"
+                "(name, sort_order, created_at) VALUES (?, ?, ?)",
+                (new_name,
+                 int(row["sort_order"]) if row is not None else 0,
+                 float(row["created_at"]) if row is not None else _now()))
+        return True
+
+    def delete_folder(self, name: str) -> bool:
+        folder = self._clean_folder_name(name)
+        if not folder or self._missing:
+            return False
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "DELETE FROM session_folders WHERE name = ?", (folder,))
+            deleted_row = bool(cur.rowcount)
+            cleared = 0
+            if self._has_session_column("folder_name"):
+                cur2 = self._conn.execute(
+                    "UPDATE sessions SET folder_name = '', updated_at = ?"
+                    " WHERE folder_name = ?", (_now(), folder))
+                cleared = int(cur2.rowcount or 0)
+        return deleted_row or bool(cleared)
+
+    def set_tags(self, session_id: str, tags: Any) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        clean = self._clean_tags(tags)
+        tags_json = json.dumps(list(clean), ensure_ascii=False)
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "UPDATE sessions SET tags_json = ?, updated_at = ?"
+                " WHERE session_id = ?", (tags_json, _now(), sid))
+            if not cur.rowcount:
+                return None
+        return self.get_session(sid)
+
+    def add_tags(self, session_id: str, tags: Any) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT tags_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return None
+            existing = list(self._parse_tags(row["tags_json"]))
+            merged = self._clean_tags([*existing, *list(
+                (tags if isinstance(tags, (list, tuple, set)) else [tags]))])
+            self._conn.execute(
+                "UPDATE sessions SET tags_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (json.dumps(list(merged), ensure_ascii=False), _now(), sid))
+        return self.get_session(sid)
+
+    def remove_tags(self, session_id: str, tags: Any) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        remove_vals = self._clean_tags(tags)
+        remove_keys = {t.casefold() for t in remove_vals}
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT tags_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return None
+            existing = self._parse_tags(row["tags_json"])
+            kept = [t for t in existing if t.casefold() not in remove_keys]
+            self._conn.execute(
+                "UPDATE sessions SET tags_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (json.dumps(list(kept), ensure_ascii=False), _now(), sid))
+        return self.get_session(sid)
+
+    def set_parent_session(self, session_id: str,
+                           parent_session_id: str | None
+                           ) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return None
+        parent = str(parent_session_id or "").strip()
+        if parent:
+            parent = self._redact(parent)[:128].strip()
+        if parent == sid:
+            parent = ""
+        # Reject cycles (bounded walk up the parent chain).
+        if parent:
+            with self._lock:
+                seen = {sid}
+                cur = parent
+                for _ in range(64):
+                    if cur in seen:
+                        parent = ""
+                        break
+                    seen.add(cur)
+                    row = self._conn.execute(
+                        "SELECT parent_session_id FROM sessions"
+                        " WHERE session_id = ?", (cur,)).fetchone()
+                    if row is None:
+                        break
+                    cur = str(row["parent_session_id"] or "").strip()
+                    if not cur:
+                        break
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "UPDATE sessions SET parent_session_id = ?, updated_at = ?"
+                " WHERE session_id = ?", (parent, _now(), sid))
+            if not cur.rowcount:
+                return None
+        return self.get_session(sid)
+
+    def set_worktree(self, session_id: str, path: str,
+                     status: str = "active") -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        wt_path = str(path or "").strip().replace("\x00", "")[:2048]
+        if wt_path:
+            wt_path = self._redact(wt_path)
+        status_raw = " ".join(self._redact(str(status or "")).split()).lower()
+        status_val = status_raw[:32]
+        if not wt_path and status_val == "active":
+            status_val = ""
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "UPDATE sessions SET worktree_path = ?, worktree_status = ?,"
+                " updated_at = ? WHERE session_id = ?",
+                (wt_path, status_val, _now(), sid))
+            if not cur.rowcount:
+                return None
+        return self.get_session(sid)
+
+    def set_status_badge(self, session_id: str, badge: str
+                         ) -> SessionRecord | None:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return None
+        clean = " ".join(str(badge or "").split()).strip()
+        if clean:
+            clean = _strip_redaction_markers(self._redact(clean))[:40]
+        with self.write_transaction():
+            cur = self._conn.execute(
+                "UPDATE sessions SET status_badge = ?, updated_at = ?"
+                " WHERE session_id = ?", (clean, _now(), sid))
+            if not cur.rowcount:
+                return None
+        return self.get_session(sid)
+
+    def bulk_action(self, session_ids: Any, action: str,
+                    **kw: Any) -> dict[str, Any]:
+        """Bulk archive/unarchive/pin/unpin/delete/folder/tag/untag."""
+        act = str(action or "").strip().lower()
+        aliases = {
+            "unpin": "unpin", "pin": "pin",
+            "archive": "archive", "unarchive": "unarchive",
+            "delete": "delete", "remove": "delete",
+            "folder": "folder", "move": "folder",
+            "tag": "tag", "add_tag": "tag", "tags": "tag",
+            "untag": "untag", "remove_tag": "untag",
+        }
+        canonical = aliases.get(act)
+        if canonical is None:
+            raise ValueError(f"unknown bulk action {action!r}")
+        if isinstance(session_ids, str):
+            raw_ids = [session_ids]
+        elif isinstance(session_ids, (list, tuple, set)):
+            raw_ids = list(session_ids)
+        else:
+            raw_ids = []
+        ids: list[str] = []
+        seen: set[str] = set()
+        for value in raw_ids:
+            sid = str(value or "").strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                ids.append(sid)
+        updated: list[str] = []
+        deleted_ids: list[str] = []
+        missing: list[str] = []
+        if self._missing:
+            return {"ok": True, "action": canonical, "updated": 0,
+                    "deleted": 0, "count": 0, "session_ids": [],
+                    "ids": [], "missing": ids}
+        folder = kw.get("folder")
+        if folder is None:
+            folder = kw.get("folder_name", "")
+        tags_arg = kw.get("tags")
+        if tags_arg is None:
+            tags_arg = kw.get("tag", [])
+        for sid in ids:
+            rec = self.get_session(sid)
+            if rec is None:
+                missing.append(sid)
+                continue
+            sid_exact = rec.session_id
+            if canonical == "archive":
+                ok = self.set_archived(sid_exact, True) is not None
+            elif canonical == "unarchive":
+                ok = self.set_archived(sid_exact, False) is not None
+            elif canonical == "pin":
+                ok = self.set_pinned(sid_exact, True) is not None
+            elif canonical == "unpin":
+                ok = self.set_pinned(sid_exact, False) is not None
+            elif canonical == "delete":
+                ok = self.delete_session(sid_exact)
+                if ok:
+                    deleted_ids.append(sid_exact)
+                else:
+                    missing.append(sid)
+                continue
+            elif canonical == "folder":
+                ok = self.set_folder(sid_exact, str(folder or "")) is not None
+            elif canonical == "tag":
+                ok = self.add_tags(sid_exact, tags_arg) is not None
+            else:  # untag
+                ok = self.remove_tags(sid_exact, tags_arg) is not None
+            if ok:
+                updated.append(sid_exact)
+            else:
+                missing.append(sid)
+        affected = [*updated, *deleted_ids]
+        payload: dict[str, Any] = {
+            "ok": True,
+            "action": canonical,
+            "updated": len(updated),
+            "deleted": len(deleted_ids),
+            "count": len(affected),
+            "session_ids": affected,
+            "ids": affected,
+            "updated_ids": updated,
+            "deleted_ids": deleted_ids,
+            "missing": missing,
+        }
+        if canonical == "folder":
+            payload["folder"] = self._clean_folder_name(folder)
+        if canonical in ("tag", "untag"):
+            payload["tags"] = list(self._clean_tags(tags_arg))
+        return payload
+
+    def session_stats(self, session_ids: Any = None
+                      ) -> dict[str, dict[str, Any]]:
+        """Cheap read-only per-session stats (turn_count/model/badges)."""
+        if self._missing:
+            return {}
+        requested: list[str] | None = None
+        if session_ids is not None:
+            if isinstance(session_ids, str):
+                session_ids = [session_ids]
+            requested = [str(v or "").strip() for v in session_ids
+                         if str(v or "").strip()]
+            if not requested:
+                return {}
+        with self._lock:
+            conn = self._conn
+            cols = self._session_columns
+            select_cols = ["session_id", "metadata_json"]
+            if "worktree_status" in cols:
+                select_cols.append("worktree_status")
+            if "status_badge" in cols:
+                select_cols.append("status_badge")
+            if requested is None:
+                rows = conn.execute(
+                    f"SELECT {', '.join(select_cols)} FROM sessions").fetchall()
+            else:
+                chunks = [requested[i:i + 400]
+                          for i in range(0, len(requested), 400)]
+                rows = []
+                for chunk in chunks:
+                    marks = ",".join("?" for _ in chunk)
+                    rows.extend(conn.execute(
+                        f"SELECT {', '.join(select_cols)} FROM sessions"
+                        f" WHERE session_id IN ({marks})", chunk).fetchall())
+            out: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                sid = str(row["session_id"])
+                meta = self._loads(row["metadata_json"])
+                out[sid] = {
+                    "turn_count": 0,
+                    "model": str(meta.get("model") or ""),
+                    "worktree_status": (str(row["worktree_status"] or "")
+                                        if "worktree_status" in cols else ""),
+                    "status_badge": (str(row["status_badge"] or "")
+                                     if "status_badge" in cols else ""),
+                }
+            if not out:
+                return out
+            # turn counts (one grouped query per chunk / all)
+            try:
+                if requested is None:
+                    count_rows = conn.execute(
+                        "SELECT session_id, COUNT(*) AS n FROM turns"
+                        " GROUP BY session_id").fetchall()
+                else:
+                    count_rows = []
+                    ids = list(out.keys())
+                    for chunk in [ids[i:i + 400]
+                                  for i in range(0, len(ids), 400)]:
+                        marks = ",".join("?" for _ in chunk)
+                        count_rows.extend(conn.execute(
+                            "SELECT session_id, COUNT(*) AS n FROM turns"
+                            f" WHERE session_id IN ({marks})"
+                            " GROUP BY session_id", chunk).fetchall())
+                for row in count_rows:
+                    sid = str(row["session_id"])
+                    if sid in out:
+                        out[sid]["turn_count"] = int(row["n"] or 0)
+            except sqlite3.Error:
+                pass
+            # latest nonempty turn model (ordered ascending; last write wins)
+            try:
+                if requested is None:
+                    model_rows = conn.execute(
+                        "SELECT session_id, model FROM turns"
+                        " WHERE model <> ''"
+                        " ORDER BY created_at ASC, rowid ASC").fetchall()
+                else:
+                    model_rows = []
+                    ids = list(out.keys())
+                    for chunk in [ids[i:i + 400]
+                                  for i in range(0, len(ids), 400)]:
+                        marks = ",".join("?" for _ in chunk)
+                        model_rows.extend(conn.execute(
+                            "SELECT session_id, model FROM turns"
+                            " WHERE model <> ''"
+                            f" AND session_id IN ({marks})"
+                            " ORDER BY created_at ASC, rowid ASC",
+                            chunk).fetchall())
+                for row in model_rows:
+                    sid = str(row["session_id"])
+                    if sid in out and str(row["model"] or "").strip():
+                        out[sid]["model"] = str(row["model"]).strip()
+            except sqlite3.Error:
+                pass
+        return out
 
     # -- metadata mutations ------------------------------------------------
     def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
@@ -2619,8 +3562,10 @@ class SessionStore(SQLiteStore):
     # -- full-text search --------------------------------------------------
     def search(self, query: str, *, limit: int = 20,
                include_archived: bool = False, git_branch: str = "",
-               pr_url: str = "") -> list[SearchHit]:
-        """FTS5 search over turn content plus session-title matching.
+               pr_url: str = "", folder: str | None = None,
+               tag: str = "", model: str = "") -> list[SearchHit]:
+        """FTS5 search over turn content plus session title/folder/tag/branch/
+        model matching.
 
         Returns `SearchHit` records with a bounded (<= 200 char) redacted
         snippet. When FTS5 is unavailable the same query degrades to a
@@ -2631,11 +3576,34 @@ class SessionStore(SQLiteStore):
         limit = max(1, int(limit or 20))
         branch = str(git_branch or "").strip()
         pr = str(pr_url or "").strip()
+        tag_filter = self._clean_tag(tag).casefold() if str(tag or "").strip() else ""
+        model_filter = str(model or "").strip().casefold()
         with self._lock:
+            allowed = self._search_scope_ids_locked(
+                include_archived, branch, pr, folder, tag_filter, model_filter)
+            if allowed is not None and not allowed:
+                return []
             if self._fts5_enabled:
-                hits = self._search_fts5(q, limit, include_archived, branch, pr)
+                hits = self._search_fts5(
+                    q, limit, include_archived, branch, pr, folder=folder,
+                    allowed_ids=allowed)
             else:
-                hits = self._search_like(q, limit, include_archived, branch, pr)
+                hits = self._search_like(
+                    q, limit, include_archived, branch, pr, folder=folder,
+                    allowed_ids=allowed)
+            if hits:
+                ids = list({h.session_id for h in hits})
+                turn_models = self._latest_turn_models_locked(ids)
+                updated_hits = []
+                for h in hits:
+                    model_val = turn_models.get(h.session_id) or (
+                        str(h.metadata.get("model") or "")
+                        if isinstance(h.metadata, dict) else "")
+                    if model_val and model_val != h.model:
+                        updated_hits.append(replace(h, model=model_val))
+                    else:
+                        updated_hits.append(h)
+                hits = updated_hits
         return hits
 
     @staticmethod
@@ -2652,7 +3620,9 @@ class SessionStore(SQLiteStore):
             return text
         return text[:limit].rstrip() + "…"
 
-    def _session_filters(self, include_archived: bool, branch: str, pr: str
+    def _session_filters(self, include_archived: bool, branch: str, pr: str,
+                         folder: str | None = None,
+                         allowed_ids: set[str] | list[str] | None = None
                          ) -> tuple[str, list[Any]]:
         """Shared WHERE fragment + params for search queries (sessions alias)."""
         where: list[str] = []
@@ -2665,17 +3635,157 @@ class SessionStore(SQLiteStore):
         if pr:
             where.append("s.pr_url = ?")
             params.append(pr)
+        if folder is not None:
+            wanted_folder = self._clean_folder_name(folder)
+            if self._has_session_column("folder_name"):
+                where.append("s.folder_name = ?")
+                params.append(wanted_folder)
+            elif wanted_folder:
+                where.append("0 = 1")
+        if allowed_ids is not None:
+            ids = sorted({str(v) for v in allowed_ids if str(v)})
+            if not ids:
+                where.append("0 = 1")
+            else:
+                or_parts: list[str] = []
+                for i in range(0, len(ids), 400):
+                    chunk = ids[i:i + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    or_parts.append(f"s.session_id IN ({marks})")
+                    params.extend(chunk)
+                where.append("(" + " OR ".join(or_parts) + ")")
         clause = (" AND " + " AND ".join(where)) if where else ""
         return clause, params
 
+    def _latest_turn_models_locked(self, session_ids: list[str]
+                                   ) -> dict[str, str]:
+        if not session_ids or self._conn is None:
+            return {}
+        models: dict[str, str] = {}
+        for i in range(0, len(session_ids), 400):
+            chunk = session_ids[i:i + 400]
+            marks = ",".join("?" for _ in chunk)
+            try:
+                rows = self._conn.execute(
+                    "SELECT session_id, model FROM turns"
+                    f" WHERE model <> '' AND session_id IN ({marks})"
+                    " ORDER BY created_at ASC, rowid ASC", chunk).fetchall()
+            except sqlite3.Error:
+                return models
+            for row in rows:
+                model = str(row["model"] or "").strip()
+                if model:
+                    models[str(row["session_id"])] = model
+        return models
+
+    def _search_scope_ids_locked(self, include_archived: bool, branch: str,
+                                 pr: str, folder: str | None,
+                                 tag_filter: str, model_filter: str
+                                 ) -> set[str] | None:
+        """Resolve tag/model filters to a bounded session-id allow-list."""
+        if not tag_filter and not model_filter:
+            return None
+        cols = self._session_columns
+        select_cols = ["session_id", "metadata_json"]
+        if "tags_json" in cols:
+            select_cols.append("tags_json")
+        where: list[str] = []
+        params: list[Any] = []
+        if not include_archived:
+            where.append("archived = 0")
+        if branch:
+            where.append("git_branch = ?")
+            params.append(branch)
+        if pr:
+            where.append("pr_url = ?")
+            params.append(pr)
+        if folder is not None:
+            wanted_folder = self._clean_folder_name(folder)
+            if "folder_name" in cols:
+                where.append("folder_name = ?")
+                params.append(wanted_folder)
+            elif wanted_folder:
+                return set()
+        sql = f"SELECT {', '.join(select_cols)} FROM sessions"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            return set()
+        candidates: list[tuple[str, str, tuple[str, ...]]] = []
+        for row in rows:
+            sid = str(row["session_id"])
+            tags = (self._parse_tags(row["tags_json"])
+                    if "tags_json" in cols else ())
+            if tag_filter and tag_filter not in {
+                    t.casefold() for t in tags}:
+                continue
+            meta_model = ""
+            try:
+                meta = self._loads(row["metadata_json"])
+                meta_model = str(meta.get("model") or "").strip()
+            except Exception:
+                meta_model = ""
+            candidates.append((sid, meta_model, tags))
+        if not model_filter:
+            return {sid for sid, _m, _t in candidates}
+        turn_models = self._latest_turn_models_locked(
+            [sid for sid, _m, _t in candidates])
+        return {
+            sid for sid, meta_model, _t in candidates
+            if self._model_matches(
+                turn_models.get(sid) or meta_model, model_filter)
+        }
+
+    def _hit_from_session_row(self, r: sqlite3.Row, *, turn_id: str = "",
+                              role: str = "title", snippet: str = "",
+                              rank: float = 0.0) -> SearchHit:
+        keys = set(r.keys())
+        tags = (self._parse_tags(r["tags_json"])
+                if "tags_json" in keys else ())
+        metadata = self._loads(
+            r["metadata_json"] if "metadata_json" in keys else "{}")
+        return SearchHit(
+            session_id=str(r["session_id"]),
+            title=str(r["title"]),
+            project_root=str(r["project_root"]),
+            mode=str(r["mode"]),
+            git_branch=str(r["git_branch"]),
+            pr_url=str(r["pr_url"]),
+            pinned=bool(r["pinned"]),
+            archived=bool(r["archived"]),
+            updated_at=float(r["updated_at"]),
+            turn_id=turn_id,
+            role=role,
+            snippet=snippet,
+            rank=rank,
+            metadata=metadata,
+            folder_name=(str(r["folder_name"] or "")
+                         if "folder_name" in keys else ""),
+            tags=tags,
+            model=str(metadata.get("model") or ""),
+            parent_session_id=(str(r["parent_session_id"] or "")
+                               if "parent_session_id" in keys else ""),
+            worktree_path=(str(r["worktree_path"] or "")
+                           if "worktree_path" in keys else ""),
+            worktree_status=(str(r["worktree_status"] or "")
+                             if "worktree_status" in keys else ""),
+            status_badge=(str(r["status_badge"] or "")
+                          if "status_badge" in keys else ""),
+        )
+
     def _search_fts5(self, q: str, limit: int, include_archived: bool,
-                     branch: str, pr: str) -> list[SearchHit]:
-        clause, params = self._session_filters(include_archived, branch, pr)
+                     branch: str, pr: str, folder: str | None = None,
+                     allowed_ids: set[str] | list[str] | None = None
+                     ) -> list[SearchHit]:
+        clause, params = self._session_filters(
+            include_archived, branch, pr, folder=folder,
+            allowed_ids=allowed_ids)
         match = self._fts5_match(q)
         sql = (
-            "SELECT t.turn_id, t.role, s.session_id, s.title,"
-            " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
-            " s.archived, s.updated_at, s.metadata_json, bm25(turns_fts) AS rank,"
+            "SELECT t.turn_id, t.role AS turn_role, s.*,"
+            " bm25(turns_fts) AS rank,"
             " snippet(turns_fts, 3, '', '', '…', 24) AS snip"
             " FROM turns_fts"
             " JOIN turns t ON t.turn_id = turns_fts.turn_id"
@@ -2684,98 +3794,110 @@ class SessionStore(SQLiteStore):
             " ORDER BY rank ASC LIMIT ?")
         rows = self._conn.execute(sql, [match, *params, limit]).fetchall()
         hits = [
-            SearchHit(
-                session_id=str(r["session_id"]),
-                title=str(r["title"]),
-                project_root=str(r["project_root"]),
-                mode=str(r["mode"]),
-                git_branch=str(r["git_branch"]),
-                pr_url=str(r["pr_url"]),
-                pinned=bool(r["pinned"]),
-                archived=bool(r["archived"]),
-                updated_at=float(r["updated_at"]),
+            self._hit_from_session_row(
+                r,
                 turn_id=str(r["turn_id"]),
-                role=str(r["role"]),
+                role=str(r["turn_role"]),
                 snippet=self._redact(self._bounded_snippet(r["snip"])),
                 rank=float(r["rank"] or 0.0),
-                metadata=self._loads(r["metadata_json"]),
             )
             for r in rows
         ]
-        hits.extend(self._search_titles(q, limit, include_archived, branch, pr,
-                                         seen={h.session_id for h in hits}))
+        hits.extend(self._search_titles(
+            q, limit, include_archived, branch, pr, folder=folder,
+            allowed_ids=allowed_ids, seen={h.session_id for h in hits}))
         return hits
 
     def _search_titles(self, q: str, limit: int, include_archived: bool,
                        branch: str, pr: str,
-                       seen: set[str] | None = None) -> list[SearchHit]:
+                       seen: set[str] | None = None,
+                       folder: str | None = None,
+                       allowed_ids: set[str] | list[str] | None = None
+                       ) -> list[SearchHit]:
         seen = seen or set()
-        clause, params = self._session_filters(include_archived, branch, pr)
+        clause, params = self._session_filters(
+            include_archived, branch, pr, folder=folder,
+            allowed_ids=allowed_ids)
         needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%") \
                      .replace("_", "\\_") + "%"
-        sql = ("SELECT * FROM sessions s WHERE s.title LIKE ? ESCAPE '\\'"
-               f"{clause}"
+        cols = self._session_columns
+        like_parts = ["s.title LIKE ? ESCAPE '\\'"]
+        if "folder_name" in cols:
+            like_parts.append("s.folder_name LIKE ? ESCAPE '\\'")
+        if "tags_json" in cols:
+            like_parts.append("s.tags_json LIKE ? ESCAPE '\\'")
+        like_parts.extend([
+            "s.git_branch LIKE ? ESCAPE '\\'",
+            "s.pr_url LIKE ? ESCAPE '\\'",
+            "s.metadata_json LIKE ? ESCAPE '\\'",
+            "EXISTS (SELECT 1 FROM turns mt WHERE mt.session_id = s.session_id"
+            " AND mt.model LIKE ? ESCAPE '\\')",
+        ])
+        match_clause = "(" + " OR ".join(like_parts) + ")"
+        sql = (f"SELECT s.* FROM sessions s WHERE {match_clause}{clause}"
                " ORDER BY s.pinned DESC, s.updated_at DESC, s.rowid DESC"
                " LIMIT ?")
-        rows = self._conn.execute(sql, [needle, *params, limit]).fetchall()
+        rows = self._conn.execute(
+            sql, [needle] * len(like_parts) + [*params, limit]).fetchall()
         hits: list[SearchHit] = []
         for r in rows:
             sid = str(r["session_id"])
             if sid in seen:
                 continue
-            hits.append(SearchHit(
-                session_id=sid,
-                title=str(r["title"]),
-                project_root=str(r["project_root"]),
-                mode=str(r["mode"]),
-                git_branch=str(r["git_branch"]),
-                pr_url=str(r["pr_url"]),
-                pinned=bool(r["pinned"]),
-                archived=bool(r["archived"]),
-                updated_at=float(r["updated_at"]),
+            keys = set(r.keys())
+            snippet_source = str(r["title"] or "")
+            q_low = q.casefold()
+            candidates = [snippet_source]
+            if "folder_name" in keys:
+                candidates.append(str(r["folder_name"] or ""))
+            if "tags_json" in keys:
+                candidates.append(" ".join(self._parse_tags(r["tags_json"])))
+            candidates.extend([
+                str(r["git_branch"] or ""),
+                str(r["metadata_json"] or ""),
+            ])
+            for cand in candidates:
+                if cand and q_low in cand.casefold():
+                    snippet_source = cand
+                    break
+            hits.append(self._hit_from_session_row(
+                r,
                 turn_id="",
                 role="title",
-                snippet=self._redact(self._bounded_snippet(r["title"])),
+                snippet=self._redact(self._bounded_snippet(snippet_source)),
                 rank=0.0,
-                metadata=self._loads(r["metadata_json"]),
             ))
         return hits
 
     def _search_like(self, q: str, limit: int, include_archived: bool,
-                     branch: str, pr: str) -> list[SearchHit]:
-        clause, params = self._session_filters(include_archived, branch, pr)
+                     branch: str, pr: str, folder: str | None = None,
+                     allowed_ids: set[str] | list[str] | None = None
+                     ) -> list[SearchHit]:
+        clause, params = self._session_filters(
+            include_archived, branch, pr, folder=folder,
+            allowed_ids=allowed_ids)
         needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%") \
                      .replace("_", "\\_") + "%"
-        sql = ("SELECT t.turn_id, t.role, t.content, s.session_id, s.title,"
-               " s.project_root, s.mode, s.git_branch, s.pr_url, s.pinned,"
-               " s.archived, s.updated_at, s.metadata_json"
+        sql = ("SELECT t.turn_id, t.role AS turn_role, t.content, s.*"
                " FROM turns t JOIN sessions s ON s.session_id = t.session_id"
                f" WHERE t.content LIKE ? ESCAPE '\\'{clause}"
                " ORDER BY s.pinned DESC, s.updated_at DESC, t.rowid DESC"
                " LIMIT ?")
         rows = self._conn.execute(sql, [needle, *params, limit]).fetchall()
         hits = [
-            SearchHit(
-                session_id=str(r["session_id"]),
-                title=str(r["title"]),
-                project_root=str(r["project_root"]),
-                mode=str(r["mode"]),
-                git_branch=str(r["git_branch"]),
-                pr_url=str(r["pr_url"]),
-                pinned=bool(r["pinned"]),
-                archived=bool(r["archived"]),
-                updated_at=float(r["updated_at"]),
+            self._hit_from_session_row(
+                r,
                 turn_id=str(r["turn_id"]),
-                role=str(r["role"]),
+                role=str(r["turn_role"]),
                 snippet=self._redact(self._bounded_snippet(
                     self._make_snippet(str(r["content"]), q))),
                 rank=0.0,
-                metadata=self._loads(r["metadata_json"]),
             )
             for r in rows
         ]
-        hits.extend(self._search_titles(q, limit, include_archived, branch, pr,
-                                         seen={h.session_id for h in hits}))
+        hits.extend(self._search_titles(
+            q, limit, include_archived, branch, pr, folder=folder,
+            allowed_ids=allowed_ids, seen={h.session_id for h in hits}))
         return hits
 
     @staticmethod
@@ -2908,10 +4030,19 @@ class SessionStore(SQLiteStore):
             " ON CONFLICT(session_id, branch_name) DO UPDATE SET"
             " head_turn_id = excluded.head_turn_id",
             (sid, branch, tid, now))
-        self._conn.execute(
-            "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
-            " updated_at = ? WHERE session_id = ?",
-            (tid, branch, now, sid))
+        current_title = str(sess_row["title"] or "").strip()
+        if role == "user" and not current_title and str(redacted).strip():
+            new_title = derive_session_title(redacted, fallback="Session",
+                                             max_len=48)
+            self._conn.execute(
+                "UPDATE sessions SET title = ?, head_turn_id = ?,"
+                " active_branch = ?, updated_at = ? WHERE session_id = ?",
+                (new_title, tid, branch, now, sid))
+        else:
+            self._conn.execute(
+                "UPDATE sessions SET head_turn_id = ?, active_branch = ?,"
+                " updated_at = ? WHERE session_id = ?",
+                (tid, branch, now, sid))
         row = self._conn.execute(
             "SELECT * FROM turns WHERE turn_id = ?", (tid,)).fetchone()
         return self._turn_from_row(row)  # type: ignore[return-value]
@@ -4094,10 +5225,16 @@ class SessionStore(SQLiteStore):
                 self._conn.execute(
                     "INSERT INTO sessions(session_id, project_root, title, mode,"
                     " active_branch, head_turn_id, created_at, updated_at,"
-                    " metadata_json) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                    " metadata_json, folder_name, tags_json,"
+                    " parent_session_id) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?,"
+                    " ?, ?, ?)",
                     (new_sid, src.project_root, new_title, src.mode,
                      _DEFAULT_BRANCH, _now(), _now(),
-                     self._redact_json(dict(src.metadata))))
+                     self._redact_json(dict(src.metadata)),
+                     str(getattr(src, "folder_name", "") or ""),
+                     json.dumps(list(getattr(src, "tags", ()) or ()),
+                                ensure_ascii=False),
+                     src.session_id))
                 self._conn.execute(
                     "INSERT INTO branches(session_id, branch_name, head_turn_id,"
                     " parent_branch, fork_turn_id, summary, worktree_path,"
@@ -4803,6 +5940,446 @@ class SessionStore(SQLiteStore):
     def _safe_branch_name(name: str) -> str:
         text = str(name or "").strip()
         return "".join(c if c.isalnum() or c in "-_." else "-" for c in text)
+
+
+def _rec_get(record: Any, name: str, default: Any = None) -> Any:
+    if isinstance(record, dict):
+        return record.get(name, default)
+    return getattr(record, name, default)
+
+
+def _status_group_key(record: Any) -> str:
+    archived = bool(_rec_get(record, "archived", False))
+    pinned = bool(_rec_get(record, "pinned", False))
+    badge = str(_rec_get(record, "status_badge", "") or "").strip().lower()
+    wt_status = str(_rec_get(record, "worktree_status", "") or "").strip().lower()
+    meta = _rec_get(record, "metadata", {}) or {}
+    status = ""
+    if isinstance(meta, dict):
+        status = str(meta.get("last_status") or meta.get("status") or "").strip().lower()
+    attention_statuses = {
+        "needs_attention", "attention", "failed", "fail", "error", "blocked",
+        "waiting_permission", "waiting_review", "waiting_subagent", "paused",
+        "paused_rate_limit", "cancelled", "canceled", "stopped", "timeout",
+    }
+    benign_badges = {
+        "", "ok", "none", "normal", "active", "running", "done", "idle",
+    }
+    badge_attention = bool(badge) and badge not in benign_badges
+    needs_attention = (
+        badge_attention
+        or status in attention_statuses
+        or wt_status in {"dirty", "missing", "error", "stale", "failed", "blocked"}
+    )
+    if archived:
+        return "archived"
+    if pinned:
+        return "pinned"
+    if needs_attention:
+        return "needs_attention"
+    return "active"
+
+
+def group_sessions(records: Any, group_by: str = "folder") -> list[dict]:
+    """Group session records for organized listing.
+
+    Returns ``[{key, label, sessions}, ...]``. Supported ``group_by`` values:
+    ``folder``, ``project``, ``status`` and ``tag``. Status groups are ordered
+    ``Pinned``, ``Needs Attention``, ``Active``, ``Archived`` with archived
+    last and pinned first; every session appears in exactly one status group.
+    """
+    items = list(records or ())
+    mode = str(group_by or "folder").strip().lower() or "folder"
+    if mode not in ("folder", "project", "status", "tag"):
+        mode = "folder"
+    if mode == "status":
+        specs = (
+            ("pinned", "Pinned"),
+            ("needs_attention", "Needs Attention"),
+            ("active", "Active"),
+            ("archived", "Archived"),
+        )
+        buckets: dict[str, list[Any]] = {key: [] for key, _label in specs}
+        for rec in items:
+            buckets[_status_group_key(rec)].append(rec)
+        return [
+            {"key": key, "label": label, "sessions": buckets[key]}
+            for key, label in specs if buckets[key]
+        ]
+    if mode == "project":
+        buckets_map: dict[str, list[Any]] = {}
+        for rec in items:
+            root = str(_rec_get(rec, "project_root", "") or "")
+            buckets_map.setdefault(root, []).append(rec)
+        groups = []
+        for key in sorted(buckets_map, key=lambda k: (k == "", k.casefold())):
+            label = Path(key).name if key else "Global"
+            if key and not label:
+                label = key
+            groups.append({"key": key, "label": label,
+                           "sessions": buckets_map[key]})
+        return groups
+    if mode == "tag":
+        buckets_map = {}
+        for rec in items:
+            raw_tags = _rec_get(rec, "tags", ()) or ()
+            if isinstance(raw_tags, str):
+                raw_tags = [raw_tags]
+            tags = []
+            for tag in raw_tags:
+                text = str(tag or "").strip()
+                if text and text not in tags:
+                    tags.append(text)
+            if not tags:
+                buckets_map.setdefault("", []).append(rec)
+            else:
+                for tag in tags:
+                    buckets_map.setdefault(tag, []).append(rec)
+        groups = []
+        for key in sorted(buckets_map, key=lambda k: (k == "", k.casefold())):
+            label = key if key else "Untagged"
+            groups.append({"key": key, "label": label,
+                           "sessions": buckets_map[key]})
+        return groups
+    # folder
+    buckets_map = {}
+    for rec in items:
+        folder = str(_rec_get(rec, "folder_name",
+                             _rec_get(rec, "folder", "")) or "").strip()
+        buckets_map.setdefault(folder, []).append(rec)
+    groups = []
+    for key in sorted(buckets_map, key=lambda k: (k == "", k.casefold())):
+        label = key if key else "Unfiled"
+        groups.append({"key": key, "label": label,
+                       "sessions": buckets_map[key]})
+    return groups
+
+
+def _path_size(path: Path) -> int:
+    total = 0
+    try:
+        if path.is_symlink() or path.is_file():
+            return int(path.lstat().st_size) if path.is_file() else 0
+        for base, dirs, files in os.walk(path, followlinks=False):
+            base_p = Path(base)
+            for name in files:
+                fp = base_p / name
+                try:
+                    if fp.is_symlink():
+                        continue
+                    total += int(fp.lstat().st_size)
+                except OSError:
+                    continue
+            dirs[:] = [d for d in dirs
+                       if not (base_p / d).is_symlink()]
+    except OSError:
+        return total
+    return total
+
+
+def _worktree_has_live_owner(child: Path) -> bool:
+    try:
+        state_root = child / ".pedacito" / "sessions_state"
+        if not state_root.is_dir():
+            return False
+        from . import worktree as wt
+        for owner_file in state_root.glob("*/owner.pid"):
+            try:
+                data = json.loads(owner_file.read_text(encoding="utf-8"))
+                pid = int(data.get("pid") or 0)
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if pid > 0 and wt.is_pid_alive(pid):
+                return True
+    except (OSError, ImportError):
+        return False
+    return False
+
+
+def _worktree_dirty(child: Path) -> bool:
+    try:
+        from . import worktree as wt
+        return bool(wt.is_dirty(child))
+    except Exception:
+        pass
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["git", "-C", str(child), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=15, check=False)
+        if proc.returncode == 0:
+            return bool(proc.stdout.strip())
+    except Exception:
+        pass
+    return False
+
+
+def hygiene_cleanup(root: Path | str | None, *, dry_run: bool = True,
+                    session_ids: Any = None,
+                    scratch_max_age_days: int = 7) -> dict[str, Any]:
+    """Safely clean stale `.pedacito/` scratch artifacts and orphan worktrees.
+
+    Dry by default: ``dry_run=True`` performs no filesystem or DB writes and
+    reports the exact work an apply pass would do. Dirty, active/owned or
+    session-linked worktrees are never touched; symlinks/junctions are skipped;
+    all paths stay confined to ``<root>/.pedacito``.
+    """
+    report: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "worktrees_removed": 0,
+        "worktrees_kept": 0,
+        "artifacts_removed": 0,
+        "bytes_freed": 0,
+        "candidates": [],
+    }
+    root_path = _resolved(root)
+    if root_path is None:
+        return report
+    try:
+        from . import security
+    except ImportError:
+        security = None  # type: ignore[assignment]
+    dot_dir = root_path / ".pedacito"
+    try:
+        if not dot_dir.exists():
+            return report
+        if (dot_dir.is_symlink()
+                or (security is not None
+                    and security.is_junction_or_reparse(dot_dir))):
+            return report
+        dot_real = dot_dir.resolve()
+        if not dot_real.is_relative_to(root_path):
+            return report
+    except OSError:
+        return report
+
+    # Resolve protected/linked worktree paths from the project's store
+    # (read-only open: never creates `.pedacito/` or mutates the DB).
+    linked_paths: set[str] = set()
+    explicit_ids: set[str] = set()
+    if session_ids is not None:
+        if isinstance(session_ids, str):
+            session_ids = [session_ids]
+        try:
+            explicit_ids = {str(v).strip() for v in session_ids
+                            if str(v).strip()}
+        except TypeError:
+            explicit_ids = set()
+    db_path = state_dir(root_path, DB_NAME)
+    if db_path.exists():
+        sidecars = [Path(str(db_path) + s) for s in ("-wal", "-shm")]
+        sidecars_existed = {p: p.exists() for p in sidecars}
+        try:
+            with SessionStore(root_path, read_only=True) as store:
+                if not store.missing:
+                    with store._lock:
+                        if store._has_session_column("worktree_path"):
+                            rows = store._conn.execute(
+                                "SELECT session_id, worktree_path FROM sessions"
+                                " WHERE worktree_path <> ''").fetchall()
+                            for row in rows:
+                                wp = str(row["worktree_path"] or "").strip()
+                                if not wp:
+                                    continue
+                                safe_wp = _resolved(wp)
+                                if safe_wp is not None:
+                                    linked_paths.add(safe_wp.as_posix())
+                        try:
+                            brows = store._conn.execute(
+                                "SELECT worktree_path FROM branches"
+                                " WHERE worktree_path <> ''").fetchall()
+                            for row in brows:
+                                wp = str(row["worktree_path"] or "").strip()
+                                if wp:
+                                    safe_wp = _resolved(wp)
+                                    if safe_wp is not None:
+                                        linked_paths.add(safe_wp.as_posix())
+                        except sqlite3.Error:
+                            pass
+                    if explicit_ids:
+                        for sid in explicit_ids:
+                            rec = store.get_session(sid)
+                            if rec is not None and getattr(rec, "worktree_path", ""):
+                                wp = _resolved(rec.worktree_path)
+                                if wp is not None:
+                                    linked_paths.add(wp.as_posix())
+        except Exception:
+            pass
+        finally:
+            # A read-only SQLite connection may create empty -wal/-shm
+            # sidecars; remove ones we created so a dry run mutates nothing.
+            for path in sidecars:
+                if sidecars_existed.get(path):
+                    continue
+                try:
+                    if path.exists():
+                        path.unlink()
+                except OSError:
+                    pass
+
+    now_ts = _now()
+    # --- stale scratch artifacts (.log/.tmp/.lock) -----------------------
+    try:
+        days = max(0.0, float(scratch_max_age_days or 0))
+    except (TypeError, ValueError):
+        days = 0.0
+    scratch_dir = dot_dir / "scratch"
+    try:
+        scratch_ok = (
+            days > 0 and scratch_dir.exists()
+            and not scratch_dir.is_symlink()
+            and not (security is not None
+                     and security.is_junction_or_reparse(scratch_dir))
+        )
+        if scratch_ok:
+            scratch_real = scratch_dir.resolve()
+            scratch_ok = (scratch_real.is_relative_to(dot_real)
+                          and scratch_real.is_relative_to(root_path))
+    except OSError:
+        scratch_ok = False
+    if scratch_ok:
+        cutoff = now_ts - days * 86400
+        seen_artifacts: set[str] = set()
+        for pattern in ("*.log", "*.tmp", "*.lock"):
+            try:
+                matched = sorted(scratch_dir.glob(pattern))
+            except OSError:
+                matched = []
+            for path in matched:
+                key = str(path)
+                if key in seen_artifacts:
+                    continue
+                seen_artifacts.add(key)
+                try:
+                    if (path.is_symlink()
+                            or (security is not None
+                                and security.is_junction_or_reparse(path))):
+                        continue
+                    resolved = path.resolve()
+                    if (not resolved.is_relative_to(scratch_real)
+                            or not resolved.is_file()):
+                        continue
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff:
+                    continue
+                size = int(st.st_size)
+                removed = True
+                if not dry_run:
+                    try:
+                        resolved.unlink()
+                    except OSError:
+                        removed = False
+                if not removed:
+                    continue
+                report["artifacts_removed"] += 1
+                report["bytes_freed"] += size
+                report["candidates"].append({
+                    "kind": "artifact",
+                    "path": str(resolved),
+                    "action": "remove",
+                    "reason": "stale_scratch",
+                    "bytes": size,
+                })
+
+    # --- orphaned .pedacito/worktrees/* ----------------------------------
+    wt_dir = dot_dir / "worktrees"
+    try:
+        wt_ok = (
+            wt_dir.exists() and not wt_dir.is_symlink()
+            and not (security is not None
+                     and security.is_junction_or_reparse(wt_dir))
+        )
+        if wt_ok:
+            wt_real = wt_dir.resolve()
+            wt_ok = (wt_real.is_relative_to(dot_real)
+                     and wt_real.is_relative_to(root_path))
+    except OSError:
+        wt_ok = False
+    if wt_ok:
+        try:
+            children = sorted(wt_dir.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                unsafe = (
+                    child.is_symlink()
+                    or (security is not None
+                        and security.is_junction_or_reparse(child))
+                )
+                if unsafe:
+                    report["worktrees_kept"] += 1
+                    report["candidates"].append({
+                        "kind": "worktree",
+                        "path": str(child),
+                        "action": "keep",
+                        "reason": "symlink_or_junction",
+                        "bytes": 0,
+                    })
+                    continue
+                if not child.is_dir():
+                    continue
+                resolved_child = child.resolve()
+                if (resolved_child.parent != wt_real
+                        or not resolved_child.is_relative_to(dot_real)
+                        or not resolved_child.is_relative_to(root_path)):
+                    report["worktrees_kept"] += 1
+                    report["candidates"].append({
+                        "kind": "worktree",
+                        "path": str(child),
+                        "action": "keep",
+                        "reason": "outside_pedacito",
+                        "bytes": 0,
+                    })
+                    continue
+            except OSError:
+                continue
+            reason = ""
+            if resolved_child.as_posix() in linked_paths:
+                reason = "linked_session"
+            elif _worktree_dirty(resolved_child):
+                reason = "dirty"
+            elif _worktree_has_live_owner(resolved_child):
+                reason = "active_owner"
+            if reason:
+                report["worktrees_kept"] += 1
+                report["candidates"].append({
+                    "kind": "worktree",
+                    "path": str(resolved_child),
+                    "action": "keep",
+                    "reason": reason,
+                    "bytes": _path_size(resolved_child),
+                })
+                continue
+            size = _path_size(resolved_child)
+            removed = True
+            if not dry_run:
+                try:
+                    shutil.rmtree(resolved_child)
+                except OSError:
+                    removed = False
+            if not removed:
+                report["worktrees_kept"] += 1
+                report["candidates"].append({
+                    "kind": "worktree",
+                    "path": str(resolved_child),
+                    "action": "keep",
+                    "reason": "remove_failed",
+                    "bytes": size,
+                })
+                continue
+            report["worktrees_removed"] += 1
+            report["bytes_freed"] += size
+            report["candidates"].append({
+                "kind": "worktree",
+                "path": str(resolved_child),
+                "action": "remove",
+                "reason": "orphaned",
+                "bytes": size,
+            })
+    return report
 
 
 def _resolved(root: Path | str | None) -> Path | None:

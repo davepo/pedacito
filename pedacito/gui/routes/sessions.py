@@ -154,28 +154,107 @@ def _parse_int_param(raw: str, default: int, *, minimum: int, maximum: int) -> i
     return max(minimum, min(maximum, v))
 
 
-def _sessions_tree(q, body=None):
-    """`GET /api/sessions`: the SessionStore session tree (or list) with
-    archived filtering and pagination beyond 100."""
+def _q_opt(query, key: str) -> str | None:
+    """Return the raw first value for `key` when the parameter is present."""
+    if not query or key not in query:
+        return None
+    vals = query.get(key) or []
+    if not vals:
+        return ""
+    return str(vals[0])
+
+
+def _truthy(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "apply", "all", "only", "archived"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def _annotate_fork_links(rows: list[dict]) -> None:
+    """Add nested parent/fork linkage fields to summary rows (additive)."""
+    by_id = {str(r.get("session_id") or ""): r for r in rows}
+    children: dict[str, list[str]] = {}
+    for row in rows:
+        parent = str(row.get("parent_session_id") or "").strip()
+        if parent:
+            children.setdefault(parent, []).append(str(row.get("session_id") or ""))
+    for row in rows:
+        sid = str(row.get("session_id") or "")
+        child_ids = [cid for cid in children.get(sid, []) if cid]
+        row["child_session_ids"] = child_ids
+        row["child_count"] = len(child_ids)
+        row["children"] = [by_id[cid] for cid in child_ids if cid in by_id]
+        parent = str(row.get("parent_session_id") or "").strip()
+        row["is_child"] = bool(parent)
+        row["is_fork"] = bool(parent) and not bool(row.get("is_subagent"))
+
+
+def _sessions_list_payload(query, *, force_group: str | None = None):
     from .. import session_store
     root = _project_root()
     archived_mode, include_archived, only_archived = _parse_archived_filter(
-        _q1(q, "archived", "0"))
-    limit = _parse_int_param(_q1(q, "limit", "100"), 100, minimum=1, maximum=1000)
-    offset_raw = _q1(q, "offset", "")
+        _q1(query, "archived", "0"))
+    limit = _parse_int_param(_q1(query, "limit", "100"), 100, minimum=1, maximum=1000)
+    offset_raw = _q1(query, "offset", "")
     if offset_raw:
         offset = _parse_int_param(offset_raw, 0, minimum=0, maximum=100_000)
     else:
-        page = _parse_int_param(_q1(q, "page", "1"), 1, minimum=1, maximum=10_000)
+        page = _parse_int_param(_q1(query, "page", "1"), 1, minimum=1, maximum=10_000)
         offset = (page - 1) * limit
+    group_raw = (_q1(query, "group").strip()
+                 or _q1(query, "group_by").strip())
+    if force_group is not None:
+        group_name = group_raw.lower() or force_group
+    else:
+        group_name = group_raw.lower()
+    if group_name and group_name not in ("folder", "project", "status", "tag"):
+        return 400, {"ok": False,
+                     "detail": f"unknown group_by {group_name!r}; "
+                               "use folder, project, status or tag"}
+    folder_opt = _q_opt(query, "folder")
+    if folder_opt is not None:
+        folder_opt = folder_opt.strip()
+        if folder_opt == "__unfiled__":
+            folder_opt = ""
+    tag = _q1(query, "tag").strip()
+    branch = (_q1(query, "branch").strip()
+              or _q1(query, "git_branch").strip())
+    model = _q1(query, "model").strip()
+    qtext = _q1(query, "q").strip()
+    pinned_present = bool(query and query.get("pinned"))
+    pinned_true = pinned_present and _truthy(_q1(query, "pinned", "0"))
+    pinned_false = pinned_present and not pinned_true
     try:
         with session_store.SessionStore(root, read_only=True) as store:
-            sid = str((((q or {}).get("id") or (q or {}).get("session") or [""])[0]) or "")
+            sid = str((((query or {}).get("id")
+                        or (query or {}).get("session") or [""])[0]) or "")
             fetch_cap = max(offset + limit + 1, 10000 if only_archived else 5000)
             all_sessions = store.list_sessions(
-                limit=fetch_cap, include_archived=include_archived)
+                limit=fetch_cap, include_archived=include_archived,
+                pinned_only=pinned_true, git_branch=branch,
+                folder=folder_opt, tag=tag, model=model)
+            if pinned_false:
+                all_sessions = [s for s in all_sessions if not s.pinned]
             if only_archived:
                 all_sessions = [s for s in all_sessions if s.archived]
+            if qtext:
+                hits = store.search(
+                    qtext, limit=10000,
+                    include_archived=(include_archived or only_archived),
+                    git_branch=branch, folder=folder_opt, tag=tag,
+                    model=model)
+                hit_ids = {h.session_id for h in hits}
+                all_sessions = [s for s in all_sessions
+                                if s.session_id in hit_ids]
             total = len(all_sessions)
             sessions = all_sessions[offset:offset + limit]
             has_more = (offset + limit) < total
@@ -190,9 +269,15 @@ def _sessions_tree(q, body=None):
                 latest = sessions[0]
                 target = latest.session_id
                 tree = store.render_tree(target, ascii_only=True)
-            session_rows = [_session_summary_dict(s) for s in sessions]
+            stats = (store.session_stats([s.session_id for s in sessions])
+                     if sessions else {})
+            session_rows = [
+                _session_summary_dict(s, stats.get(s.session_id))
+                for s in sessions
+            ]
             _resolve_legacy_subagent_parents(session_rows, sessions)
-            return 200, {
+            _annotate_fork_links(session_rows)
+            payload = {
                 "ok": True,
                 "root": "" if root is None else str(root),
                 "session_id": target,
@@ -206,8 +291,37 @@ def _sessions_tree(q, body=None):
                 "next_offset": (offset + limit) if has_more else None,
                 "archived": archived_mode,
             }
+            if group_name:
+                groups = session_store.group_sessions(sessions, group_name)
+                row_by_id = {r["session_id"]: r for r in session_rows}
+                payload["groups"] = [
+                    {
+                        "key": g["key"],
+                        "label": g["label"],
+                        "count": len(g["sessions"]),
+                        "sessions": [
+                            row_by_id[s.session_id]
+                            for s in g["sessions"]
+                            if s.session_id in row_by_id
+                        ],
+                    }
+                    for g in groups
+                ]
+                payload["group_by"] = group_name
+            return 200, payload
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_tree(q, body=None):
+    """`GET /api/sessions`: the SessionStore session tree (or list) with
+    archived filtering, organization filters and pagination beyond 100."""
+    return _sessions_list_payload(q)
+
+
+def _sessions_grouped(q, body=None):
+    """`GET /api/sessions/grouped`: grouped listing (default group=folder)."""
+    return _sessions_list_payload(q, force_group="folder")
 
 def _subagent_meta_fields(meta: dict | None) -> dict:
     """Structured subagent/parent metadata extracted from `metadata_json`."""
@@ -323,10 +437,41 @@ def _resolve_session_status(session_id: str, meta: dict | None) -> str:
     return gui_core.normalize_session_status(raw)
 
 
-def _session_summary_dict(s) -> dict:
+def _session_summary_dict(s, stats: dict | None = None) -> dict:
     """One SessionStore session as the GUI picker renders it (additive)."""
     meta = getattr(s, "metadata", None)
-    return {
+    st = stats if isinstance(stats, dict) else {}
+    raw_tags = getattr(s, "tags", ()) or ()
+    if isinstance(raw_tags, str):
+        tags = [t for t in (raw_tags.split(",") if "," in raw_tags
+                            else [raw_tags]) if str(t).strip()]
+    else:
+        try:
+            tags = [str(t) for t in raw_tags]
+        except TypeError:
+            tags = []
+    folder_name = str(getattr(s, "folder_name", "")
+                      or getattr(s, "folder", "") or "")
+    sub = _subagent_meta_fields(meta)
+    parent_sid = str(getattr(s, "parent_session_id", "") or "")
+    if not parent_sid:
+        parent_sid = str(sub.get("parent_session_id") or "")
+    meta_model = ""
+    if isinstance(meta, dict):
+        meta_model = str(meta.get("model") or "")
+    worktree_path = str(getattr(s, "worktree_path", "") or "")
+    worktree_status = str(
+        st.get("worktree_status")
+        or getattr(s, "worktree_status", "") or "")
+    status_badge = str(
+        st.get("status_badge")
+        or getattr(s, "status_badge", "") or "")
+    model = str(st.get("model") or meta_model or "")
+    try:
+        turn_count = int(st.get("turn_count") or 0)
+    except (TypeError, ValueError):
+        turn_count = 0
+    row = {
         "session_id": s.session_id,
         "title": s.title,
         "mode": s.mode,
@@ -340,8 +485,21 @@ def _session_summary_dict(s) -> dict:
         "pr_url": s.pr_url,
         "status": _resolve_session_status(s.session_id, meta),
         "review_ref": str((meta or {}).get("review_ref") or ""),
-        **_subagent_meta_fields(meta),
+        "folder": folder_name,
+        "folder_name": folder_name,
+        "tags": tags,
+        "parent_session_id": parent_sid,
+        "worktree_path": worktree_path,
+        "worktree_status": worktree_status,
+        "status_badge": status_badge,
+        "turn_count": turn_count,
+        "model": model,
     }
+    for key, value in sub.items():
+        if key == "parent_session_id":
+            continue
+        row[key] = value
+    return row
 
 def _sessions_handoff(sid: str, body: dict):
     """`POST /api/sessions/<id>/handoff`: build the Ask/Scratchpad handoff."""
@@ -377,13 +535,29 @@ def _sessions_search(query, body=None):
     if not q:
         return 400, {"ok": False, "detail": "A ?q= search query is required."}
     scope = _q1(query, "scope", "repo").strip() or "repo"
-    branch = _q1(query, "branch").strip()
+    branch = (_q1(query, "branch").strip()
+              or _q1(query, "git_branch").strip())
     pr = _q1(query, "pr").strip()
+    folder = _q_opt(query, "folder")
+    if folder is not None:
+        folder = folder.strip()
+        if folder == "__unfiled__":
+            folder = ""
+    tag = _q1(query, "tag").strip()
+    model = _q1(query, "model").strip()
+    project_root_raw = _q1(query, "project_root").strip()
     archived_mode, include_archived, only_archived = _parse_archived_filter(
         _q1(query, "archived", "0"))
     limit = _parse_int_param(_q1(query, "limit", "100"), 100, minimum=1, maximum=1000)
     offset = _parse_int_param(_q1(query, "offset", "0"), 0, minimum=0, maximum=100_000)
     root = _project_root()
+    want_root = None
+    if project_root_raw:
+        try:
+            root = Path(project_root_raw).expanduser().resolve()
+            want_root = root.resolve().as_posix()
+        except OSError:
+            root = project_root_raw
     try:
         roots = session_store.discover_stores(root, scope=scope)
         hits: list[dict] = []
@@ -391,17 +565,37 @@ def _sessions_search(query, body=None):
         fetch_cap = max(offset + limit + 1, 2000 if only_archived else 500)
         for r in roots:
             with session_store.SessionStore(r, read_only=True) as store:
-                for h in store.search(q, limit=fetch_cap,
-                                      include_archived=include_archived,
-                                      git_branch=branch, pr_url=pr):
+                raw_hits = []
+                for h in store.search(
+                        q, limit=fetch_cap,
+                        include_archived=include_archived,
+                        git_branch=branch, pr_url=pr,
+                        folder=folder, tag=tag, model=model):
                     if only_archived and not h.archived:
                         continue
+                    if want_root:
+                        try:
+                            hit_root = Path(h.project_root).resolve().as_posix()
+                        except (OSError, TypeError, ValueError):
+                            hit_root = str(h.project_root or "")
+                        if hit_root != want_root:
+                            continue
+                    raw_hits.append(h)
+                stats = (store.session_stats(
+                    list({h.session_id for h in raw_hits}))
+                    if raw_hits else {})
+                for h in raw_hits:
                     key = (h.session_id, h.turn_id, h.role)
                     if key in seen:
                         continue
                     seen.add(key)
                     h_meta = getattr(h, "metadata", None)
-                    hits.append({
+                    sub = _subagent_meta_fields(h_meta)
+                    parent_sid = str(getattr(h, "parent_session_id", "") or "")
+                    if not parent_sid:
+                        parent_sid = str(sub.get("parent_session_id") or "")
+                    st = stats.get(h.session_id) or {}
+                    row = {
                         "session_id": h.session_id,
                         "title": h.title,
                         "mode": h.mode,
@@ -416,11 +610,30 @@ def _sessions_search(query, body=None):
                         "snippet": h.snippet,
                         "rank": h.rank,
                         "status": _resolve_session_status(h.session_id, h_meta),
-                        **_subagent_meta_fields(h_meta),
-                    })
+                        "folder": getattr(h, "folder_name", ""),
+                        "folder_name": getattr(h, "folder_name", ""),
+                        "tags": list(getattr(h, "tags", ()) or ()),
+                        "model": (str(getattr(h, "model", "") or "")
+                                  or str(st.get("model") or "")),
+                        "parent_session_id": parent_sid,
+                        "worktree_path": str(getattr(h, "worktree_path", "") or ""),
+                        "worktree_status": (
+                            str(getattr(h, "worktree_status", "") or "")
+                            or str(st.get("worktree_status") or "")),
+                        "status_badge": (
+                            str(getattr(h, "status_badge", "") or "")
+                            or str(st.get("status_badge") or "")),
+                        "turn_count": int(st.get("turn_count") or 0),
+                    }
+                    for k, v in sub.items():
+                        if k == "parent_session_id":
+                            continue
+                        row[k] = v
+                    hits.append(row)
         total = len(hits)
         page_hits = hits[offset:offset + limit]
         _resolve_legacy_subagent_parents(page_hits)
+        _annotate_fork_links(page_hits)
         has_more = (offset + limit) < total
         return 200, {
             "ok": True,
@@ -436,6 +649,334 @@ def _sessions_search(query, body=None):
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
+def _sessions_folders_get(query, body=None):
+    """`GET /api/sessions/folders`: folder names + session counts (read-only)."""
+    from .. import session_store
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root, read_only=True) as store:
+            folders = store.folder_counts()
+        return 200, {"ok": True, "folders": folders, "count": len(folders)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_folders_post(body: dict):
+    """`POST /api/sessions/folders`: create/rename/delete/list folders."""
+    from .. import session_store
+    body = body or {}
+    action = str(body.get("action") or "list").strip().lower() or "list"
+    root = _project_root()
+    if action == "list":
+        return _sessions_folders_get({}, body)
+    try:
+        with session_store.SessionStore(root) as store:
+            if action == "create":
+                name = str(body.get("name") or body.get("folder")
+                           or body.get("folder_name") or "").strip()
+                if not name:
+                    return 400, {"ok": False,
+                                 "detail": "A folder name is required."}
+                ok = store.create_folder(name)
+                folders = store.folder_counts()
+                return 200, {"ok": True, "action": action, "created": bool(ok),
+                             "name": name, "folders": folders,
+                             "count": len(folders)}
+            if action == "rename":
+                old = str(body.get("name") or body.get("old")
+                          or body.get("old_name") or "").strip()
+                new = str(body.get("new_name") or body.get("new")
+                          or "").strip()
+                if not old or not new:
+                    return 400, {"ok": False,
+                                 "detail": "name and new_name are required."}
+                ok = store.rename_folder(old, new)
+                folders = store.folder_counts()
+                if not ok:
+                    return 404, {"ok": False,
+                                 "detail": f"no such folder {old!r}",
+                                 "folders": folders, "count": len(folders)}
+                return 200, {"ok": True, "action": action,
+                             "renamed": True, "name": new,
+                             "folders": folders, "count": len(folders)}
+            if action == "delete":
+                name = str(body.get("name") or body.get("folder")
+                           or body.get("folder_name") or "").strip()
+                if not name:
+                    return 400, {"ok": False,
+                                 "detail": "A folder name is required."}
+                ok = store.delete_folder(name)
+                folders = store.folder_counts()
+                return 200, {"ok": True, "action": action,
+                             "deleted": bool(ok), "name": name,
+                             "folders": folders, "count": len(folders)}
+        return 400, {"ok": False,
+                     "detail": f"unknown folder action {action!r}"}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_folder_post(sid: str, body: dict):
+    """`POST /api/sessions/<id>/folder`: set or clear a session's folder."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    body = body or {}
+    if "folder" in body:
+        folder = body.get("folder")
+    elif "folder_name" in body:
+        folder = body.get("folder_name")
+    else:
+        return 400, {"ok": False, "detail": "folder or folder_name is required."}
+    folder = "" if folder is None else str(folder)
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.set_folder(sid, folder)
+            if rec is None:
+                return 404, {"ok": False,
+                             "detail": f"no such session {sid!r}"}
+            stats = store.session_stats([rec.session_id])
+        return 200, {"ok": True,
+                     "session": _session_summary_dict(
+                         rec, stats.get(rec.session_id))}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_tags_post(sid: str, body: dict):
+    """`POST /api/sessions/<id>/tags`: `{add, remove, tags}` tag updates."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    body = body or {}
+    has_add = "add" in body
+    has_remove = "remove" in body
+    has_set = "tags" in body
+    if not (has_add or has_remove or has_set):
+        return 400, {"ok": False,
+                     "detail": "tags, add or remove is required."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False,
+                             "detail": f"no such session {sid!r}"}
+            sid = rec.session_id
+            if has_set:
+                rec = store.set_tags(sid, body.get("tags") or [])
+            if has_add and not has_set:
+                rec = store.add_tags(sid, body.get("add") or [])
+            elif has_add and has_set:
+                rec = store.add_tags(sid, body.get("add") or [])
+            if has_remove:
+                rec = store.remove_tags(sid, body.get("remove") or [])
+            if rec is None:
+                rec = store.get_session(sid)
+            if rec is None:
+                return 404, {"ok": False,
+                             "detail": f"no such session {sid!r}"}
+            stats = store.session_stats([sid])
+        return 200, {"ok": True,
+                     "session": _session_summary_dict(
+                         rec, stats.get(sid))}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_tag_post(sid: str, body: dict):
+    """`POST /api/sessions/<id>/tag` alias: `{action, tag}` or `{tags}`."""
+    from .. import session_store
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    body = body or {}
+    action = str(body.get("action") or "").strip().lower()
+    tag_single = body.get("tag")
+    tags_val = body.get("tags")
+    values: list = []
+    if tags_val is not None:
+        values = list(tags_val) if isinstance(tags_val, (list, tuple, set)) \
+            else [tags_val]
+    if not values and tag_single is not None:
+        values = [tag_single]
+    if not action:
+        if tags_val is not None:
+            action = "set"
+        elif tag_single is not None:
+            action = "set"
+        else:
+            return 400, {"ok": False, "detail": "tag or tags is required."}
+    if action not in ("add", "rm", "remove", "set"):
+        return 400, {"ok": False,
+                     "detail": f"unknown tag action {action!r}"}
+    if not values and action != "set":
+        return 400, {"ok": False, "detail": "A tag is required."}
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            if action == "add":
+                rec = store.add_tags(sid, values)
+            elif action in ("rm", "remove"):
+                rec = store.remove_tags(sid, values)
+            else:
+                rec = store.set_tags(
+                    sid, values if tags_val is not None
+                    else ([tag_single] if tag_single is not None else []))
+            if rec is None:
+                return 404, {"ok": False,
+                             "detail": f"no such session {sid!r}"}
+            stats = store.session_stats([rec.session_id])
+        return 200, {"ok": True,
+                     "session": _session_summary_dict(
+                         rec, stats.get(rec.session_id))}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_bulk_post(body: dict):
+    """`POST /api/sessions/bulk`: bulk archive/delete/pin/folder/tag."""
+    from .. import session_store
+    body = body or {}
+    action = str(body.get("action") or "").strip().lower()
+    if not action:
+        return 400, {"ok": False, "detail": "An action is required."}
+    ids = body.get("session_ids")
+    if ids is None:
+        ids = body.get("ids") or []
+    if isinstance(ids, str):
+        ids = [ids]
+    if not isinstance(ids, (list, tuple, set)):
+        return 400, {"ok": False,
+                     "detail": "session_ids must be a list."}
+    kw: dict = {}
+    for key in ("folder", "folder_name", "tag", "tags"):
+        if key in body:
+            kw[key] = body.get(key)
+    root = _project_root()
+    try:
+        with session_store.SessionStore(root) as store:
+            result = store.bulk_action(ids, action, **kw)
+        return 200, {**result, "ok": True}
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _sessions_hygiene_get(query, body=None):
+    """`GET /api/sessions/hygiene`: read-only `.pedacito/` hygiene report."""
+    from .. import session_store
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project first."}
+    session_ids = None
+    raw_ids = _q1(query, "session_ids").strip()
+    if raw_ids:
+        session_ids = [s.strip() for s in raw_ids.split(",") if s.strip()]
+    scratch_days = _q1(query, "scratch_max_age_days", "7")
+    try:
+        scratch_val = float(scratch_days) if str(scratch_days).strip() else 7
+    except ValueError:
+        scratch_val = 7
+    try:
+        report = session_store.hygiene_cleanup(
+            root, dry_run=True, session_ids=session_ids,
+            scratch_max_age_days=scratch_val)
+        return 200, {"ok": True, "root": str(root), **report}
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
+def _int_or_float(value, default):
+    try:
+        if isinstance(default, int) and not isinstance(default, bool):
+            return int(value)
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sessions_gc_post(body: dict):
+    """`POST /api/sessions/gc`: safe combined DB gc + hygiene cleanup.
+
+    Default is a non-mutating dry run. Apply happens only when `dry_run` is
+    false AND `confirm` is true (or `apply` is true).
+    """
+    from .. import session_store
+    body = body or {}
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "Open a project first."}
+    apply_flag = "apply" in body and _truthy(body.get("apply"))
+    confirm = "confirm" in body and _truthy(body.get("confirm"))
+    if "dry_run" in body:
+        dry_run = _truthy(body.get("dry_run"), default=True)
+    else:
+        dry_run = not apply_flag
+    do_apply = (not dry_run) and (confirm or apply_flag)
+    gc_kwargs: dict = {}
+    for key, default in (
+        ("auto_archive_days", 30),
+        ("tool_output_gc_days", 14),
+        ("scratch_max_age_days", 7),
+        ("tool_output_max_chars", 400),
+    ):
+        if key in body and body.get(key) is not None:
+            gc_kwargs[key] = _int_or_float(body.get(key), default)
+    scratch_days = gc_kwargs.get("scratch_max_age_days", 7)
+    session_ids = body.get("session_ids")
+    if isinstance(session_ids, str):
+        session_ids = [s.strip() for s in session_ids.split(",") if s.strip()]
+    try:
+        if do_apply:
+            with session_store.SessionStore(root) as store:
+                gc_report = store.gc(dry_run=False, **gc_kwargs)
+        else:
+            sidecars: list[Path] = []
+            sidecars_existed: dict[Path, bool] = {}
+            try:
+                db_path = session_store.state_dir(root, session_store.DB_NAME)
+                sidecars = [Path(str(db_path) + s) for s in ("-wal", "-shm")]
+                sidecars_existed = {p: p.exists() for p in sidecars}
+            except Exception:
+                sidecars = []
+            try:
+                with session_store.SessionStore(root, read_only=True) as store:
+                    gc_report = store.gc(dry_run=True, **gc_kwargs)
+            finally:
+                for path in sidecars:
+                    if sidecars_existed.get(path):
+                        continue
+                    try:
+                        if path.exists():
+                            path.unlink()
+                    except OSError:
+                        pass
+        hygiene_report = session_store.hygiene_cleanup(
+            root, dry_run=not do_apply, session_ids=session_ids,
+            scratch_max_age_days=scratch_days)
+        gc_dict = dataclasses.asdict(gc_report)
+        payload: dict = {
+            "ok": True,
+            "dry_run": not do_apply,
+            "applied": bool(do_apply),
+            "gc": gc_dict,
+            "hygiene": hygiene_report,
+        }
+        if "dry_run" in body and not dry_run and not do_apply:
+            payload["confirm_required"] = True
+        payload.update(gc_dict)
+        payload["dry_run"] = not do_apply
+        for key, value in hygiene_report.items():
+            if key == "dry_run":
+                continue
+            payload[key] = value
+        return 200, payload
+    except Exception as exc:
+        return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+
 def _sessions_rename(sid: str, body: dict):
     """`POST /api/sessions/<id>/rename`: `{"title": "..."}`."""
     from .. import session_store
@@ -450,7 +991,9 @@ def _sessions_rename(sid: str, body: dict):
             rec = store.rename_session(sid, title)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+            stats = store.session_stats([rec.session_id])
+        return 200, {"ok": True, "session": _session_summary_dict(
+            rec, stats.get(rec.session_id))}
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -466,7 +1009,9 @@ def _sessions_pin(sid: str, body: dict):
             rec = store.set_pinned(sid, pinned)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+            stats = store.session_stats([rec.session_id])
+        return 200, {"ok": True, "session": _session_summary_dict(
+            rec, stats.get(rec.session_id))}
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -482,7 +1027,9 @@ def _sessions_archive(sid: str, body: dict):
             rec = store.set_archived(sid, archived)
             if rec is None:
                 return 404, {"ok": False, "detail": f"no such session {sid!r}"}
-        return 200, {"ok": True, "session": _session_summary_dict(rec)}
+            stats = store.session_stats([rec.session_id])
+        return 200, {"ok": True, "session": _session_summary_dict(
+            rec, stats.get(rec.session_id))}
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -1130,6 +1677,12 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_tree(query, body)
         if len(parts) == 3 and parts[2] == "search":
             return _sessions_search(query, body)
+        if len(parts) == 3 and parts[2] == "grouped":
+            return _sessions_grouped(query, body)
+        if len(parts) == 3 and parts[2] == "folders":
+            return _sessions_folders_get(query, body)
+        if len(parts) == 3 and parts[2] == "hygiene":
+            return _sessions_hygiene_get(query, body)
         if len(parts) == 4 and parts[3] == "cutover":
             return _sessions_cutover(parts[2], query, None, "GET")
         if len(parts) == 4 and parts[3] == "usage":
@@ -1143,9 +1696,16 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_export(parts[2], query)
         return 404, {"ok": False, "detail": "not found"}
     if method == "POST":
-        if len(parts) == 3 and parts[2] == "handoff":
-            return _sessions_handoff(str((body or {}).get("session_id") or ""),
-                                     body or {})
+        if len(parts) == 3:
+            if parts[2] == "handoff":
+                return _sessions_handoff(
+                    str((body or {}).get("session_id") or ""), body or {})
+            if parts[2] == "folders":
+                return _sessions_folders_post(body or {})
+            if parts[2] == "bulk":
+                return _sessions_bulk_post(body or {})
+            if parts[2] == "gc":
+                return _sessions_gc_post(body or {})
         if len(parts) == 4:
             sid, sub = parts[2], parts[3]
             if sub == "handoff":
@@ -1158,6 +1718,12 @@ def _sessions_route(method: str, path: str, query, body):
                 return _sessions_pin(sid, body or {})
             if sub == "archive":
                 return _sessions_archive(sid, body or {})
+            if sub == "folder":
+                return _sessions_folder_post(sid, body or {})
+            if sub == "tags":
+                return _sessions_tags_post(sid, body or {})
+            if sub == "tag":
+                return _sessions_tag_post(sid, body or {})
             if sub == "profile":
                 return _sessions_profile(sid, body or {})
             if sub == "queue":

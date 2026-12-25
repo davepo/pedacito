@@ -1502,7 +1502,30 @@ def _live_daemon_sessions(state_dir) -> list[dict]:
     return [s for s in (body.get("sessions") or []) if isinstance(s, dict)]
 
 
-def _session_dict(rec, live) -> dict:
+def _session_extra_fields(rec) -> dict:
+    """Additive WP-9705 organization fields, safe on pre-v5 records too."""
+    folder = str(getattr(rec, "folder_name", "") or "")
+    if not folder:
+        folder = str(getattr(rec, "folder", "") or "")
+    raw_tags = getattr(rec, "tags", ()) or ()
+    if isinstance(raw_tags, str):
+        raw_tags = [raw_tags] if raw_tags.strip() else []
+    try:
+        tags = [str(t) for t in raw_tags if str(t).strip()]
+    except TypeError:
+        tags = []
+    return {
+        "folder": folder,
+        "folder_name": folder,
+        "tags": tags,
+        "parent_session_id": str(getattr(rec, "parent_session_id", "") or ""),
+        "worktree_path": str(getattr(rec, "worktree_path", "") or ""),
+        "worktree_status": str(getattr(rec, "worktree_status", "") or ""),
+        "status_badge": str(getattr(rec, "status_badge", "") or ""),
+    }
+
+
+def _session_dict(rec, live, stats=None) -> dict:
     """One unified session row: SessionStore record + live daemon state."""
     row = {
         "session_id": rec.session_id,
@@ -1518,7 +1541,19 @@ def _session_dict(rec, live) -> dict:
         "git_branch": rec.git_branch,
         "pr_url": rec.pr_url,
         "state": (live or {}).get("state") or "",
+        "model": "",
+        "turn_count": 0,
     }
+    row.update(_session_extra_fields(rec))
+    if isinstance(stats, dict):
+        row["model"] = str(stats.get("model") or row.get("model") or "")
+        try:
+            row["turn_count"] = int(stats.get("turn_count") or 0)
+        except (TypeError, ValueError):
+            row["turn_count"] = 0
+        for key in ("worktree_status", "status_badge"):
+            if stats.get(key) and not row.get(key):
+                row[key] = str(stats.get(key) or "")
     if live:
         row["worktree_branch"] = live.get("worktree_branch") or ""
         row["task"] = live.get("task") or ""
@@ -1545,7 +1580,109 @@ def _live_only_dict(ws) -> dict:
         "worktree_branch": ws.get("worktree_branch") or "",
         "task": ws.get("task") or "",
         "error": ws.get("error") or "",
+        "folder": "",
+        "folder_name": "",
+        "tags": [],
+        "parent_session_id": "",
+        "worktree_path": "",
+        "worktree_status": "",
+        "status_badge": "",
+        "model": "",
+        "turn_count": 0,
     }
+
+
+def _session_stats_map(store, session_ids) -> dict:
+    """Best-effort per-session stats map; empty on older stores."""
+    ids = [str(sid) for sid in session_ids if str(sid or "").strip()]
+    fn = getattr(store, "session_stats", None)
+    if not ids or not callable(fn):
+        return {}
+    try:
+        result = fn(ids)
+    except Exception:
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
+_STATUS_LABELS = (
+    ("pinned", "Pinned"),
+    ("needs_attention", "Needs Attention"),
+    ("active", "Active"),
+    ("archived", "Archived"),
+)
+
+
+def _needs_attention(row) -> bool:
+    badge = str(row.get("status_badge") or "").strip().lower()
+    if badge and badge not in ("ok", "none", "normal", "active"):
+        return True
+    wt_status = str(row.get("worktree_status") or "").strip().lower()
+    if wt_status in ("dirty", "conflict", "error", "failed", "missing",
+                     "needs_attention", "attention"):
+        return True
+    state = str(row.get("state") or "").strip().lower()
+    return state in ("error", "failed", "waiting_permission",
+                     "needs_attention")
+
+
+def _group_session_rows(rows, group_by: str) -> list[dict]:
+    """Group unified CLI rows by folder, project, status or tag."""
+    group_by = str(group_by or "").strip().lower()
+    buckets: dict[str, dict] = {}
+    order: list[str] = []
+
+    def add(key: str, label: str, row: dict) -> None:
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {"key": key, "label": label, "sessions": []}
+            buckets[key] = bucket
+            order.append(key)
+        sessions = bucket["sessions"]
+        sid = row.get("session_id")
+        if all(item.get("session_id") != sid for item in sessions):
+            sessions.append(row)
+
+    if group_by == "project":
+        for row in rows:
+            key = str(row.get("project_root") or "")
+            add(key, key or "(unknown project)", row)
+        order.sort(key=lambda k: (k == "", k))
+    elif group_by == "status":
+        labels = dict(_STATUS_LABELS)
+        for row in rows:
+            if row.get("archived"):
+                key = "archived"
+            elif row.get("pinned"):
+                key = "pinned"
+            elif _needs_attention(row):
+                key = "needs_attention"
+            else:
+                key = "active"
+            add(key, labels[key], row)
+        order[:] = [key for key, _ in _STATUS_LABELS if key in buckets]
+    elif group_by == "tag":
+        for row in rows:
+            tags = [str(t).strip() for t in (row.get("tags") or [])
+                    if str(t).strip()]
+            if not tags:
+                add("", "Untagged", row)
+            else:
+                for tag in tags:
+                    add(tag, tag, row)
+        order.sort(key=lambda k: (k == "", k.lower()))
+    else:
+        for row in rows:
+            key = str(row.get("folder_name") or row.get("folder") or "")
+            add(key, key or "Unfiled", row)
+        order.sort(key=lambda k: (k == "", k.lower()))
+
+    groups: list[dict] = []
+    for key in order:
+        bucket = buckets[key]
+        bucket["count"] = len(bucket["sessions"])
+        groups.append(bucket)
+    return groups
 
 
 def _matches_pr(pr_url: str, from_pr: str) -> bool:
@@ -1565,9 +1702,26 @@ def _print_session_rows(rows, json_out: bool, *, checked_dir: str = "") -> None:
         arch = " (archived)" if r.get("archived") else ""
         branch = f" git={r.get('git_branch')}" if r.get("git_branch") else ""
         pr = f" pr={r.get('pr_url')}" if r.get("pr_url") else ""
+        folder = r.get("folder_name") or r.get("folder") or ""
+        folder_s = f" folder={folder}" if folder else ""
+        tags = r.get("tags") or []
+        tags_s = " tags=" + ",".join(str(t) for t in tags) if tags else ""
+        model_s = f" model={r.get('model')}" if r.get("model") else ""
+        badge = r.get("status_badge") or ""
+        badge_s = f" badge={badge}" if badge else ""
         title = r.get("title") or "(untitled)"
         print(f"{pin}{r.get('session_id')}{state}  {title}  "
-              f"({r.get('mode')}){branch}{pr}{arch}")
+              f"({r.get('mode')}){branch}{pr}{arch}"
+              f"{folder_s}{tags_s}{model_s}{badge_s}")
+
+
+def _print_grouped_session_rows(groups: list[dict]) -> None:
+    for index, group in enumerate(groups):
+        if index:
+            print()
+        print(f"{group.get('label') or group.get('key') or '(unfiled)'} "
+              f"({len(group.get('sessions') or [])})")
+        _print_session_rows(group.get("sessions") or [], json_out=False)
 
 
 def _cmd_sessions(args) -> int:
@@ -1592,6 +1746,16 @@ def _cmd_sessions(args) -> int:
     search_query = str(getattr(args, "search_query", "") or "").strip()
     target = str(getattr(args, "target", "") or "").strip()
     value = str(getattr(args, "value", "") or "").strip()
+    raw_rest = getattr(args, "rest", None) or []
+    if isinstance(raw_rest, str):
+        raw_rest = [raw_rest]
+    rest = [str(item) for item in raw_rest if str(item).strip()]
+    folder_filter = getattr(args, "folder", None)
+    folder_filter = (None if folder_filter is None
+                     else str(folder_filter).strip())
+    tag_filter = str(getattr(args, "tag", "") or "").strip()
+    model_filter = str(getattr(args, "model", "") or "").strip()
+    group_by = str(getattr(args, "group_by", "") or "").strip().lower()
 
     if search_query:
         action = "search"
@@ -1721,6 +1885,15 @@ def _cmd_sessions(args) -> int:
         tool_days = _days("tool_days", "session_tool_output_gc_days", 14)
         scratch_days = _days("scratch_days", "scratch_max_age_days", 7)
         dry_run = bool(getattr(args, "dry_run", False))
+        apply_flag = bool(getattr(args, "apply", False))
+        if dry_run and apply_flag:
+            if json_out:
+                print(json.dumps({"ok": False,
+                                  "error": "choose --dry-run or --apply"}))
+            else:
+                print("sessions gc: choose --dry-run or --apply",
+                      file=sys.stderr)
+            return 2
         try:
             with session_store.SessionStore(root, read_only=dry_run) as store:
                 report = store.gc(
@@ -1736,8 +1909,19 @@ def _cmd_sessions(args) -> int:
                 print(f"sessions gc: {type(exc).__name__}: {exc}",
                       file=sys.stderr)
             return 1
+        hygiene_report: dict | None = None
+        hygiene_fn = getattr(session_store, "hygiene_cleanup", None)
+        if callable(hygiene_fn):
+            try:
+                hygiene_report = hygiene_fn(
+                    root, dry_run=dry_run, scratch_max_age_days=scratch_days)
+            except Exception as exc:  # never break the existing gc report
+                hygiene_report = {
+                    "dry_run": dry_run,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         if json_out:
-            print(json.dumps({
+            payload = {
                 "ok": True,
                 "dry_run": report.dry_run,
                 "sessions_archived": report.sessions_archived,
@@ -1747,7 +1931,10 @@ def _cmd_sessions(args) -> int:
                 "scratch_bytes_freed": report.scratch_bytes_freed,
                 "archived_session_ids": list(report.archived_session_ids),
                 "preserved_summaries": report.preserved_summaries,
-            }, default=str))
+            }
+            if hygiene_report is not None:
+                payload["hygiene_cleanup"] = hygiene_report
+            print(json.dumps(payload, default=str))
             return 0
         prefix = "sessions gc (dry run)" if report.dry_run else "sessions gc"
         print(f"{prefix}: archived {report.sessions_archived} session(s), "
@@ -1756,6 +1943,355 @@ def _cmd_sessions(args) -> int:
               f"{report.scratch_files_removed} scratch log(s) "
               f"({report.scratch_bytes_freed} bytes), preserved "
               f"{report.preserved_summaries} summary turn(s)")
+        if hygiene_report is not None:
+            if hygiene_report.get("error"):
+                print(f"hygiene: {hygiene_report['error']}")
+            else:
+                verb = "would remove" if dry_run else "removed"
+                print(f"hygiene: {verb} "
+                      f"{hygiene_report.get('worktrees_removed', 0)} "
+                      f"worktree(s), kept "
+                      f"{hygiene_report.get('worktrees_kept', 0)}, "
+                      f"{verb} "
+                      f"{hygiene_report.get('artifacts_removed', 0)} "
+                      f"artifact(s) "
+                      f"({hygiene_report.get('bytes_freed', 0)} bytes)")
+        return 0
+
+    if action == "folder":
+        sub = target.lower() or "list"
+        root = _sessions_root(args)
+        if sub == "list":
+            folders: list[dict] = []
+            try:
+                with session_store.SessionStore(root, read_only=True) as store:
+                    counts_fn = getattr(store, "folder_counts", None)
+                    list_fn = getattr(store, "list_folders", None)
+                    if callable(counts_fn):
+                        raw = counts_fn() or []
+                        for item in raw:
+                            if isinstance(item, dict):
+                                folders.append({
+                                    "name": str(item.get("name") or ""),
+                                    "count": int(item.get("count", 0) or 0),
+                                })
+                            else:
+                                folders.append(
+                                    {"name": str(item), "count": 0})
+                    elif callable(list_fn):
+                        for name in list_fn() or []:
+                            folders.append({"name": str(name), "count": 0})
+            except Exception as exc:
+                if json_out:
+                    print(json.dumps({"ok": False, "error":
+                                      f"{type(exc).__name__}: {exc}"}))
+                else:
+                    print(f"sessions folder list: {type(exc).__name__}: "
+                          f"{exc}", file=sys.stderr)
+                return 1
+            names = [item["name"] for item in folders]
+            if json_out:
+                print(json.dumps({
+                    "ok": True,
+                    "folders": folders,
+                    "names": names,
+                    "folder_names": names,
+                    "count": len(folders),
+                }, default=str))
+                return 0
+            if not folders:
+                print("no folders")
+                return 0
+            for item in folders:
+                print(f"  {item['name']} ({item['count']})")
+            return 0
+
+        if sub in ("set", "clear"):
+            sid = value
+            folder_name = " ".join(rest).strip() if sub == "set" else ""
+            if not sid or (sub == "set" and not folder_name):
+                print(f"usage: pedacito sessions folder {sub} SESSION_ID"
+                      + (" NAME" if sub == "set" else ""), file=sys.stderr)
+                return 2
+            for store_root in session_store.discover_stores(root, scope="all"):
+                try:
+                    with session_store.SessionStore(store_root) as store:
+                        rec = store.get_session(sid)
+                        if rec is None:
+                            continue
+                        fn = getattr(store, "set_folder", None)
+                        if not callable(fn):
+                            msg = ("folder support requires a v5 SessionStore")
+                            if json_out:
+                                print(json.dumps({"ok": False,
+                                                  "error": msg}))
+                            else:
+                                print(f"sessions folder: {msg}",
+                                      file=sys.stderr)
+                            return 1
+                        result = fn(sid, folder_name)
+                        if result is False:
+                            raise RuntimeError("folder update failed")
+                        fresh = (result if hasattr(result, "session_id")
+                                 else store.get_session(sid))
+                        if fresh is None:
+                            raise RuntimeError("session not found")
+                        if json_out:
+                            print(json.dumps({
+                                "ok": True,
+                                "action": sub,
+                                "folder": folder_name,
+                                "session": _session_dict(fresh, {}),
+                            }, default=str))
+                        else:
+                            shown = (folder_name if sub == "set"
+                                     else "(cleared)")
+                            print(f"folder {sub} {sid}: {shown}")
+                        return 0
+                except Exception as exc:
+                    if json_out:
+                        print(json.dumps({"ok": False, "error":
+                                          f"{type(exc).__name__}: {exc}"}))
+                    else:
+                        print(f"sessions folder {sub}: "
+                              f"{type(exc).__name__}: {exc}",
+                              file=sys.stderr)
+                    return 1
+            if json_out:
+                print(json.dumps({"ok": False,
+                                  "error": f"no such session {sid!r}"}))
+            else:
+                print(f"no such session: {sid!r}", file=sys.stderr)
+            return 1
+
+        if sub not in ("create", "rename", "delete"):
+            print("usage: pedacito sessions folder "
+                  "<set|clear|list|create|rename|delete> ...",
+                  file=sys.stderr)
+            return 2
+        full_name = " ".join([p for p in [value, *rest] if p]).strip()
+        old_name = value
+        new_name = " ".join(rest).strip()
+        if sub == "create" and not full_name:
+            print("usage: pedacito sessions folder create NAME",
+                  file=sys.stderr)
+            return 2
+        if sub == "rename" and (not old_name or not new_name):
+            print("usage: pedacito sessions folder rename OLD NEW",
+                  file=sys.stderr)
+            return 2
+        if sub == "delete" and not full_name:
+            print("usage: pedacito sessions folder delete NAME",
+                  file=sys.stderr)
+            return 2
+        try:
+            with session_store.SessionStore(root) as store:
+                fn_name = {"create": "create_folder", "rename": "rename_folder",
+                           "delete": "delete_folder"}[sub]
+                fn = getattr(store, fn_name, None)
+                if not callable(fn):
+                    msg = "folder support requires a v5 SessionStore"
+                    if json_out:
+                        print(json.dumps({"ok": False, "error": msg}))
+                    else:
+                        print(f"sessions folder {sub}: {msg}",
+                              file=sys.stderr)
+                    return 1
+                if sub == "create":
+                    result = fn(full_name)
+                    shown = full_name
+                elif sub == "rename":
+                    result = fn(old_name, new_name)
+                    shown = new_name
+                else:
+                    result = fn(full_name)
+                    shown = full_name
+                ok = result is not False
+                counts_fn = getattr(store, "folder_counts", None)
+                folders = counts_fn() if callable(counts_fn) else []
+        except Exception as exc:
+            if json_out:
+                print(json.dumps({"ok": False, "error":
+                                  f"{type(exc).__name__}: {exc}"}))
+            else:
+                print(f"sessions folder {sub}: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+            return 1
+        if json_out:
+            payload = {"ok": ok, "action": sub, "folder": shown,
+                       "folders": folders or []}
+            if sub == "rename":
+                payload["old_name"] = old_name
+                payload["new_name"] = new_name
+            print(json.dumps(payload, default=str))
+            return 0 if ok else 1
+        if not ok:
+            print(f"folder {sub} {shown}: failed", file=sys.stderr)
+            return 1
+        print(f"folder {sub}: {shown}")
+        return 0
+
+    if action == "tag":
+        sub = target.lower()
+        if sub == "remove":
+            sub = "rm"
+        root = _sessions_root(args)
+        if sub == "list":
+            sid = value
+            if not sid:
+                print("usage: pedacito sessions tag list SESSION_ID",
+                      file=sys.stderr)
+                return 2
+            for store_root in session_store.discover_stores(
+                    root, scope="all"):
+                try:
+                    with session_store.SessionStore(
+                            store_root, read_only=True) as store:
+                        rec = store.get_session(sid)
+                        if rec is None:
+                            continue
+                        tags = _session_extra_fields(rec)["tags"]
+                        if json_out:
+                            print(json.dumps({
+                                "ok": True,
+                                "session_id": sid,
+                                "tags": tags,
+                                "session": _session_dict(rec, {}),
+                            }, default=str))
+                        else:
+                            print(f"{sid}: "
+                                  + (", ".join(tags)
+                                     if tags else "(no tags)"))
+                        return 0
+                except Exception:
+                    continue
+            if json_out:
+                print(json.dumps({"ok": False,
+                                  "error": f"no such session {sid!r}"}))
+            else:
+                print(f"no such session: {sid!r}", file=sys.stderr)
+            return 1
+        if sub not in ("add", "rm", "set"):
+            print("usage: pedacito sessions tag <add|rm|list> "
+                  "SESSION_ID [TAG...]", file=sys.stderr)
+            return 2
+        sid = value
+        tags = [str(t).strip() for t in rest if str(t).strip()]
+        if not sid or not tags:
+            print(f"usage: pedacito sessions tag {sub} SESSION_ID TAG...",
+                  file=sys.stderr)
+            return 2
+        method = {"add": "add_tags", "rm": "remove_tags",
+                  "set": "set_tags"}[sub]
+        for store_root in session_store.discover_stores(root, scope="all"):
+            try:
+                with session_store.SessionStore(store_root) as store:
+                    rec = store.get_session(sid)
+                    if rec is None:
+                        continue
+                    fn = getattr(store, method, None)
+                    if not callable(fn):
+                        msg = "tag support requires a v5 SessionStore"
+                        if json_out:
+                            print(json.dumps({"ok": False, "error": msg}))
+                        else:
+                            print(f"sessions tag {sub}: {msg}",
+                                  file=sys.stderr)
+                        return 1
+                    result = fn(sid, tags)
+                    if result is False:
+                        raise RuntimeError("tag update failed")
+                    fresh = (result if hasattr(result, "session_id")
+                             else store.get_session(sid))
+                    if fresh is None:
+                        raise RuntimeError("session not found")
+                    current = _session_extra_fields(fresh)["tags"]
+                    if json_out:
+                        print(json.dumps({
+                            "ok": True,
+                            "action": sub,
+                            "session_id": sid,
+                            "tags": current,
+                            "session": _session_dict(fresh, {}),
+                        }, default=str))
+                    else:
+                        print(f"tag {sub} {sid}: "
+                              + (", ".join(current)
+                                 if current else "(no tags)"))
+                    return 0
+            except Exception as exc:
+                if json_out:
+                    print(json.dumps({"ok": False, "error":
+                                      f"{type(exc).__name__}: {exc}"}))
+                else:
+                    print(f"sessions tag {sub}: {type(exc).__name__}: {exc}",
+                          file=sys.stderr)
+                return 1
+        if json_out:
+            print(json.dumps({"ok": False,
+                              "error": f"no such session {sid!r}"}))
+        else:
+            print(f"no such session: {sid!r}", file=sys.stderr)
+        return 1
+
+    if action == "bulk":
+        sub = target.lower()
+        root = _sessions_root(args)
+        ids = [str(item).strip()
+               for item in (getattr(args, "ids", None) or [])
+               if str(item).strip()]
+        if sub not in ("archive", "unarchive", "delete", "pin", "unpin"):
+            print("usage: pedacito sessions bulk "
+                  "<archive|unarchive|delete|pin|unpin> --ids ID...",
+                  file=sys.stderr)
+            return 2
+        if not ids:
+            print("usage: pedacito sessions bulk "
+                  f"{sub} --ids ID...", file=sys.stderr)
+            return 2
+        results: list = []
+        affected = 0
+        for store_root in session_store.discover_stores(root, scope="all"):
+            try:
+                with session_store.SessionStore(store_root) as store:
+                    present = [sid for sid in ids
+                               if store.get_session(sid) is not None]
+                    if not present:
+                        continue
+                    fn = getattr(store, "bulk_action", None)
+                    if not callable(fn):
+                        msg = "bulk support requires a v5 SessionStore"
+                        if json_out:
+                            print(json.dumps({"ok": False, "error": msg}))
+                        else:
+                            print(f"sessions bulk {sub}: {msg}",
+                                  file=sys.stderr)
+                        return 1
+                    res = fn(present, sub) or {}
+                    results.append(res)
+                    if isinstance(res, dict):
+                        if sub == "delete":
+                            count = res.get("deleted",
+                                            res.get("count", 0))
+                        else:
+                            count = res.get("updated",
+                                            res.get("count",
+                                                    res.get("deleted", 0)))
+                        affected += int(count or 0)
+            except Exception as exc:
+                if json_out:
+                    print(json.dumps({"ok": False, "error":
+                                      f"{type(exc).__name__}: {exc}"}))
+                else:
+                    print(f"sessions bulk {sub}: {type(exc).__name__}: {exc}",
+                          file=sys.stderr)
+                return 1
+        if json_out:
+            print(json.dumps({"ok": True, "action": sub,
+                              "affected": affected, "results": results},
+                             default=str))
+        else:
+            print(f"bulk {sub}: {affected} session(s)")
         return 0
 
     # Mutating actions operate on the session found in the discovered stores.
@@ -1818,17 +2354,47 @@ def _cmd_sessions(args) -> int:
         for root in roots:
             try:
                 with session_store.SessionStore(root, read_only=True) as store:
-                    for h in store.search(target, limit=limit,
-                                          include_archived=include_archived,
-                                          git_branch=branch_filter):
+                    search_kwargs = dict(
+                        limit=limit, include_archived=include_archived,
+                        git_branch=branch_filter)
+                    if folder_filter is not None:
+                        search_kwargs["folder"] = folder_filter
+                    if tag_filter:
+                        search_kwargs["tag"] = tag_filter
+                    if model_filter:
+                        search_kwargs["model"] = model_filter
+                    try:
+                        raw_hits = store.search(target, **search_kwargs)
+                    except TypeError:
+                        raw_hits = store.search(
+                            target, limit=limit,
+                            include_archived=include_archived,
+                            git_branch=branch_filter)
+                    stats_map = _session_stats_map(
+                        store, [getattr(h, "session_id", "") for h in raw_hits])
+                    for h in raw_hits:
                         if not _matches_pr(h.pr_url, from_pr):
                             continue
+                        extra = _session_extra_fields(h)
+                        if folder_filter is not None \
+                                and extra["folder_name"] != folder_filter:
+                            continue
+                        if tag_filter and tag_filter not in extra["tags"]:
+                            continue
+                        if model_filter:
+                            hit_model = str(
+                                getattr(h, "model", "")
+                                or (stats_map.get(h.session_id) or {})
+                                .get("model") or "")
+                            if hit_model != model_filter:
+                                continue
                         key = (h.session_id, h.turn_id, h.role)
                         if key in seen:
                             continue
                         seen.add(key)
                         live_hit = live_by_id.get(h.session_id)
-                        hits.append({
+                        stats = stats_map.get(h.session_id) or {}
+                        row = {
                             "session_id": h.session_id,
                             "title": h.title,
                             "mode": h.mode,
@@ -1843,7 +2409,18 @@ def _cmd_sessions(args) -> int:
                             "snippet": h.snippet,
                             "rank": h.rank,
                             "state": (live_hit or {}).get("state") or "",
-                        })
+                            "folder": extra["folder"],
+                            "folder_name": extra["folder_name"],
+                            "tags": extra["tags"],
+                            "parent_session_id": extra["parent_session_id"],
+                            "worktree_path": extra["worktree_path"],
+                            "worktree_status": extra["worktree_status"],
+                            "status_badge": extra["status_badge"],
+                            "model": str(getattr(h, "model", "")
+                                         or stats.get("model") or ""),
+                            "turn_count": int(stats.get("turn_count") or 0),
+                        }
+                        hits.append(row)
             except Exception:
                 continue
         hits.sort(key=lambda d: (d.get("pinned", False),
@@ -1858,32 +2435,76 @@ def _cmd_sessions(args) -> int:
     # list
     rows: list[dict] = []
     seen_ids: set[str] = set()
+    extra_filters = (folder_filter is not None or bool(tag_filter)
+                     or bool(model_filter))
     for root in roots:
         try:
             with session_store.SessionStore(root, read_only=True) as store:
-                for rec in store.list_sessions(
-                        limit=limit, include_archived=include_archived,
-                        pinned_only=pinned_only, git_branch=branch_filter):
+                list_kwargs = dict(
+                    limit=limit, include_archived=include_archived,
+                    pinned_only=pinned_only, git_branch=branch_filter)
+                if folder_filter is not None:
+                    list_kwargs["folder"] = folder_filter
+                if tag_filter:
+                    list_kwargs["tag"] = tag_filter
+                if model_filter:
+                    list_kwargs["model"] = model_filter
+                fallback = False
+                try:
+                    records = store.list_sessions(**list_kwargs)
+                except TypeError:
+                    fallback = True
+                    records = store.list_sessions(
+                        limit=max(limit, 1000) if extra_filters else limit,
+                        include_archived=include_archived,
+                        pinned_only=pinned_only, git_branch=branch_filter)
+                stats_map = _session_stats_map(
+                    store, [getattr(r, "session_id", "") for r in records])
+                for rec in records:
                     if not _matches_pr(rec.pr_url, from_pr):
                         continue
+                    extra = _session_extra_fields(rec)
+                    if folder_filter is not None \
+                            and extra["folder_name"] != folder_filter:
+                        continue
+                    if tag_filter and tag_filter not in extra["tags"]:
+                        continue
+                    if model_filter:
+                        stats = stats_map.get(rec.session_id) or {}
+                        rec_model = str(getattr(rec, "model", "")
+                                        or stats.get("model") or "")
+                        if rec_model:
+                            if rec_model != model_filter:
+                                continue
+                        elif fallback:
+                            continue
                     if rec.session_id in seen_ids:
                         continue
                     seen_ids.add(rec.session_id)
-                    rows.append(_session_dict(rec,
-                                              live_by_id.get(rec.session_id)))
+                    rows.append(_session_dict(
+                        rec, live_by_id.get(rec.session_id),
+                        stats_map.get(rec.session_id)))
         except Exception:
             continue
     for ws in live:
         sid = str(ws.get("session_id") or "")
         if sid and sid not in seen_ids:
+            if folder_filter is not None and folder_filter != "":
+                continue
+            if tag_filter or model_filter:
+                continue
             seen_ids.add(sid)
             rows.append(_live_only_dict(ws))
     rows.sort(key=lambda r: (bool(r.get("pinned")), r.get("updated_at") or 0.0),
               reverse=True)
     rows = rows[:limit]
+    groups = _group_session_rows(rows, group_by) if group_by else None
 
     if json_out:
         out_obj: dict = {"sessions": rows}
+        if groups is not None:
+            out_obj["groups"] = groups
+            out_obj["group_by"] = group_by
         if state_dir:
             out_obj["state_dir"] = str(checked_dir)
         print(json.dumps(out_obj, default=str))
@@ -1891,8 +2512,11 @@ def _cmd_sessions(args) -> int:
 
     if daemon_mod.read_daemon_info(state_dir) is None:
         print(f"daemon not running (state dir: {checked_dir})")
-    for r in rows:
-        _print_session_rows([r], json_out=False)
+    if groups is not None:
+        _print_grouped_session_rows(groups)
+    else:
+        for r in rows:
+            _print_session_rows([r], json_out=False)
     return 0
 
 
