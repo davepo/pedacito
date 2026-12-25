@@ -72,9 +72,9 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 **v0.9.3** improves navigation in large workspaces, adds optional local inference and recovery controls, and makes desktop and terminal layouts easier to use in smaller windows.
 
-### License change
+### License
 
-Pedacito v0.9.3 moves from MIT to **AGPL-3.0-only**. Earlier MIT distributions keep their original terms. Review [LICENSE](LICENSE), especially section 13 for modified versions offered over a network, and [third-party notices](THIRD_PARTY_NOTICES).
+Pedacito is licensed under **AGPL-3.0-only**. Review [LICENSE](LICENSE), especially section 13 for modified versions offered over a network, and [third-party notices](THIRD_PARTY_NOTICES).
 
 ### Highlights
 - **Desktop and TUI layouts:** Long default profile names have more space, toolbar labels stay inside their buttons, and the collapsed toolbar can be reopened at the minimum window size. Long security notices scroll without overlapping their actions. Narrow terminal headers preserve more of the profile name.
@@ -703,7 +703,7 @@ v0.4.2 together with the operator UX, package system and continuous quality gate
 - **Red-team and artifact audit.** `pdc redteam` runs a deterministic CI suite.
   `pdc artifacts audit` checks the release artifacts.
 - **Supply chain.** A CycloneDX SBOM, a Sigstore and SLSA release workflow, SPDX
-  `license = "MIT"` packaging, and full local Windows test hygiene.
+  packaging metadata, and full local Windows test hygiene.
 - **Maintenance.** Unreferenced legacy helpers are removed and the dead-code allowlist
   is trimmed to entries that still need it. Cold import stays well inside its budget.
 

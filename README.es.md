@@ -109,7 +109,7 @@ Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de pa
 - **Escritorio y terminal:** Los perfiles se agrupan en locales, alojados y de imagen. Los nombres largos tienen más espacio, la barra de herramientas se adapta a ventanas pequeñas y la TUI redistribuye los caracteres anchos al cambiar de tamaño. Usa `/models` para ver los perfiles y `/clear` para reiniciar la conversación.
 - **Revisión y recuperación:** Reordena las solicitudes en cola, abre Agentes y Traza en ventanas independientes y elige si quieres crear un PR en borrador. `pdc autopsy` distingue las ejecuciones sin cambios.
 - **Ajustes opcionales:** La ejecución adaptativa, la recuperación por dependencias, el presupuesto de contexto, la recuperación de fallos y el margen de inferencia están **desactivados por defecto**. Consulta los [cinco ajustes](docs/es/CONFIG.md#ajustes-de-v093) antes de activarlos.
-- **Cambio de licencia:** La versión 0.9.3 usa [AGPL-3.0-only](#licencia). Las versiones anteriores publicadas bajo MIT conservan sus condiciones originales.
+- **Licencia:** Pedacito se distribuye bajo [AGPL-3.0-only](#licencia).
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver las notas de compatibilidad y los cambios en las pruebas de rendimiento.
 
@@ -355,10 +355,9 @@ contact@pedacito.dev. Reporta los problemas de seguridad de forma privada, como 
 
 ## Licencia
 
-Copyright © 2026 Dave Posocco. A partir de la versión 0.9.3, Pedacito se distribuye bajo la
-[Licencia Pública General Affero de GNU, solo versión 3](LICENSE) (`AGPL-3.0-only`).
+Copyright © 2026 Dave Posocco. Pedacito se distribuye bajo la
+[Licencia Pública General Affero de GNU, versión 3 únicamente](LICENSE) (`AGPL-3.0-only`).
 Si modificas Pedacito y permites que otras personas interactúen con tu versión
 modificada a través de una red, debes ofrecerles de forma destacada y gratuita
-el código fuente correspondiente. Consulta la sección 13 de la licencia. Las copias
-ya distribuidas bajo MIT conservan esa licencia. Consulta los [avisos de terceros](THIRD_PARTY_NOTICES)
+el código fuente correspondiente. Consulta la sección 13 de la licencia. Consulta los [avisos de terceros](THIRD_PARTY_NOTICES)
 para las bibliotecas incluidas.

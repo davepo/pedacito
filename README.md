@@ -108,7 +108,7 @@ See the [changelog](CHANGELOG.md) for the full list of work packages and compati
 - **Desktop and terminal:** Profiles are grouped by local, hosted and image models. Long profile names have more room, toolbar controls wrap at smaller window sizes, and the TUI reflows wide characters on resize. Use `/models` to list profiles and `/clear` to reset the conversation.
 - **Review and recovery:** Reorder queued prompts, open Agents and Trace in separate windows, and choose whether to create a draft PR. `pdc autopsy` now distinguishes runs that made no edits.
 - **Optional tuning:** Adaptive execution, dependency retrieval, context budgeting, failure recovery and inference headroom are **off by default**. See the [five configuration switches](docs/CONFIG.md#v093-settings) before enabling them.
-- **License change:** v0.9.3 uses [AGPL-3.0-only](#license). Earlier MIT releases retain their original terms.
+- **License:** Pedacito is licensed under [AGPL-3.0-only](#license).
 
 See the [changelog](CHANGELOG.md) for compatibility notes and benchmark changes.
 
@@ -349,9 +349,8 @@ contact@pedacito.dev. Report security issues privately, as described in
 
 ## License
 
-Copyright © 2026 Dave Posocco. Starting with v0.9.3, Pedacito is licensed under the
+Copyright © 2026 Dave Posocco. Pedacito is licensed under the
 [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
 If you modify Pedacito and let users interact with your modified version over a
 network, you must prominently offer those users its corresponding source at no
-charge. See section 13 of the license. Copies previously distributed under MIT
-remain under MIT. See [third-party notices](THIRD_PARTY_NOTICES) for bundled libraries.
+charge. See section 13 of the license. See [third-party notices](THIRD_PARTY_NOTICES) for bundled libraries.
