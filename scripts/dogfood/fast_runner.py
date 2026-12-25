@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -123,10 +124,54 @@ def free_gb(path: Path | str) -> float:
     """Available space in GiB on the filesystem that will hold *path*."""
     probe = _existing_ancestor(Path(path))
     try:
+        return float(shutil.disk_usage(probe).free) / float(1024 ** 3)
+    except (OSError, AttributeError):
+        pass
+    try:
         st = os.statvfs(probe)
-    except OSError:
+    except (OSError, AttributeError):
         return 0.0
     return (st.f_bavail * st.f_frsize) / float(1024 ** 3)
+
+
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _venv_bindir(venv: Path) -> Path:
+    """Return the Scripts dir on Windows, bin on POSIX (existing preferred)."""
+    venv = Path(venv)
+    scripts = venv / "Scripts"
+    bindir = venv / "bin"
+    if os.name == "nt":
+        return scripts if scripts.is_dir() else bindir
+    return bindir if bindir.is_dir() else scripts
+
+
+def _venv_python(venv: Path) -> Path:
+    bindir = _venv_bindir(venv)
+    names = ("python.exe", "python") if os.name == "nt" else (
+        "python", "python.exe")
+    for name in names:
+        cand = bindir / name
+        if cand.exists():
+            return cand
+    return bindir / ("python.exe" if os.name == "nt" else "python")
+
+
+def _venv_pdc(venv: Path) -> Path:
+    bindir = _venv_bindir(venv)
+    names = ("pdc.exe", "pdc.bat", "pdc.cmd", "pdc") if os.name == "nt" else (
+        "pdc", "pdc.exe", "pdc.bat", "pdc.cmd")
+    for name in names:
+        cand = bindir / name
+        if cand.exists():
+            return cand
+    return bindir / ("pdc.exe" if os.name == "nt" else "pdc")
 
 
 def is_disk_backed(path: Path | str) -> bool:
@@ -190,9 +235,15 @@ def _run(cmd: list[str], *, env: dict[str, str] | None = None,
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+            if os.name == "nt":
+                proc.kill()
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
             out, err = proc.communicate(timeout=5)
         except Exception:
@@ -292,12 +343,45 @@ def _isolated_env(shared_venv: Path | None = None, *,
     env["PIP_NO_INDEX"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if shared_venv is not None:
-        bindir = str(Path(shared_venv) / "bin")
+        bindir = str(_venv_bindir(Path(shared_venv)))
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
     return env
 
 
+def _entry_readonly(p: Path) -> bool:
+    try:
+        mode = p.lstat().st_mode
+    except OSError:
+        return False
+    if stat.S_ISLNK(mode):
+        return True
+    if os.name == "nt":
+        # On Windows Python maps FILE_ATTRIBUTE_READONLY to S_IWRITE.
+        return not bool(mode & stat.S_IWRITE)
+    return not bool(mode & 0o222)
+
+
 def _venv_readonly(vroot: Path) -> bool:
+    if os.name == "nt":
+        if not _entry_readonly(vroot):
+            return False
+        for dirpath, dirnames, filenames in os.walk(vroot):
+            dp = Path(dirpath)
+            if not _entry_readonly(dp):
+                return False
+            for name in dirnames:
+                if not _entry_readonly(dp / name):
+                    return False
+            for name in filenames:
+                p = dp / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    if not _entry_readonly(p):
+                        return False
+                except OSError:
+                    continue
+        return True
     try:
         if vroot.stat().st_mode & 0o222:
             return False
@@ -326,6 +410,32 @@ def _lock_readonly(vroot: Path) -> None:
     # Portability-safe equivalent of `chmod -R a-w`: remove write bits for
     # owner/group/other on every real file/directory (symlinks skipped),
     # deepest entries first so directories stay traversable by us while locking.
+    if os.name == "nt":
+        # Windows only understands the read-only attribute: os.chmod(..., S_IREAD)
+        # sets FILE_ATTRIBUTE_READONLY and clears S_IWRITE in st_mode.
+        for dirpath, dirnames, filenames in os.walk(vroot, topdown=False):
+            dp = Path(dirpath)
+            for name in filenames:
+                p = dp / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    os.chmod(p, stat.S_IREAD)
+                except OSError:
+                    pass
+            for name in dirnames:
+                p = dp / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    os.chmod(p, stat.S_IREAD)
+                except OSError:
+                    pass
+            try:
+                os.chmod(dp, stat.S_IREAD)
+            except OSError:
+                pass
+        return
     for dirpath, dirnames, filenames in os.walk(vroot, topdown=False):
         dp = Path(dirpath)
         for name in filenames:
@@ -356,7 +466,7 @@ def _lock_readonly(vroot: Path) -> None:
 def _identity_check(venv: Path, expected_version: str,
                     expected_sha256: str) -> dict:
     """Verify candidate identity inside the venv, never from the source tree."""
-    py = venv / "bin" / "python"
+    py = _venv_python(venv)
     code = r"""
 import importlib.metadata as md, json, pathlib, sys
 d = md.distribution("pedacito")
@@ -418,14 +528,14 @@ def _deps_ok(venv: Path, python_exe: str) -> tuple[bool, str]:
         "print(','.join(missing))\n"
         "raise SystemExit(0 if not missing else 1)\n"
     )
-    res = _run([str(venv / "bin" / "python"), "-c", code],
+    res = _run([str(_venv_python(venv)), "-c", code],
                env=_isolated_env(), cwd=Path("/"), timeout=30)
     return res["rc"] == 0, res["stdout"].strip() or res["stderr"].strip()
 
 
 def _venv_pdc_ok(venv: Path, expected_version: str) -> tuple[bool, str]:
-    pdc = venv / "bin" / "pdc"
-    py = venv / "bin" / "python"
+    pdc = _venv_pdc(venv)
+    py = _venv_python(venv)
     res = _run([str(pdc), "--version"], env=_isolated_env(venv),
                cwd=Path("/"), timeout=30)
     out = (res["stdout"] + "\n" + res["stderr"]).strip()
@@ -433,21 +543,26 @@ def _venv_pdc_ok(venv: Path, expected_version: str) -> tuple[bool, str]:
         return False, out
     if expected_version and expected_version not in out:
         return False, f"version mismatch: {out}"
-    # Verify the launcher actually points at this venv's interpreter.
-    try:
-        shebang = pdc.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    except (OSError, IndexError):
+    # Verify the launcher script points at this venv's interpreter.  Windows
+    # console scripts are .exe/binary wrappers and need no shebang check.
+    if pdc.suffix.lower() not in (".exe", ".bat", ".cmd"):
         shebang = ""
-    if shebang.startswith("#!"):
-        interp = shebang[2:].strip().split()[0]
-        if interp not in (str(py), str(py.resolve())):
-            return False, f"pdc shebang {interp!r} does not match {py}"
+        try:
+            raw = pdc.read_bytes()
+            first = raw.splitlines()[0] if raw.splitlines() else b""
+            shebang = first.decode("utf-8")
+        except (OSError, IndexError, UnicodeDecodeError):
+            shebang = ""
+        if shebang.startswith("#!"):
+            interp = shebang[2:].strip().split()[0]
+            if interp not in (str(py), str(py.resolve())):
+                return False, f"pdc shebang {interp!r} does not match {py}"
     return True, out
 
 
 def _install_offline_deps(venv: Path, wheelhouses: list[Path]) -> list[str]:
     installed: list[str] = []
-    py = venv / "bin" / "python"
+    py = _venv_python(venv)
     for wh in wheelhouses:
         if not wh.is_dir():
             continue
@@ -493,8 +608,8 @@ def _build_shared_venv(wheel: Path, wheel_sha: str, scratch: Path,
             "repaired_permissions": repaired,
             "locked_readonly": True, "identity": ident,
             "version": ident.get("version", ""),
-            "pdc": str(vroot / "bin" / "pdc"),
-            "python": str(vroot / "bin" / "python"),
+            "pdc": str(_venv_pdc(vroot)),
+            "python": str(_venv_python(vroot)),
             "pdc_version_output": pdc_out,
         }
 
@@ -515,7 +630,7 @@ def _build_shared_venv(wheel: Path, wheel_sha: str, scratch: Path,
         if res["rc"] != 0:
             last_error = f"{py}: venv failed: {res['stderr'][-400:]}"
             continue
-        vpy = vroot / "bin" / "python"
+        vpy = _venv_python(vroot)
         if not vpy.exists():
             last_error = f"{py}: venv missing python"
             continue
@@ -553,8 +668,8 @@ def _build_shared_venv(wheel: Path, wheel_sha: str, scratch: Path,
             "repaired_permissions": False,
             "locked_readonly": True, "identity": ident,
             "version": ident.get("version", ""),
-            "pdc": str(vroot / "bin" / "pdc"),
-            "python": str(vroot / "bin" / "python"),
+            "pdc": str(_venv_pdc(vroot)),
+            "python": str(_venv_python(vroot)),
             "base_python": used_python,
             "wheelhouses_used": wheelhouses_used,
             "pdc_version_output": pdc_out,
@@ -752,9 +867,9 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
     results_root = run_dir / "results.json"
     shared_venv = pf.get("shared_venv")
     pf_pdc = str(pf.get("pdc") or (
-        str(Path(shared_venv) / "bin" / "pdc") if shared_venv else ""))
+        str(_venv_pdc(Path(shared_venv))) if shared_venv else ""))
     pf_python = str(pf.get("python") or (
-        str(Path(shared_venv) / "bin" / "python") if shared_venv
+        str(_venv_python(Path(shared_venv))) if shared_venv
         else sys.executable))
     pf_version = str(pf.get("version") or args.expected_version or "")
     pf_sha = str(pf.get("wheel_sha256") or "")
@@ -952,6 +1067,7 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     ap = argparse.ArgumentParser(
         description="WP-9707 fast-track dogfooding preflight and stage runner")
     ap.add_argument("--wheel", required=True, help="candidate .whl path")

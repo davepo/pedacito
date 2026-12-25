@@ -69,6 +69,14 @@ def _mkdir_700(path: Path) -> None:
         pass
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def _clean_env(lane_dir: Path, pdc: str, python: str) -> dict[str, str]:
     dirs = {
         "HOME": lane_dir / "home",
@@ -1644,6 +1652,7 @@ def run_lanes(pdc: str, python: str, scratch_root: str, *,
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     ap = argparse.ArgumentParser(
         description="WP-9707 Stage B parallel non-GPU lanes (B1/B2/B3)")
     ap.add_argument("--worker", choices=LANES,

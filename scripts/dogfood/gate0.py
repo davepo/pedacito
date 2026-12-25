@@ -115,6 +115,45 @@ def _free_port() -> int:
     return port
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _venv_bindir(venv: Path) -> Path:
+    venv = Path(venv)
+    scripts = venv / "Scripts"
+    bindir = venv / "bin"
+    if os.name == "nt":
+        return scripts if scripts.is_dir() else bindir
+    return bindir if bindir.is_dir() else scripts
+
+
+def _venv_python_path(venv: Path) -> Path:
+    bindir = _venv_bindir(venv)
+    names = ("python.exe", "python") if os.name == "nt" else (
+        "python", "python.exe")
+    for name in names:
+        cand = bindir / name
+        if cand.exists():
+            return cand
+    return bindir / ("python.exe" if os.name == "nt" else "python")
+
+
+def _venv_pdc_path(venv: Path) -> Path:
+    bindir = _venv_bindir(venv)
+    names = ("pdc.exe", "pdc.bat", "pdc.cmd", "pdc") if os.name == "nt" else (
+        "pdc", "pdc.exe", "pdc.bat", "pdc.cmd")
+    for name in names:
+        cand = bindir / name
+        if cand.exists():
+            return cand
+    return bindir / ("pdc.exe" if os.name == "nt" else "pdc")
+
+
 def _clean_env(dirs: dict[str, Path], pdc: str, python: str,
                evidence_dir: str = "") -> dict[str, str]:
     env: dict[str, str] = {}
@@ -1107,9 +1146,9 @@ class Gate0Runner:
         self.negative_control = str(negative_control or "").strip().lower()
         if self.negative_control not in ("", "s1", "s2"):
             raise ValueError("negative_control must be '', 's1' or 's2'")
-        self.pdc = str(pdc or (Path(shared_venv) / "bin" / "pdc"
+        self.pdc = str(pdc or (_venv_pdc_path(Path(shared_venv))
                                if shared_venv else ""))
-        self.python = str(python or (Path(shared_venv) / "bin" / "python"
+        self.python = str(python or (_venv_python_path(Path(shared_venv))
                                      if shared_venv else ""))
         if not self.pdc or not Path(self.pdc).is_file():
             raise RuntimeError(f"pdc executable not found: {self.pdc!r}")
@@ -3684,6 +3723,7 @@ shlex_join = _shlex_join
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     ap = argparse.ArgumentParser(description="WP-9707 Gate 0 fail-fast runner")
     ap.add_argument("--pdc", required=True)
     ap.add_argument("--python", required=True)

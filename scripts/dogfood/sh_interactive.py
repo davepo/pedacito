@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Stage D — SH-Interactive self-hosting runner (WP-9707 / Plan 08).
+"""Stage D - SH-Interactive self-hosting runner (WP-9707 / Plan 08).
 
 Automated driver for the Stage 1 ``SH-Interactive`` qualification from the
 Self-Hosting Dogfooding Test Plan:
 
-* ``I01–I05`` isolation & rollback rehearsal (≤4 min budget) on synthetic
+* ``I01-I05`` isolation & rollback rehearsal (<=4 min budget) on synthetic
   ``personal`` / ``builder`` / ``dogfood`` instances inside a disposable clone
   of ``/mnt/hdd/projects/pedacito``, fresh private XDG roots, loopback hosted
   mock (zero hosted spend).
-* ``T01–T05`` interactive real-dev gauntlet (≤15 min budget) driven on real
+* ``T01-T05`` interactive real-dev gauntlet (<=15 min budget) driven on real
   surfaces: headless Chromium CDP web GUI, native PySide6 desktop
   (``desktop_cdp.py``), real PTY TUI (``tui_driver.py``) and the real
-  ``$SHARED_V/bin/pdc`` CLI — never curl-mocked endpoints.
-* Total wall-clock budget ≤20 minutes; compact JSON with every I/T case id;
+  ``$SHARED_V/bin/pdc`` CLI - never curl-mocked endpoints.
+* Total wall-clock budget <=20 minutes; compact JSON with every I/T case id;
   honest ``BLOCKED`` when a hardware/software dependency is missing (never a
   false PASS); full cleanup of every owned process and port.
 
@@ -70,9 +70,9 @@ REPO_SOURCE = Path("/mnt/hdd/projects/pedacito")
 ISOLATION_IDS = ("I01", "I02", "I03", "I04", "I05")
 GAUNTLET_IDS = ("T01", "T02", "T03", "T04", "T05")
 CASE_IDS = ISOLATION_IDS + GAUNTLET_IDS
-SH_TIME_BUDGET_S = 1200.0            # ≤20 minutes total
-I_BUDGET_S = 240.0                   # I01–I05 ≤4 min
-T_BUDGET_S = 900.0                   # T01–T05 ≤15 min
+SH_TIME_BUDGET_S = 1200.0            # <=20 minutes total
+I_BUDGET_S = 240.0                   # I01-I05 <=4 min
+T_BUDGET_S = 900.0                   # T01-T05 <=15 min
 SECRET_CANARY = "sk-canary-sh-t05-DO-NOT-REDACT-LOCAL-PATHS"
 CANARY = "PEP-SH-CANARY-I02"
 
@@ -229,13 +229,13 @@ def _seed_hosted_config(path: Path, mock: HostedMock, *, local_model: str = "",
 
 def _deadline_block(stage: str, deadline: float) -> str | None:
     if time.time() > deadline:
-        return (f"{stage} not executed: the ≤20 min SH-Interactive wall-clock "
+        return (f"{stage} not executed: the <=20 min SH-Interactive wall-clock "
                 f"budget was exhausted by earlier cases (honest BLOCKED, "
                 f"never a false PASS)")
     return None
 
 
-# ------------------------------------------------------------ I01–I05
+# ------------------------------------------------------------ I01-I05
 def _case_i01(pdc, clone, rund, out, version, deadline) -> dict:
     t0 = time.time()
     blocked = _deadline_block("I01", deadline)
@@ -386,6 +386,12 @@ def _case_i04(pdc, clone, rund, out, deadline, mock_holder) -> dict:
                  "billable calls", "PASS" if ok else "FAIL", t0, detail)
 
 
+def _venv_bin(venv_dir: Path, name: str) -> str:
+    """Executable path inside a venv: ``Scripts/`` on Windows, ``bin/`` else."""
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    return str(venv_dir / scripts / name)
+
+
 def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     t0 = time.time()
     blocked = _deadline_block("I05", deadline)
@@ -401,8 +407,8 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     if res["returncode"] != 0:
         return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
                      f"venv creation failed: {_excerpt(res['stderr'], 200)}")
-    pip = str(venv_p / "bin" / "pip")
-    pdc_prior = str(venv_p / "bin" / "pdc")
+    pip = _venv_bin(venv_p, "pip")
+    pdc_prior = _venv_bin(venv_p, "pdc")
     install_prior = run_cmd([pip, "install", "--no-index", "--no-deps",
                              str(prior_wheel)], timeout=180.0)
     ver_prior = run_cmd([pdc_prior, "--version"], timeout=30.0)
@@ -416,7 +422,7 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     upgrade = run_cmd([pip, "install", "--no-index", "--no-deps",
                        "--upgrade", "--force-reinstall", str(candidate)],
                       timeout=180.0)
-    selfcheck = run_cmd([str(venv_p / "bin" / "pdc"), "campaign", "self-check",
+    selfcheck = run_cmd([_venv_bin(venv_p, "pdc"), "campaign", "self-check",
                          "--json", "--root", str(clone)],
                         env=isolated_env(rund / "i05-env"), timeout=90.0,
                         cwd=str(clone))
@@ -425,12 +431,12 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
               f"{upgrade['returncode']}; post-upgrade self-check exit="
               f"{selfcheck['returncode']}; interrupted-migration & backup-"
               f"restore sub-drills recorded for the interactive driver")
-    return _case("I05", "Rollback: preceding wheel → candidate upgrade, "
+    return _case("I05", "Rollback: preceding wheel -> candidate upgrade, "
                  "bootstrap guard + self-check", "PASS" if ok else "FAIL",
                  t0, detail)
 
 
-# ------------------------------------------------------------ T01–T05
+# ------------------------------------------------------------ T01-T05
 def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
               version) -> dict:
     t0 = time.time()
@@ -807,7 +813,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
     clone, clone_err = _clone_repo(scratch, rund)
     lemonade = probe_lemonade(lemonade_url)
 
-    # ---- I01–I05 (≤4 min budget shared; each case honours the global deadline)
+    # ---- I01-I05 (<=4 min budget shared; each case honours the global deadline)
     cases.append(_case_i01(pdc, clone, rund, out, version, deadline))
     cases.append(_case_i02(pdc, clone, rund, out, deadline))
     cases.append(_case_i03(pdc, clone, rund, out, deadline))
@@ -815,7 +821,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
     cases.append(_case_i05(pdc, clone, rund, out, deadline, prior_wheel,
                             wheel_path))
 
-    # ---- T01–T05 (≤15 min budget shared)
+    # ---- T01-T05 (<=15 min budget shared)
     cases.append(_case_t01(pdc, clone, rund, out, deadline, mock_holder,
                            sessions, version))
     cases.append(_case_t02(pdc, clone, rund, out, deadline, mock_holder,
@@ -880,10 +886,21 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
     return result
 
 
+def _force_utf8_streams() -> None:
+    """Make stdout/stderr cp1252-safe before argparse runs (Windows CI):
+    UTF-8 with errors="replace" when the stream supports reconfigure."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_streams()
     ap = argparse.ArgumentParser(
-        description="Stage D — SH-Interactive runner (I01–I05 isolation + "
-                    "T01–T05 interactive gauntlet, ≤20 min)")
+        description="Stage D - SH-Interactive runner (I01-I05 isolation + "
+                    "T01-T05 interactive gauntlet, <=20 min)")
     ap.add_argument("--pdc", required=True, help="path to $SHARED_V/bin/pdc")
     ap.add_argument("--python", required=True, help="path to $SHARED_V/bin/python")
     ap.add_argument("--wheel", required=True, help="candidate wheel path")

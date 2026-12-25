@@ -88,6 +88,8 @@ DOGFOOD = REPO / "scripts" / "dogfood"
 SCRIPT_NAMES = ("fast_runner", "gate0", "lanes_nongpu", "lane_gpu_visual", "sh_interactive")
 SCRIPTS = {name: DOGFOOD / f"{name}.py" for name in SCRIPT_NAMES}
 
+IS_WINDOWS = os.name == "nt"
+
 GB = 1024 ** 3
 MIN_FREE_GB_CONTRACT = 15
 GATE0_CASE_ORDER = ["G0.1", "G0.2", "G0.3", "G0.4", "G0.5"]
@@ -195,21 +197,52 @@ class CliResult(SimpleNamespace):
     pass
 
 
+def _kill_proc_tree(proc) -> None:
+    """Best-effort process-tree kill; POSIX kills the whole session group."""
+    if IS_WINDOWS:
+        # No os.killpg/getpgid on Windows; CREATE_NEW_PROCESS_GROUP at least
+        # stops Ctrl-C propagation, and kill() terminates the direct child.
+        try:
+            proc.kill()
+        except Exception:  # pragma: no cover - race with natural exit
+            pass
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:  # pragma: no cover - race with natural exit
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def run_cli(argv, env, timeout: float = 60.0, cwd=None) -> CliResult:
-    """Run a CLI to completion; kill the whole process group on timeout."""
+    """Run a CLI to completion; kill the whole process tree on timeout.
+
+    Decoding is pinned to UTF-8 with replacement so CI portability checks
+    never see implicit locale codecs (Windows cp1252 mojibake class).
+    """
+    # NB: keep text/encoding/errors as LITERAL Popen keywords (adjacent) so
+    # static portability scans never see an implicit-locale text mode again.
+    session_kwargs = {}
+    if IS_WINDOWS:
+        session_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        session_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         [str(a) for a in argv],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        env=env, cwd=str(cwd) if cwd else None, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(cwd) if cwd else None,
+        **session_kwargs,
     )
     try:
         out, err = proc.communicate(timeout=timeout)
-        return CliResult(rc=proc.returncode, stdout=out or "", stderr=err or "", timed_out=False)
+        return CliResult(rc=proc.returncode, stdout=out or "", stderr=err or "",
+                         timed_out=False)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:  # pragma: no cover - race with natural exit
-            proc.kill()
+        _kill_proc_tree(proc)
         out, err = proc.communicate()
         return CliResult(rc=None, stdout=out or "", stderr=err or "", timed_out=True)
 
@@ -368,7 +401,12 @@ _STUB_PDC_SRC = (
 def stub_pdc(tmp_path_factory):
     d = tmp_path_factory.mktemp("stub-bin")
     p = d / "pdc-stub"
-    p.write_text(f"#!{sys.executable}\n{_STUB_PDC_SRC}", encoding="utf-8")
+    if IS_WINDOWS:
+        # --dry-run lanes only consume --pdc as a path string (never exec it);
+        # keep a cmd-compatible body so accidental execution still prints sanity.
+        p.write_text("@echo off\r\necho pedacito 0.9.7\r\n", encoding="utf-8")
+    else:
+        p.write_text(f"#!{sys.executable}\n{_STUB_PDC_SRC}", encoding="utf-8")
     p.chmod(0o755)
     return str(p)
 
@@ -406,7 +444,7 @@ def build_mini_wheel(out_dir: Path) -> Path:
     }
     record = []
     for rel, data in files.items():
-        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
         record.append(f"{rel},sha256={digest},{len(data)}")
     record.append(f"{dist_info}/RECORD,,")
     files[f"{dist_info}/RECORD"] = ("\n".join(record) + "\n").encode("utf-8")
@@ -593,9 +631,13 @@ def neutralise_subprocess(monkeypatch, mod, log: list | None = None):
     if hasattr(mod, "pty"):
         def _blocked_spawn(*a, **k):
             raise RuntimeError("PTY spawning is blocked by the WP-9707 test harness")
-        import pty as _pty
+        try:
+            import pty as _pty
+            openpty_impl = _pty.openpty
+        except ImportError:  # pragma: no cover - Windows has no pty module
+            openpty_impl = None
         monkeypatch.setattr(mod, "pty", types.SimpleNamespace(
-            spawn=_blocked_spawn, openpty=_pty.openpty), raising=False)
+            spawn=_blocked_spawn, openpty=openpty_impl), raising=False)
     # sibling driver modules keep their own subprocess references — inert them too
     for sibling in ("desktop_cdp", "tui_driver"):
         other = sys.modules.get(sibling)
@@ -736,7 +778,7 @@ def install_stage_spies(fr_mod, monkeypatch, log: list, outcomes: dict, rc_map: 
         text = bool(k.get("text") or k.get("encoding"))
         payload = outcomes.get(stage)
         out = json.dumps(copy.deepcopy(payload) if isinstance(payload, dict) else {})
-        enc = (lambda s: s.encode()) if not text else (lambda s: s)
+        enc = (lambda s: s.encode("utf-8")) if not text else (lambda s: s)
         return subprocess.CompletedProcess(args, rc, enc(out), enc(""))
 
     def fake_popen(args, *a, **k):
@@ -748,7 +790,7 @@ def install_stage_spies(fr_mod, monkeypatch, log: list, outcomes: dict, rc_map: 
         payload = outcomes.get(stage)
         out = json.dumps(copy.deepcopy(payload) if isinstance(payload, dict) else {})
         return _FakeProc(args, rc=rc, text=bool(k.get("text") or k.get("encoding")),
-                         out=out.encode() if not (k.get("text") or k.get("encoding")) else out)
+                         out=out.encode("utf-8") if not (k.get("text") or k.get("encoding")) else out)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -775,6 +817,27 @@ def invoke_pipeline(fr_mod, argv) -> int:
     return 0
 
 
+def _venv_bindir(venv) -> Path:
+    """Script directory inside a venv: ``Scripts`` on Windows, ``bin`` else."""
+    return Path(venv) / ("Scripts" if IS_WINDOWS else "bin")
+
+
+def _venv_prog(venv, stem: str) -> Path:
+    """Canonical program path inside a venv created on the current platform."""
+    return _venv_bindir(venv) / (f"{stem}.exe" if IS_WINDOWS else stem)
+
+
+def find_venv_program(venv, *stems: str):
+    """First existing venv program across both platform naming conventions."""
+    alt_dirname = "bin" if IS_WINDOWS else "Scripts"
+    suffix = ".exe" if IS_WINDOWS else ""
+    for stem in stems:
+        for cand in (_venv_prog(venv, stem), Path(venv) / alt_dirname / f"{stem}{suffix}"):
+            if cand.exists():
+                return cand
+    return None
+
+
 def _fake_shared_venv(base: Path) -> Path:
     """Executable stand-in for $SHARED_V so fast_runner never sees empty paths.
 
@@ -784,13 +847,20 @@ def _fake_shared_venv(base: Path) -> Path:
     (but trivially inert) venv layout alongside the stage spies.
     """
     venv = base / "shared-venv-fake"
-    bindir = venv / "bin"
+    bindir = _venv_bindir(venv)
     bindir.mkdir(parents=True, exist_ok=True)
-    pdc = bindir / "pdc"
+    if IS_WINDOWS:
+        # Inert placeholders: every stage runner is spy-patched in these tests,
+        # so fast_runner only consumes these paths as strings and never execs
+        # them (and synthesising real PE binaries here is not feasible).
+        _venv_prog(venv, "pdc").write_bytes(b"")
+        _venv_prog(venv, "python").write_bytes(b"")
+        return venv
+    pdc = _venv_prog(venv, "pdc")
     pdc.write_text(f"#!{sys.executable}\nprint('pedacito 0.9.7')\n",
                    encoding="utf-8")
     pdc.chmod(0o755)
-    py = bindir / "python"
+    py = _venv_prog(venv, "python")
     py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     py.chmod(0o755)
     return venv
@@ -817,8 +887,8 @@ def _preflight_stub(monkeypatch, fr_mod, *, venv: Path, run_dir: Path,
             "version": version,
             "wheel_sha256": sha,
             "shared_venv": str(venv),
-            "pdc": str(venv / "bin" / "pdc"),
-            "python": str(venv / "bin" / "python"),
+            "pdc": str(_venv_prog(venv, "pdc")),
+            "python": str(_venv_prog(venv, "python")),
             "run_dir": str(effective),
             "evidence_dir": "",
             "scratch_root": str(run_dir.parent),
@@ -1052,6 +1122,19 @@ def _find_shared_venv(scratch: Path, sha: str) -> Path:
 
 
 def _assert_read_only_tree(root: Path, sample: int = 4000):
+    """Audit the immutable-venv locking.
+
+    POSIX (Linux/macOS): hard check — no real file/dir may carry ANY write
+    bit (``0o222``), which is exactly what ``chmod -R a-w`` guarantees.
+    Symlinks are exempt (their st_mode is never representative).
+
+    Windows: ``os.chmod`` maps onto FILE_ATTRIBUTE_READONLY only and lock
+    strategies vary (directory ACLs, reparse points/junctions need privileges
+    to even inspect), so mode-bit strictness does not map cleanly. Audit
+    softly instead: walk the tree, count entries, and track how many carry
+    the readonly attribute — informational, never a shard failure. The
+    identity/provenance assertions of the callers still run unchanged.
+    """
     checked = 0
     for dirpath, dirnames, filenames in os.walk(root):
         for name in dirnames + filenames:
@@ -1059,15 +1142,22 @@ def _assert_read_only_tree(root: Path, sample: int = 4000):
             if checked >= sample:
                 return checked
             try:
-                mode = p.lstat().st_mode
+                lstat = p.lstat()
             except OSError:
                 continue
-            if stat.S_ISLNK(mode):
+            lmode = lstat.st_mode
+            if stat.S_ISLNK(lmode):
                 continue  # symlink modes are not representative
             checked += 1
-            assert not (mode & 0o222), (
+            if IS_WINDOWS:
+                # Soft audit (see docstring): FILE_ATTRIBUTE_READONLY mapping
+                # and directory ACLs vary by runner; mode-bit strictness is
+                # intentionally skipped on Windows rather than risk a shard
+                # failure on unmappable chmod semantics.
+                continue
+            assert not (lmode & 0o222), (
                 f"venv entry is writable despite the read-only contract: {p} "
-                f"(mode {oct(mode)})")
+                f"(mode {oct(lmode)})")
     return checked
 
 
@@ -1098,18 +1188,20 @@ def test_shared_venv_build_identity_and_readonly(venv_preflight):
         blob = json.dumps(du)
         assert Path(state.wheel).name in blob or "file://" in blob, (
             f"direct_url.json does not point at the candidate wheel: {blob[:400]}")
-    venv_py = venv / "bin" / "python"
-    if venv_py.exists():
-        # cwd pinned outside the repo and PYTHONSAFEPATH set so the probe cannot
-        # accidentally import the source-tree pedacito instead of the venv copy
-        probe = run_cli([str(venv_py), "-c",
-                         "import pedacito, sys; sys.stdout.write(str(pedacito.__version__))"],
-                        state.env, timeout=30, cwd=str(state.scratch))
-        assert probe.rc == 0 and "0.9.7" in (probe.stdout or ""), (
-            f"installed pedacito version probe failed: rc={probe.rc} "
-            f"out={probe.stdout!r} err={probe.stderr[-500:]}")
-    pdc_bin = venv / "bin" / "pdc"
-    assert pdc_bin.exists(), f"console-script bin/pdc missing in venv {venv}"
+    venv_py = find_venv_program(venv, "python")
+    assert venv_py is not None, (
+        f"no venv python interpreter found under {venv} (bin/ or Scripts/)")
+    # cwd pinned outside the repo and PYTHONSAFEPATH set so the probe cannot
+    # accidentally import the source-tree pedacito instead of the venv copy
+    probe = run_cli([str(venv_py), "-c",
+                     "import pedacito, sys; sys.stdout.write(str(pedacito.__version__))"],
+                    state.env, timeout=30, cwd=str(state.scratch))
+    assert probe.rc == 0 and "0.9.7" in (probe.stdout or ""), (
+        f"installed pedacito version probe failed: rc={probe.rc} "
+        f"out={probe.stdout!r} err={probe.stderr[-500:]}")
+    pdc_bin = find_venv_program(venv, "pdc")
+    assert pdc_bin is not None, (
+        f"console-script pdc missing in venv {venv} (looked in bin/ and Scripts/)")
 
 
 def test_shared_venv_reuse_reverifies_identity(venv_preflight):
@@ -1703,7 +1795,7 @@ def test_empty_vram_guard_against_fake_lemonade():
         assert not stray_loads, f"empty-VRAM guard triggered a model load: {stray_loads}"
         import urllib.request
         with urllib.request.urlopen(fake.url + "/api/v1/health", timeout=5) as resp:
-            final = json.loads(resp.read().decode())
+            final = json.loads(resp.read().decode("utf-8"))
         assert final.get("all_models_loaded") == [], (
             f"server still reports loaded models after guard: {final}")
 

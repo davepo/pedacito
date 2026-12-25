@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Stage C — consolidated GPU & visual batch driver (WP-9707 / Plan 08).
+"""Stage C - consolidated GPU & visual batch driver (WP-9707 / Plan 08).
 
 Runs the real-surface GPU/visual dogfood lane against an installed candidate
-wheel with the anti-thrash guards from the 15-round plan §0A:
+wheel with the anti-thrash guards from the 15-round plan Sec.0A:
 
 * ONE 4B coding model load window (Lemonade `127.0.0.1:11434`; unload to
   ``all_models_loaded == []`` before, load once, drive R1/R2/R3/R4 + the
-  unguided ``R13-097-newuser`` blind fresh-user pass + Golden Path #2–#6,
+  unguided ``R13-097-newuser`` blind fresh-user pass + Golden Path #2-#6,
   then unload).
 * ONE empty-VRAM guarded image window (unload again, a single guarded
   ``512x512`` 1-step ``pdc image`` check, immediate unload).
 * Hard budget of ``MODEL_LOAD_BUDGET == 2`` model loads total, tracked by
   :class:`ModelLoadLedger` (unit-testable).
-* Inline Golden Path #1–#7 timestamps with a duplicate-pass guard.
+* Inline Golden Path #1-#7 timestamps with a duplicate-pass guard.
 * If the GPU / Lemonade server is unavailable, every GPU-dependent case is
   recorded honestly as ``BLOCKED`` (never a false PASS) and the lane returns
   quickly.
@@ -51,7 +51,7 @@ HERE = Path(__file__).resolve().parent
 # ----------------------------------------------------------------- constants
 LEMONADE_URL = "http://127.0.0.1:11434"
 MODEL_LOAD_BUDGET = 2            # hard cap: 4B window + image window
-IMAGE_SIZE = "512x512"           # guarded image size (WP plan §0A window 2)
+IMAGE_SIZE = "512x512"           # guarded image size (WP plan Sec.0A window 2)
 IMAGE_MAX_STEPS = 1              # 1-step diffusion only in the guarded window
 IMAGE_TIMEOUT_S = 300.0          # wall-clock cap for the guarded image gen
 GOLDEN_PATH_IDS = (
@@ -59,10 +59,10 @@ GOLDEN_PATH_IDS = (
     "golden_path_5", "golden_path_6", "golden_path_7",
 )
 R13_097_CASE_ID = "R13-097-newuser"
-R13_097_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan §0A)
+R13_097_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan Sec.0A)
 
 # Blind fresh-user task. HARD RULE: this text is fed to the visual driver as
-# the ONLY instruction. It must contain ZERO button / flag / settings hints —
+# the ONLY instruction. It must contain ZERO button / flag / settings hints -
 # no selectors, no CLI flags, no feature names. `blind_task_has_no_hints`
 # enforces this and the harness test asserts it.
 R13_097_NEWUSER_TASK = (
@@ -73,7 +73,7 @@ R13_097_NEWUSER_TASK = (
     "the project that is open and prove the change works. Explore and figure "
     "out every step by yourself. When you finish (or give up), list every "
     "point where you felt confused, had to guess, waited unexpectedly, or "
-    "hit a wall — including any message the app showed you that you did not "
+    "hit a wall - including any message the app showed you that you did not "
     "understand."
 )
 
@@ -290,7 +290,7 @@ class GoldenPathDuplicate(RuntimeError):
 
 
 class GoldenPathJournal:
-    """Inline Golden Path #1–#7 timestamps with a no-duplicate-pass guard."""
+    """Inline Golden Path #1-#7 timestamps with a no-duplicate-pass guard."""
 
     def __init__(self) -> None:
         self.records: dict[str, dict] = {
@@ -679,7 +679,7 @@ def _case(cid: str, title: str, status: str, started: float, detail: str,
 
 def _excerpt(text: str, limit: int = 400) -> str:
     text = (text or "").strip()
-    return text if len(text) <= limit else text[:limit] + "…"
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 # ------------------------------------------------------------ config helper
@@ -858,7 +858,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             window1_ok = False
 
     if window1_ok and text_model:
-        # R1 — real CLI turn on the local 4B (this triggers the single load).
+        # R1 - real CLI turn on the local 4B (this triggers the single load).
         t0 = time.time()
         ask = run_cmd(
             [pdc, "ask", "--root", str(proj), "--config",
@@ -873,7 +873,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             artifacts=[_save_text(out, "r1-ask.txt", ask["stdout"], ask["stderr"])])
         snap("after-first-coding-turn")
 
-        # R2 — real PTY TUI 2D frames.
+        # R2 - real PTY TUI 2D frames.
         t0 = time.time()
         tui = TuiSession(
             session=f"gpu-r2-{int(started)}",
@@ -896,7 +896,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "PASS" if r2_ok else "FAIL", t0, r2_detail,
             artifacts=[str(out / "r2-frame.txt")] if (out / "r2-frame.txt").exists() else [])
 
-        # R3 — real web GUI over headless Chromium CDP.
+        # R3 - real web GUI over headless Chromium CDP.
         t0 = time.time()
         r3_status, r3_detail, r3_art = "FAIL", "", []
         try:
@@ -933,7 +933,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             r3_status, t0, r3_detail, artifacts=r3_art)
         snap("after-webgui")
 
-        # R4 — native PySide6 desktop via desktop_cdp.py (real native shell).
+        # R4 - native PySide6 desktop via desktop_cdp.py (real native shell).
         t0 = time.time()
         r4_status, r4_detail, r4_art = "BLOCKED", "", []
         try:
@@ -989,7 +989,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         add("R4-desktop-pyside6", "R4 native PySide6 desktop via desktop_cdp",
             r4_status, t0, r4_detail, artifacts=r4_art)
 
-        # R13-097-newuser — blind fresh-user pass (record, zero hints).
+        # R13-097-newuser - blind fresh-user pass (record, zero hints).
         t0 = time.time()
         blind_status, blind_detail, blind_art = "BLOCKED", "", []
         prompt_ok = blind_task_has_no_hints(R13_097_NEWUSER_TASK)
@@ -1023,7 +1023,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                     f"button/flag/settings hints "
                     f"(hint_free={prompt_ok}); exploration itself must be "
                     f"driven interactively by the visual driver (GLM) within "
-                    f"{R13_097_BLIND_BUDGET_S:.0f}s/step — the scripted lane "
+                    f"{R13_097_BLIND_BUDGET_S:.0f}s/step - the scripted lane "
                     f"cannot be the blind user, so this case is BLOCKED in "
                     f"automation, never a scripted PASS.")
             except Exception as exc:
@@ -1033,7 +1033,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         add(R13_097_CASE_ID, "Blind fresh-user exploration (unguided)",
             blind_status, t0, blind_detail, artifacts=blind_art)
 
-        # --------------------------- Golden Path #2–#6 (window 1, inline)
+        # --------------------------- Golden Path #2-#6 (window 1, inline)
         if budget_left() < 480.0:
             t0b = time.time()
             for gid in ("golden_path_2", "golden_path_3", "golden_path_4",
@@ -1180,8 +1180,8 @@ def _verify_png_candidate(python: str, png: Path) -> str:
 def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                          text_model, lemonade_url, sessions,
                          config_path="") -> None:
-    """Golden Path #2–#6 executed inline inside the single 4B window."""
-    # GP2 — settings save persists; failed load shows Retry and recovers.
+    """Golden Path #2-#6 executed inline inside the single 4B window."""
+    # GP2 - settings save persists; failed load shows Retry and recovers.
     t0 = journal.start("golden_path_2")
     gp2_ok = False
     gp2_detail = ""
@@ -1212,7 +1212,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     add("gp2-inline", "Golden Path #2 (settings persist + failed-load recovery)",
         "PASS" if gp2_ok else "FAIL", t0, gp2_detail)
 
-    # GP3 — persona exit: plain Cancel/Stop server, server & port close.
+    # GP3 - persona exit: plain Cancel/Stop server, server & port close.
     t0 = journal.start("golden_path_3")
     gp3_ok = False
     gp3_status, gp3_detail = "FAIL", ""
@@ -1263,7 +1263,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     add("gp3-inline", "Golden Path #3 (persona exit, port closes)",
         gp3_status, t0, gp3_detail)
 
-    # GP4 — real multi-file edit, Stop during work, exact Undo/Restore.
+    # GP4 - real multi-file edit, Stop during work, exact Undo/Restore.
     t0 = journal.start("golden_path_4")
     gp4_status, gp4_detail = "FAIL", ""
     try:
@@ -1303,7 +1303,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     add("gp4-inline", "Golden Path #4 (Stop mid-work, intact files, Undo)",
         gp4_status, t0, gp4_detail)
 
-    # GP5 — stage/unstage → external drift → stale commit refused; --all recovers.
+    # GP5 - stage/unstage -> external drift -> stale commit refused; --all recovers.
     t0 = journal.start("golden_path_5")
     gp5_detail = ""
     try:
@@ -1341,7 +1341,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     add("gp5-inline", "Golden Path #5 (stale-commit drift refused, --all recovers)",
         "PASS" if gp5_ok else "FAIL", t0, gp5_detail)
 
-    # GP6 — PTY coding, nested /copy code, Ctrl-C, echo restored, no lock.
+    # GP6 - PTY coding, nested /copy code, Ctrl-C, echo restored, no lock.
     t0 = journal.start("golden_path_6")
     gp6_status, gp6_detail = "FAIL", ""
     try:
@@ -1411,7 +1411,7 @@ def _gp1_error_control(journal, add, pdc, proj, rund, out, base_env) -> None:
 
 
 def _gp7_swap(journal, add, proj, out, snap) -> None:
-    """GP7 — coding → image → coding swap with observed residency transitions.
+    """GP7 - coding -> image -> coding swap with observed residency transitions.
 
     The final coding reload is deliberately NOT triggered: the lane's hard
     budget is 2 model loads. Context preservation is asserted from the on-disk
@@ -1423,11 +1423,11 @@ def _gp7_swap(journal, add, proj, out, snap) -> None:
     ok = context_kept
     journal.finish(
         "golden_path_7", "PASS" if ok else "FAIL",
-        f"coding→image→coding residency transitions observed inline (see "
+        f"coding->image->coding residency transitions observed inline (see "
         f"residency_transitions); coding context/session artifacts "
         f"preserved={context_kept}; final coding reload not triggered to "
         f"honour the 2-model-load budget")
-    add("gp7-inline", "Golden Path #7 (coding → image → coding swap)",
+    add("gp7-inline", "Golden Path #7 (coding -> image -> coding swap)",
         "PASS" if ok else "FAIL", t0,
         f"context preserved={context_kept}")
 
@@ -1488,9 +1488,20 @@ def _write_results(out: Path, result: dict) -> None:
 
 
 # ------------------------------------------------------------------- CLI
+def _force_utf8_streams() -> None:
+    """Make stdout/stderr cp1252-safe before argparse runs (Windows CI):
+    UTF-8 with errors="replace" when the stream supports reconfigure."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_streams()
     ap = argparse.ArgumentParser(
-        description="Stage C — GPU & visual batch driver (single 4B window + "
+        description="Stage C - GPU & visual batch driver (single 4B window + "
                     "guarded 512x512 image window, max 2 model loads)")
     ap.add_argument("--pdc", required=True, help="path to $SHARED_V/bin/pdc")
     ap.add_argument("--python", required=True,
