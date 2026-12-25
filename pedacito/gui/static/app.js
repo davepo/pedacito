@@ -1433,7 +1433,12 @@ async function switchProfile(name) {
     if (epoch !== RT.sessionEpoch || sid !== (S.activeSessionId || GUI_DEFAULT_SESSION)) return;
     if (!j.ok) {
       S.ui.pendingProfile = null;
-      PDC.toast(j.detail || 'could not switch profile', true);
+      // WP-9701: a hard-invariant refusal (local_only vs hosted, spend cap)
+      // carries predispatch metadata - show the honest zeroed telemetry with
+      // the error so the refusal is visible, never silent.
+      const pdExtra = (j && j.predispatch && j.predispatch_telemetry)
+        ? ' \u00B7 ' + j.predispatch_telemetry : '';
+      PDC.toast((j.detail || 'could not switch profile') + pdExtra, true);
     } else {
       S.ui.pendingProfile = null;
       PDC.toast('Profile: ' + (name || 'default'));
@@ -2665,6 +2670,40 @@ function ThinkingSelect(props) {
     </label>`;
 }
 
+// WP-9701 Slice 1B: dynamic-vs-explicit control indicator. An explicit user
+// profile selection is AUTHORITATIVE over model_policy_mode (Slice 1A), so
+// the chip shows "Explicit profile: <name>" whenever the server reports one
+// -- even with a policy mode configured -- and "Dynamic routing: <mode>"
+// only when no explicit profile controls dispatch.
+function PolicyIndicatorChip() {
+  const s = S.status || {};
+  const mode = String(s.model_policy_mode || '').trim();
+  const prof = String(s.explicit_profile || '').trim();
+  if (prof) {
+    return html`<span class="chip policy-indicator policy-explicit" id="policyIndicatorChip"
+        role="status"
+        title=${mode
+          ? PDC.t('gui.header.explicit_profile_mode_title', { name: prof, mode: mode },
+            'Your explicit profile \'' + prof + '\' is in control (selected over \'' + mode + '\' policy routing): every dispatch uses this profile.')
+          : PDC.t('gui.header.explicit_profile_title', null,
+            'Your explicit profile selection is in control: every dispatch uses this profile.')}>
+      <i class="dot ok"></i>
+      <b>${PDC.t('gui.header.explicit_profile', { name: prof },
+        'Explicit profile: ' + prof)}</b>
+    </span>`;
+  }
+  if (!mode) return null;
+  return html`<span class="chip policy-indicator policy-dynamic" id="policyIndicatorChip"
+      role="status"
+      title=${PDC.t('gui.header.dynamic_routing_title', null,
+        'Model policy mode \'' + mode + '\' routes requests automatically. Click to open Settings \u2192 Model policy.')}
+      onClick=${() => callSettings({ tab: 'discovery', search: 'model_policy_mode' })}>
+    <i class="dot busy"></i>
+    <b>${PDC.t('gui.header.dynamic_routing', { mode: mode },
+      'Dynamic routing: ' + mode)}</b>
+  </span>`;
+}
+
 function TopBar() {
   const s = S.status, j = job();
   const pathRef = useRef(null);
@@ -2859,6 +2898,7 @@ function TopBar() {
           <b>\u2726 ${eng.specialist.profile}</b>
           <span class="tag act">${eng.specialist.specialty}</span>
         </span>` : null}
+        <${PolicyIndicatorChip} />
         <div class="tb-right">
           <button class="chip" id="indexChip" title=${idxTitle} disabled=${!!j || !s.root}
                   onClick=${(e) => { if (s.root && !j) { if (e.shiftKey) confirmAiSummaries(); else buildIndex(false); } }}>

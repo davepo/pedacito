@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "Reanudar",
   "gui.cutover.refresh": "Actualizar",
   "gui.cutover.zero_inference": "Ver, sondar y actualizar no realiza inferencia. Las mutaciones exigen el propietario activo y controles de revisión.",
-  "gui.cutover.actions": "Acciones de cambio"
+  "gui.cutover.actions": "Acciones de cambio",
+  "wp9701.predispatch.telemetry": "Bloqueado antes del despacho de red · 0 llamadas · $0.00",
+  "wp9701.predispatch.hint": "Revisa la política de modelos, las credenciales y el endpoint en Ajustes → Política de modelos (o `pdc config`) y reintenta.",
+  "gui.error.predispatch_settings": "Abrir Ajustes → Política de modelos",
+  "gui.header.dynamic_routing": "Enrutamiento dinámico: {mode}",
+  "gui.header.dynamic_routing_title": "El modo de política de modelos '{mode}' enruta las peticiones automáticamente. Haz clic para abrir Ajustes → Política de modelos.",
+  "gui.header.explicit_profile": "Perfil explícito: {name}",
+  "gui.header.explicit_profile_title": "Tu selección explícita de perfil tiene el control: cada despacho usa este perfil.",
+  "tui.header.explicit_profile": "Perfil explícito",
+  "tui.header.dynamic_routing": "Enrutamiento dinámico: {mode}",
+  "tui.error.predispatch_hint": "Corrige la política de modelos, las credenciales o el endpoint con /profile (o `pdc config`) y reintenta.",
+  "gui.header.explicit_profile_mode_title": "Tu perfil explícito '{name}' tiene el control (elegido sobre el enrutamiento de política '{mode}'): cada despacho usa este perfil."
 }

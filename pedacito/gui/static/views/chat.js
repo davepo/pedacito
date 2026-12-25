@@ -668,6 +668,56 @@ function MsgCopyButton({ text }) {
     onClick=${onCopy}>${copied ? '\u2713 ' + PDC.t('gui.msg.copied', null, 'Copied') : PDC.t('gui.msg.copy', null, 'Copy')}</button>`;
 }
 
+// WP-9701 Slice 1B: a request blocked BEFORE any network dispatch (model
+// policy refusal, spend cap/budget refusal, missing credential/API key, bad
+// endpoint/config) renders as an error banner with honest zeroed telemetry
+// and a direct Settings -> Model policy link -- never as an info
+// "No files were changed." bubble. Python attaches `predispatch` fields; this
+// text fallback classifies older/other emitters (mirror of pedacito/predispatch.py).
+function isPreDispatchFailureMsg(m) {
+  if (!m) return false;
+  if (m.predispatch) return true;
+  const t = String(m.text || '');
+  if (!t) return false;
+  const low = t.toLowerCase();
+  const markers = ['modelpolicyerror', 'model policy', 'does not match bound client endpoint',
+    'unknown policy mode', 'strict cost cap', 'cost budget', 'token budget',
+    'budget ceiling', 'budget refused', 'strict budget ceiling',
+    'worst-case bound cannot be reserved', 'output token bound'];
+  if (markers.some((k) => low.indexOf(k) !== -1)) return true;
+  const credNoun = ['api key', 'api_key', 'apikey', 'credential', 'auth token', 'access token']
+    .some((k) => low.indexOf(k) !== -1);
+  const credQual = ['missing', 'not set', 'not configured', 'required', 'invalid',
+    'not found', 'expired', 'revoked'].some((k) => low.indexOf(k) !== -1);
+  return credNoun && credQual;
+}
+
+function PreDispatchNote(props) {
+  const m = props.m || {};
+  const tele = String(m.predispatch_telemetry || '')
+    || PDC.t('wp9701.predispatch.telemetry', null,
+      'Blocked before network dispatch \u00B7 0 calls \u00B7 $0.00');
+  const hint = String(m.predispatch_hint || '')
+    || PDC.t('wp9701.predispatch.hint', null,
+      'Check the model policy, credentials and endpoint, then retry.');
+  const openPolicy = () => {
+    if (typeof PDC.openSettings === 'function') {
+      PDC.openSettings({ tab: 'discovery', search: 'model_policy_mode' });
+    }
+  };
+  return html`
+    <div class="predispatch-note">
+      <span class="tag err predispatch-pill" data-testid="predispatch-telemetry">${tele}</span>
+      <span class="muted small-text predispatch-hint">${hint}</span>
+      ${typeof PDC.openSettings === 'function' ? html`
+        <button type="button" class="ghost small predispatch-settings-btn"
+                data-testid="predispatch-settings-link"
+                onClick=${openPolicy}>
+          ${PDC.t('gui.error.predispatch_settings', null, 'Open Settings \u2192 Model policy')}
+        </button>` : null}
+    </div>`;
+}
+
 function MessageView(props) {             // pure router: hooks live in the leaves
   const m = props.m;
   if (m.role === 'user') return html`<${UserMsg} m=${m} />`;
@@ -675,7 +725,7 @@ function MessageView(props) {             // pure router: hooks live in the leav
   if (m.role === 'stream' || m.role === 'activity') return html`<${FoldMsg} m=${m} />`;
   if (m.role === 'question') return html`<div class=${'msg question'}><${QuestionCard} m=${m} /></div>`;
   if (m.role === 'review') return html`<div class=${'msg review'}><${ReviewCard} m=${m} /></div>`;
-  if (m.role === 'error') return html`<div class="msg error"><div class="bubble">${m.text}<div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div></div></div>`;
+  if (m.role === 'error') return html`<div class="msg error"><div class="bubble" data-error-banner="true">${m.text}<div class="msg-tools"><${MsgCopyButton} text=${m.text} /></div>${isPreDispatchFailureMsg(m) ? html`<${PreDispatchNote} m=${m} />` : null}</div></div>`;
   return html`<div class=${'msg ' + m.role + (m.kind ? ' ' + m.kind : '')}><${SystemMsg} m=${m} /></div>`;
 }
 

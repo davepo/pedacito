@@ -1171,6 +1171,7 @@ def resolve_route(
     expected_input_tokens: int | None = None,
     expected_output_tokens: int | None = None,
     override_route: Route | None = None,
+    explicit_route: Route | None = None,
     store: CapabilityStore | None = None,
     now: float | None = None,
     economy: Any = None,
@@ -1235,6 +1236,22 @@ def resolve_route(
                                  expected_output_tokens=expected_output_tokens)
         return tuple(dict.fromkeys(eligibility.get(route.key, ()) + own))
 
+    def _economy_pinned_decision() -> RouteDecision:
+        """WP-9306 precedence item 2: a configured pin beats economy routing
+        and any explicit-profile selection; an ineligible pin fails closed."""
+        target = _validated_prices(pinned.route)
+        reasons = _elig_for(target)
+        if reasons:
+            return _deny(None, reasons + ("explicit_pin_unavailable",),
+                         explanation=("explicit model pin is unavailable "
+                                      "under the hard constraints; economy "
+                                      "comparison fails closed instead of "
+                                      "rerouting"))
+        return RouteDecision(
+            mode=mode, route=target, allowed=True,
+            reasons=("explicit_pin",),
+            explanation="explicit model pin wins over economy comparison")
+
     # -- manual override: wins over mode ranking, never over constraints ----
     if override_route is not None:
         if not isinstance(override_route, Route):
@@ -1279,6 +1296,66 @@ def resolve_route(
             reasons=("fixed_model_pinned",), optimization_hints=hints,
             explanation=("model and endpoint pinned through retries, "
                          "delegation and compaction; one provider key suffices"))
+
+    # WP-9306 precedence item 2: in economy mode a configured pin must win
+    # BEFORE an explicit profile selection can be honored. Without this gate
+    # the explicit branch below bypassed the economy pin contract entirely.
+    if (mode == "economy" and pinned is not None
+            and explicit_route is not None and override_route is None):
+        return _economy_pinned_decision()
+
+    # -- Explicit concrete profile selection -----------------------------------
+    # A user-selected profile (CLI --profile, PEDACITO_PROFILE, GUI profile
+    # switcher, TUI /profile) is authoritative ahead of mode ranking, but only
+    # after a manual override, a fixed-model pin, and the economy pin gate,
+    # and never above the hard invariants. In hybrid mode a selected hosted
+    # profile still requires the same scoped WP-9613 consent/preview as any
+    # other hosted hop.
+    if explicit_route is not None and override_route is None:
+        target = _validated_prices(explicit_route)
+        # Evaluate the explicit profile's OWN route snapshot. The candidate
+        # map may hold a different profile with the same endpoint|model key
+        # (e.g. gated unavailable or differently priced); that duplicate must
+        # not deny or hijack the explicitly selected profile.
+        reasons = _route_eligibility(
+            target, constraints=constraints,
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens)
+        if reasons:
+            return _deny(
+                None, reasons + ("explicit_profile_refused",),
+                explanation=("explicit profile refused: hard invariants "
+                             "(local-only, grants, privacy, spend ceiling, "
+                             "deadline) still win over a profile selection"))
+        if mode == "hybrid" and not target.local:
+            status = (consent.status(now)
+                      if isinstance(consent, HybridConsent) else "missing")
+            if status != "active":
+                reason = ("consent_revoked" if status == "revoked"
+                          else "consent_missing")
+                return _deny(
+                    None, (reason,), needs_consent=True,
+                    preview_required=True,
+                    explanation=(f"hosted explicit profile blocked: WP-9613 "
+                                 f"consent {status}; hybrid never switches "
+                                 f"silently"))
+            if consent.provider and target.provider != consent.provider:
+                return _deny(
+                    None, ("consent_provider_mismatch",),
+                    needs_consent=True, preview_required=True,
+                    explanation="consent is scoped to another provider")
+            return RouteDecision(
+                mode=mode, route=target, allowed=True,
+                reasons=("explicit_profile", "hybrid_consent_active"),
+                needs_consent=True, preview_required=True,
+                explanation=("explicit hosted profile allowed only after a "
+                             "preview of the exact context, route and maximum "
+                             "cost; never silent"))
+        return RouteDecision(
+            mode=mode, route=target, allowed=True,
+            reasons=("explicit_profile",),
+            explanation=("explicit profile selection honored; hard invariants "
+                         "still enforced"))
 
     # -- Hybrid (WP-9613 consent, never silent) -------------------------------
     if mode == "hybrid":
@@ -1399,18 +1476,7 @@ def resolve_route(
         # comparison and a conflict fails closed -- economy never silently
         # reroutes an explicit choice.
         if pinned is not None:
-            target = _validated_prices(pinned.route)
-            reasons = _elig_for(target)
-            if reasons:
-                return _deny(None, reasons + ("explicit_pin_unavailable",),
-                             explanation=("explicit model pin is unavailable "
-                                          "under the hard constraints; "
-                                          "economy comparison fails closed "
-                                          "instead of rerouting"))
-            return RouteDecision(
-                mode=mode, route=target, allowed=True,
-                reasons=("explicit_pin",),
-                explanation="explicit model pin wins over economy comparison")
+            return _economy_pinned_decision()
         from . import cost_router
         wp = cost_router.rank_completion_routes(eligible, economy)
         selected = wp.selected_route
@@ -1849,6 +1915,42 @@ def cfg_policy_mode(cfg: Any) -> str:
     return mode
 
 
+def explicit_profile_selection(cfg: Any) -> str:
+    """Concrete profile explicitly selected by the user, or ''.
+
+    Only a resolvable name present in ``cfg.profiles`` counts; a stale marker
+    is ignored so policy-managed routing still applies. Programmatic Config()
+    objects without the marker keep legacy/policy behavior unchanged.
+    """
+    if cfg is None:
+        return ""
+    name = str(getattr(cfg, "_explicit_profile", "") or "").strip()
+    if not name and bool(getattr(cfg, "_explicit_profile_selection", False)):
+        name = str(getattr(cfg, "active_profile", "") or "").strip()
+    if not name:
+        return ""
+    profiles = getattr(cfg, "profiles", None)
+    if isinstance(profiles, Mapping) and name in profiles:
+        return name
+    return ""
+
+
+def mark_explicit_profile_selection(cfg: Any, profile: str) -> Any:
+    """Mark ``profile`` as an explicit user selection on ``cfg`` in place."""
+    name = str(profile or "").strip()
+    if cfg is None or not name:
+        return cfg
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, Mapping) or name not in profiles:
+        return cfg
+    try:
+        cfg._explicit_profile = name
+        cfg._explicit_profile_selection = True
+    except Exception:
+        pass
+    return cfg
+
+
 def _canonical_policy_json(value: Any) -> str:
     """Deterministic serialization for nested policy structures (rules/profiles)."""
     if not value:
@@ -2116,6 +2218,8 @@ def policy_signature(cfg: Any) -> tuple:
         str(getattr(cfg, "model_policy_pin", "") or ""),
         str(getattr(cfg, "model_policy_override", "") or ""),
         str(getattr(cfg, "active_profile", "") or ""),
+        str(getattr(cfg, "_explicit_profile", "") or ""),
+        bool(getattr(cfg, "_explicit_profile_selection", False)),
         str(getattr(cfg, "active_tier", "") or ""),
         str(getattr(cfg, "base_url", "") or "").rstrip("/"),
         str(getattr(cfg, "model", "") or ""),
@@ -2191,34 +2295,30 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
     body = body if isinstance(body, Mapping) else {}
     base_url = str(body.get("base_url") or getattr(cfg, "base_url", "") or "")
     model = str(body.get("model") or getattr(cfg, "model", "") or "")
-    provider = str(body.get("provider") or getattr(cfg, "provider", "") or "")
+    # WP-9701: a named profile's provider comes strictly from its OWN table.
+    # Never inherit cfg.provider from whichever profile happened to be active
+    # (the S1 bug leaked provider="gemini" onto the local daisyrose route).
+    # The synthetic active fallback in routes_from_cfg passes cfg.provider
+    # explicitly in its body, so that legacy path stays intact.
+    body_provider = str(body.get("provider") or "")
+    provider = body_provider
     same_ep = (str(base_url).rstrip("/")
                == str(getattr(cfg, "base_url", "") or "").rstrip("/"))
     pin, pout = _profile_prices(body, cfg, same_ep)
-    # ARCH-09 / WP-9618 Repair 1 & 2: physical endpoint evidence AND explicit
-    # local provider labels (e.g. a LAN DNS hostname with provider="ollama")
-    # are classified BEFORE any inherited ``cfg.active_tier`` -- a hosted
-    # session tier must never leak onto a local/LAN profile.
-    body_provider = str(body.get("provider") or "")
-    body_tier = _norm(body.get("tier", ""))
+    # ARCH-09 / WP-9701: classification comes from this profile's own tier +
+    # endpoint/provider only; active profile state never leaks in.
+    body_tier = _norm(body.get("tier") or body.get("active_tier") or "")
     local = None
     if body_tier == "hosted":
-        # WP-9621: an explicit profile-declared hosted billing class (e.g. a
-        # priced loopback mock gateway) is not overridden by endpoint shape;
-        # config.is_hosted() already honors the active profile's own tier.
+        # An explicit profile-declared hosted billing class (e.g. a priced
+        # loopback mock gateway) is not overridden by endpoint shape.
         local = False
     elif _endpoint_is_local(base_url, body_provider):
         local = True
     elif body_tier in ("local", "self-hosted", "self_hosted", "lan"):
         local = True
-    elif same_ep and _endpoint_is_local(base_url, provider):
-        local = True
     else:
-        tier = _norm(getattr(cfg, "active_tier", "")) if same_ep else ""
-        if tier == "hosted":
-            local = False
-        else:
-            local = False
+        local = False
     route = Route(
         provider=provider, endpoint=base_url, model=model, local=local,
         price_input_per_mtok=pin, price_output_per_mtok=pout,
@@ -2269,12 +2369,23 @@ def routes_from_cfg(cfg: Any, *, store: CapabilityStore | None = None,
     override_ref = _normalize_route_ref(
         getattr(cfg, "model_policy_override", "") or "")
     explicit_refs = {r for r in (pin_ref, override_ref) if r}
+    explicit_profile = explicit_profile_selection(cfg)
+    if explicit_profile:
+        explicit_refs.add(explicit_profile)
     active_body = (profiles.get(active) if isinstance(profiles, Mapping)
                    else None)
     active_is_local = True
-    if isinstance(active_body, Mapping) or isinstance(profiles, Mapping):
+    if isinstance(active_body, Mapping):
         active_route, _ = route_for_profile(
             cfg, active or "active", active_body, store=store)
+        active_is_local = bool(active_route.local)
+    elif isinstance(profiles, Mapping):
+        active_route, _ = route_for_profile(
+            cfg, active or "active", {
+                "base_url": getattr(cfg, "base_url", ""),
+                "model": getattr(cfg, "model", ""),
+                "provider": getattr(cfg, "provider", ""),
+            }, store=store)
         active_is_local = bool(active_route.local)
     if isinstance(profiles, Mapping):
         ordered = list(profiles.items())
@@ -2496,6 +2607,38 @@ def resolve_cfg_route(
                     explanation=(f"manual override {override_ref!r} does not "
                                  "match any configured profile/route")),
                 profile_for_key=profile_for_key, stale_cards=tuple(stale))
+    explicit_route = None
+    explicit_profile = explicit_profile_selection(cfg)
+    if explicit_profile:
+        # WP-9701 D1: resolve the explicit profile directly from its OWN body.
+        # _find_route/profile_for_key collapse duplicate endpoint|model keys
+        # onto the first profile, which would return None for the explicit
+        # second profile and silently fall through to mode ranking with the
+        # wrong provider/credentials. Never fail open for an explicit choice.
+        profiles = getattr(cfg, "profiles", None)
+        explicit_body = (profiles.get(explicit_profile)
+                         if isinstance(profiles, Mapping) else None)
+        if isinstance(explicit_body, Mapping):
+            try:
+                explicit_route, explicit_why = route_for_profile(
+                    cfg, explicit_profile, explicit_body, store=store)
+            except Exception:
+                explicit_route = None
+                explicit_why = ()
+            if explicit_route is not None and explicit_why:
+                stale.extend(explicit_why)
+        if explicit_route is None:
+            return ConfigPolicyResolution(
+                configured=True, decision=RouteDecision(
+                    mode=mode, route=None, allowed=False,
+                    reasons=("explicit_profile_unavailable",),
+                    explanation=(f"explicit profile {explicit_profile!r} "
+                                 "could not be resolved from its own "
+                                 "configured profile body; refusing rather "
+                                 "than silently selecting another profile "
+                                 "or credentials")),
+                profile_for_key=profile_for_key,
+                stale_cards=tuple(dict.fromkeys(stale)))
     if expected_output_tokens is None:
         try:
             expected_output_tokens = int(
@@ -2519,15 +2662,22 @@ def resolve_cfg_route(
         current=current_route, task_type=task_type,
         expected_input_tokens=expected_input_tokens,
         expected_output_tokens=expected_output_tokens,
-        override_route=override_route, store=store, now=now,
-        economy=economy_ctx)
+        override_route=override_route, explicit_route=explicit_route,
+        store=store, now=now, economy=economy_ctx)
     selected = ""
     if decision.allowed and decision.route is not None:
-        selected = profile_for_key.get(decision.route.key, "")
+        if (explicit_profile and explicit_route is not None
+                and "explicit_profile" in decision.reasons):
+            # The explicit profile's own route/credentials must win even when
+            # another profile shares the same endpoint|model key.
+            selected = explicit_profile
+        else:
+            selected = profile_for_key.get(decision.route.key, "")
     return ConfigPolicyResolution(
         configured=True, decision=decision, selected_profile=selected,
         route=decision.route if decision.allowed else None,
-        profile_for_key=profile_for_key, stale_cards=tuple(stale),
+        profile_for_key=profile_for_key,
+        stale_cards=tuple(dict.fromkeys(stale)),
         economy_decision=(decision.economy
                           if decision is not None else None))
 
@@ -2546,6 +2696,12 @@ def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
     new.sources = dict(getattr(cfg, "sources", {}) or {})
     if selected_profile:
         new.active_profile = selected_profile
+        explicit = str(getattr(new, "_explicit_profile", "") or "").strip()
+        if explicit and explicit != selected_profile:
+            # A policy-selected / pinned / overridden profile is not the
+            # user's explicit selection: never carry the marker onto it.
+            new._explicit_profile = ""
+            new._explicit_profile_selection = False
     new.model = route.model
     new.sources["model"] = "model policy route"
     if route.endpoint:
@@ -2655,6 +2811,8 @@ __all__ = [
     "ModelPolicy",
     "ConfigPolicyResolution",
     "cfg_policy_mode",
+    "explicit_profile_selection",
+    "mark_explicit_profile_selection",
     "policy_signature",
     "EconomySettings",
     "validate_economy_settings",

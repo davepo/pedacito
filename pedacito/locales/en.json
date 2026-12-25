@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "Resume",
   "gui.cutover.refresh": "Refresh",
   "gui.cutover.zero_inference": "Viewing, polling and refresh are zero inference. Mutations require the active owner and revision checks.",
-  "gui.cutover.actions": "Cutover actions"
+  "gui.cutover.actions": "Cutover actions",
+  "wp9701.predispatch.telemetry": "Blocked before network dispatch · 0 calls · $0.00",
+  "wp9701.predispatch.hint": "Check the model policy, credentials and endpoint in Settings → Model policy (or `pdc config`), then retry.",
+  "gui.error.predispatch_settings": "Open Settings → Model policy",
+  "gui.header.dynamic_routing": "Dynamic routing: {mode}",
+  "gui.header.dynamic_routing_title": "Model policy mode '{mode}' routes requests automatically. Click to open Settings → Model policy.",
+  "gui.header.explicit_profile": "Explicit profile: {name}",
+  "gui.header.explicit_profile_title": "Your explicit profile selection is in control: every dispatch uses this profile.",
+  "tui.header.explicit_profile": "Explicit profile",
+  "tui.header.dynamic_routing": "Dynamic routing: {mode}",
+  "tui.error.predispatch_hint": "Fix the model policy, credentials or endpoint with /profile (or `pdc config`), then retry.",
+  "gui.header.explicit_profile_mode_title": "Your explicit profile '{name}' is in control (selected over '{mode}' policy routing): every dispatch uses this profile."
 }

@@ -494,10 +494,22 @@ def _sessions_profile(sid: str, body: dict):
         return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
     profile = str((body or {}).get("profile") or "").strip()
     model = str((body or {}).get("model") or "").strip()
+    # Absolute import: bind_routes() rebinds this function with the server
+    # namespace, so a relative import would not resolve here.
+    from pedacito import model_policy as _model_policy
     try:
         result = jobs.switch_session_profile(target, profile, model=model)
     except ConfigError as exc:
         return 400, {"ok": False, "detail": str(exc)}
+    except _model_policy.ModelPolicyError as exc:
+        # WP-9701: a hard-invariant refusal (local_only vs hosted, spend cap,
+        # fixed-model pin) is a blocked-before-dispatch refusal: clean 400
+        # with predispatch metadata, never a 500 traceback, never a silent
+        # success. The invariant still refuses.
+        from pedacito import predispatch as _predispatch
+        detail = str(exc).strip() or "model policy denied this profile switch"
+        return 400, {"ok": False, "detail": detail,
+                     **_predispatch.banner_fields()}
     return 200, result
 
 def _sessions_queue_get(sid: str):

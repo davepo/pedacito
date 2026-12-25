@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "Fortsetzen",
   "gui.cutover.refresh": "Aktualisieren",
   "gui.cutover.zero_inference": "Anzeigen, Abfragen und Aktualisieren ohne Inferenz. Mutationen erfordern den aktiven Eigentümer und Revisionsprüfungen.",
-  "gui.cutover.actions": "Wechsel-Aktionen"
+  "gui.cutover.actions": "Wechsel-Aktionen",
+  "wp9701.predispatch.telemetry": "Vor dem Netzwerk-Versand blockiert · 0 Aufrufe · 0,00 $",
+  "wp9701.predispatch.hint": "Prüfe Modellrichtlinie, Zugangsdaten und Endpoint in Einstellungen → Modellrichtlinie (oder `pdc config`) und versuche es erneut.",
+  "gui.error.predispatch_settings": "Einstellungen → Modellrichtlinie öffnen",
+  "gui.header.dynamic_routing": "Dynamisches Routing: {mode}",
+  "gui.header.dynamic_routing_title": "Der Modellrichtlinienmodus '{mode}' leitet Anfragen automatisch weiter. Klicke, um Einstellungen → Modellrichtlinie zu öffnen.",
+  "gui.header.explicit_profile": "Explizites Profil: {name}",
+  "gui.header.explicit_profile_title": "Deine explizite Profilauswahl hat die Kontrolle: jeder Versand verwendet dieses Profil.",
+  "tui.header.explicit_profile": "Explizites Profil",
+  "tui.header.dynamic_routing": "Dynamisches Routing: {mode}",
+  "tui.error.predispatch_hint": "Korrigiere Modellrichtlinie, Zugangsdaten oder Endpoint mit /profile (oder `pdc config`) und versuche es erneut.",
+  "gui.header.explicit_profile_mode_title": "Dein explizites Profil '{name}' hat die Kontrolle (statt '{mode}'-Richtlinienrouting): jeder Versand verwendet dieses Profil."
 }

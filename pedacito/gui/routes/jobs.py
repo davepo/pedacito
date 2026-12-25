@@ -84,12 +84,40 @@ def _state(q, body=None):
     # drops the transcript for a count and caps the live buffers instead.
     lite = str((q.get("lite") or [""])[0]).lower() in ("1", "true", "yes")
     if lite:
-        return 200, {**STATE.status(lite=True),
-                     "messages_count": STATE.messages_count(),
-                     "plan": plan_payload()}
-    return 200, {**STATE.status(),
-                 "messages": STATE.messages_snapshot(),
-                 "plan": plan_payload()}
+        payload = {**STATE.status(lite=True),
+                   "messages_count": STATE.messages_count(),
+                   "plan": plan_payload()}
+    else:
+        payload = {**STATE.status(),
+                   "messages": STATE.messages_snapshot(),
+                   "plan": plan_payload()}
+    # WP-9701 Slice 1B: read-only policy indicator fields. An explicit user
+    # profile selection (GUI topbar switch, TUI /profile, CLI --profile) is
+    # AUTHORITATIVE over model_policy_mode, so the topbar shows "Explicit
+    # profile: <name>" whenever the marker is set -- even with a mode
+    # configured -- and "Dynamic routing: <mode>" only when no explicit
+    # profile controls. `model_policy_mode` stays the raw configured mode for
+    # settings/debug. Mirrors the cfg fallback STATE.status() uses (session
+    # cfg, then the scratchpad/global config while no project is open).
+    try:
+        with STATE.lock:
+            pol_cfg = STATE.cfg or STATE.global_config()
+        payload["model_policy_mode"] = str(
+            getattr(pol_cfg, "model_policy_mode", "") or "").strip().lower()
+        explicit = ""
+        try:
+            # Absolute import: bind_routes() rebinds this function with the
+            # server namespace, so a relative import would not resolve here.
+            from pedacito import model_policy as model_policy_mod
+            explicit = str(
+                model_policy_mod.explicit_profile_selection(pol_cfg) or "")
+        except Exception:  # classification must never break /api/state
+            explicit = ""
+        payload["explicit_profile"] = explicit
+    except Exception:  # read-only convenience: never break /api/state
+        payload.setdefault("model_policy_mode", "")
+        payload.setdefault("explicit_profile", "")
+    return 200, payload
 
 @get("/api/voice/status")
 def _voice_status(q, body=None):

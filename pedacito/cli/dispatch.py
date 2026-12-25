@@ -83,6 +83,18 @@ def _rate_limit_banner(e, cfg=None) -> str:
             "automatically, or re-run the task after the cooldown.")
 
 
+def _predispatch_cli_lines(text) -> list:
+    """WP-9701 Slice 1B: honest telemetry + fix hint lines for a refusal that
+    blocked BEFORE any network dispatch (model policy, spend cap, missing
+    credential, bad endpoint/config). Empty when the failure is not a
+    pre-dispatch refusal, so post-dispatch failures keep their real story."""
+    from .. import predispatch as predispatch_mod
+    if not predispatch_mod.is_predispatch_text(text):
+        return []
+    return [predispatch_mod.telemetry_text(),
+            predispatch_mod.hint_text()]
+
+
 def _cli_bind_run_budget(args, cfg):
     """Bind the CLI run's wall-clock RunBudget before the first model call.
 
@@ -2057,7 +2069,19 @@ def _dispatch_main(argv=None) -> int:
                     _msg = _deps_mod.required_runtime_deps_message(_missing_deps)
                     print(_msg, file=sys.stderr)
                     return _emit_ask_json_early_error(_msg, 2, cfg)
-            client = LLMClient(cfg)
+            # WP-9701 Slice 1B: a policy refusal at client-bind time
+            # (spend cap, local_only, fixed-model pin, bad endpoint) is a
+            # blocked-before-dispatch refusal: print the honest zeroed
+            # telemetry + fix hint and exit nonzero, never a raw traceback.
+            from .. import model_policy as _model_policy
+            try:
+                client = LLMClient(cfg)
+            except _model_policy.ModelPolicyError as e:
+                err_msg = _redact_cli_text(str(e), cfg)
+                print(f"\nERROR: {err_msg}", file=sys.stderr)
+                for line in _predispatch_cli_lines(err_msg):
+                    print(line, file=sys.stderr)
+                return _emit_ask_json_early_error(err_msg, 1, cfg)
             # DF-026: a static `index --no-summaries` never talks to the
             # server. DF-015: `acp` must answer initialize/session/new before
             # a model is reachable; a real prompt turn still uses this client.
@@ -2221,7 +2245,17 @@ def _dispatch_main(argv=None) -> int:
         # before loading this profile so they never fight for VRAM/RAM.
         if not defer_model and _cli_evict_other_local_servers(cfg):
             cfg = _refit_after_evict(args, cfg)
-            client = LLMClient(cfg)
+            # WP-9701 Slice 1B: same blocked-before-dispatch treatment as the
+            # primary client construction above.
+            from .. import model_policy as _model_policy
+            try:
+                client = LLMClient(cfg)
+            except _model_policy.ModelPolicyError as e:
+                err_msg = _redact_cli_text(str(e), cfg)
+                print(f"\nERROR: {err_msg}", file=sys.stderr)
+                for line in _predispatch_cli_lines(err_msg):
+                    print(line, file=sys.stderr)
+                return _emit_ask_json_early_error(err_msg, 1, cfg)
         # Load the model here with a clear message rather than stalling
         # silently inside the first gather step.
         if not defer_model:
@@ -2685,6 +2719,9 @@ def _dispatch_main(argv=None) -> int:
                 msg = _budget_refusal_banner(
                     cfg, _budget_refusal_detail(tr, budget_scope))
                 print(f"\nERROR: {msg}", file=sys.stderr)
+                # WP-9701 Slice 1B: spend-cap refusal blocked before dispatch.
+                for line in _predispatch_cli_lines(msg):
+                    print(line, file=sys.stderr)
                 elog.emit("exit", code=1)
                 return _finish(1, ok=False, error=msg)
             if _safe_mode_policy_refusal(cfg, tr):
@@ -2931,6 +2968,9 @@ def _dispatch_main(argv=None) -> int:
     except ConfigError as e:
         err_msg = _redact_cli_text(str(e), cfg)
         print(err_msg, file=sys.stderr)
+        # WP-9701 Slice 1B: a config/policy refusal blocked before dispatch.
+        for line in _predispatch_cli_lines(err_msg):
+            print(line, file=sys.stderr)
         return _emit_ask_json_early_error(err_msg, 2, cfg)
     except sqlite3.OperationalError as e:
         busy = _cli_sqlite_busy_message(e)
@@ -2971,6 +3011,10 @@ def _dispatch_main(argv=None) -> int:
         except Exception:
             pass
         print(f"\nERROR: {err_msg}", file=sys.stderr)
+        # WP-9701 Slice 1B: a blocked-before-dispatch refusal shows the
+        # honest zeroed telemetry + fix hint (exit code stays nonzero).
+        for line in _predispatch_cli_lines(err_msg):
+            print(line, file=sys.stderr)
         try:
             workspace.log_event(_root(args), f"ERROR: {err_msg}", "ERROR")
         except Exception:

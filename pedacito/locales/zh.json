@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "恢复",
   "gui.cutover.refresh": "刷新",
   "gui.cutover.zero_inference": "查看、轮询和刷新零推理。变更需要活动所有者和修订版检查。",
-  "gui.cutover.actions": "切换操作"
+  "gui.cutover.actions": "切换操作",
+  "wp9701.predispatch.telemetry": "网络分发前已拦截 · 0 次调用 · $0.00",
+  "wp9701.predispatch.hint": "请在 设置 → 模型策略（或 `pdc config`）中检查模型策略、凭据和端点，然后重试。",
+  "gui.error.predispatch_settings": "打开 设置 → 模型策略",
+  "gui.header.dynamic_routing": "动态路由：{mode}",
+  "gui.header.dynamic_routing_title": "模型策略模式“{mode}”正在自动路由请求。点击打开 设置 → 模型策略。",
+  "gui.header.explicit_profile": "显式配置：{name}",
+  "gui.header.explicit_profile_title": "你显式选择的配置文件拥有控制权：每次分发都使用该配置。",
+  "tui.header.explicit_profile": "显式配置",
+  "tui.header.dynamic_routing": "动态路由：{mode}",
+  "tui.error.predispatch_hint": "请用 /profile（或 `pdc config`）修正模型策略、凭据或端点，然后重试。",
+  "gui.header.explicit_profile_mode_title": "你显式选择的配置“{name}”拥有控制权（优先于“{mode}”策略路由）：每次分发都使用该配置。"
 }

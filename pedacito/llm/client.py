@@ -705,29 +705,103 @@ class LLMClient(
             role_info["profile"] = str(getattr(cfg, "active_profile", "") or "")
             role_info["model"] = str(getattr(cfg, "model", "") or "")
 
+    def _invalidate_binding(self) -> None:
+        """Scrub every endpoint/credential field derived from the old cfg.
+
+        Called when ``self.cfg`` is replaced externally: no stale URL, header
+        (API key), wire model, provider capability or bound-key fingerprint may
+        survive, so the next ``_enforce_model_policy()`` always rebinds.
+        """
+        fields = (
+            ("_bound_cfg", None),
+            ("_bound_key", None),
+            ("_bound_api_key", ""),
+            ("url", ""),
+            ("headers", {}),
+            ("_wire_model", ""),
+            ("_prov", None),
+            ("_caps", None),
+            ("last_policy_resolution", None),
+        )
+        for name, value in fields:
+            try:
+                setattr(self, name, value)
+            except Exception:
+                pass
+        # Inside a request scope descriptors write to the per-request binding
+        # snapshot; scrub the session-level vars(self) copy as well so the old
+        # endpoint/credential can never be resurrected when the scope ends.
+        session = vars(self)
+        local = getattr(self, "_request_local", None)
+        binding = getattr(local, "binding", None) if local is not None else None
+        if binding is not None and binding is not session:
+            for name, value in fields:
+                session[name] = dict(value) if isinstance(value, dict) else value
+
+    def adopt_config(self, cfg) -> None:
+        """Safely replace this client's config under the binding lock.
+
+        External callers (GUI session attach, config reloads) should use this
+        instead of ``client.cfg = cfg``. Any old endpoint/credential binding is
+        invalidated (or rebound) so a policy-bound client is never left with a
+        stale URL/API key/wire model, and the next dispatch still re-resolves
+        the model policy before sending.
+        """
+        with self._binding_lock:
+            self.cfg = cfg
+            self._sync_external_cfg_replacement()
+            if (getattr(self, "_bound_cfg", None) is not cfg
+                    or getattr(self, "_bound_key", None) is None):
+                # Bind the adopted config immediately to keep URL/headers
+                # coherent for observers; _enforce_model_policy() still runs
+                # before every attempt and rebinds if policy routes elsewhere.
+                self._rebind_cfg(cfg)
+
     def _sync_external_cfg_replacement(self) -> None:
         """If external code replaced ``self.cfg = new_cfg``, adopt it as the
-        policy source so we never silently override an explicit test/caller cfg."""
+        policy source and invalidate the stale binding.
+
+        Adopting the new policy source without scrubbing ``_bound_key``/URL/
+        headers was the second half of the S1 bug: a stale bound key could
+        make ``_enforce_model_policy()`` skip ``_rebind_cfg()`` and dispatch
+        the old endpoint/key with the new config. Clearing the binding forces
+        a clean rebind before the next request.
+        """
         if self.cfg is not getattr(self, "_bound_cfg", None):
-            self._policy_source_cfg = self.cfg
-            parent_cfg = getattr(self.cfg, "_policy_parent_cfg", None)
-            self._policy_parent_cfg = (
-                parent_cfg
-                if (parent_cfg is not None and parent_cfg is not self.cfg)
-                else None)
-            self._policy_profile_ref = str(
-                getattr(self.cfg, "_policy_profile_ref", "")
-                or getattr(self.cfg, "active_profile", "") or "")
-            self._policy_rev = int(
-                getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
-            self._policy_sig = self._policy_signature(self._policy_source_cfg)
-            self._policy_parent_rev = (
-                int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
-                if self._policy_parent_cfg is not None else 0)
-            self._policy_parent_sig = (
-                self._policy_signature(self._policy_parent_cfg)
-                if self._policy_parent_cfg is not None else None)
-            self._bound_cfg = self.cfg
+            if self.cfg is not getattr(self, "_policy_source_cfg", None):
+                self._policy_source_cfg = self.cfg
+                parent_cfg = getattr(self.cfg, "_policy_parent_cfg", None)
+                self._policy_parent_cfg = (
+                    parent_cfg
+                    if (parent_cfg is not None and parent_cfg is not self.cfg)
+                    else None)
+                self._policy_profile_ref = str(
+                    getattr(self.cfg, "_policy_profile_ref", "")
+                    or getattr(self.cfg, "active_profile", "") or "")
+                self._policy_rev = int(
+                    getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
+                self._policy_sig = self._policy_signature(self._policy_source_cfg)
+                self._policy_parent_rev = (
+                    int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
+                    if self._policy_parent_cfg is not None else 0)
+                self._policy_parent_sig = (
+                    self._policy_signature(self._policy_parent_cfg)
+                    if self._policy_parent_cfg is not None else None)
+            # Inside a request scope the descriptors wrote to the per-request
+            # binding snapshot; keep the session-level policy source metadata
+            # in sync too so it never points at the pre-replacement cfg.
+            session = vars(self)
+            local = getattr(self, "_request_local", None)
+            binding = (getattr(local, "binding", None)
+                       if local is not None else None)
+            if binding is not None and binding is not session:
+                for key in ("_policy_source_cfg", "_policy_parent_cfg",
+                            "_policy_profile_ref", "_policy_rev",
+                            "_policy_sig", "_policy_parent_rev",
+                            "_policy_parent_sig"):
+                    if key in binding:
+                        session[key] = binding[key]
+            self._invalidate_binding()
 
     def _policy_base_cfg(self):
         """Return ``(base_cfg, profile_ref)`` for request-time policy resolution."""
@@ -816,15 +890,27 @@ class LLMClient(
             if (rev != int(getattr(self, "_policy_rev", 0) or 0)
                     or sig != getattr(self, "_policy_sig", None)):
                 src_changed = True
-        if not parent_changed and not src_changed:
+        binding_invalid = (
+            getattr(self, "_bound_cfg", None) is not self.cfg
+            or getattr(self, "_bound_key", None) is None)
+        if not parent_changed and not src_changed and not binding_invalid:
             return False
         from .. import model_policy as _mp
         if parent_changed:
             base = parent
             prof_ref = str(getattr(self, "_policy_profile_ref", "") or "")
-        else:
+        elif src_changed:
             base = src
             prof_ref = str(getattr(src, "active_profile", "") or "")
+        elif binding_invalid:
+            # External cfg replacement invalidated the binding; resolve
+            # against the adopted source cfg so the route rebinds cleanly.
+            base = src if src is not None else self.cfg
+            prof_ref = str(getattr(base, "active_profile", "") or "")
+        else:
+            base = src
+            prof_ref = str(getattr(src, "active_profile", "") or "") \
+                if src is not None else ""
         resolve_kwargs = {}
         if expected_input_tokens is not None:
             resolve_kwargs["expected_input_tokens"] = expected_input_tokens

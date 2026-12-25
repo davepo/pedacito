@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "Retomar",
   "gui.cutover.refresh": "Atualizar",
   "gui.cutover.zero_inference": "Visualizar, consultar e atualizar não usa inferência. Mutações exigem o proprietário ativo e verificações de revisão.",
-  "gui.cutover.actions": "Ações de troca"
+  "gui.cutover.actions": "Ações de troca",
+  "wp9701.predispatch.telemetry": "Bloqueado antes do envio de rede · 0 chamadas · US$ 0,00",
+  "wp9701.predispatch.hint": "Verifique a política de modelos, as credenciais e o endpoint em Ajustes → Política de modelos (ou `pdc config`) e tente novamente.",
+  "gui.error.predispatch_settings": "Abrir Ajustes → Política de modelos",
+  "gui.header.dynamic_routing": "Roteamento dinâmico: {mode}",
+  "gui.header.dynamic_routing_title": "O modo de política de modelos '{mode}' roteia as solicitações automaticamente. Clique para abrir Ajustes → Política de modelos.",
+  "gui.header.explicit_profile": "Perfil explícito: {name}",
+  "gui.header.explicit_profile_title": "Sua seleção explícita de perfil está no controle: cada envio usa este perfil.",
+  "tui.header.explicit_profile": "Perfil explícito",
+  "tui.header.dynamic_routing": "Roteamento dinâmico: {mode}",
+  "tui.error.predispatch_hint": "Corrija a política de modelos, as credenciais ou o endpoint com /profile (ou `pdc config`) e tente novamente.",
+  "gui.header.explicit_profile_mode_title": "Seu perfil explícito '{name}' está no controle (escolhido sobre o roteamento de política '{mode}'): cada envio usa este perfil."
 }

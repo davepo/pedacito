@@ -1752,6 +1752,16 @@ class CommandsMixin:
                 else:
                     self._append(f"ERROR: {type(error).__name__}: {error}",
                                  "error")
+                # WP-9701 Slice 1B: a refusal that blocked BEFORE any network
+                # dispatch gets the honest zeroed telemetry line + fix hint,
+                # never a stale success-looking usage story.
+                from .. import predispatch as predispatch_mod
+                if predispatch_mod.is_predispatch_failure(error):
+                    self._append(
+                        predispatch_mod.telemetry_text(lang=self.lang), "error")
+                    self._append(
+                        i18n.t("tui.error.predispatch_hint",
+                               lang=self.lang), "error")
                 self._security_notice()
                 self._report_run_telemetry(holder)
                 self._redraw(force=True)
@@ -3699,15 +3709,39 @@ class CommandsMixin:
         if arg not in (getattr(self.cfg, "profiles", None) or {}):
             self._append(f"No profile named '{arg}'.", "error")
             return
+        # WP-9701: a user-initiated `/profile <name>` switch (also the
+        # Ctrl+P/Ctrl+L cycle target) is an explicit selection. Mark it on the
+        # session cfg BEFORE derive_config resolves the policy, so the single
+        # resolver honors the picked profile ahead of mode ranking
+        # (model_policy_mode="balanced" can never silently substitute another
+        # profile), and the derived cfg keeps the marker before LLMClient
+        # binds. Internal role/scout/specialist derivations never pass through
+        # here, so they stay unmarked.
+        from .. import model_policy as model_policy_mod
+        prev_explicit = model_policy_mod.explicit_profile_selection(self.cfg)
+        model_policy_mod.mark_explicit_profile_selection(self.cfg, arg)
         try:
             new_cfg = roles_mod.derive_config(self.cfg, arg)
         except Exception as exc:
+            # Half-applied switch: restore the previous explicit selection
+            # ("" unmarks) so the old profile is never mislabeled.
+            if prev_explicit:
+                model_policy_mod.mark_explicit_profile_selection(
+                    self.cfg, prev_explicit)
+            else:
+                self.cfg._explicit_profile = ""
+                self.cfg._explicit_profile_selection = False
             self._append(f"could not switch profile: {exc}", "error")
             return
         if new_cfg is None:
             self._append(f"could not switch profile: '{arg}' is unknown.",
                          "error")
             return
+        # Belt-and-braces: the derived cfg keeps the marker for the profile
+        # the user actually picked, before the client binds.
+        model_policy_mod.mark_explicit_profile_selection(
+            new_cfg,
+            str(getattr(new_cfg, "active_profile", "") or arg))
         self.cfg = new_cfg
         self.client = llm_mod.LLMClient(new_cfg)
         self._configure_client_for_tui(self.client)

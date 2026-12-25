@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "再開",
   "gui.cutover.refresh": "更新",
   "gui.cutover.zero_inference": "表示、ポーリング、更新は推論ゼロです。変更にはアクティブなオーナーとリビジョンチェックが必要です。",
-  "gui.cutover.actions": "切替アクション"
+  "gui.cutover.actions": "切替アクション",
+  "wp9701.predispatch.telemetry": "ネットワーク送信前にブロック · 0呼び出し · $0.00",
+  "wp9701.predispatch.hint": "設定 → モデルポリシー（または `pdc config`）でモデルポリシー・資格情報・エンドポイントを確認してから再試行してください。",
+  "gui.error.predispatch_settings": "設定 → モデルポリシーを開く",
+  "gui.header.dynamic_routing": "動的ルーティング: {mode}",
+  "gui.header.dynamic_routing_title": "モデルポリシーモード '{mode}' がリクエストを自動的にルーティングしています。クリックして設定 → モデルポリシーを開きます。",
+  "gui.header.explicit_profile": "明示的プロファイル: {name}",
+  "gui.header.explicit_profile_title": "明示的に選択したプロファイルが制御権を持ちます。すべての送信はこのプロファイルを使用します。",
+  "tui.header.explicit_profile": "明示的プロファイル",
+  "tui.header.dynamic_routing": "動的ルーティング: {mode}",
+  "tui.error.predispatch_hint": "/profile（または `pdc config`）でモデルポリシー・資格情報・エンドポイントを修正してから再試行してください。",
+  "gui.header.explicit_profile_mode_title": "明示的に選択したプロファイル '{name}' が制御権を持ちます（'{mode}' のポリシールーティング優先）。すべての送信はこのプロファイルを使用します。"
 }

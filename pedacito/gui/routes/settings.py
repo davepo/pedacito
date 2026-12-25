@@ -787,7 +787,22 @@ def _profile_switch(q, body):
     # SYNCHRONOUS: swap config/client/index wiring in place. This route must
     # never claim the single job slot -- a profile switch is not a task run,
     # and a background "project" job made the Run button show Stop.
-    switched = jobs.switch_profile(name)
+    # WP-9701: a switch denied by a hard invariant (local_only vs hosted,
+    # spend cap, fixed-model pin, bad endpoint) is a blocked-before-dispatch
+    # refusal: clean 400 with predispatch metadata, never a 500 traceback,
+    # and never a silent success (the invariant still refuses).
+    # Absolute imports: bind_routes() rebinds this function with the server
+    # namespace, so a relative import would not resolve here.
+    from pedacito import model_policy as _model_policy
+    from pedacito import predispatch as _predispatch
+    try:
+        switched = jobs.switch_profile(name)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    except _model_policy.ModelPolicyError as e:
+        detail = str(e).strip() or "model policy denied this profile switch"
+        return 400, {"ok": False, "detail": detail,
+                     **_predispatch.banner_fields()}
     used_prof = name or str((switched or {}).get("profile") or "")
     if used_prof:
         settings_api.record_profile_used(used_prof)

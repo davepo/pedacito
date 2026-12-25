@@ -172,20 +172,58 @@ def proactive_escalation_reason(cfg, task: str, idx) -> str:
 
 
 def _refresh_hosted_flags(new) -> None:
-    """Re-derive hosted-ness from the endpoint alone (ARCH-09).
+    """Re-derive hosted-ness from THIS profile's own tier + endpoint (ARCH-09).
 
     The worker's `_hosted_server` flag and `active_tier = "hosted"` must not
     leak onto a role/scout profile pointing at a different (local) server:
-    tier is display metadata, locality comes from the endpoint. A genuinely
-    hosted endpoint re-acquires the hosted tier for display.
+    tier is display metadata, locality comes from the endpoint/profile. A
+    genuinely hosted endpoint (or a profile explicitly declaring
+    tier="hosted", including a loopback hosted mock) re-acquires the hosted
+    tier for display and billing. The parent's top-level `tier` is ignored
+    here so a local derived profile never inherits hosted flags.
     """
     from . import config as config_mod
     tier = str(getattr(new, "active_tier", "") or "")
-    new._hosted_server = False
-    new.active_tier = "" if tier == "hosted" else tier
-    new._hosted_server = bool(config_mod.is_hosted(new))
-    if new._hosted_server and not new.active_tier:
-        new.active_tier = "hosted"
+    if tier.strip().lower() == "hosted":
+        new.active_tier = ""
+    active = str(getattr(new, "active_profile", "") or "")
+    profiles = getattr(new, "profiles", None)
+    body = (profiles.get(active)
+            if isinstance(profiles, dict) and active else None)
+    body = body if isinstance(body, dict) else {}
+    body_tier = str(
+        body.get("tier") or body.get("active_tier") or ""
+    ).strip().lower()
+    if body_tier == "hosted":
+        hosted = True
+    elif body_tier in ("local", "self-hosted", "self_hosted", "lan"):
+        hosted = False
+    else:
+        provider = str(
+            body.get("provider") or getattr(new, "provider", "") or "")
+        endpoint_hosted = not config_mod._endpoint_is_local(
+            str(getattr(new, "base_url", "") or ""), provider)
+        # Preserve legacy top-level `tier = "hosted"` semantics for profiles
+        # that carry no tier of their own (e.g. loopback hosted mocks), while
+        # a profile with its own non-hosted tier + local endpoint stays local
+        # under a hosted parent (ARCH-09).
+        top_hosted = (
+            not body_tier
+            and str(getattr(new, "tier", "") or "").strip().lower()
+            == "hosted")
+        hosted = bool(endpoint_hosted or top_hosted)
+    new._hosted_server = bool(hosted)
+    if hosted:
+        if not str(getattr(new, "active_tier", "") or "") \
+                or body_tier == "hosted":
+            new.active_tier = "hosted"
+    else:
+        if str(getattr(new, "active_tier", "") or "").strip().lower() == "hosted":
+            new.active_tier = ""
+        # A derived local profile must not let the parent's top-level
+        # tier="hosted" make config.is_hosted() report it as hosted.
+        if str(getattr(new, "tier", "") or "").strip().lower() == "hosted":
+            new.tier = ""
 
 
 def _policy_override_active(cfg, policy_mode: str | None = None) -> bool:
@@ -238,6 +276,7 @@ def derive_config(cfg, profile: str, *, _policy_res=None):
     # BEFORE any client/dispatch is constructed; fixed-model pins and manual
     # overrides select the one resolved profile/route.
     from . import model_policy as mp
+    explicit_parent = mp.explicit_profile_selection(cfg)
     policy_res = (_policy_res if _policy_res is not None
                   else mp.resolve_cfg_route(cfg, profile_ref=profile))
     policy_route = None
@@ -274,6 +313,20 @@ def derive_config(cfg, profile: str, *, _policy_res=None):
         new.sources["thinking_level"] = f"role profile '{profile}:{inline_thinking}'"
     new.active_profile = profile
     new.active_tier = tier or cfg.active_tier
+    # WP-9701: preserve an explicit user profile marker only when this
+    # derivation targets that same explicit profile. Internal role/scout/
+    # specialist derivations never become explicit, and policy-selected
+    # profiles are not mislabeled as user selections.
+    if explicit_parent and profile == explicit_parent:
+        new._explicit_profile = explicit_parent
+        new._explicit_profile_selection = True
+        origin = getattr(cfg, "_explicit_profile_origin", "")
+        if origin:
+            new._explicit_profile_origin = origin
+    else:
+        new._explicit_profile = ""
+        new._explicit_profile_selection = False
+        new.__dict__.pop("_explicit_profile_origin", None)
     if policy_route is not None:
         new = mp.apply_route_to_cfg(
             new, policy_route,

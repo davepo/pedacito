@@ -164,6 +164,96 @@ def test_explicit_profile_command_still_switches_to_hosted(tmp_path):
         session.close()
 
 
+# --------------------------------------------------------------------------- #
+# WP-9701 — user-initiated profile switches are marked explicit
+# --------------------------------------------------------------------------- #
+def test_profile_switch_marks_explicit_selection_before_client_bind(tmp_path):
+    """`/profile <name>` must mark the derived cfg as an explicit user
+    selection (before the LLMClient binds), so model_policy_mode="balanced"
+    can never silently substitute another profile. Internal role/scout
+    derivations never route through `_profiles` and stay unmarked."""
+    from pedacito import model_policy as mp
+
+    cfg = _cfg(
+        model="qwen3-8b",
+        model_policy_mode="balanced",
+        profiles={
+            "local-a": {"model": "qwen3-8b", "base_url": LOCAL_A},
+            "local-d": {"model": "qwen3-14b", "base_url": LOCAL_B},
+        },
+        active_profile="local-a",
+    )
+    session = _session(tmp_path, cfg)
+    try:
+        session.handle_line("/profile local-d")
+        assert session.cfg.active_profile == "local-d"
+        assert mp.explicit_profile_selection(session.cfg) == "local-d"
+        # The bound client shares the marked cfg (marked BEFORE bind).
+        assert mp.explicit_profile_selection(
+            getattr(session.client, "cfg", None)) == "local-d"
+    finally:
+        session.close()
+
+
+def test_ctrl_p_cycle_marks_explicit_selection(tmp_path):
+    """Ctrl+P/Ctrl+L cycling is user-initiated too: the cycled-to profile is
+    an explicit selection on the resulting cfg."""
+    from pedacito import model_policy as mp
+
+    cfg = _cfg(
+        model="qwen3-8b",
+        model_policy_mode="balanced",
+        profiles={
+            "local-a": {"model": "qwen3-8b", "base_url": LOCAL_A},
+            "local-d": {"model": "qwen3-14b", "base_url": LOCAL_B},
+        },
+        active_profile="local-a",
+        auto_route_allow_hosted=False,
+    )
+    session = _session(tmp_path, cfg)
+    try:
+        session._cycle_profile(+1)
+        assert session.cfg.active_profile == "local-d"
+        assert mp.explicit_profile_selection(session.cfg) == "local-d"
+    finally:
+        session.close()
+
+
+def test_header_shows_explicit_control_even_with_policy_mode(tmp_path):
+    """An explicit profile selection is authoritative over model_policy_mode:
+    the header shows the explicit-profile label (never the dynamic-routing
+    warning) while the marker is set; removing the marker flips to dynamic."""
+    from pedacito import model_policy as mp
+
+    def _header(cfg):
+        session = _session(tmp_path, cfg)
+        try:
+            return "\n".join(session.header_lines(200))
+        finally:
+            session.close()
+
+    cfg = _cfg(
+        model="qwen3-8b",
+        model_policy_mode="balanced",
+        profiles={"local-a": {"model": "qwen3-8b", "base_url": LOCAL_A}},
+        active_profile="local-a",
+    )
+    mp.mark_explicit_profile_selection(cfg, "local-a")
+    header = _header(cfg)
+    assert "Explicit profile" in header
+    assert "Dynamic routing" not in header
+
+    cfg2 = _cfg(
+        model="qwen3-8b",
+        model_policy_mode="balanced",
+        profiles={"local-a": {"model": "qwen3-8b", "base_url": LOCAL_A}},
+        active_profile="local-a",
+    )
+    header2 = _header(cfg2)
+    assert "Dynamic routing: balanced" in header2
+    assert "Explicit profile" not in header2
+
+
 def test_header_shows_hosted_badge_for_active_hosted_profile(tmp_path):
     cfg = _cfg(
         model="deepseek-chat",

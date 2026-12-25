@@ -401,7 +401,14 @@ def _merge_changed_files() -> list[str]:
         # still triggers against the actual repository tree without inventing
         # nonexistent paths.
         return sorted(ci_preflight.discover_test_files(REPO))
-    return [line for line in text.splitlines() if line.strip()]
+    changed = [line for line in text.splitlines() if line.strip()]
+    # The replayed merge predates the public-tree cleanup that moved
+    # development-only files (e.g. RELEASE.md) out of the tree, so some
+    # replayed paths no longer resolve on disk. Keep only paths present in
+    # the current tree so the cap replays real, resolvable files; if nothing
+    # survives, fall back to discovery (never hand the planner dead paths).
+    existing = [rel for rel in changed if (REPO / rel).is_file()]
+    return existing or sorted(ci_preflight.discover_test_files(REPO))
 
 
 def test_137_file_merge_replay_caps_tests_and_keeps_static_checks(monkeypatch):

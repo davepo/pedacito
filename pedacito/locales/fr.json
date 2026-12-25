@@ -2255,5 +2255,16 @@
   "gui.cutover.resume": "Reprendre",
   "gui.cutover.refresh": "Actualiser",
   "gui.cutover.zero_inference": "Consultation, interrogation et actualisation sans inférence. Les mutations exigent le propriétaire actif et des contrôles de révision.",
-  "gui.cutover.actions": "Actions de bascule"
+  "gui.cutover.actions": "Actions de bascule",
+  "wp9701.predispatch.telemetry": "Bloqué avant l'envoi réseau · 0 appels · 0,00 $",
+  "wp9701.predispatch.hint": "Vérifie la politique de modèles, les identifiants et le point de terminaison dans Paramètres → Politique de modèles (ou `pdc config`), puis réessaie.",
+  "gui.error.predispatch_settings": "Ouvrir Paramètres → Politique de modèles",
+  "gui.header.dynamic_routing": "Routage dynamique : {mode}",
+  "gui.header.dynamic_routing_title": "Le mode de politique de modèles '{mode}' route les requêtes automatiquement. Cliquez pour ouvrir Paramètres → Politique de modèles.",
+  "gui.header.explicit_profile": "Profil explicite : {name}",
+  "gui.header.explicit_profile_title": "Ta sélection explicite de profil a le contrôle : chaque envoi utilise ce profil.",
+  "tui.header.explicit_profile": "Profil explicite",
+  "tui.header.dynamic_routing": "Routage dynamique : {mode}",
+  "tui.error.predispatch_hint": "Corrige la politique de modèles, les identifiants ou le point de terminaison avec /profile (ou `pdc config`), puis réessaie.",
+  "gui.header.explicit_profile_mode_title": "Ton profil explicite '{name}' a le contrôle (préféré au routage de politique '{mode}') : chaque envoi utilise ce profil."
 }

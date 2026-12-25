@@ -48,6 +48,21 @@ _GUI_JOB_ERRORS = (
     ImportError,
 )
 
+def _adopt_client_cfg(client, cfg) -> None:
+    """Attach ``cfg`` to a client safely (WP-9701).
+
+    Real LLMClient instances expose ``adopt_config`` which invalidates/rebinds
+    stale URL, headers, API key and wire model under the binding lock. Test
+    doubles and scripted clients without that helper keep the plain attribute
+    assignment so existing callers stay backward-compatible.
+    """
+    helper = getattr(client, "adopt_config", None)
+    if callable(helper):
+        helper(cfg)
+    else:
+        client.cfg = cfg
+
+
 MAX_TEXT_CHARS = 60000
 _EDIT_BLOCK_RE = re.compile(
     r"^---\s*FILE:.*?^>>>>>>>\s*REPLACE[ \t]*$", re.MULTILINE | re.DOTALL)
@@ -1487,7 +1502,9 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.terminal_status = "failed"
                 if _owns_state(target_state, job):
                     target_state.add_message(
-                        "error", err, **_job_budget_meta(job))
+                        "error", err,
+                        **_predispatch_error_fields(e, err),
+                        **_job_budget_meta(job))
                     record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
@@ -1497,14 +1514,16 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 err = str(e).strip() or "The job stopped before finishing."
                 job.terminal_status = "failed"
                 if _owns_state(target_state, job):
-                    target_state.add_message("error", err)
+                    target_state.add_message(
+                        "error", err, **_predispatch_error_fields(e, err))
                     record_turn_failure(error=err)
             except Exception as e:  # surface it in the UI, keep the server up
                 traceback.print_exc()
                 err = f"{type(e).__name__}: {e}"
                 job.terminal_status = "failed"
                 if _owns_state(target_state, job):
-                    target_state.add_message("error", err)
+                    target_state.add_message(
+                        "error", err, **_predispatch_error_fields(e, err))
                     # E-03: keep a bounded stderr tail in the ledger so a
                     # follow-up question sees the actual exception, not just
                     # its class name.
@@ -2761,7 +2780,7 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     if cfg is not None:
         if saved_client_cfg is not _MISSING:
             try:
-                client.cfg = cfg
+                _adopt_client_cfg(client, cfg)
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not attach job config to client: %s", exc)
                 pass
@@ -2886,7 +2905,7 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                 pass
             if saved_client_cfg is not _MISSING:
                 try:
-                    client.cfg = saved_client_cfg
+                    _adopt_client_cfg(client, saved_client_cfg)
                 except (AttributeError, TypeError, ValueError) as exc:
                     logger.debug("Could not restore client config: %s", exc)
                     pass
@@ -3632,7 +3651,7 @@ def reload_config_in_place(
                 )
                 new_client = LLMClient(new_cfg) if need_swap else old_client
                 if not need_swap and old_client is not None:
-                    old_client.cfg = new_cfg
+                    _adopt_client_cfg(old_client, new_cfg)
                 with STATE.lock:
                     if STATE.root is None:
                         STATE.cfg = new_cfg
@@ -3691,7 +3710,7 @@ def reload_config_in_place(
     else:
         new_client = old_client
         if new_client is not None:
-            new_client.cfg = new_cfg
+            _adopt_client_cfg(new_client, new_cfg)
         if old_agent is not None:
             new_agent = old_agent
             new_agent.cfg = new_cfg
@@ -5214,6 +5233,54 @@ def _note_cancelled_after_commit(job: Job, files: list[str] | None = None,
         STATE.add_message("system", note, kind="cancelled")
 
 
+def _is_predispatch_failure(text) -> bool:
+    """WP-9701 Slice 1B: True when `text` describes a refusal that blocked the
+    run BEFORE any network dispatch (model policy, spend cap, credential)."""
+    from .. import predispatch as pd
+    return pd.is_predispatch_text(text)
+
+
+def _predispatch_error_fields(exc: BaseException | None = None,
+                              err_text: str = "") -> dict:
+    """Banner fields for a blocked-before-dispatch refusal, else {}.
+
+    Used by the generic job-wrapper exception handlers so a refused run's
+    error message carries `predispatch` / `predispatch_telemetry` / hint /
+    zeroed `stats` server-side (not just via the frontend text fallback).
+    Post-dispatch failures return {} and keep their real telemetry."""
+    from .. import predispatch as pd
+    if pd.is_predispatch_failure(exc, text=err_text):
+        return pd.banner_fields()
+    return {}
+
+
+def _predispatch_result_error(tr) -> str:
+    """The blocked-before-dispatch refusal a finished result carries, if any.
+
+    The interleaved engine adapts pre-dispatch refusals (ModelPolicyError,
+    budget/credential refusals) into a normal TaskResult whose reply is the
+    auto summary ("No files were changed.") plus a bracketed error tail. That
+    must surface as an error -- never as an info result card -- so classify
+    the reply (and any typed budget reason) here, WP-9701 Slice 1B."""
+    from .. import predispatch as pd
+    texts = [
+        str(getattr(tr, "reply", "") or ""),
+        str(getattr(tr, "budget_reason", "") or ""),
+        str(getattr(tr, "error", "") or ""),
+    ]
+    for text in texts:
+        if not pd.is_predispatch_text(text):
+            continue
+        # Prefer the bracketed refusal tail over the auto summary ("No files
+        # were changed.") the interleaved engine prepends to it.
+        for segment in reversed(str(text).split("\n\n")):
+            seg = segment.strip()
+            if seg and pd.is_predispatch_text(seg):
+                return seg[:800]
+        return text.strip()[:800]
+    return ""
+
+
 def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
                       *, job: Job | None = None) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
@@ -5226,6 +5293,16 @@ def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
     else:
         written = ok_n if tr.applied else 0
     prose = _prose(tr.reply)
+    # WP-9701 Slice 1B: a refusal that blocked BEFORE any network dispatch is
+    # an error banner with zeroed telemetry, never an info "No files were
+    # changed." result card.
+    pd_error = _predispatch_result_error(tr)
+    if pd_error and not written:
+        from .. import predispatch as pd
+        detail = pd_error.strip("[]").strip() or pd_error
+        STATE.add_message("error", detail, **pd.banner_fields(),
+                          **_job_inline_meta(job), **_route_fields(opts or {}))
+        return
     if written:
         level, head = "ok", f"Wrote {written} file(s)."
     elif reviewing and ok_n:
@@ -5671,12 +5748,22 @@ def run_auto(job: Job, opts: dict) -> None:
                     text += f"\n- ... and {len(changed) - len(shown)} more"
             elif apply and code == 0:
                 text += "\n\nNo files were changed."
-            STATE.add_message(
-                "assistant", text, kind="result",
-                level="ok" if code == 0 else "warn", auto=True,
-                files=changed, changed=changed, git=git_status,
-                stats=_usage_stats(client), **_job_inline_meta(job),
-                **_route_fields(opts))
+            # WP-9701 Slice 1B: a refusal that blocked BEFORE any network
+            # dispatch (model policy, spend cap, missing credential) is an
+            # error banner with zeroed telemetry -- never a warn result card
+            # that looks like a partial success.
+            if code != 0 and not changed and _is_predispatch_failure(text):
+                from .. import predispatch as pd
+                STATE.add_message("error", text, auto=True, files=[],
+                                  **pd.banner_fields(), **_job_inline_meta(job),
+                                  **_route_fields(opts))
+            else:
+                STATE.add_message(
+                    "assistant", text, kind="result",
+                    level="ok" if code == 0 else "warn", auto=True,
+                    files=changed, changed=changed, git=git_status,
+                    stats=_usage_stats(client), **_job_inline_meta(job),
+                    **_route_fields(opts))
         # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
         # so a follow-up question in the same thread sees exactly why Auto stopped.
         if code != 0:

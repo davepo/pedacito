@@ -1659,6 +1659,11 @@ def _cmd_auto(args, cfg, client, idx, root: Path, *,
         if scope.preflight_error:
             msg = _budget_refusal_banner(cfg, scope.preflight_error)
             print(f"\nERROR: {msg}", file=sys.stderr)
+            # WP-9701 Slice 1B: honest zeroed telemetry + fix hint for a
+            # refusal that blocked before any network dispatch.
+            from .dispatch import _predispatch_cli_lines
+            for _line in _predispatch_cli_lines(msg):
+                print(_line, file=sys.stderr)
             try:
                 workspace.log_event(root_path, msg, "ERROR")
             except Exception:
@@ -1982,6 +1987,11 @@ def _cmd_goal(args, cfg, client, idx, root: Path, *, mirror=None) -> int:
         if scope.preflight_error:
             msg = _budget_refusal_banner(cfg, scope.preflight_error)
             print(f"\nERROR: {msg}", file=sys.stderr)
+            # WP-9701 Slice 1B: honest zeroed telemetry + fix hint for a
+            # refusal that blocked before any network dispatch.
+            from .dispatch import _predispatch_cli_lines
+            for _line in _predispatch_cli_lines(msg):
+                print(_line, file=sys.stderr)
             return 1
         return _cmd_goal_body(args, cfg, client, idx, root, mirror=mirror,
                               budget_scope=scope)
@@ -2331,6 +2341,11 @@ def _cmd_explain(args, client, agent, images: list[dict] | None = None) -> int:
         if scope.preflight_error:
             msg = _budget_refusal_banner(cfg, scope.preflight_error)
             print(f"\nERROR: {msg}", file=sys.stderr)
+            # WP-9701 Slice 1B: honest zeroed telemetry + fix hint for a
+            # refusal that blocked before any network dispatch.
+            from .dispatch import _predispatch_cli_lines
+            for _line in _predispatch_cli_lines(msg):
+                print(_line, file=sys.stderr)
             return 1
         try:
             return _cmd_explain_body(args, client, agent, images=images,

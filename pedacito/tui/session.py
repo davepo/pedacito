@@ -3657,7 +3657,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if reply:
             post_cp = (str(checkpoint_id or "")
                        or str(field(tr, "checkpoint_id", "") or ""))
-            self._append(reply, "assistant", checkpoint_id=post_cp)
+            # WP-9701 Slice 1B: a refusal that blocked BEFORE any network
+            # dispatch (model policy, spend cap, missing credential) surfaces
+            # as an error banner with honest zeroed telemetry -- never as a
+            # plain assistant "No files were changed." bubble.
+            from .. import predispatch as predispatch_mod
+            if predispatch_mod.is_predispatch_text(reply):
+                self._append(reply.strip(), "error")
+                self._append(predispatch_mod.telemetry_text(lang=self.lang),
+                             "error")
+                self._append(i18n.t("tui.error.predispatch_hint",
+                                    lang=self.lang), "error")
+            else:
+                self._append(reply, "assistant", checkpoint_id=post_cp)
         for row in field(tr, "results", []) or []:
             ok = bool(field(row, "ok", False))
             rel = str(field(row, "file", "") or "?")

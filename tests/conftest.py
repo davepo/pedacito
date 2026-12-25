@@ -124,6 +124,35 @@ def _isolate_gui_active_thread():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_instance_identity():
+    """Reset the process-global frozen instance identity between tests.
+
+    ``pedacito.instances._FROZEN_IDENTITY`` is module-level state that outlives
+    a single test. A test that freezes a NON-personal identity and does not
+    reset it would redirect later tests in the same xdist worker: e.g.
+    ``cli.dispatch._user_config_path_light`` consults the frozen identity FIRST,
+    so a leaked named/temporary identity bypasses a monkeypatched ``USER_CONFIG``
+    (seen intermittently in ``test_preparse_lang_does_not_call_load_config``).
+    Mirrors ``tests/test_isolation.py::_reset_state``. Tests that freeze an
+    identity inside the test body keep it for that test; the reset only runs
+    before and after, so within-test freezes and their own monkeypatch/finally
+    teardown stay intact.
+    """
+    from pedacito import instances as instances_mod
+
+    def _reset() -> None:
+        reset = getattr(instances_mod, "reset_instance_identity", None)
+        if callable(reset):
+            reset()
+        else:  # pragma: no cover - defensive if the public helper is removed
+            instances_mod._FROZEN_IDENTITY = None
+
+    _reset()
+    yield
+    _reset()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_environment(tmp_path_factory, monkeypatch):
     # Everything redirected here must stay OUT of tmp_path: that directory is
     # the test's own project/workspace, and assertions like "a dry run wrote

@@ -2100,9 +2100,27 @@ class RenderMixin:
         line2_scout = i18n.t("tui.header.scout", lang=self.lang)
         line2_sidebar = i18n.t("tui.header.sidebar", lang=self.lang)
         lang_label = i18n.t("tui.header.lang", lang=self.lang)
+        # WP-9701 Slice 1B: dynamic-vs-explicit control indicator. An
+        # explicit user profile selection is AUTHORITATIVE over
+        # model_policy_mode, so the profile segment says "Explicit profile"
+        # whenever the marker is set (the mode then only appears in the
+        # dynamic segment's absence); line2 shows the policy-managed dynamic
+        # routing label only when NO explicit profile controls dispatch.
+        from .. import model_policy as model_policy_mod
+        explicit_profile = ""
+        try:
+            explicit_profile = str(
+                model_policy_mod.explicit_profile_selection(self.cfg) or "")
+        except Exception:
+            explicit_profile = ""
+        policy_mode = "" if explicit_profile else str(
+            getattr(self.cfg, "model_policy_mode", "") or "").strip()
+        profile_label = (line1_profile if not explicit_profile
+                         else i18n.t("tui.header.explicit_profile",
+                                     lang=self.lang))
         lang_pill = "[en|ES]" if self.lang == "es" else "[EN|es]"
         project_text = self._style(project, "text")
-        profile_seg = (f"{self._style(line1_profile + ':', 'muted')} "
+        profile_seg = (f"{self._style(profile_label + ':', 'muted')} "
                        f"{profile_text}")
         model_seg = (f"{self._style(line1_model + ':', 'muted')} "
                      f"{model_text}")
@@ -2196,6 +2214,15 @@ class RenderMixin:
                 "id": "images",
                 "text": self._style(img_label, 'accent'),
                 "priority": 85,
+            })
+        if policy_mode:
+            # WP-9701 Slice 1B: policy-managed dynamic routing is in control.
+            dyn_lbl = i18n.t("tui.header.dynamic_routing", lang=self.lang,
+                             mode=policy_mode)
+            line2_parts.append({
+                "id": "policy",
+                "text": self._style(dyn_lbl, "warning", bold=True),
+                "priority": 60,
             })
         badge_label = personas_mod.persona_label(
             self.cfg, "badge", "", lang=self.lang)

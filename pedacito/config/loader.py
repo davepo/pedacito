@@ -899,11 +899,25 @@ def load(root: Path | None = None, explicit: Path | None = None,
             cfg.sources[key] = f"profile '{profile}' (via {origin}; {how})"
         cfg.active_profile = profile
         cfg.active_tier = tier
+        # WP-9701: remember an explicit concrete profile selection (CLI
+        # --profile or env PEDACITO_PROFILE; GUI switches route through load
+        # with profile=...). default_profile and implicit [profiles.default]
+        # stay policy-managed, and programmatic Config() has no marker.
+        if origin in ("--profile", "env PEDACITO_PROFILE"):
+            cfg._explicit_profile = profile
+            cfg._explicit_profile_selection = True
+            cfg._explicit_profile_origin = origin
         if inline_profile_thinking:
             cfg.thinking_level = _coerce("thinking_level", inline_profile_thinking)
             cfg.sources["thinking_level"] = (
                 f"{origin} ({profile}:{inline_profile_thinking})")
             cfg._inline_profile_thinking = cfg.thinking_level
+
+    # WP-9701 (S3): a profile declared with tier="hosted" is a hosted billing
+    # class even when its base_url is loopback (hosted mock/forward proxy).
+    # Keep active_tier and _hosted_server consistent after load.
+    if str(getattr(cfg, "active_tier", "") or "").strip().lower() == "hosted":
+        cfg._hosted_server = True
 
     # default_profile is excluded: profile selection has already happened.
     if use_env:
