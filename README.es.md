@@ -67,6 +67,22 @@ La evidencia de uso y coste de solo lectura vive en `pedacito usage`, y la
 cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 `pedacito cutover`.
 
+## Novedades en 0.9.7
+
+- **Vinculación de políticas y despacho alojado (WP-9701):** Autoridad explícita de perfiles, integridad de vinculación del cliente, no filtración de proveedores y consistencia de nivel alojado, con UX de fallo previo al despacho e indicador de política visible.
+- **Recuperación de sondas y generación de imágenes (WP-9702):** Enrutamiento corregido de sondas de imagen y clasificación de modelos, errores completos en la generación de imágenes y registro de eventos para resultados de sondeo y generación.
+- **Incorporación, nombres y proveedores (WP-9703):** Perfiles de incorporación con nombre de modelo, importaciones que conservan los valores predeterminados, redescubrimiento de proveedores alojados con reutilización de credenciales endurecida y presets de proveedores actualizados (entra Mistral, sale el preset de Anthropic).
+- **Higiene de watchdog, eventos y transcripciones (WP-9704):** Estado preciso de espera humana en el watchdog, tiempo de inactividad honesto, pares de eventos `run_start`/`run_finish` emparejados con atribución de modelo/perfil y redacción local de transcripciones que conserva las rutas del usuario y oculta secretos.
+- **Organización de sesiones (WP-9705A/B):** Carpetas de sesión, etiquetas, fijar/archivar, búsqueda y GC segura en la CLI `pdc sessions` y el navegador TUI `/sessions`, además de barra lateral agrupada de workspace/sesiones, acciones de organización, limpieza de worktrees, migración aditiva de esquema v4→v5 y textos de interfaz en 7 idiomas en la GUI.
+- **Higiene de licencia y documentación (WP-9706):** Avisos de licencias previas limpiados de la documentación, catálogos y textos de interfaz, con una guardia de higiene que fija declaraciones consistentes AGPL-3.0-only.
+- **Arnés rápido de dogfooding (WP-9707):** Preflight compartido Fast-Track y despachador de etapas, compuerta Gate 0 de usabilidad de instalación limpia con fallo rápido, carriles paralelos no-GPU y GPU/visuales, y el corredor de autoalojamiento SH-Interactive de Etapa 1 con resultados BLOCKED honestos.
+- **Estado de versión preliminar:** Este es un candidato de versión preliminar; la cualificación final de dogfooding del Plan 09 y la aprobación del propietario siguen pendientes. Consulta el registro de cambios para ver las notas completas y los límites conocidos.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.6)</summary>
+
 ## Novedades en 0.9.6
 
 - **Economía alojada y facturación estricta:** Calibración de capacidades y economía de modelos alojados integrada en el despacho, la delegación y las puertas, política de caché con fecha y cualificación de Nivel 1, optimización universal de tokens y contexto alojados, y contabilidad estricta de facturación con libro decimal y repetición de v0.9.4 — con reautorización del proveedor por envío y aislamiento de rutas.
@@ -78,9 +94,6 @@ cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 - **Estado de versión preliminar:** Esta versión preliminar incluye únicamente un corredor de benchmarks G6c parcial; los benchmarks P1 alojados, R13/hardware y la cualificación final siguen pendientes. Consulta el registro de cambios para ver las notas completas y los límites conocidos.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.5)</summary>
 
 ## Novedades en 0.9.5
 

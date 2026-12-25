@@ -2,6 +2,23 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.7 — 2026-12-25 (Prerelease)
+
+**v0.9.7** is a **prerelease candidate** landing explicit profile authority and policy binding, image probe and generation recovery, model-named onboarding and provider updates, watchdog/event/transcript hygiene, session organization across CLI/TUI/GUI, license and docs hygiene, and the Fast-Track dogfooding harness — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
+
+### Highlights
+- **WP-9701 (Policy Binding & Hosted Dispatch):** explicit profile authority, client binding integrity, provider non-leakage and hosted-tier consistency, with pre-dispatch failure UX and a visible policy indicator so routing and policy decisions are clear before dispatch.
+- **WP-9702 (Image Probe & Generation Recovery):** corrected image probe routing and model classification, full error surfacing for image generation failures, and event logging for probe and generation outcomes.
+- **WP-9703 (Onboarding, Naming & Providers):** model-named onboarding profiles, keep-default imports, hosted provider rescan with hardened credential reuse, and an updated provider preset set (Mistral in, Anthropic preset out).
+- **WP-9704 (Watchdog, Events & Transcript Hygiene):** accurate waiting-on-human watchdog state and honest idle timing, matched run_start/run_finish event pairs with model/profile attribution, and local thread/session/log redaction that keeps user paths while scrubbing secrets.
+- **WP-9705A/B (Session Organization):** session folders, tags, pin/archive, search and safe GC across the `pdc sessions` CLI and TUI `/sessions` browser, plus grouped workspace/session sidebar, organization actions, worktree cleanup, additive schema v4→v5 migration and 7-locale UI strings in the GUI.
+- **WP-9706 (License & Docs Hygiene):** cleaned prior-license notices from user-facing docs, locale catalogs and UI strings, and added a license hygiene guard pinning consistent AGPL-3.0-only declarations.
+- **WP-9707 (Fast Dogfooding Harness):** Fast-Track shared preflight and stage dispatcher with disk/wheel/venv guards, the fail-fast Gate 0 fresh-install usability gate, Stage B parallel non-GPU lanes, Stage C GPU/visual lanes, and the Stage D SH-Interactive self-hosting runner covering isolation and interactive real-surface gauntlets with honest BLOCKED results.
+
+### Qualification Status
+- **Prerelease candidate:** this entry records the v0.9.7 candidate before final qualification; final Plan 09 dogfooding qualification and owner approval are pending, and no final-release or publication claims are made.
+- The candidate remains 100% pure Python 3.11+ with zero Node.js; no breaking configuration changes are introduced on top of v0.9.6.
+
 ## v0.9.6 — 2026-12-20 (Prerelease)
 
 **v0.9.6** is a **prerelease candidate** landing hosted-economics calibration and strict billing, read-only usage evidence and ledgers, owner-only session cutover, scoped hybrid rescue, adaptive local context, edit-integrity anchors, outbound send gating, protected completion budgets, independent completion verdicts, unattended supervision, artifact-integrity manifests and Option 1A exact-byte release promotion — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.

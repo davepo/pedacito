@@ -66,6 +66,22 @@ Client Protocol for editors and agent hosts.
 Read-only usage and cost evidence lives in `pedacito usage`, and the
 owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 
+## What's new in 0.9.7
+
+- **Policy binding & hosted dispatch (WP-9701):** Explicit profile authority, client binding integrity, provider non-leakage, and hosted-tier consistency, with pre-dispatch failure UX and a visible policy indicator.
+- **Image probe & generation recovery (WP-9702):** Corrected image probe routing and model classification, full image-generation error surfacing, and event logging for probe and generation outcomes.
+- **Onboarding, naming & providers (WP-9703):** Model-named onboarding profiles, keep-default imports, hosted provider rescan with hardened credential reuse, and updated provider presets (Mistral in, Anthropic preset out).
+- **Watchdog, events & transcript hygiene (WP-9704):** Accurate waiting-on-human watchdog state, honest idle timing, matched `run_start`/`run_finish` event pairs with model/profile attribution, and local transcript redaction that preserves user paths while scrubbing secrets.
+- **Session organization (WP-9705A/B):** Session folders, tags, pin/archive, search, and safe GC in the `pdc sessions` CLI and TUI `/sessions` browser, plus a grouped workspace/session sidebar, organization actions, worktree cleanup, additive schema v4→v5 migration, and 7-locale UI in the GUI.
+- **License & docs hygiene (WP-9706):** Cleaned prior-license notices from user-facing docs, catalogs, and UI strings, with a hygiene guard pinning consistent AGPL-3.0-only declarations.
+- **Fast dogfooding harness (WP-9707):** Fast-Track shared preflight and stage dispatcher, fail-fast Gate 0 fresh-install usability gate, parallel non-GPU and GPU/visual lanes, and the SH-Interactive Stage 1 self-hosting runner with honest BLOCKED results.
+- **Prerelease status:** This is a prerelease candidate; final Plan 09 dogfooding qualification and owner approval are pending. See the changelog for complete notes and known limits.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.6)</summary>
+
 ## What's new in 0.9.6
 
 - **Hosted economics & strict billing:** Hosted model capability and economic calibration wired into dispatch, delegation and gates, dated cache policy with Tier 1 qualification, universal hosted token and context optimization, and strict billing counting with decimal ledger and v0.9.4 replay — with per-send provider reauthorization and route isolation.
@@ -77,9 +93,6 @@ owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 - **Prerelease status:** This prerelease ships a partial G6c benchmark runner only; hosted P1 benchmarks, R13/hardware and final qualification remain pending. See the changelog for complete notes and known limits.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.5)</summary>
 
 ## What's new in 0.9.5
 
