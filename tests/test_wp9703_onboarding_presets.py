@@ -301,3 +301,105 @@ def test_policy_copy_is_opt_in_in_english_and_spanish():
                               "pedacito" / "locales" /
                               f"{code}.json").read_text(encoding="utf-8"))
         assert needle in catalog["settings.policy.explicit_profile_note"]
+
+
+def test_hosted_wizard_existing_config_matches_normalized_profile(tmp_path):
+    """Re-running hosted setup with a trailing-slash URL must find the
+    existing model-named profile instead of defaulting to the first table."""
+    target = tmp_path / "config.toml"
+    target.write_text(
+        '[profiles.zzz-first]\n'
+        'base_url = "https://api.openai.com/v1"\n'
+        'model = "gpt-5.4"\n'
+        'tier = "hosted"\n\n'
+        '[profiles.mistral]\n'
+        'base_url = "https://api.mistral.ai/v1"\n'
+        'model = "mistral-large-latest"\n'
+        'tier = "hosted"\n', encoding="utf-8")
+    ok, name, err = setup_wizard._write_hosted_config(
+        target, base_url="https://api.mistral.ai/v1/",
+        model="mistral-large-latest", provider="mistral",
+        api_key_env="MISTRAL_API_KEY", api_key_ref="", credential=None)
+    assert ok and not err and name == "mistral"
+    parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert parsed["default_profile"] == "mistral"
+    assert list(parsed["profiles"]).count("mistral") == 1
+
+
+def test_rescan_and_reuse_refuse_base_url_override(gui, monkeypatch):
+    srv, base = _hosted_server()
+    monkeypatch.setenv("RESCAN_TEST_KEY", "sk-good")
+    try:
+        _write_cfg(gui,
+            'default_profile = "model-a"\n\n'
+            '[profiles.model-a]\n'
+            f'base_url = "{base}"\n'
+            'model = "model-a"\n'
+            'provider = "mistral"\n'
+            'api_key_env = "RESCAN_TEST_KEY"\n'
+            'tier = "hosted"\n')
+        before = gui.cfg_path.read_text(encoding="utf-8")
+        st, body = gui.post("/api/providers/rescan", {
+            "profile": "model-a", "base_url": "http://127.0.0.1:1/v1"})
+        assert st == 400 and body["ok"] is False
+        assert "saved profile base_url" in body["detail"]
+        st, body = gui.post("/api/providers/import", {
+            "reuse_profile": "model-a",
+            "base_url": "http://127.0.0.1:1/v1",
+            "models": [{"model": "model-b", "profile_name": "model-b"}]})
+        assert st == 400 and body["ok"] is False
+        assert "saved profile base_url" in body["detail"]
+        assert gui.cfg_path.read_text(encoding="utf-8") == before
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_provider_rescan_without_default_selects_first(tmp_path, monkeypatch):
+    srv, base = _hosted_server()
+    monkeypatch.setenv("RESCAN_TEST_KEY", "sk-good")
+    cfgfile = tmp_path / "config.toml"
+    cfgfile.write_text(
+        '[profiles.model-a]\n'
+        f'base_url = "{base}"\n'
+        'model = "model-a"\n'
+        'provider = "mistral"\n'
+        'api_key_env = "RESCAN_TEST_KEY"\n'
+        'tier = "hosted"\n', encoding="utf-8")
+    try:
+        rc = cli.main([
+            "models", "scan", "--provider", "mistral", "--yes",
+            "--calibrate", "none", "--config", str(cfgfile)])
+        assert rc == 0
+        parsed = tomllib.loads(cfgfile.read_text(encoding="utf-8"))
+        assert parsed["default_profile"] == "model-a"
+        assert "model-b" in parsed["profiles"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_reuse_import_preserves_custom_provider_label(gui):
+    _write_cfg(gui,
+        'default_profile = "claude-main"\n\n'
+        '[profiles.claude-main]\n'
+        'base_url = "https://api.anthropic.com/v1"\n'
+        'model = "claude-sonnet-4-5"\n'
+        'provider = "anthropic"\n'
+        'api_key_env = "ANTHROPIC_API_KEY"\n'
+        'tier = "hosted"\n')
+    st, body = gui.post("/api/providers/import", {
+        "reuse_profile": "claude-main",
+        "models": [{"model": "claude-haiku-4-5", "profile_name": "claude-haiku"}]})
+    assert st == 200 and "claude-haiku" in body["imported"]
+    parsed = tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))
+    assert parsed["profiles"]["claude-haiku"]["provider"] == "anthropic"
+    assert parsed["profiles"]["claude-haiku"]["api_key_env"] == "ANTHROPIC_API_KEY"
+    assert parsed["default_profile"] == "claude-main"
+
+
+def test_model_profile_name_collision_and_edges():
+    assert config_editor.model_profile_name("org/Qwen3.8:latest") == "qwen3_8"
+    taken = {"qwen3_8"}
+    assert config_editor.model_profile_name("Qwen3.8", taken) == "qwen3_8_2"
+    assert config_editor.model_profile_name("") == "model"

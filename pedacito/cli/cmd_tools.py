@@ -3866,8 +3866,9 @@ def _cmd_config(args, cfg) -> int:
                   f"Then: pedacito trust {proj}\n"
                   "And: pedacito config --check", file=sys.stderr)
         else:
-            print("Mandatory settings: base_url, model and vram_gb in "
-                  "[profiles.default].\n"
+            print("Mandatory settings: base_url, model and vram_gb in your "
+                  "profile table\n(setup names it after the model, e.g. "
+                  "[profiles.qwen3-8b]).\n"
                   "Everything else has a working default -- see\n"
                   "`pedacito config --reference` for the annotated full list, "
                   "or run\n`pedacito config --setup` to have it built and "

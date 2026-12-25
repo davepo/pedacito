@@ -1224,7 +1224,7 @@ def _choose_default_profile(args, valid_default: str,
     if getattr(args, "keep_default", False):
         return valid_default
     if getattr(args, "provider", None):
-        return valid_default
+        return valid_default or (candidates[0] if candidates else "")
     if getattr(args, "yes", False):
         return valid_default or (candidates[0] if candidates else "")
     choices = list(candidates)
@@ -1372,17 +1372,25 @@ def _cmd_models_scan(args) -> int:
                 candidates.append(pname)
     chosen_default = _choose_default_profile(args, valid_default, candidates)
     current_explicit = str(flat_new.get("default_profile") or "").strip()
+    default_changed = False
     if chosen_default and chosen_default != current_explicit:
         if not (chosen_default == valid_default == "default"
                 and current_explicit == ""):
             new = config_editor.set_values(
                 new, {"default_profile": chosen_default})
+            default_changed = True
     if new == text:
         print("All selected models already have profiles.")
     else:
+        before_names = set(config_editor.profile_names(text))
+        after_names = set(config_editor.profile_names(new))
+        added_names = after_names - before_names
         _write_config_backup(target, new)
-        print(f"Wrote {len(entries)} profile(s) to {target}")
-        if chosen_default:
+        skipped_existing = max(0, len(entries) - len(added_names))
+        extra = (f" ({skipped_existing} already present)"
+                 if skipped_existing else "")
+        print(f"Wrote {len(added_names)} profile(s) to {target}{extra}")
+        if chosen_default and default_changed:
             print(f"Default profile: {chosen_default}")
 
     # Calibration: local only. Hosted provider models are never calibrated

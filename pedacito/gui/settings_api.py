@@ -2920,12 +2920,6 @@ def _is_non_chat_model_id(mid: str) -> bool:
         return True
     return bool(_EMBED_TOKEN_RE.search(low))
 
-# Anthropic's OpenAI-compatible surface (and its native /v1/messages) take the
-# key as `x-api-key` with a version stamp; sending both spellings costs nothing
-# and lets either authentication path verify the key.
-_ANTHROPIC_VERSION = "2023-06-01"
-
-
 def _clean_model_id(raw) -> str:
     """`models/gemini-2.5-flash` (how Google's OpenAI endpoint spells its ids)
     becomes `gemini-2.5-flash`; everything else just trims."""
@@ -3276,9 +3270,14 @@ def rescan_provider(body: dict | None = None) -> dict:
             raise ConfigError(f"no configured hosted provider matches {query!r}")
         raise ConfigError("No configured hosted provider to rescan.")
     profile_name, profile_body, pid = found
-    base_url = str(body.get("base_url")
-                   or profile_body.get("base_url")
-                   or flat.get("base_url") or "").strip()
+    saved_base = str(profile_body.get("base_url")
+                     or flat.get("base_url") or "").strip()
+    req_base = str(body.get("base_url") or "").strip()
+    if req_base and saved_base and _norm_url(req_base) != _norm_url(saved_base):
+        raise ConfigError(
+            "Rescan uses the saved profile base_url; remove base_url or "
+            "match the configured endpoint.")
+    base_url = saved_base or req_base
     if not base_url:
         raise ConfigError("That profile has no base_url to probe.")
     if _url_origin(base_url) is None:
@@ -3336,8 +3335,7 @@ def rescan_provider(body: dict | None = None) -> dict:
     default_profile, keep_default = _default_profile_state(which)
     rows = _provider_rows(
         items if not error else
-        [{"id": m} for m in (preset or {}).get("models", [])
-         if m not in imported],
+        [{"id": m} for m in (preset or {}).get("models", [])],
         base_url, taken, imported, preset=preset, native_meta=native_meta,
     )
     out = {
@@ -3578,6 +3576,7 @@ def import_hosted_models(body: dict) -> dict:
     api_key_keyring = str(body.get("api_key_keyring") or "").strip()
     reuse_profile = str(body.get("reuse_profile") or body.get("profile")
                         or "").strip()
+    reuse_provider = ""
     ctx = int((preset or {}).get("context_tokens") or 0)
     which = "project" if str(body.get("file") or "user") == "project" else "user"
     # SEC-02: refuse a plaintext API key aimed at the project config.
@@ -3594,9 +3593,19 @@ def import_hosted_models(body: dict) -> dict:
         src = existing_profiles.get(reuse_profile)
         if not isinstance(src, dict):
             raise ConfigError(f"no profile named {reuse_profile!r} to reuse")
-        if not base_url:
-            base_url = str(src.get("base_url")
-                           or existing_flat.get("base_url") or "").strip()
+        reuse_provider = str(src.get("provider") or "").strip().lower()
+        saved_base = str(src.get("base_url")
+                         or existing_flat.get("base_url") or "").strip()
+        req_base = str(body.get("base_url") or "").strip()
+        if req_base and saved_base \
+                and _norm_url(req_base) != _norm_url(saved_base):
+            raise ConfigError(
+                "Credential reuse uses the saved profile base_url; remove "
+                "base_url or match the configured endpoint.")
+        if saved_base:
+            base_url = saved_base
+        elif not base_url:
+            base_url = req_base
         if not api_key and not api_key_env:
             api_key = str(src.get("api_key") or "").strip()
             api_key_env = str(src.get("api_key_env") or "").strip()
@@ -3704,6 +3713,9 @@ def import_hosted_models(body: dict) -> dict:
                 values["provider"] = preset_pid
             elif (preset or {}).get("provider") == "gemini":
                 values["provider"] = "gemini"
+            elif reuse_provider and providers.provider_by_id(
+                    reuse_provider) is not None:
+                values["provider"] = reuse_provider
             # The provider table wins where a surface deviates from the generic
             # hosted default (Anthropic rejects json_object and cannot cache).
             values.update(providers.profile_overrides(base_url, mid))

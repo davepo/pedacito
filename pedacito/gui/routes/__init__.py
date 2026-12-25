@@ -200,6 +200,7 @@ _ROUTE_ORDER = {
         '/api/providers/add',
         '/api/providers/probe',
         '/api/providers/import',
+        '/api/providers/rescan',
         '/api/providers/refresh',
         '/api/benchmarks/run',
         '/api/campaign/plan',

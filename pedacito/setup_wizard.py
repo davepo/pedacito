@@ -2021,9 +2021,12 @@ def _write_hosted_config(
             text = config_editor.upsert_profiles(existing, [entry])
             _flat, profiles = config_editor.validate_text(text, target.as_posix())
             profile_name = ""
+            norm_target = servers.normalize_url(base_url)
             for pname, body in profiles.items():
+                p_url = str(body.get("base_url")
+                            or _flat.get("base_url") or "")
                 if str(body.get("model") or "") == model \
-                        and str(body.get("base_url") or "") == base_url:
+                        and servers.normalize_url(p_url) == norm_target:
                     profile_name = pname
                     break
             if not profile_name:
