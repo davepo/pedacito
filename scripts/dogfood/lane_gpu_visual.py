@@ -398,6 +398,12 @@ def isolated_env(root: Path) -> dict:
     }
     for bad in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
         env.pop(bad, None)
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS", "QT_QPA_PLATFORM",
+                "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+                "XDG_SESSION_DESKTOP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     return env
 
 
@@ -1032,6 +1038,64 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                                 else "BLOCKED")
         add(R13_097_CASE_ID, "Blind fresh-user exploration (unguided)",
             blind_status, t0, blind_detail, artifacts=blind_art)
+
+        # Optional Stage C pause: keep the 4B loaded while an external driver
+        # runs visual checks, then resume before Golden Path #2-#6.
+        marker = os.environ.get("PEDACITO_WINDOW1_PAUSE_FILE")
+        if marker:
+            started_at = time.time()
+            ready_path = Path(f"{marker}.ready")
+            marker_path = Path(marker)
+            resumed = False
+            timed_out = False
+            try:
+                ready_path.parent.mkdir(parents=True, exist_ok=True)
+                ready_path.write_text(json.dumps({
+                    "paused_at": started_at, "marker": marker}),
+                    encoding="utf-8")
+                print(f"[stage-c] window1 paused; marker={marker} "
+                      f"ready={ready_path}", flush=True)
+                try:
+                    pause_timeout = float(
+                        os.environ.get("PEDACITO_WINDOW1_PAUSE_TIMEOUT_S",
+                                       "900.0"))
+                except ValueError:
+                    pause_timeout = 900.0
+                deadline = time.monotonic() + pause_timeout
+                while time.monotonic() < deadline:
+                    try:
+                        if marker_path.exists():
+                            resumed = True
+                            break
+                    except OSError as exc:
+                        print(f"[stage-c] window1 pause marker check "
+                              f"failed: {exc}; continuing", flush=True)
+                        break
+                    time.sleep(0.5)
+                else:
+                    timed_out = True
+            except OSError as exc:
+                print(f"[stage-c] window1 pause setup failed: {exc}; "
+                      f"continuing", flush=True)
+            ended_at = time.time()
+            if resumed:
+                print(f"[stage-c] window1 resumed after "
+                      f"{ended_at - started_at:.1f}s", flush=True)
+            else:
+                print(f"[stage-c] window1 pause ended without marker after "
+                      f"{ended_at - started_at:.1f}s", flush=True)
+            try:
+                (out / "window1-pause.json").write_text(json.dumps({
+                    "started_at": started_at,
+                    "ended_at": ended_at,
+                    "elapsed_s": round(ended_at - started_at, 3),
+                    "ready_file": str(ready_path),
+                    "resumed": resumed,
+                    "timed_out": timed_out}, indent=2) + "\n",
+                    encoding="utf-8")
+            except OSError as exc:
+                print(f"[stage-c] window1 pause record write failed: "
+                      f"{exc}", flush=True)
 
         # --------------------------- Golden Path #2-#6 (window 1, inline)
         if budget_left() < 480.0:
