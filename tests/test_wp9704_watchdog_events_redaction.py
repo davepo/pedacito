@@ -338,3 +338,130 @@ def test_local_surfaces_keep_paths_redact_secrets_and_debug_report_masks_both(
     report = autopsy.synthesize_debug_report(packet, use_model=False)
     assert private not in report.markdown
     assert secret not in report.markdown
+
+
+def test_short_secret_in_gui_thread_title_and_rename_is_redacted(tmp_path):
+    st = core.State(session_id="wp9704-title", load_global_threads=False)
+    st.set_root(tmp_path)
+    tid = st.thread_id
+    try:
+        # Secret is within the 48-char title truncation window.
+        st.add_message("user", "check sk-canary-9999 now")
+        data = core.threads_dir(tmp_path).joinpath(tid + ".json").read_text(
+            encoding="utf-8")
+        assert "sk-canary-9999" not in data
+        assert "sk-canary-9999" not in st.threads[tid]["title"]
+        assert "sk-canary-9999" not in str(st.threads_summary())
+        # A hand-typed rename (up to 120 chars) must scrub secrets too.
+        renamed = st.rename_thread(
+            tid, "Debug sk-secret-canary-12345 at /mnt/hdd/projects/reference/")
+        assert renamed and "sk-secret-canary-12345" not in renamed
+        assert "/mnt/hdd/projects/reference/" in renamed
+        data = core.threads_dir(tmp_path).joinpath(tid + ".json").read_text(
+            encoding="utf-8")
+        assert "sk-secret-canary-12345" not in data
+        assert "/mnt/hdd/projects/reference/" in data
+    finally:
+        st.delete_thread(tid)
+
+
+def test_shareable_session_exports_mask_private_paths_and_secrets(tmp_path):
+    import json as _json
+    from pedacito.gui.routes import sessions as session_routes
+
+    private = "/mnt/hdd/projects/reference/app.py"
+    secret = "sk-secret-canary-12345"
+    with session_store.SessionStore(tmp_path) as store:
+        sess = store.create_session(
+            title=f"edit {private} {secret}", mode="gui")
+        store.append_turn(
+            sess.session_id, "user",
+            f"inspect {private} using {secret}",
+            metadata={"path": private, "note": secret})
+        # Local storage keeps the path and scrubs the secret.
+        turns = store.list_turns(sess.session_id)
+        assert private in turns[0].content
+        assert secret not in turns[0].content
+        # Export JSONL scrubs BOTH path and secret.
+        out = store.export_jsonl(sess.session_id)
+        blob = out.read_text(encoding="utf-8")
+        assert private not in blob and secret not in blob
+        # Distilled summary (outbound to another model) scrubs both.
+        distilled = store.distill_summary(sess.session_id)
+        assert private not in distilled["summary"]
+        assert secret not in distilled["summary"]
+        assert private not in distilled["title"]
+        assert secret not in distilled["title"]
+        # GUI session export route renderer scrubs both in md and json.
+        sess = store.get_session(sess.session_id)
+        turns = store.list_turns(sess.session_id)
+        for fmt in ("md", "json"):
+            rendered = session_routes._render_export(sess, turns, fmt)
+            assert private not in rendered
+            assert secret not in rendered
+            if fmt == "json":
+                assert _json.loads(rendered)["turns"]
+
+
+def test_secret_scanner_does_not_corrupt_benign_dash_words_or_paths():
+    from pedacito import security
+
+    benign = ("/mnt/hdd/projects/task-12345678/app.py "
+              "/mnt/hdd/projects/flask-app-2026/main.py "
+              "task-20260101 disk-00001234 mask-12345678")
+    assert safety.redact_secrets_only(benign) == benign
+    assert security.redact_secrets_in_text(benign) == benign
+    assert security.scan_text_for_secrets(benign) == []
+    # Real short canaries still redact.
+    assert "sk-canary-9999" not in safety.redact_secrets_only(
+        "key sk-canary-9999")
+    assert "sk-secret-canary-12345" not in safety.redact_secrets_only(
+        "key sk-secret-canary-12345")
+    # Colon-prefixed private paths are masked on export surfaces.
+    colon_path = f"error:{'/mnt/hdd/projects/reference/app.py'}"
+    cleaned = safety.redact_for_export(colon_path)
+    assert "/mnt/hdd/projects/reference/app.py" not in cleaned
+
+
+def test_cli_session_mirror_identity_updates_after_switch(tmp_path):
+    from pedacito.cli.dispatch import _SessionMirror
+
+    mirror = _SessionMirror(
+        tmp_path, "chat", "", model="model-a", profile="profile-a").start()
+    try:
+        mirror.new_user_turn("first")
+        mirror.turn("assistant", "reply a")
+        mirror.set_identity(model="model-b", profile="profile-b")
+        mirror.new_user_turn("second")
+        mirror.turn("assistant", "reply b")
+        with session_store.SessionStore(tmp_path) as store:
+            turns = store.list_turns(mirror.session_id)
+            assert [(t.model, t.profile) for t in turns] == [
+                ("model-a", "profile-a"), ("model-a", "profile-a"),
+                ("model-b", "profile-b"), ("model-b", "profile-b"),
+            ]
+    finally:
+        mirror.close()
+
+
+def test_gui_interleaved_task_finish_becomes_task_finish():
+    from pedacito import interleaved
+
+    emitted: list[tuple[str, dict]] = []
+
+    class _Events:
+        def emit(self, kind, **fields):
+            emitted.append((kind, fields))
+
+    loop = object.__new__(interleaved._Loop)
+    loop.cfg = types.SimpleNamespace(
+        _gui_job_run=object(), model="m", provider="p",
+        active_profile="prof")
+    loop.agent = types.SimpleNamespace(events=_Events())
+    loop.on_event = None
+    loop._action_recorder = None
+    loop.result = types.SimpleNamespace(turns=1)
+    loop.emit("finish", ok=True, stop_reason="finish", summary="done",
+              model="m", provider="p", profile="prof")
+    assert emitted and emitted[-1][0] == "task_finish"
+    assert emitted[-1][1]["model"] == "m"

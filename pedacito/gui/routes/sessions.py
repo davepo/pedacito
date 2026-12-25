@@ -796,26 +796,43 @@ def _sessions_delete(sid: str, body: dict):
     return 200, {"ok": True, "deleted": sid, "removed_threads": removed_threads}
 
 def _render_export(sess, turns, fmt: str) -> str:
-    """Redacted Markdown or JSON transcript for `_sessions_export`.
+    """Shareable Markdown or JSON transcript for `_sessions_export`.
 
-    Turns are already redacted by `SessionStore`, so this is a faithful copy."""
+    WP-9704: sessions.db now preserves the user's own filesystem paths for
+    local readability/searchability, so every exported string must pass the
+    export scrubber (secrets + private paths) here rather than relying on the
+    storage copy to be pre-masked."""
+    from pedacito import safety as safety_mod
+
+    def clean(value):
+        if isinstance(value, str):
+            return safety_mod.redact_for_export(value)
+        if isinstance(value, dict):
+            return {clean(str(k)): clean(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(v) for v in value]
+        return value
+
     if fmt == "json":
-        rows = [{"role": t.role, "content": t.content, "turn_id": t.turn_id,
-                 "model": t.model, "profile": t.profile,
-                 "created_at": t.created_at, "checkpoint_id": t.checkpoint_id}
+        rows = [{"role": t.role, "content": clean(t.content),
+                 "turn_id": t.turn_id, "model": clean(t.model),
+                 "profile": clean(t.profile),
+                 "created_at": t.created_at,
+                 "checkpoint_id": t.checkpoint_id}
                 for t in turns]
-        data = {"session_id": sess.session_id, "title": sess.title,
-                "mode": sess.mode, "git_branch": sess.git_branch,
-                "active_branch": sess.active_branch, "turns": rows}
+        data = {"session_id": sess.session_id, "title": clean(sess.title),
+                "mode": clean(sess.mode),
+                "git_branch": clean(sess.git_branch),
+                "active_branch": clean(sess.active_branch), "turns": rows}
         return json.dumps(data, ensure_ascii=False, indent=2)
-    lines = [f"# {sess.title or '(untitled)'}", "",
-             f"session: {sess.session_id}  mode: {sess.mode}", ""]
+    lines = [f"# {clean(sess.title) or '(untitled)'}", "",
+             f"session: {sess.session_id}  mode: {clean(sess.mode)}", ""]
     for t in turns:
         label = {"user": "User", "assistant": "Assistant", "system": "System",
                  "tool": "Tool", "summary": "Summary"}.get(t.role, t.role)
         lines.append(f"## {label}")
         lines.append("")
-        lines.append(t.content)
+        lines.append(clean(t.content))
         lines.append("")
     return "\n".join(lines)
 

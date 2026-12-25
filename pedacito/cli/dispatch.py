@@ -498,6 +498,18 @@ class _SessionMirror:
         first = (self.task.splitlines() or [""])[0].strip()
         return first[:200]
 
+    def set_identity(self, cfg=None, *, model: str | None = None,
+                     profile: str | None = None) -> None:
+        """Refresh the effective model/profile recorded on subsequent turns
+        (e.g. after interactive `/profile` or `/model` switches)."""
+        if cfg is not None:
+            self.model = str(getattr(cfg, "model", "") or "")
+            self.profile = str(getattr(cfg, "active_profile", "") or "")
+        if model is not None:
+            self.model = str(model or "")
+        if profile is not None:
+            self.profile = str(profile or "")
+
     def start(self) -> "_SessionMirror":
         try:
             from .. import session_store
@@ -2498,7 +2510,11 @@ def _dispatch_main(argv=None) -> int:
             mirror = locals_ref.get("mirror")
             if mirror is not None:
                 # The incremental mirror already owns this session; just
-                # flush what the task produced (BUG-5106/5107).
+                # flush what the task produced (BUG-5106/5107). Keep its
+                # model/profile identity in sync with a live /profile switch.
+                _cur_cfg = locals_ref.get("cfg") or cfg
+                if _cur_cfg is not None:
+                    mirror.set_identity(_cur_cfg)
                 mirror.capture(msgs, str(getattr(tr, "reply", "") or ""),
                                checkpoint_id=post_cp,
                                pre_checkpoint_id=pre_cp)
@@ -2938,6 +2954,9 @@ def _dispatch_main(argv=None) -> int:
                 cfg, client, agent = locals_ref["cfg"], locals_ref["client"], locals_ref["agent"]
                 continue
             try:
+                _mirror_cfg = locals_ref.get("cfg")
+                if _mirror_cfg is not None:
+                    mirror.set_identity(_mirror_cfg)
                 mirror.new_user_turn(task)
                 if steering.Steering.available() and cfg.allow_steering:
                     with steering.Steering() as steer:

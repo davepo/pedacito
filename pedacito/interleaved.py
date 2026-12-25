@@ -3140,6 +3140,10 @@ class _Loop:
     # ----------------------------------------------------------- events
     def emit(self, kind: str, **fields) -> None:
         fields.setdefault("turn", self.result.turns)
+        if kind == "finish" and getattr(self.cfg, "_gui_job_run", None) is not None:
+            # GUI runs emit exactly one terminal `finish` from the job wrapper;
+            # each interleaved task keeps its details as `task_finish`.
+            kind = "task_finish"
         if kind == "edit_staged" and self._action_recorder is not None:
             self._finish_staged_edit(fields)
         if self.on_event is not None:

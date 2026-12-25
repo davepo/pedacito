@@ -449,7 +449,11 @@ def _scrub_thread_text(text, root=None) -> str:
         return safety.redact_secrets_only(str(text or ""), root=root)
     except (OSError, ValueError, TypeError, RuntimeError, ImportError) as exc:
         logger.debug("Could not scrub GUI thread text: %s", exc)
-        return str(text or "")
+        # Fail closed: a scrubber failure must never persist raw text.
+        try:
+            return safety.redact(str(text or ""))
+        except (OSError, ValueError, TypeError, RuntimeError, ImportError):
+            return safety._REDACTED
 
 
 def _scrub_thread_value(value, root=None):
@@ -457,7 +461,9 @@ def _scrub_thread_value(value, root=None):
     if isinstance(value, str):
         return _scrub_thread_text(value, root)
     if isinstance(value, dict):
-        return {key: _scrub_thread_value(val, root)
+        return {(_scrub_thread_text(key, root)
+                 if isinstance(key, str) else key):
+                _scrub_thread_value(val, root)
                 for key, val in value.items()}
     if isinstance(value, (list, tuple)):
         return [_scrub_thread_value(val, root) for val in value]
@@ -2503,7 +2509,7 @@ class State:
                     not any(m["role"] == "user" for m in self.messages[:-1]):
                 title = thread_title_from(text)
                 if title:
-                    rec["title"] = title
+                    rec["title"] = _scrub_thread_text(title, self.root)
         self.bus.publish("msg_new", msg=snap)
         # a whole new message is always worth persisting; only streaming
         # appends (`append_message`) ride the throttle
@@ -2622,7 +2628,7 @@ class State:
             if title and not rec.get("title_custom"):
                 named = thread_title_from(title)
                 if named:
-                    rec["title"] = named
+                    rec["title"] = _scrub_thread_text(named, self.root)
         self.save_active_thread(force=True)
         self.bus.publish("status")
 
@@ -2775,7 +2781,9 @@ class State:
                         new_msgs.append(dict(card, id=len(new_msgs) + 1))
             target_rec["messages"][:] = new_msgs
             if title and not target_rec.get("title_custom"):
-                target_rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
+                target_rec["title"] = _scrub_thread_text(
+                    thread_title_from(title) or title[:THREAD_TITLE_CHARS],
+                    self.root)
             target_rec["session_store_id"] = sess.session_id
             target_rec["session_store_branch"] = target_branch
             target_rec["mirrored_max_id"] = len(new_msgs)
@@ -2944,7 +2952,7 @@ class State:
         failure = snap["last_turn_failure"]
         return {
             "id": tid,
-            "title": snap["title"],
+            "title": _scrub_thread_text(snap["title"], root),
             "created_at": snap["created_at"],
             "updated_at": snap["updated_at"],
             "profile": snap["profile"],
@@ -3195,9 +3203,10 @@ class State:
             rec = self.threads.get(tid)
             if rec is None:
                 return None
+            root = self.root
+            title = _scrub_thread_text(title, root)
             rec["title"] = title
             rec["title_custom"] = True
-            root = self.root
             snap = self._snapshot_thread_locked(rec)
         payload = self._build_thread_payload_unlocked(snap, root)
         self._write_thread_file(payload, root=root)
@@ -3208,7 +3217,8 @@ class State:
         """The project's threads for the switcher, newest updated first.
         Caller holds `self.lock`."""
         items = [{
-            "id": rec["id"], "title": rec["title"],
+            "id": rec["id"],
+            "title": _scrub_thread_text(rec.get("title", ""), self.root),
             "created_at": rec["created_at"], "updated_at": rec["updated_at"],
             "profile": rec.get("profile", ""),
             "title_custom": bool(rec.get("title_custom")),
@@ -3965,7 +3975,7 @@ class State:
             self.bus.publish("status")
             return
         if kind in ("interleaved_turn", "tool_call", "tool_result",
-                    "edit_staged", "gate_error", "finish"):
+                    "edit_staged", "gate_error", "finish", "task_finish"):
             self._note_interleaved(kind, f)
             return
         if kind in ("tool_start", "tool_done"):

@@ -683,10 +683,10 @@ _PRIVATE_PATH_RE = re.compile(
     r"""(?ix)
     (?:
         file://[^\s"'<>]*
-      | (?<![\w:/])~[/\\][^\s"'<>]*
+      | (?<![\w/])~[/\\][^\s"'<>]*
       | (?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'<>]*
-      | (?<![\w:/])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
-      | (?<![\w:/])/(?:[A-Za-z0-9._~-]+)(?:/[^\s"'<>]*)?
+      | (?<![\w/])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
+      | (?<![\w/])/(?:[A-Za-z0-9._~-]+)(?:/[^\s"'<>]*)?
       | \$(?:HOME|\{HOME\})/[^\s"'<>]*
       | %USERPROFILE%[\\/][^\s"'<>]*
     )
@@ -801,7 +801,8 @@ def sanitize_profile_body(name, body) -> tuple[dict, list[str]]:
             if has_private_path(value):
                 notes.append(f"{key}: private filesystem path")
                 continue
-            clean[key] = value
+            from . import safety as _safety
+            clean[key] = _safety.redact_secrets_only(value)
             continue
         if isinstance(value, bool) or isinstance(value, (int, float)):
             clean[key] = value
@@ -817,7 +818,8 @@ def sanitize_profile_body(name, body) -> tuple[dict, list[str]]:
                     if has_private_path(item):
                         dropped = True
                     else:
-                        items.append(item)
+                        from . import safety as _safety
+                        items.append(_safety.redact_secrets_only(item))
                 else:
                     dropped = True
             if dropped:

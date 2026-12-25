@@ -277,6 +277,7 @@ def test_stall_updates_one_message_in_place(monkeypatch):
     st.phase = "gather"
     job = _job("task")
     job.started = time.time() - 120.0   # long idle -> a stall is due
+    st.llm_call = {"model": "test-model", "started": job.started}
     added = []
     set_calls = []
     st.add_message = lambda role, text="", **kw: added.append((role, text, kw)) \

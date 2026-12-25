@@ -1050,6 +1050,9 @@ def _switch_profile(args, ref, arg: str, kind: str = "profile") -> str:
             new_cfg.__dict__[keep] = cfg.__dict__[keep]
     ref["cfg"], ref["client"] = new_cfg, new_client
     ref["agent"] = Agent(ref["idx"], new_client, new_cfg)
+    _mirror = ref.get("mirror")
+    if _mirror is not None and hasattr(_mirror, "set_identity"):
+        _mirror.set_identity(new_cfg)
     # the new client's per-call usage must reach the same event log (and, in
     # rpc mode, the same stdout tee) as the old one's did
     events_mod.attach(new_client, events_mod.get(_root(args), new_cfg))

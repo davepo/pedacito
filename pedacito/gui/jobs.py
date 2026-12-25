@@ -2791,7 +2791,7 @@ class _Feed:
         elif kind == "gate_error":
             self.activity(f"gate error ({f.get('gate', '?')}): "
                           f"{f.get('file', '?')} -- {f.get('message', '')}")
-        elif kind == "finish":
+        elif kind in ("finish", "task_finish"):
             self.activity(f"interleaved finish: "
                           f"{'ok' if f.get('ok') else 'not ok'} "
                           f"({f.get('stop_reason', '')}, "
@@ -3036,8 +3036,13 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
         client.on_start = _on_start_heartbeat
     held = False
     had = {k: cfg.__dict__.get(k, _MISSING)
-           for k in ("_steer", "_interactive", "_ask_user", "_cancel_event")}
+           for k in ("_steer", "_interactive", "_ask_user", "_cancel_event",
+                     "_gui_job_run")}
     cfg._cancel_event = job.cancel_event
+    # WP-9704: mark GUI engine events so per-task interleaved finish markers
+    # are emitted as task_finish and the single terminal `finish` is owned by
+    # the job (exactly one run_start/finish pair per GUI run_id).
+    cfg._gui_job_run = job
     saved_gui_pause_hook = _MISSING
     saved_auto_resume = _MISSING
     saved_client_pause_hook = _MISSING

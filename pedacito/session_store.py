@@ -4342,9 +4342,10 @@ class SessionStore(SQLiteStore):
         return {
             "ok": True,
             "session_id": sess.session_id,
-            "title": sess.title,
+            "title": self._redact_always(sess.title, redact_paths=True),
             "mode": sess.mode,
-            "git_branch": sess.git_branch,
+            "git_branch": self._redact_always(sess.git_branch,
+                                              redact_paths=True),
             "summary": text,
             "char_count": len(text),
             "truncated": truncated,
@@ -4753,16 +4754,31 @@ class SessionStore(SQLiteStore):
                 from . import security
                 out = security.resolve_safe_path(self.root, str(out))
             out.parent.mkdir(parents=True, exist_ok=True)
+        from . import safety as safety_mod
+
+        def _export_clean(value):
+            if isinstance(value, str):
+                return safety_mod.redact_for_export(value)
+            if isinstance(value, dict):
+                return {_export_clean(str(k)): _export_clean(v)
+                        for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [_export_clean(v) for v in value]
+            return value
+
         lines = []
         for t in turns:
             rec = {
                 "turn_id": t.turn_id, "session_id": t.session_id,
                 "branch_name": t.branch_name, "parent_turn_id": t.parent_turn_id,
-                "seq": t.seq, "role": t.role, "content": t.content,
-                "model": t.model, "profile": t.profile,
+                "seq": t.seq, "role": t.role,
+                "content": _export_clean(t.content),
+                "model": _export_clean(t.model),
+                "profile": _export_clean(t.profile),
                 "checkpoint_id": t.checkpoint_id, "tokens_in": t.tokens_in,
                 "tokens_out": t.tokens_out, "cost_usd": t.cost_usd,
-                "created_at": t.created_at, "metadata": t.metadata,
+                "created_at": t.created_at,
+                "metadata": _export_clean(t.metadata),
             }
             lines.append(json.dumps(rec, ensure_ascii=False))
         from . import fileio

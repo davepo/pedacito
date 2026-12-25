@@ -641,7 +641,7 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
     when = workspace.stamp()
     resume_task_lineage(root, cfg, task)
     bind_agent_attempt(agent, cfg)
-    workspace.log_event(root, f"investigate: {_svc.safe_text(task, cfg)}")
+    workspace.log_event(root, f"investigate: {safety.redact_secrets_only(task)}")
     todo_mod.clear(root)
     client = getattr(agent, "client", None)
     if _svc._cancel_requested(cfg, client):
@@ -701,9 +701,10 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
                             "stand-in", "ERROR")
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _svc.safe_text(task, cfg),
-                                          steps_log, _svc.safe_text(reply, cfg),
-                                          [], None, when)
+        session = workspace.write_session(
+            root, safety.redact_secrets_only(task),
+            steps_log, safety.redact_secrets_only(reply),
+            [], None, when)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     return _attach_result_telemetry(
         TaskResult([], reply, True, [], idx, session, steps_log,
@@ -988,7 +989,8 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                   if wants_write and cfg.backup else None)
     t_started = time.time()
     usage0 = _snapshot_stats(client)
-    workspace.log_event(root, f"task (interleaved): {_svc.safe_text(task, cfg)}")
+    workspace.log_event(
+        root, f"task (interleaved): {safety.redact_secrets_only(task)}")
     todo_mod.clear(root)          # a fresh checklist per task, like two_phase
     pre = _svc._fire(cfg, root, "pre_task", task=task[:500])
     if pre.denied:
@@ -1110,9 +1112,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     steps_log = _interleaved_steps(res)
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _svc.safe_text(task, cfg),
-                                          steps_log, _svc.safe_text(reply, cfg),
-                                          results, backup_dir, when)
+        session = workspace.write_session(
+            root, safety.redact_secrets_only(task),
+            steps_log, safety.redact_secrets_only(reply),
+            results, backup_dir, when)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
     ok_n = sum(1 for r in results if r.ok)
@@ -1968,7 +1971,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                   if wants_write and cfg.backup else None)
     t_started = time.time()
     usage0 = _snapshot_stats(client)
-    workspace.log_event(root, f"task: {_svc.safe_text(task, cfg)}")
+    workspace.log_event(root, f"task: {safety.redact_secrets_only(task)}")
     todo_mod.clear(root)          # a fresh checklist per task; auto has PLAN.md
     pre = _svc._fire(cfg, root, "pre_task", task=task[:500])
     if pre.denied:
@@ -3372,12 +3375,12 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     steps_log = list(getattr(agent, "steps_log", []) or [])
     session = None
     if cfg.log_sessions:
-        session = workspace.write_session(root, _svc.safe_text(task, cfg),
-                                          steps_log,
-                                          _svc.safe_text(reply, cfg), results,
-                                          backup_dir, when,
-                                          raw_reply=_svc.safe_text(raw_reply, cfg)
-                                          if truncated else None)
+        session = workspace.write_session(
+            root, safety.redact_secrets_only(task),
+            steps_log, safety.redact_secrets_only(reply), results,
+            backup_dir, when,
+            raw_reply=(safety.redact_secrets_only(raw_reply)
+                       if truncated else None))
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
     ok_n = sum(1 for r in results if r.ok)
