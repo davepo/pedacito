@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "Générer une image",
   "gui.cal.image_badge": "🎨 Image",
   "gui.cal.image_verified": "🎨 Image · ✓ Vérifiée{latency}",
+  "gui.cal.image_failed": "🎨 Image · ✗ Échec du test : {message}",
   "gui.cal.image_tip": "Modèle de génération d’image — lancez Tester l’image pour vérifier la disponibilité du point de terminaison.\nCliquez pour ouvrir Paramètres → Découverte des modèles",
   "gui.cal.image_verified_tip": "Modèle de génération d’image — vérifié {at}.\nCliquez pour ouvrir Paramètres → Découverte des modèles",
   "gui.cal.probe_image": "Tester l’image",

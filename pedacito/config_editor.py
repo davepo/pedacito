@@ -1798,15 +1798,32 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
         # budget) as an explicit `context_tokens`. Auto-fit sizes the local
         # window from VRAM/weights; a stale pin would block it. Hosted windows
         # are static catalog facts and stay as provided.
-        if entry.get("context_tokens") is not None:
+        # WP-9702: filter text-LLM budget defaults for an image profile.
+        try:
+            from . import imagegen
+            eff_modality = imagegen.profile_modality(
+                model, labels=entry.get("labels"), recipe=entry.get("recipe"),
+                modality=entry.get("modality"))
+            meta_modality = imagegen.metadata_modality(
+                labels=entry.get("labels"), recipe=entry.get("recipe"))
+            is_image = (str(entry.get("modality") or "").strip().lower()
+                        == "image"
+                        or eff_modality == "image" or meta_modality == "image")
+        except Exception:
+            is_image = (str(entry.get("modality") or "").strip().lower()
+                        == "image")
+        if not is_image and entry.get("context_tokens") is not None:
             base = str(entry.get("base_url") or "")
             if not config_mod._endpoint_is_local(
                     base, str(entry.get("provider") or "")):
                 values["context_tokens"] = entry["context_tokens"]
+        skip_keys = ("tier", "vram_gb", "context_tokens") if is_image else ()
         for k in ("base_url", "model", "modality", "tier", "vram_gb",
                   "provider", "api_key_env",
                   "labels", "recipe",
                   "prompt_cache", "json_mode", "tool_mode"):
+            if k in skip_keys:
+                continue
             if entry.get(k):
                 values[k] = entry[k]
         # CFG-04: persist the scan's weight size so the profile's tier and

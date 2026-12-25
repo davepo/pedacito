@@ -267,6 +267,18 @@ function tuneTip() {
 }
 
 
+function imageFailureDetail(cal) {
+  if (!cal || typeof cal !== 'object' || Array.isArray(cal)) return '';
+  const err = cal.image_error;
+  if (err !== null && err !== undefined && String(err).trim()) return String(err);
+  const notes = Array.isArray(cal.notes) ? cal.notes : [];
+  for (let i = notes.length - 1; i >= 0; i -= 1) {
+    const note = notes[i];
+    if (note !== null && note !== undefined && String(note).trim()) return String(note);
+  }
+  return '';
+}
+
 function CalibrationBadge(props) {
   const s = S.status;
   const name = props.name || '';
@@ -274,17 +286,24 @@ function CalibrationBadge(props) {
   const cal = (s.calibration || {})[name] || {};
   const openProfiles = () => callSettings({ tab: 'discovery' });
   if (cal.is_image_model) {
-    const verified = !!(cal.calibrated && (cal.image_ok || cal.card_score > 0));
+    const verified = !!(cal.calibrated && !cal.calibrated_stale && !cal.image_invalidated
+      && cal.image_ok === true);
+    const detail = verified ? '' : imageFailureDetail(cal);
     const lat = cal.image_latency_s ? ' (' + Number(cal.image_latency_s).toFixed(1) + 's)' : '';
     const badgeText = verified
       ? PDC.t('gui.cal.image_verified', { latency: lat }, '\uD83C\uDFA8 Image \u00B7 \u2713 Verified' + lat)
-      : PDC.t('gui.cal.image_badge', null, '\uD83C\uDFA8 Image');
+      : (detail
+          ? PDC.t('gui.cal.image_badge', null, '\uD83C\uDFA8 Image') + ' \u00B7 \u2717'
+          : PDC.t('gui.cal.image_badge', null, '\uD83C\uDFA8 Image'));
     const tip = verified
       ? PDC.t('gui.cal.image_verified_tip', { at: cal.calibrated_at || '' },
           'Image generation model \u2014 verified ' + (cal.calibrated_at || '') + '.\nClick to open Settings \u2192 Model discovery')
-      : PDC.t('gui.cal.image_tip', null,
-          'Image generation model \u2014 run Probe image to verify endpoint readiness.\nClick to open Settings \u2192 Model discovery');
-    return html`<span class=${'chip cal-chip image' + (verified ? ' ok' : '')} id="calChip" onClick=${openProfiles}
+      : detail
+        ? PDC.t('gui.cal.image_failed', { message: detail },
+            '\uD83C\uDFA8 Image \u00B7 \u2717 Probe failed: ' + detail)
+        : PDC.t('gui.cal.image_tip', null,
+            'Image generation model \u2014 run Probe image to verify endpoint readiness.\nClick to open Settings \u2192 Model discovery');
+    return html`<span class=${'chip cal-chip image' + (verified ? ' ok' : detail ? ' stale' : '')} id="calChip" onClick=${openProfiles}
       title=${tip}>
       <b>${badgeText}</b></span>`;
   }

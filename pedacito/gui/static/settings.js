@@ -246,8 +246,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       ? 'h:' + String(status.calibration_hash)
       : JSON.stringify(Object.keys(cal).sort().map(function (name) {
           var item = cal[name] || {};
-          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted,
-            item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated, item.calibration_partial, item.calibration_counts, item.score_measured];
+          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted, item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated, item.calibration_partial, item.calibration_counts, item.score_measured, item.image_error || '', item.notes || []];
         }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
@@ -938,7 +937,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
               hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null),
             h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
             h('div', { class: 'prow-chips' }, calChips(cal)),
-            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'),
+            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'), style: 'white-space:pre-wrap;overflow-wrap:anywhere',
               text: calLine(cal), title: calTitle(cal) })),
           h('span', { class: 'prow-actions' },
             h('button', {
@@ -1262,7 +1261,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       if (!grpNames.length) grpList.appendChild(h('div', { class: 'tip small-text', text: gdef.empty }));
       else grpNames.forEach(function (n, idx) {
         var cal = calMap[n] || {}, p = f.profiles[n] || {}, model = p.model ? ' (' + p.model + ')' : '', scoreChip = null;
-        if (cal.is_image_model) scoreChip = h('span', { class: 'tag image', text: '\uD83C\uDFA8', title: calTitle(cal) });
+        var imgFailed = cal.is_image_model && !currentCalibration(cal) && !!(cal.image_error || (Array.isArray(cal.notes) && cal.notes.length));
+        if (cal.is_image_model) scoreChip = h('span', { class: 'tag image' + (imgFailed ? ' warn' : ''), text: imgFailed ? '\uD83C\uDFA8 \u2717' : '\uD83C\uDFA8', title: calTitle(cal) });
         else if (cal.is_hosted) scoreChip = h('span', { class: 'tag hosted', text: '\u2601', title: calTitle(cal) });
         else if (cal.calibrated) {
           var score = !currentCalibration(cal) ? 'Stale' : cal.calibration_partial ? 'Partial'

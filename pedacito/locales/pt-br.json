@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "Gerar uma imagem",
   "gui.cal.image_badge": "🎨 Imagem",
   "gui.cal.image_verified": "🎨 Imagem · ✓ Verificado{latency}",
+  "gui.cal.image_failed": "🎨 Imagem · ✗ Teste falhou: {message}",
   "gui.cal.image_tip": "Modelo de geração de imagem — execute Testar imagem para confirmar a prontidão do endpoint.\nClique para abrir Configurações → Descoberta de modelos",
   "gui.cal.image_verified_tip": "Modelo de geração de imagem — verificado em {at}.\nClique para abrir Configurações → Descoberta de modelos",
   "gui.cal.probe_image": "Testar imagem",

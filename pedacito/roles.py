@@ -255,7 +255,23 @@ def _clear_inherited_credentials(cfg):
         cfg.sources.pop(key, None)
 
 
-def derive_config(cfg, profile: str, *, _policy_res=None):
+def _profile_body_is_image(body) -> bool:
+    """True when a profile body describes an image generator (explicit
+    `modality="image"` or authoritative `labels`/`recipe` metadata)."""
+    if not isinstance(body, dict):
+        return False
+    try:
+        if str(body.get("modality") or "").strip().lower() == "image":
+            return True
+        from . import imagegen
+        return imagegen.metadata_modality(
+            labels=body.get("labels"), recipe=body.get("recipe")) == "image"
+    except Exception:
+        return False
+
+
+def derive_config(cfg, profile: str, *, _policy_res=None,
+                  bypass_text_policy: bool = False):
     """A copy of `cfg` with profile `profile`'s settings (and tier preset)
     applied on top; None when the profile does not exist."""
     from . import config as config_mod
@@ -271,14 +287,22 @@ def derive_config(cfg, profile: str, *, _policy_res=None):
             inline_thinking = maybe_level
     if body is None:
         return None
+    # WP-9702: image-generation profiles never pass through the text
+    # model-policy resolver (a balanced/fixed text route would otherwise
+    # substitute a text LLM such as DaisyRose-27B onto an image profile).
+    is_image_profile = _profile_body_is_image(body)
     # WP-9618: when a model policy is configured, every profile derivation goes
     # through the single resolver. A denial (e.g. hybrid consent missing) raises
     # BEFORE any client/dispatch is constructed; fixed-model pins and manual
     # overrides select the one resolved profile/route.
     from . import model_policy as mp
     explicit_parent = mp.explicit_profile_selection(cfg)
-    policy_res = (_policy_res if _policy_res is not None
-                  else mp.resolve_cfg_route(cfg, profile_ref=profile))
+    if bypass_text_policy or is_image_profile:
+        policy_res = mp.ConfigPolicyResolution(configured=False)
+    elif _policy_res is not None:
+        policy_res = _policy_res
+    else:
+        policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
     policy_route = None
     if policy_res.configured:
         decision = policy_res.decision
@@ -363,10 +387,25 @@ def derive_config(cfg, profile: str, *, _policy_res=None):
         pass
     if new._hosted_server and "json_mode" not in merged:
         new.json_mode = "object"
-    try:
-        config_mod.auto_fit(new, verbose=False, _probe=False)
-    except Exception:
-        pass
+    # WP-9702: image-generation profiles have no text token budgets to fit;
+    # never run text auto_fit (or require vram_gb) on them.
+    derived_is_image = bool(is_image_profile)
+    if not derived_is_image:
+        try:
+            derived_is_image = (
+                str(getattr(new, "modality", "") or "").strip().lower()
+                == "image"
+                or _profile_body_is_image(merged))
+            if not derived_is_image:
+                from . import imagegen
+                derived_is_image = bool(imagegen.profile_is_image_model(new))
+        except Exception:
+            pass
+    if not derived_is_image:
+        try:
+            config_mod.auto_fit(new, verbose=False, _probe=False)
+        except Exception:
+            pass
     return new
 
 
@@ -1398,7 +1437,7 @@ def retry_worker_reload(cfg, worker):
 
 
 def rewind_after_image(cfg, image_cfg, *, chat_client=None, cancel_event=None,
-                       verify_eviction=None) -> dict:
+                       verify_eviction=None, rewarm: bool = True) -> dict:
     """W096 resume half of the unified single-GPU swap: after LOCAL image
     generation, unload the diffusion weights (verified + readiness-invalidated
     via ``verified_unload_model``) and re-warm the chat LLM so the conversation
@@ -1426,6 +1465,8 @@ def rewind_after_image(cfg, image_cfg, *, chat_client=None, cancel_event=None,
             out["error"] = str(res.get("error") or "diffusion unload unconfirmed")
 
     _cancel_if(cancel_event)
+    if not rewarm:
+        return out
     client = chat_client
     if client is None and str(getattr(cfg, "model", "") or ""):
         try:

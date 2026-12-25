@@ -1890,9 +1890,30 @@ class RenderMixin:
         try:
             from .. import imagegen
             if imagegen.profile_is_image_model(self.cfg):
-                card = modelcard.load(self.cfg)
-                if card and (card.get("measured") or {}).get("image_ok"):
-                    return "\U0001f3a8 Image \u2713"
+                card = None
+                try:
+                    card = modelcard.load(self.cfg)
+                except Exception:
+                    card = None
+                if not isinstance(card, dict):
+                    card = getattr(self.cfg, "_card", None)
+                if isinstance(card, dict):
+                    try:
+                        meta = modelcard.card_meta(card)
+                    except Exception:
+                        meta = {}
+                    if isinstance(meta, dict) and meta.get("image_ok") is True:
+                        return "\U0001f3a8 Image \u2713"
+                    measured = card.get("measured") if isinstance(
+                        card.get("measured"), dict) else {}
+                    failed = (
+                        measured.get("image_ok") is False
+                        or bool(card.get("image_error"))
+                        or bool(card.get("notes"))
+                        or bool(isinstance(meta, dict) and meta.get("image_error"))
+                    )
+                    if failed:
+                        return "\U0001f3a8 Image \u2717"
                 return "\U0001f3a8 Image"
         except Exception:
             pass
@@ -2082,6 +2103,7 @@ class RenderMixin:
         model_text = self._style(model, "text")
         badge_tone = (
             "success" if badge.endswith("\u2713")
+            else "warning" if badge.endswith("\u2717")
             else "accent" if badge.startswith("\U0001f3a8")
             else "warning" if badge.startswith("\u2601")
             else "success"

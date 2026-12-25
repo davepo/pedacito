@@ -32,6 +32,37 @@ def _calibrate_command(cfg: Config) -> str:
             else "`pdc calibrate`")
 
 
+def _cfg_is_image_profile(cfg: Config) -> bool:
+    """True when `cfg` (its active profile body or top-level config) describes
+    an image generator. Shared by the text-budget fit/warning paths so image
+    profiles never require VRAM or have their text budgets rewritten."""
+    try:
+        if str(getattr(cfg, "modality", "") or "").strip().lower() == "image":
+            return True
+    except Exception:
+        pass
+    try:
+        profiles = getattr(cfg, "profiles", None) or {}
+        active = str(getattr(cfg, "active_profile", "") or "").strip()
+        body = (profiles.get(active)
+                if isinstance(profiles, dict) and active else None)
+        if isinstance(body, dict):
+            if str(body.get("modality") or "").strip().lower() == "image":
+                return True
+            from .. import imagegen
+            if imagegen.metadata_modality(
+                    labels=body.get("labels"),
+                    recipe=body.get("recipe")) == "image":
+                return True
+    except Exception:
+        pass
+    try:
+        from .. import imagegen
+        return bool(imagegen.profile_is_image_model(cfg))
+    except Exception:
+        return False
+
+
 def _context_pin_vram_warning(cfg: Config) -> str:
     """CFG-02: an explicit context pin that VRAM cannot hold, with a fix hint.
 
@@ -196,16 +227,10 @@ def budget_warnings(cfg: Config) -> list[str]:
     # the "cannot fit" warnings would only be noise.
     if _live("is_hosted")(cfg):
         return w
-    # WP-8106: an image-generator profile has no text window to fit -- the
-    # text-context budget warnings would only be noise there too.
-    if str(getattr(cfg, "modality", "") or "").strip().lower() == "image":
+    # WP-8106/WP-9702: an image-generator profile has no text window to fit
+    # -- the text-context budget warnings would only be noise there too.
+    if _cfg_is_image_profile(cfg):
         return w
-    try:
-        from .. import imagegen
-        if imagegen.profile_is_image_model(cfg):
-            return w
-    except Exception:
-        pass
     expected = _post_auto_fit_values(cfg)
     ctx = _effective_context_tokens(cfg, expected)
     reserve = _budget_value(cfg, expected, "reserve_tokens")
@@ -406,6 +431,10 @@ def missing_hardware(cfg: Config) -> list[str]:
     """
     if _live("is_hosted")(cfg):
         return []
+    # WP-9702: image-generation profiles have no text token budgets to fit,
+    # so they never require vram_gb.
+    if _cfg_is_image_profile(cfg):
+        return []
     host = _endpoints._hostname(cfg.base_url)
     is_loopback = host in _endpoints._LOCAL_HOSTS
     is_lan = (not is_loopback) and _endpoints._endpoint_is_local(
@@ -544,6 +573,11 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
     stderr message, so projecting the post-fit budgets never has side effects.
     """
     notes: list[str] = []
+
+    # WP-9702: an image-generator profile has no text token budgets to fit
+    # and no vram_gb requirement; never mutate it or raise missing-hardware.
+    if _cfg_is_image_profile(cfg):
+        return []
 
     # max_output_tokens is a hard provider cap, honoured even with auto_fit
     # off. An auto-detected cap (a guess) must not rewrite explicit user

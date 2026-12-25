@@ -2719,28 +2719,40 @@ def import_models(models) -> dict:
             values["api_key"] = api_key
         elif api_key_env:
             values["api_key_env"] = api_key_env
-        tier = str(sel.get("tier") or "").strip()
-        if not tier:
-            tier = config_mod._guess_tier(name, values) or ""
-        if tier:
-            values["tier"] = tier
-        # WP-8106: do not pin a local server's probed context window into the
-        # profile. A scan/import reads the server's CURRENT n_ctx (e.g. 4096),
-        # which is stale the moment the user raises it; as an explicit pin it
-        # blocks auto-fit and the calibrated card. Let auto-fit/calibrate size
-        # the window for local endpoints. Hosted catalog windows are static
-        # facts and are handled by import_hosted_models.
-        is_local_endpoint = config_mod._endpoint_is_local(base, provider)
-        for key, raw in (("vram_gb", sel.get("vram_gb")),
-                         ("context_tokens", sel.get("context_length"))):
-            if key == "context_tokens" and is_local_endpoint:
-                continue
-            try:
-                n = int(raw or 0)
-            except (TypeError, ValueError):
-                n = 0
-            if n > 0:
-                values[key] = n
+        size_bytes = sel.get("model_size_bytes", sel.get("size_bytes"))
+        try:
+            size_n = int(size_bytes or 0)
+        except (TypeError, ValueError):
+            size_n = 0
+        if size_n > 0:
+            values["model_size_bytes"] = size_n
+        # WP-9702: image-generation profiles have no text token budgets or
+        # text tier/VRAM defaults; importing one must not write misleading
+        # tier/vram_gb/context_tokens values.
+        if not is_img:
+            tier = str(sel.get("tier") or "").strip()
+            if not tier:
+                tier = config_mod._guess_tier(name, values) or ""
+            if tier:
+                values["tier"] = tier
+            # WP-8106: do not pin a local server's probed context window into
+            # the profile. A scan/import reads the server's CURRENT n_ctx
+            # (e.g. 4096), which is stale the moment the user raises it; as an
+            # explicit pin it blocks auto-fit and the calibrated card. Let
+            # auto-fit/calibrate size the window for local endpoints. Hosted
+            # catalog windows are static facts and are handled by
+            # import_hosted_models.
+            is_local_endpoint = config_mod._endpoint_is_local(base, provider)
+            for key, raw in (("vram_gb", sel.get("vram_gb")),
+                             ("context_tokens", sel.get("context_length"))):
+                if key == "context_tokens" and is_local_endpoint:
+                    continue
+                try:
+                    n = int(raw or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                if n > 0:
+                    values[key] = n
         text = config_editor.add_profile(text, name, values)
         imported.append(name)
         if sel.get("set_default"):

@@ -642,11 +642,29 @@ function scoreText(cal) {
   return cal.score_measured === false ? 'not measured' : Number(cal.card_score || 0).toFixed(2);
 }
 
+// Full (never sliced) backend failure detail for a failed image probe.
+function imageFailureDetail(cal) {
+  if (!cal || typeof cal !== 'object' || Array.isArray(cal)) return '';
+  const err = cal.image_error;
+  if (err !== null && err !== undefined && String(err).trim()) return String(err);
+  const notes = Array.isArray(cal.notes) ? cal.notes : [];
+  for (let i = notes.length - 1; i >= 0; i -= 1) {
+    const note = notes[i];
+    if (note !== null && note !== undefined && String(note).trim()) return String(note);
+  }
+  return '';
+}
+
 function calLine(cal) {
   if (cal.is_image_model) {
     if (currentCalibration(cal)) {
       const lat = cal.image_latency_s ? ' (' + Number(cal.image_latency_s).toFixed(1) + 's)' : '';
       return t('gui.cal.image_verified', { latency: lat }, '\uD83C\uDFA8 Image \u00B7 \u2713 Verified' + lat);
+    }
+    const detail = imageFailureDetail(cal);
+    if (detail) {
+      return t('gui.cal.image_failed', { message: detail },
+        '\uD83C\uDFA8 Image \u00B7 \u2717 Probe failed: ' + detail);
     }
     return t('gui.cal.image_badge', null, '\uD83C\uDFA8 Image');
   }
@@ -663,11 +681,17 @@ function calLine(cal) {
 
 function calTitle(cal) {
   if (cal.is_image_model) {
-    return currentCalibration(cal)
-      ? t('gui.cal.image_verified_tip', { at: cal.calibrated_at || '' },
-          'Image generation model \u2014 verified ' + (cal.calibrated_at || '') + '.')
-      : t('gui.cal.image_tip', null,
-          'Image generation model \u2014 run Probe image to verify endpoint readiness.');
+    if (currentCalibration(cal)) {
+      return t('gui.cal.image_verified_tip', { at: cal.calibrated_at || '' },
+        'Image generation model \u2014 verified ' + (cal.calibrated_at || '') + '.');
+    }
+    const detail = imageFailureDetail(cal);
+    if (detail) {
+      return t('gui.cal.image_failed', { message: detail },
+        '\uD83C\uDFA8 Image \u00B7 \u2717 Probe failed: ' + detail);
+    }
+    return t('gui.cal.image_tip', null,
+      'Image generation model \u2014 run Probe image to verify endpoint readiness.');
   }
   if (cal.is_hosted) return 'Calibration disabled for hosted models';
   if (!cal.calibrated) return 'Run Calibrate to measure this model and tune its defaults';
@@ -691,7 +715,16 @@ function calTitle(cal) {
 function calChips(cal) {
   const chips = [];
   if (cal.is_hosted) { chips.push(h('span', { class: 'chip muted', text: 'Hosted' })); return chips; }
-  if (cal.is_image_model) { chips.push(h('span', { class: 'chip', text: '\uD83C\uDFA8 Image' })); return chips; }
+  if (cal.is_image_model) {
+    const verified = currentCalibration(cal);
+    const detail = verified ? '' : imageFailureDetail(cal);
+    chips.push(h('span', {
+      class: 'chip ' + (verified ? 'ok' : detail ? 'warn' : ''),
+      text: '\uD83C\uDFA8 Image' + (detail ? ' \u2717' : ''),
+      title: detail ? calLine(cal) : calTitle(cal),
+    }));
+    return chips;
+  }
   if (!cal.calibrated) { chips.push(h('span', { class: 'chip muted', text: 'Uncalibrated' })); return chips; }
   chips.push(h('span', {
     class: 'chip ' + (currentCalibration(cal) && !cal.calibration_partial ? 'ok' : 'warn'),

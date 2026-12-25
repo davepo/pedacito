@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "Generate an image",
   "gui.cal.image_badge": "🎨 Image",
   "gui.cal.image_verified": "🎨 Image · ✓ Verified{latency}",
+  "gui.cal.image_failed": "🎨 Image · ✗ Probe failed: {message}",
   "gui.cal.image_tip": "Image generation model — run Probe image to verify endpoint readiness.\nClick to open Settings → Model discovery",
   "gui.cal.image_verified_tip": "Image generation model — verified {at}.\nClick to open Settings → Model discovery",
   "gui.cal.probe_image": "Probe image",

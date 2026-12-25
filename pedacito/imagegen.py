@@ -61,6 +61,19 @@ _IMAGE_RECIPES = frozenset({
     "sd-cpp", "sdcpp", "stable-diffusion", "thenoise", "diffusers", "flux",
 })
 
+# Common spelling variants of the image recipe labels (Lemonade/server
+# metadata is matched case-insensitively after this normalisation).
+_IMAGE_RECIPE_ALIASES = {
+    "sd_cpp": "sd-cpp",
+    "sd.cpp": "sd-cpp",
+    "stable_diffusion": "stable-diffusion",
+    "stable-diffusion.cpp": "stable-diffusion",
+    "stable-diffusion-cpp": "sd-cpp",
+    "the-noise": "thenoise",
+    "the_noise": "thenoise",
+    "noise": "thenoise",
+}
+
 # Recipe spellings reported by known text/chat backends. These veto the
 # model-id heuristics just like a non-image `labels` list: a llama.cpp model
 # whose name contains "flux" or "image" is still a text/vision chat model.
@@ -106,6 +119,12 @@ def labels_support_vision(labels) -> bool | None:
     return any(("vision" in lab) or lab == "multimodal" for lab in labs)
 
 
+def _normalize_recipe(recipe) -> str:
+    """Lowercase/trim a recipe label and fold known spelling aliases."""
+    rec = str(recipe or "").strip().lower()
+    return _IMAGE_RECIPE_ALIASES.get(rec, rec)
+
+
 def metadata_modality(*, labels=None, recipe=None) -> str | None:
     """The modality implied by authoritative server metadata, or None when the
     endpoint supplied no metadata at all.
@@ -117,7 +136,7 @@ def metadata_modality(*, labels=None, recipe=None) -> str | None:
     labs = _clean_labels(labels)
     if labs:
         return "image" if "image" in labs else "text"
-    rec = str(recipe or "").strip().lower()
+    rec = _normalize_recipe(recipe)
     if rec:
         return "image" if rec in _IMAGE_RECIPES else "text"
     return None
@@ -154,7 +173,7 @@ def is_image_model(model_id: str, *, labels=None, recipe=None,
     if labs:
         return "image" in labs
 
-    rec = str(recipe or "").strip().lower()
+    rec = _normalize_recipe(recipe)
     if rec:
         if rec in _IMAGE_RECIPES:
             return True
@@ -456,10 +475,11 @@ def profile_is_image_model(cfg, name: str | None = None, *,
 
 def _profile_cfg(cfg, name: str):
     """A Config copy with profile `name` applied (via the roles helper, so the
-    tier preset, coercion and hosted-ness are re-derived)."""
+    tier preset, coercion and hosted-ness are re-derived). Image profiles
+    bypass the text model-policy resolver (WP-9702)."""
     try:
         from . import roles
-        derived = roles.derive_config(cfg, name)
+        derived = roles.derive_config(cfg, name, bypass_text_policy=True)
         if derived is not None:
             return derived
     except Exception:
@@ -1459,9 +1479,14 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
     if local_server and not profile_is_image_model(cfg):
         try:
             from . import roles
+            # Only re-warm an actual chat conversation; direct image calls
+            # (CLI/API/calibration) have no session chat client and must not
+            # make a stray text-LLM /chat request. The diffusion model is
+            # still unloaded.
             rewind = roles.rewind_after_image(
                 cfg, pcfg, chat_client=chat_client,
-                cancel_event=cancel_event)
+                cancel_event=cancel_event,
+                rewarm=(chat_client is not None))
         except Exception:
             rewind = None
 

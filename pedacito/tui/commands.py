@@ -551,6 +551,48 @@ def _last_fenced_code_block(text: str) -> str | None:
     return "".join(lines[first:end])
 
 
+def _image_card_failure_details(card, meta=None) -> list[str]:
+    """Full (never sliced) image-probe failure detail(s) for a saved card.
+
+    Prefers ``card_meta``'s secret-redacted ``image_error`` and falls back to
+    the card's ``notes`` list. Duplicate/near-duplicate strings are collapsed
+    while distinct failure notes are all preserved."""
+    if not isinstance(card, dict):
+        return []
+    if not isinstance(meta, dict):
+        try:
+            meta = modelcard.card_meta(card)
+        except Exception:
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    found: list[str] = []
+
+    def add(value) -> None:
+        if value is None:
+            return
+        text = str(value)
+        if not text.strip():
+            return
+        for existing in found:
+            if text == existing or text in existing or existing in text:
+                return
+        found.append(text)
+
+    for source in (meta, card):
+        add(source.get("image_error"))
+        measured = source.get("measured")
+        if isinstance(measured, dict):
+            add(measured.get("image_error"))
+    notes = meta.get("notes")
+    if not isinstance(notes, (list, tuple)):
+        notes = card.get("notes")
+    if isinstance(notes, (list, tuple)):
+        for note in notes:
+            add(note)
+    return found
+
+
 class CommandsMixin:
     """Slash-command handlers and task runners."""
 
@@ -3463,6 +3505,27 @@ class CommandsMixin:
             lines.append(
                 f"  {tr('model_card')}: "
                 + tr("model_card_calibrated", score=score_txt))
+            try:
+                meta = modelcard.card_meta(card)
+            except Exception:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            measured_card = card.get("measured") if isinstance(
+                card.get("measured"), dict) else {}
+            is_image_card = (
+                bool(meta.get("is_image_model"))
+                or bool(card.get("is_image_model"))
+                or str(card.get("modality") or "").strip().lower() == "image"
+                or "image_ok" in measured_card
+            )
+            if "image_ok" in meta:
+                image_ok = bool(meta.get("image_ok"))
+            else:
+                image_ok = bool(measured_card.get("image_ok"))
+            if is_image_card and not image_ok:
+                for detail in _image_card_failure_details(card, meta):
+                    lines.append(f"  {tr('model_card')}: {detail}")
         else:
             lines.append(f"  {tr('model_card')}: {tr('model_card_none')}")
         try:

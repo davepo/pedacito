@@ -260,12 +260,16 @@ def card_meta(card: dict | None) -> dict:
                 "is_image_model": False, "modality": "text",
                 "image_ok": False, "image_latency_s": 0.0,
                 "image_invalidated": "",
+                "notes": [], "image_error": "",
                 "tok_per_s": 0.0, "edit_format": 0.0}
     if card.get("metadata_only"):
         labels = _clean_labels(card.get("labels"))
         recipe = str(card.get("recipe") or "").strip() or None
         has_meta = bool(labels or recipe)
         is_image = bool(has_meta and _card_is_image(card))
+        raw_notes = card.get("notes")
+        notes = ([str(n) for n in raw_notes]
+                 if isinstance(raw_notes, (list, tuple)) else [])
         meta = {"calibrated": False, "calibrated_at": "",
                 "calibrated_age_days": 0, "calibrated_stale": False,
                 "card_score": 0.0, "card_choices": {},
@@ -273,6 +277,7 @@ def card_meta(card: dict | None) -> dict:
                 "modality": "image" if is_image else "text",
                 "image_ok": False, "image_latency_s": 0.0,
                 "image_invalidated": "",
+                "notes": notes, "image_error": "",
                 "tok_per_s": 0.0, "edit_format": 0.0}
         if labels is not None:
             meta["labels"] = labels
@@ -312,6 +317,19 @@ def card_meta(card: dict | None) -> dict:
         if (is_image and not invalidated) else 0.0
     if invalidated:
         score = 0.0
+    raw_notes = card.get("notes")
+    notes = ([str(n) for n in raw_notes]
+             if isinstance(raw_notes, (list, tuple)) else [])
+    image_error = ""
+    if is_image and not image_ok:
+        # WP-9702: surface the full (bounded) probe failure note to
+        # consumers such as the GUI calibration job and status payloads.
+        for note in reversed(notes):
+            if "image probe failed" in note.lower():
+                image_error = note
+                break
+        if not image_error and notes:
+            image_error = notes[-1]
     meta = {"calibrated": True, "calibrated_at": at,
             "calibrated_age_days": age_days, "calibrated_stale": stale,
             "card_score": score, "card_choices": card.get("choices") or {},
@@ -320,6 +338,8 @@ def card_meta(card: dict | None) -> dict:
             "image_ok": image_ok,
             "image_latency_s": image_latency,
             "image_invalidated": invalidated,
+            "notes": notes,
+            "image_error": image_error,
             # Compact profile-card chips (WP-4203A): generation speed and the
             # edit-format cleanliness measured by `pedacito calibrate`.
             "tok_per_s": float(measured.get("tok_per_s") or 0.0),
@@ -829,23 +849,39 @@ def calibration_map(cfg) -> dict:
             card = dict(card)
             try:
                 from types import SimpleNamespace
+                # WP-9702: an image-generator profile has its own server
+                # metadata fingerprint; never let the active text model's
+                # size/digest/quant/template leak in as a fallback (that made
+                # a freshly probed image card appear drifted right away).
+                try:
+                    from . import imagegen
+                    _is_img_body = (
+                        str(body.get("modality") or "").strip().lower()
+                        == "image"
+                        or imagegen.metadata_modality(
+                            labels=body.get("labels"),
+                            recipe=body.get("recipe")) == "image")
+                except Exception:
+                    _is_img_body = (
+                        str(body.get("modality") or "").strip().lower()
+                        == "image")
+
+                def _body_field(key, default):
+                    if key in body and body.get(key) is not None:
+                        return body.get(key)
+                    return default if _is_img_body else getattr(
+                        cfg, key, default)
+
                 probe = SimpleNamespace(
                     base_url=str(base_url or ""),
                     model=str(model or ""),
-                    model_size_bytes=body.get(
-                        "model_size_bytes", getattr(cfg, "model_size_bytes", 0)),
-                    model_digest=body.get(
-                        "model_digest", getattr(cfg, "model_digest", "")),
-                    model_quant=body.get(
-                        "model_quant", getattr(cfg, "model_quant", "")),
-                    server_kind=body.get(
-                        "server_kind", getattr(cfg, "server_kind", "")),
-                    tokenizer=body.get(
-                        "tokenizer", getattr(cfg, "tokenizer", "")),
-                    chat_template=body.get(
-                        "chat_template", getattr(cfg, "chat_template", "")),
-                    template=body.get(
-                        "template", getattr(cfg, "template", "")),
+                    model_size_bytes=_body_field("model_size_bytes", 0),
+                    model_digest=_body_field("model_digest", ""),
+                    model_quant=_body_field("model_quant", ""),
+                    server_kind=_body_field("server_kind", ""),
+                    tokenizer=_body_field("tokenizer", ""),
+                    chat_template=_body_field("chat_template", ""),
+                    template=_body_field("template", ""),
                 )
                 drift = fingerprint_drift(card, cfg=probe)
                 if drift:
@@ -3077,6 +3113,22 @@ def _provenance_from_records(records: dict, *, source: str, mode: str,
     return prov, dict(sorted(statuses.items()))
 
 
+def _image_probe_failure_note(cfg, exc) -> str:
+    """A clean, secret-redacted, whitespace-normalised probe failure note
+    (bounded to 600 chars) naming the target model and endpoint (WP-9702)."""
+    model = str(getattr(cfg, "model", "") or "").strip()
+    base_url = str(getattr(cfg, "base_url", "") or "").strip()
+    raw = str(exc or "")
+    try:
+        from . import safety
+        raw = safety.scrub(raw, redact_paths=False)
+    except Exception:
+        pass
+    clean = re.sub(r"\s+", " ", raw).strip()
+    note = f"image probe failed for '{model}' at {base_url}: {clean}"
+    return note[:600]
+
+
 def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     """Calibrate an image-generator profile with ONE lightweight probe.
 
@@ -3155,7 +3207,9 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         with tempfile.TemporaryDirectory(prefix="pedacito-image-") as td:
             result = imagegen.generate_image(
                 cfg, "solid blue square on white background",
-                size="512x512", steps=4, root=td, cancel_event=cancel_event)
+                size="512x512", steps=4, root=td, cancel_event=cancel_event,
+                profile=(str(getattr(cfg, "active_profile", "") or "")
+                         or None))
             ok = bool(result.get("ok"))
             fmt = str(result.get("format") or "")
             width = int(result.get("width") or 0)
@@ -3163,7 +3217,7 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
             elapsed = float(result.get("elapsed_s") or 0.0)
     except Exception as exc:              # ImageGenError, SecurityError, ...
         ok = False
-        notes.append(f"image probe failed: {str(exc).splitlines()[0][:120]}")
+        notes.append(_image_probe_failure_note(cfg, exc))
     measured = {
         "overall": 10.0 if ok else 0.0,
         "image_ok": ok,
@@ -3190,7 +3244,11 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     # card too (best-effort, data-only).
     try:
         from . import inference_opt
-        card["compat"] = inference_opt.compatibility_diagnostics(cfg)
+        # Use the same resolved artifact fingerprint that compat_invalidation
+        # later checks against; without it a text-profile default context/window
+        # was baked in and a fresh image card immediately looked stale.
+        card["compat"] = inference_opt.compatibility_diagnostics(
+            cfg, info=fp, card=card)
     except Exception:
         pass
     try:

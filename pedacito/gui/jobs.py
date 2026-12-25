@@ -1420,7 +1420,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         ),
         mode="interactive",
     )
-    _emit_run_start(run_key, root, run_cfg, job)
+    # WP-9702: calibrate jobs emit their own per-profile run_start with the
+    # actual probed model (never the active chat model in run_cfg).
+    if job.kind != "calibrate":
+        _emit_run_start(run_key, root, run_cfg, job)
 
     def worker():
         err = ""
@@ -4081,6 +4084,51 @@ def _profile_is_image_model(cfg, *, probe_server: bool = False) -> bool:
     return fn(cfg)
 
 
+def _clean_probe_detail(text, cap: int = 600) -> str:
+    """Secret-redacted, whitespace-normalised probe detail (bounded)."""
+    raw = str(text or "")
+    try:
+        from .. import safety
+        raw = safety.scrub(raw, redact_paths=False)
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", raw).strip()[:max(1, int(cap or 600))]
+
+
+def _emit_probe_event(root, cfg, session_id: str, kind: str,
+                      **fields) -> None:
+    """Best-effort calibration run event tied to the probed profile's cfg."""
+    if root is None:
+        return
+    try:
+        events_mod.get(root, cfg, session_id=(session_id or None)).emit(
+            kind, **fields)
+    except Exception:
+        pass
+
+
+def _card_image_error(card) -> str:
+    """The full redacted image-probe failure note from a card (or '')."""
+    from .. import modelcard
+    detail = ""
+    try:
+        meta = modelcard.card_meta(card)
+        detail = str(meta.get("image_error") or "")
+    except Exception:
+        detail = ""
+    if not detail and isinstance(card, dict):
+        notes = card.get("notes")
+        if isinstance(notes, (list, tuple)):
+            for note in reversed(notes):
+                text = str(note or "")
+                if "image probe failed" in text.lower():
+                    detail = text
+                    break
+            if not detail and notes:
+                detail = str(notes[-1] or "")
+    return _clean_probe_detail(detail)
+
+
 def run_calibrate(job: Job, opts: dict) -> None:
     """`pedacito calibrate` for one profile: run the scripted mini-suite
     against its model and save the measured card. The suite's progress prints
@@ -4100,60 +4148,102 @@ def run_calibrate(job: Job, opts: dict) -> None:
     cfg = config_mod.load(root=root, profile=name or None,
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
-    if _profile_is_image_model(cfg, probe_server=True):
-        from .. import isolation as _isolation
-        cfg._cancel_event = job.cancel_event
-        STATE.add_message(
-            "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
-            f"{cfg.base_url} (1-call image check).", kind="calibrating")
-        card = modelcard.calibrate_image_model(
-            cfg, verbose=True, cancel_event=job.cancel_event)
-        with _isolation.owner_config_change():
-            path = modelcard.save_card(card)
-        m = card.get("measured") or {}
-        if m.get("image_ok"):
+    run_id = str(getattr(job, "run_id", "") or "")
+    profile_name = str(getattr(cfg, "active_profile", "") or "") or name
+    is_image = _profile_is_image_model(cfg, probe_server=True)
+    modality = "image" if is_image else "text"
+    started_at = round(
+        float(getattr(job, "started", None) or time.time()), 3)
+    t0 = time.monotonic()
+    probe_ok = False
+    probe_error = ""
+    _emit_probe_event(
+        root, cfg, run_id, "run_start",
+        run_id=run_id, started_at=started_at, model=cfg.model,
+        provider=cfg.provider, profile=profile_name, modality=modality)
+    try:
+        if is_image:
+            from .. import isolation as _isolation
+            cfg._cancel_event = job.cancel_event
             STATE.add_message(
-                "system", f"Image profile '{label}' verified \u2014 "
-                f"{m.get('width', 0)}x{m.get('height', 0)} {m.get('format', '')} "
-                f"in {m.get('latency_s', '?')}s. Card saved to {path}.",
-                kind="calibrated")
+                "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
+                f"{cfg.base_url} (1-call image check).", kind="calibrating")
+            card = modelcard.calibrate_image_model(
+                cfg, verbose=True, cancel_event=job.cancel_event)
+            with _isolation.owner_config_change():
+                path = modelcard.save_card(card)
+            m = card.get("measured") or {}
+            if m.get("image_ok"):
+                probe_ok = True
+                STATE.add_message(
+                    "system", f"Image profile '{label}' verified \u2014 "
+                    f"{m.get('width', 0)}x{m.get('height', 0)} {m.get('format', '')} "
+                    f"in {m.get('latency_s', '?')}s. Card saved to {path}.",
+                    kind="calibrated")
+            else:
+                detail = _card_image_error(card) or "no error detail recorded"
+                probe_error = detail
+                suffix = "" if detail.endswith((".", ";")) else "."
+                STATE.add_message(
+                    "system", f"Image probe for '{label}' failed: "
+                    f"{detail}{suffix} Card saved to {path}.",
+                    kind="error")
         else:
             STATE.add_message(
-                "system", f"Image probe for '{label}' failed. "
-                f"Card saved to {path}.", kind="calibrated")
-        return
-    STATE.add_message(
-        "system", f"Calibrating '{label}' \u2014 {cfg.model} at {cfg.base_url} "
-        f"({'quick' if quick else 'full'} suite). Progress streams to the "
-        "TERMINAL tab.", kind="calibrating")
-    cfg._cancel_event = job.cancel_event
-    client = LLMClient(cfg)
-    client.cancel_event = job.cancel_event
-    with STATE.lock:
-        job.client = client
-    from .. import leases as leases_mod
-    lease = leases_mod.default_lease_manager().acquire(
-        "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
-        priority=leases_mod.LeasePriority.EXCLUSIVE, timeout_s=0.0,
-        cancel_event=job.cancel_event)
-    try:
-        from .. import isolation as _isolation
-        client.check(warn=False)
-        client.warmup()
-        card = modelcard.calibrate(client, cfg, verbose=True, quick=quick)
-        with _isolation.owner_config_change():
-            path = modelcard.save_card(card)
+                "system", f"Calibrating '{label}' \u2014 {cfg.model} at "
+                f"{cfg.base_url} ({'quick' if quick else 'full'} suite). "
+                "Progress streams to the TERMINAL tab.", kind="calibrating")
+            cfg._cancel_event = job.cancel_event
+            client = LLMClient(cfg)
+            client.cancel_event = job.cancel_event
+            with STATE.lock:
+                job.client = client
+            from .. import leases as leases_mod
+            lease = leases_mod.default_lease_manager().acquire(
+                "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
+                exclusive=True,
+                priority=leases_mod.LeasePriority.EXCLUSIVE, timeout_s=0.0,
+                cancel_event=job.cancel_event)
+            try:
+                from .. import isolation as _isolation
+                client.check(warn=False)
+                client.warmup()
+                card = modelcard.calibrate(client, cfg, verbose=True,
+                                           quick=quick)
+                with _isolation.owner_config_change():
+                    path = modelcard.save_card(card)
+            finally:
+                lease.release()
+            m = card.get("measured") or {}
+            caps = ", ".join(
+                f"{k[4:]}={'yes' if v else 'no' if v is False else '?'}"
+                for k, v in sorted(m.items()) if k.startswith("cap_"))
+            probe_ok = True
+            STATE.add_message(
+                "system", f"Calibration of '{label}' finished \u2014 "
+                f"overall score {m.get('overall', '?')} "
+                f"in {card.get('seconds', '?')} s. Card saved to {path}."
+                + (f" Capabilities: {caps}." if caps else ""),
+                kind="calibrated")
+    except BaseException as exc:
+        if not probe_error:
+            probe_error = (_clean_probe_detail(str(exc))
+                           or type(exc).__name__)
+        raise
     finally:
-        lease.release()
-    m = card.get("measured") or {}
-    caps = ", ".join(
-        f"{k[4:]}={'yes' if v else 'no' if v is False else '?'}"
-        for k, v in sorted(m.items()) if k.startswith("cap_"))
-    STATE.add_message(
-        "system", f"Calibration of '{label}' finished \u2014 "
-        f"overall score {m.get('overall', '?')} "
-        f"in {card.get('seconds', '?')} s. Card saved to {path}."
-        + (f" Capabilities: {caps}." if caps else ""), kind="calibrated")
+        elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+        finish = {
+            "run_id": run_id,
+            "model": cfg.model,
+            "provider": cfg.provider,
+            "profile": profile_name,
+            "modality": modality,
+            "ok": bool(probe_ok),
+            "elapsed_s": elapsed_s,
+        }
+        if probe_error:
+            finish["error"] = probe_error
+        _emit_probe_event(root, cfg, run_id, "finish", **finish)
 
 
 def run_calibrate_all(job: Job, opts: dict) -> None:
@@ -4207,13 +4297,104 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
         "progress streams to the TERMINAL tab.", kind="calibrating")
     done = 0
     failed: list[str] = []
+    run_id = str(getattr(job, "run_id", "") or "")
     try:
         for idx, (n, cfg) in enumerate(todo):
             if job.cancelled:
                 break
-            if _profile_is_image_model(cfg, probe_server=True):
+            is_img = _profile_is_image_model(cfg, probe_server=True)
+            modality = "image" if is_img else "text"
+            profile_name = str(getattr(cfg, "active_profile", "") or "") or n
+            started_at = round(
+                float(getattr(job, "started", None) or time.time()), 3)
+            t0 = time.monotonic()
+            probe_ok = False
+            probe_error = ""
+            _emit_probe_event(
+                root, cfg, run_id, "run_start",
+                run_id=run_id, started_at=started_at, model=cfg.model,
+                provider=cfg.provider, profile=profile_name,
+                modality=modality)
+            try:
+                if is_img:
+                    with STATE.lock:
+                        job.title = (f"probing image {n} "
+                                     f"({idx + 1}/{len(todo)})")
+                    cfg._cancel_event = job.cancel_event
+                    client = LLMClient(cfg)
+                    client.cancel_event = job.cancel_event
+                    with STATE.lock:
+                        job.client = client
+                    from .. import leases as leases_mod
+                    from ..llm.diagnostics import verified_unload_model
+                    lease = leases_mod.default_lease_manager().acquire(
+                        "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
+                        exclusive=True,
+                        priority=leases_mod.LeasePriority.EXCLUSIVE,
+                        timeout_s=0.0, cancel_event=job.cancel_event)
+                    try:
+                        # Under the pool reservation, evict conflicting
+                        # residents on OTHER servers and on THIS same server
+                        # before the probe (never evict before acquiring the
+                        # lease).
+                        try:
+                            from .. import servers as servers_mod
+                            servers_mod.evict_other_local_servers(
+                                cfg.base_url, cfg)
+                            servers_mod.evict_conflicting_same_server_models(
+                                cfg.base_url, cfg.model, cfg)
+                        except Exception:
+                            pass
+                        from .. import isolation as _isolation
+                        card = modelcard.calibrate_image_model(
+                            cfg, verbose=True, cancel_event=job.cancel_event)
+                        with _isolation.owner_config_change():
+                            path = modelcard.save_card(card)
+                        done += 1
+                        m = card.get("measured") or {}
+                        if m.get("image_ok"):
+                            probe_ok = True
+                            status = f"verified ({m.get('latency_s', '?')}s)"
+                            STATE.add_message(
+                                "system",
+                                f"Image probe of '{n}' finished \u2014 "
+                                f"{status}. Card saved to {path}.",
+                                kind="calibrated")
+                        else:
+                            detail = (_card_image_error(card)
+                                      or "no error detail recorded")
+                            probe_error = detail
+                            suffix = ("" if detail.endswith((".", ";"))
+                                      else ".")
+                            STATE.add_message(
+                                "system",
+                                f"Image probe of '{n}' finished \u2014 "
+                                f"probe failed: {detail}{suffix} "
+                                f"Card saved to {path}.", kind="error")
+                    except (CancelledError, KeyboardInterrupt):
+                        raise
+                    except Exception as exc:
+                        probe_error = (_clean_probe_detail(str(exc))
+                                       or type(exc).__name__)
+                        failed.append(n)
+                        STATE.add_message(
+                            "system", f"Image probe of '{n}' failed: "
+                            f"{probe_error} \u2014 skipping.",
+                            kind="error")
+                    finally:
+                        # The image model (e.g. Qwen-Image-2512-GGUF, ~18 GiB)
+                        # must NEVER stay resident for the next profile to load.
+                        # Unload (verified + readiness-invalidated) while STILL
+                        # holding the exclusive lease, then release.
+                        try:
+                            verified_unload_model(
+                                client, reason="unload",
+                                cancel_event=job.cancel_event)
+                        finally:
+                            lease.release()
+                    continue
                 with STATE.lock:
-                    job.title = (f"probing image {n} "
+                    job.title = (f"calibrating {n} "
                                  f"({idx + 1}/{len(todo)})")
                 cfg._cancel_event = job.cancel_event
                 client = LLMClient(cfg)
@@ -4224,106 +4405,75 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                 from ..llm.diagnostics import verified_unload_model
                 lease = leases_mod.default_lease_manager().acquire(
                     "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
-                    exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
+                    exclusive=True,
+                    priority=leases_mod.LeasePriority.EXCLUSIVE,
                     timeout_s=0.0, cancel_event=job.cancel_event)
                 try:
-                    # Under the pool reservation, evict conflicting residents on
-                    # OTHER servers and on THIS same server before the probe
-                    # (never evict before acquiring the lease).
+                    # Under the pool reservation, evict conflicting idle
+                    # weights on OTHER local servers BEFORE warmup (never evict
+                    # before acquiring the lease).
                     try:
                         from .. import servers as servers_mod
-                        servers_mod.evict_other_local_servers(cfg.base_url, cfg)
+                        servers_mod.evict_other_local_servers(
+                            cfg.base_url, cfg)
                         servers_mod.evict_conflicting_same_server_models(
                             cfg.base_url, cfg.model, cfg)
                     except Exception:
                         pass
                     from .. import isolation as _isolation
-                    card = modelcard.calibrate_image_model(
-                        cfg, verbose=True, cancel_event=job.cancel_event)
+                    client.check(warn=False)
+                    client.warmup()
+                    card = modelcard.calibrate(client, cfg, verbose=True,
+                                               quick=quick)
                     with _isolation.owner_config_change():
                         path = modelcard.save_card(card)
                     done += 1
+                    probe_ok = True
                     m = card.get("measured") or {}
-                    status = (f"verified ({m.get('latency_s', '?')}s)"
-                              if m.get("image_ok") else "probe failed")
                     STATE.add_message(
-                        "system", f"Image probe of '{n}' finished \u2014 "
-                        f"{status}. Card saved to {path}.", kind="calibrated")
+                        "system", f"Calibration of '{n}' finished \u2014 "
+                        f"overall score {m.get('overall', '?')}. "
+                        f"Card saved to {path}.", kind="calibrated")
                 except (CancelledError, KeyboardInterrupt):
                     raise
                 except Exception as exc:
+                    probe_error = (_clean_probe_detail(str(exc))
+                                   or type(exc).__name__)
                     failed.append(n)
                     STATE.add_message(
-                        "system", f"Image probe of '{n}' failed: "
-                        f"{str(exc).splitlines()[0][:240]} \u2014 skipping.",
-                        kind="error")
+                        "system", f"Calibration of '{n}' failed: "
+                        f"{str(exc).splitlines()[0][:240]} \u2014 skipping and "
+                        "continuing.", kind="error")
                 finally:
-                    # The image model (e.g. Qwen-Image-2512-GGUF, ~18 GiB)
-                    # must NEVER stay resident for the next profile to load.
-                    # Unload (verified + readiness-invalidated) while STILL
-                    # holding the exclusive lease, then release.
+                    # Owner-authorized handoff: unload (verified + readiness-
+                    # invalidated) while STILL holding the exclusive lease, then
+                    # release. The exclusive lease never self-vetoes; releasing
+                    # first would race a sibling acquisition against the
+                    # unload.
                     try:
                         verified_unload_model(client, reason="unload",
                                               cancel_event=job.cancel_event)
                     finally:
                         lease.release()
-                continue
-            with STATE.lock:
-                job.title = (f"calibrating {n} "
-                             f"({idx + 1}/{len(todo)})")
-            cfg._cancel_event = job.cancel_event
-            client = LLMClient(cfg)
-            client.cancel_event = job.cancel_event
-            with STATE.lock:
-                job.client = client
-            from .. import leases as leases_mod
-            from ..llm.diagnostics import verified_unload_model
-            lease = leases_mod.default_lease_manager().acquire(
-                "gui-calibrate", cfg.base_url, cfg.model, cfg=cfg,
-                exclusive=True, priority=leases_mod.LeasePriority.EXCLUSIVE,
-                timeout_s=0.0, cancel_event=job.cancel_event)
-            try:
-                # Under the pool reservation, evict conflicting idle weights on
-                # OTHER local servers BEFORE warmup (never evict before
-                # acquiring the lease).
-                try:
-                    from .. import servers as servers_mod
-                    servers_mod.evict_other_local_servers(cfg.base_url, cfg)
-                    servers_mod.evict_conflicting_same_server_models(
-                        cfg.base_url, cfg.model, cfg)
-                except Exception:
-                    pass
-                from .. import isolation as _isolation
-                client.check(warn=False)
-                client.warmup()
-                card = modelcard.calibrate(client, cfg, verbose=True,
-                                           quick=quick)
-                with _isolation.owner_config_change():
-                    path = modelcard.save_card(card)
-                done += 1
-                m = card.get("measured") or {}
-                STATE.add_message(
-                    "system", f"Calibration of '{n}' finished \u2014 "
-                    f"overall score {m.get('overall', '?')}. "
-                    f"Card saved to {path}.", kind="calibrated")
-            except (CancelledError, KeyboardInterrupt):
+            except BaseException as exc:
+                if not probe_error:
+                    probe_error = (_clean_probe_detail(str(exc))
+                                   or type(exc).__name__)
                 raise
-            except Exception as exc:
-                failed.append(n)
-                STATE.add_message(
-                    "system", f"Calibration of '{n}' failed: "
-                    f"{str(exc).splitlines()[0][:240]} \u2014 skipping and "
-                    "continuing.", kind="error")
             finally:
-                # Owner-authorized handoff: unload (verified + readiness-
-                # invalidated) while STILL holding the exclusive lease, then
-                # release. The exclusive lease never self-vetoes; releasing
-                # first would race a sibling acquisition against the unload.
-                try:
-                    verified_unload_model(client, reason="unload",
-                                          cancel_event=job.cancel_event)
-                finally:
-                    lease.release()
+                elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+                finish = {
+                    "run_id": run_id,
+                    "model": cfg.model,
+                    "provider": cfg.provider,
+                    "profile": profile_name,
+                    "modality": modality,
+                    "ok": bool(probe_ok),
+                    "elapsed_s": elapsed_s,
+                }
+                if probe_error:
+                    finish["error"] = probe_error
+                _emit_probe_event(root, cfg, run_id, "finish", **finish)
     except (CancelledError, KeyboardInterrupt):
         pass                    # spawn's handler reports the stop
     # Reload the freshly saved calibration into the shared project config so

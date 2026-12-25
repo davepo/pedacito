@@ -718,8 +718,22 @@ def _calibrate_all(args) -> int:
                         path = modelcard.save_card(card)
                     done += 1
                     m = card.get("measured") or {}
-                    status = (f"verified ({m.get('latency_s', '?')}s)"
-                              if m.get("image_ok") else "probe failed")
+                    if m.get("image_ok"):
+                        status = f"verified ({m.get('latency_s', '?')}s)"
+                    else:
+                        detail = ""
+                        try:
+                            detail = str(
+                                modelcard.card_meta(card).get("image_error")
+                                or "")
+                        except Exception:
+                            detail = ""
+                        if not detail:
+                            notes = card.get("notes") or []
+                            if notes:
+                                detail = str(notes[-1] or "")
+                        detail = detail.strip() or "no error detail recorded"
+                        status = f"probe failed: {detail}"
                     print(f"Saved image card for '{n}' ({status}) to {path}")
                 except Exception as e:
                     failed.append(n)
@@ -989,6 +1003,25 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
                 with _isolation.owner_config_change():
                     modelcard.save_card(card)
                 done += 1
+                m = card.get("measured") or {}
+                if m.get("image_ok"):
+                    print(f"Saved image card for '{cfg.model}' "
+                          f"(verified {m.get('latency_s', '?')}s).")
+                else:
+                    detail = ""
+                    try:
+                        detail = str(
+                            modelcard.card_meta(card).get("image_error")
+                            or "")
+                    except Exception:
+                        detail = ""
+                    if not detail:
+                        notes = card.get("notes") or []
+                        if notes:
+                            detail = str(notes[-1] or "")
+                    detail = detail.strip() or "no error detail recorded"
+                    print(f"Image probe of '{cfg.model}' failed: {detail}",
+                          file=sys.stderr)
                 continue
             lease = leases.default_lease_manager().acquire(
                 "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,

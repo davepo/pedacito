@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "画像を生成",
   "gui.cal.image_badge": "🎨 画像",
   "gui.cal.image_verified": "🎨 画像 · ✓ 確認済み{latency}",
+  "gui.cal.image_failed": "🎨 画像 · ✗ プローブに失敗: {message}",
   "gui.cal.image_tip": "画像生成モデル — エンドポイントの準備状況を検証するには「画像を確認」を実行してください。\nクリックして 設定 → モデルの検出 を開く",
   "gui.cal.image_verified_tip": "画像生成モデル — {at} に確認済み。\nクリックして 設定 → モデルの検出 を開く",
   "gui.cal.probe_image": "画像を確認",

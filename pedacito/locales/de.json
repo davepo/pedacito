@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "Ein Bild erzeugen",
   "gui.cal.image_badge": "🎨 Bild",
   "gui.cal.image_verified": "🎨 Bild · ✓ geprüft{latency}",
+  "gui.cal.image_failed": "🎨 Bild · ✗ Prüfung fehlgeschlagen: {message}",
   "gui.cal.image_tip": "Bildgenerierungsmodell – führen Sie „Bild prüfen“ aus, um die Endpunktbereitschaft zu verifizieren.\nKlicken, um Einstellungen → Modellerkennung zu öffnen",
   "gui.cal.image_verified_tip": "Bildgenerierungsmodell – geprüft {at}.\nKlicken, um Einstellungen → Modellerkennung zu öffnen",
   "gui.cal.probe_image": "Bild prüfen",

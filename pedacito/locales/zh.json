@@ -1171,6 +1171,7 @@
   "gui.composer.image_title": "生成图片",
   "gui.cal.image_badge": "🎨 图片",
   "gui.cal.image_verified": "🎨 图片 · ✓ 已验证{latency}",
+  "gui.cal.image_failed": "🎨 图片 · ✗ 探测失败：{message}",
   "gui.cal.image_tip": "图片生成模型——运行“探测图片”以验证端点是否就绪。\n点击以打开 设置 → 模型发现",
   "gui.cal.image_verified_tip": "图片生成模型——已于 {at} 验证。\n点击以打开 设置 → 模型发现",
   "gui.cal.probe_image": "探测图片",
