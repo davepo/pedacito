@@ -508,15 +508,21 @@ def test_gui_execution_mode_selectors_in_composer_and_profiles():
 
 
 def test_gui_run_header_loop_pill_and_tooltip():
+    # The pill builder lives in the controls module (imported by app.js and
+    # the chat view); app.js must still render it in the run header.
     app_js = _static("app.js")
+    controls_js = _static("views/controls.js")
     chat_js = _static("views/chat.js")
-    assert "function loopPill" in app_js
-    assert 'id="loopChip"' in app_js
+    assert "function loopPill" in controls_js or "loopPill(s, live)" in controls_js
+    assert 'id="loopChip"' in controls_js
     # the tooltip carries the exact selector rationale when available
-    assert "gui.loop.pill_reason" in app_js
-    assert "gui.loop.pill_title" in app_js
-    assert "gui.loop.override" in app_js          # manual-override tag
-    assert "rationale" in app_js
+    assert "gui.loop.pill_reason" in controls_js
+    assert "gui.loop.pill_title" in controls_js
+    assert "gui.loop.override" in controls_js     # manual-override tag
+    assert "rationale" in controls_js
+    # app.js wires the pill into the top bar; chat.js into the composer row
+    assert "loopPill(s, S.loop)" in app_js
+    assert "loopPill" in app_js and "loopPill" in chat_js
     # the run header renders the pill (chat view + top bar)
     assert "loopPill(S.status, S.loop)" in chat_js
 

@@ -2076,16 +2076,13 @@ class RenderMixin:
         lines.append("/hunks: list staged changes · /revise-hunk ID BASE REPLACEMENT")
         return "\n".join(lines)
 
-    def _loop_segment(self) -> dict:
-        """The compact execution-loop pill for header line 1.
-
-        Priority 34 drops it before the calibration badge (40) and the fixed
-        [CODE]/[PLAN] badge when the viewport is tight (80x24), so showing the
-        loop never clips those badges; at ES 120x36 it always fits."""
-        return {"id": "loop", "text": self._loop_badge(), "priority": 34}
-
     def _loop_badge(self) -> str:
-        """`Loop: <resolved>` (or `<configured> -> <resolved>`) or ""."""
+        """`Loop: <resolved>` (or `<configured> -> <resolved>`) or "".
+
+        Rendered in the telemetry footer (width >= 120 two-row layout), never
+        in the header: header space belongs to the project name first, and a
+        header badge squeezed longer project names into ellipsis on 120-col
+        frames. The `/status` loop line carries the rationale."""
         from .. import config as config_mod
         try:
             configured = str(
@@ -2218,7 +2215,6 @@ class RenderMixin:
              "flex": True,
              "min_width": max(12, _display_width(line1_model + ":") + 4)},
             {"id": "badge", "text": badge_text, "priority": 40},
-            self._loop_segment(),
             {"id": "mode", "text": mode_seg, "priority": 100, "fixed": True},
         ])
         line1 = self._compose_header_line(line1_segs, width)

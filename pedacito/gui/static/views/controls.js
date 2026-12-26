@@ -1,7 +1,61 @@
 // Both the desktop webview and browser attach to the owner's control plane.
 import { html, useEffect, useRef, useState } from '../vendor.js';
-import { currentScope, PDC, RT, S } from '../app.js';
+import { callSettings, currentScope, PDC, RT, S } from '../app.js';
 import { threadScopeKey } from './sessions.js';
+
+// WP-9801: execution-loop labels, tooltips and the reusable loop pill.
+const LOOP_MODE_FALLBACKS = {
+  auto: 'Auto (recommended)',
+  two_phase: 'Two-Phase',
+  interleaved: 'Interleaved',
+  direct: 'Direct',
+  micro_step: 'Micro-Step',
+  deep_refactor: 'Deep Refactor',
+};
+const LOOP_MODE_TIPS = {
+  auto: 'Auto (recommended): reads the measured model, context window and task shape, then picks the loop deterministically.',
+  two_phase: 'Two-Phase: gathers the context first, then answers or edits from it.',
+  interleaved: 'Interleaved: one agentic read/edit/test conversation.',
+  direct: 'Direct: minimal read/edit/verify for a bounded single-file task.',
+  micro_step: 'Micro-Step: single-file ratchet for small or tight-context models, with static checks after each edit.',
+  deep_refactor: 'Deep Refactor: discovery, impact map, staged patchset and full verification for multi-file changes.',
+};
+function loopModeKey(mode) {
+  const k = String(mode || 'auto').trim().toLowerCase();
+  return LOOP_MODE_FALLBACKS.hasOwnProperty(k) ? k : 'auto';
+}
+function loopModeLabel(mode) {
+  const k = loopModeKey(mode);
+  return PDC.t('gui.loop.mode.' + k, null, LOOP_MODE_FALLBACKS[k]);
+}
+function loopModeTip(mode) {
+  const k = loopModeKey(mode);
+  return PDC.t('gui.loop.mode_tip.' + k, null, LOOP_MODE_TIPS[k]);
+}
+// The run-header loop pill: shows the effective loop with the exact selector
+// rationale in the tooltip when a `loop_selected` event arrived this run.
+export function loopPill(s, live) {
+  if (!s) return null;
+  const configured = String(s.execution_mode || 'auto').trim().toLowerCase();
+  const effective = String(s.resolved_execution_mode || '').trim().toLowerCase()
+    || loopModeKey(configured);
+  const why = live && String(live.rationale || '').trim();
+  const shown = loopModeLabel(why ? (live.mode || live.selected_loop || effective) : effective);
+  const override = !!(live && (live.override_applied
+    || (why && String(why).indexOf('explicit override') === 0)));
+  const tip = why
+    ? PDC.t('gui.loop.pill_reason', { mode: shown, reason: why },
+        'Execution loop: {mode} \u2014 {reason}')
+    : PDC.t('gui.loop.pill_title', { mode: shown, tip: loopModeTip(effective) },
+        'Execution loop: {mode} \u2014 {tip}');
+  return html`<span class="chip loop-chip" id="loopChip"
+      title=${tip}
+      onClick=${() => callSettings({ tab: 'all', search: 'execution_mode' })}>
+    <b>${PDC.t('gui.loop.pill', null, 'Loop')}:</b>
+    <span class="tag">${shown}</span>
+    ${override ? html`<span class="tag warn">${PDC.t('gui.loop.override', null, 'manual override')}</span>` : null}
+  </span>`;
+}
 
 function request(state, kind, payload) {
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
