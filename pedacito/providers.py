@@ -25,6 +25,7 @@ import os
 
 import hashlib
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -617,7 +618,8 @@ _PRESET_META = {
     "deepseek": {"provider": "openai", "api_key_env": "DEEPSEEK_API_KEY",
                  "suggest": "deepseek", "context_tokens": 128000,
                  "models": ["deepseek-chat", "deepseek-reasoner", "deepseek-v4",
-                            "deepseek-v4-flash"]},
+                            "deepseek-flash", "deepseek-v4-flash",
+                            "deepseek-v4-pro"]},
     "qwen": {"provider": "openai", "api_key_env": "DASHSCOPE_API_KEY",
              "suggest": "qwen", "context_tokens": 256000,
              "models": ["qwen3-coder-plus", "qwen3.8-flash", "qwen-max",
@@ -1673,10 +1675,17 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     ("gemini-3-pro", 1.25, 0.31, 10.00),
     ("gemini-2.5-flash", 0.15, 0.0375, 0.60),
     ("gemini-2.5-pro", 1.25, 0.31, 10.00),
-    # DeepSeek V4.1 / V4 / Flash / Reasoner / Chat
+    # DeepSeek V4.1 / V4 / Flash / Pro / Reasoner / Chat (WP-9806A).
+    # Variant entries are listed before bare family roots; matching is
+    # exact/alias-normalized (see default_prices_with_meta), never greedy
+    # substring, so a bare root can never swallow -flash/-pro variants.
+    ("deepseek-v4.1-flash", 0.15, 0.003, 0.60),
     ("deepseek-v4.1", 0.27, 0.07, 1.10),
-    ("deepseek-v4-flash", 0.14, 0.035, 0.55),
+    ("deepseek-v4-flash", 0.15, 0.003, 0.60),
+    ("deepseek-v4-pro", 0.66, 0.022, 1.98),
     ("deepseek-v4", 0.27, 0.07, 1.10),
+    ("deepseek-flash", 0.15, 0.003, 0.60),
+    ("deepseek-pro", 0.66, 0.022, 1.98),
     ("deepseek-reasoner", 0.55, 0.14, 2.19),
     ("deepseek-chat", 0.27, 0.07, 1.10),
     # Qwen 3.8 / 4 / Coder
@@ -1717,8 +1726,28 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     ("gpt-4o", 2.50, 1.25, 10.00),
 )
 
+# Effective date of the built-in price table rows (WP-9806A). Rows not listed
+# here share BUILTIN_PRICE_EFFECTIVE_DATE.
+BUILTIN_PRICE_EFFECTIVE_DATE = "2026-12-26"
+_MODEL_PRICE_EFFECTIVE_DATES: dict[str, str] = {
+    "deepseek-flash": "2026-12-26",
+    "deepseek-v4.1-flash": "2026-12-26",
+    "deepseek-v4-flash": "2026-12-26",
+    "deepseek-v4-pro": "2026-12-26",
+    "deepseek-pro": "2026-12-26",
+    "deepseek-chat": "2026-12-26",
+    "deepseek-reasoner": "2026-12-26",
+}
+# Suffixes that identify a distinct model variant: a bare family root must
+# never consume a model id whose next token is one of these.
+_VARIANT_SUFFIX_TOKENS = frozenset({"flash", "pro", "mini", "reasoner"})
+_MODEL_DATE_SUFFIX_RE = re.compile(
+    r"-(?:20\d{6}|\d{4}-\d{2}-\d{2})$")
+
 # Per-host fallback for models the table does not name (gateways, aliases):
-# the provider's flagship list price, clearly approximate.
+# the provider's flagship list price, clearly approximate AND unverified.
+# `default_prices_with_meta` tags these as `unverified_host_estimate`; billing
+# never binds them as verified pricing under strict cost caps.
 _HOST_PRICES: dict[str, tuple[float, float, float]] = {
     "api.deepseek.com": (0.27, 0.07, 1.10),
     ".aliyuncs.com": (2.40, 0.48, 9.60),
@@ -1731,12 +1760,101 @@ _HOST_PRICES: dict[str, tuple[float, float, float]] = {
 }
 
 
-def default_prices_with_source(base_url: str, model: str = "") -> tuple[
-        dict, str]:
-    """Return ``(prices_dict, source)`` where ``source`` is ``"catalog"``
-    (Tier 2 on-disk cache), ``"builtin"`` (Tier 3 static fallback), or ``""``.
+def _model_price_candidates(model: str) -> list[str]:
+    """Exact/alias-normalized lookup candidates for a model id.
 
-    Read-only on the hot path: never performs network I/O.
+    Strips a vendor prefix (``openai/gpt-4o``, ``deepseek/deepseek-chat``),
+    a tag suffix (``:free``), a trailing date stamp and ``models/``. Variant
+    suffixes (``-flash``/``-pro``/``-mini``/``-reasoner``) are never stripped,
+    so each variant resolves to its own row.
+    """
+    raw = str(model or "").strip().lower()
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):].strip()
+    if not raw:
+        return []
+    out: list[str] = []
+
+    def add(value: str) -> None:
+        value = str(value or "").strip()
+        if value and value not in out:
+            out.append(value)
+
+    add(raw)
+    no_tag = raw.split(":", 1)[0]
+    add(no_tag)
+    no_date = no_tag
+    while _MODEL_DATE_SUFFIX_RE.search(no_date):
+        no_date = _MODEL_DATE_SUFFIX_RE.sub("", no_date)
+    add(no_date)
+    for base in (no_tag, no_date):
+        if "/" in base:
+            add(base.rsplit("/", 1)[-1])
+    return out
+
+
+def _needle_boundary_match(needle: str, cand: str) -> bool:
+    """True when `needle` occurs in `cand` on token boundaries, without a bare
+    family root swallowing a distinct variant suffix (e.g. deepseek-v4-pro or
+    deepseek-v4.1-flash)."""
+    start = 0
+    needle_tokens = set(re.split(r"[^a-z0-9]+", needle))
+    while True:
+        idx = cand.find(needle, start)
+        if idx < 0:
+            return False
+        before = cand[idx - 1] if idx > 0 else ""
+        end = idx + len(needle)
+        after = cand[end] if end < len(cand) else ""
+        if (not before or not before.isalnum()) and (
+                not after or not after.isalnum()):
+            tail_tokens = set(re.split(r"[^a-z0-9]+", cand[end:]))
+            if (tail_tokens & _VARIANT_SUFFIX_TOKENS) - needle_tokens:
+                start = idx + 1
+                continue
+            return True
+        start = idx + 1
+
+
+def _match_model_price(model: str) -> tuple[tuple[float, float, float], str] | None:
+    """Match a model against `_MODEL_PRICES` most-specific first.
+
+    Returns ``((in, cached, out), effective_date)`` or ``None``.
+    """
+    table = {str(needle).lower(): (p_in, p_cached, p_out)
+             for needle, p_in, p_cached, p_out in _MODEL_PRICES}
+    candidates = _model_price_candidates(model)
+    # 1. Exact normalized match wins (variant ids can never be swallowed by a
+    #    bare family root because the lookup is key equality, not substring).
+    for cand in candidates:
+        hit = table.get(cand)
+        if hit is not None:
+            return hit, _MODEL_PRICE_EFFECTIVE_DATES.get(
+                cand, BUILTIN_PRICE_EFFECTIVE_DATE)
+    # 2. Conservative token-boundary fallback for suffixed/unknown releases:
+    #    pick the longest matching needle, and never let a bare root consume a
+    #    variant suffix token.
+    matches: list[tuple[int, str]] = []
+    for cand in candidates:
+        for needle in table:
+            if _needle_boundary_match(needle, cand):
+                matches.append((len(needle), needle))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    best = matches[0][1]
+    return table[best], _MODEL_PRICE_EFFECTIVE_DATES.get(
+        best, BUILTIN_PRICE_EFFECTIVE_DATE)
+
+
+def default_prices_with_meta(base_url: str, model: str = "") -> tuple[
+        dict, str, dict]:
+    """Return ``(prices_dict, source, meta)``.
+
+    ``source`` is ``"catalog"`` (Tier 2 on-disk cache), ``"builtin"`` (Tier 3
+    exact model row) or ``"unverified_host_estimate"`` (Tier 3 per-host
+    flagship fallback for an unrecognized model). ``meta`` carries
+    ``effective_date`` and provenance flags. Read-only: zero network I/O.
     """
     try:
         from . import model_catalog
@@ -1748,6 +1866,7 @@ def default_prices_with_source(base_url: str, model: str = "") -> tuple[
         p_out = float(meta.get("price_output_per_mtok") or 0.0)
         p_cached = float(meta.get("price_cached_per_mtok") or 0.0)
         p_write = float(meta.get("price_cache_write_per_mtok") or 0.0)
+        p_reasoning = float(meta.get("price_reasoning_per_mtok") or 0.0)
         if p_in > 0 or p_out > 0 or p_cached > 0:
             out = {
                 "price_input_per_mtok": p_in,
@@ -1756,28 +1875,56 @@ def default_prices_with_source(base_url: str, model: str = "") -> tuple[
             }
             if p_write > 0:
                 out["price_cache_write_per_mtok"] = p_write
-            return out, "catalog"
+            if p_reasoning > 0:
+                out["price_reasoning_per_mtok"] = p_reasoning
+            return out, "catalog", {
+                "effective_date": str(meta.get("effective_date") or ""),
+                "catalog_source": str(meta.get("source") or "models.dev"),
+            }
 
-    m = (model or "").lower()
-    prices = None
-    for needle, p_in, p_cached, p_out in _MODEL_PRICES:
-        if needle in m:
-            prices = (p_in, p_cached, p_out)
-            break
-    if prices is None:
-        host = _host(base_url)
-        for key, fallback in _HOST_PRICES.items():
-            if host_matches(host, key):
-                prices = fallback
-                break
-    if prices is None:
-        return {}, ""
-    p_in, p_cached, p_out = prices
-    return {
-        "price_input_per_mtok": p_in,
-        "price_cached_per_mtok": p_cached,
-        "price_output_per_mtok": p_out,
-    }, "builtin"
+    matched = _match_model_price(model)
+    if matched is not None:
+        (p_in, p_cached, p_out), effective_date = matched
+        return {
+            "price_input_per_mtok": p_in,
+            "price_cached_per_mtok": p_cached,
+            "price_output_per_mtok": p_out,
+        }, "builtin", {"effective_date": effective_date}
+
+    host = _host(base_url)
+    for key, fallback in _HOST_PRICES.items():
+        if host_matches(host, key):
+            p_in, p_cached, p_out = fallback
+            return {
+                "price_input_per_mtok": p_in,
+                "price_cached_per_mtok": p_cached,
+                "price_output_per_mtok": p_out,
+            }, "unverified_host_estimate", {
+                "effective_date": "",
+                "unverified_host_estimate": True,
+                "verified": False,
+            }
+    return {}, "", {}
+
+
+def model_price_effective_date(model: str) -> str:
+    """Effective date for a built-in `_MODEL_PRICES` match, or ``""``."""
+    matched = _match_model_price(model)
+    if matched is None:
+        return ""
+    return matched[1]
+
+
+def default_prices_with_source(base_url: str, model: str = "") -> tuple[
+        dict, str]:
+    """Return ``(prices_dict, source)`` where ``source`` is ``"catalog"``
+    (Tier 2 on-disk cache), ``"builtin"`` (Tier 3 exact model row),
+    ``"unverified_host_estimate"`` (Tier 3 per-host fallback) or ``""``.
+
+    Read-only on the hot path: never performs network I/O.
+    """
+    prices, source, _meta = default_prices_with_meta(base_url, model)
+    return prices, source
 
 
 def default_prices(base_url: str, model: str = "") -> dict:

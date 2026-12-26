@@ -393,6 +393,14 @@ def list_profiles(cfg) -> list[dict]:
             rec["fallback"] = {}
             rec["manual_overrides"] = []
             rec["usable_context_tokens"] = None
+        # WP-9806A: shared zero-network resolved rates + provenance for this
+        # profile (explicit 0.0 stays 0.0; unknown/unverified host estimates
+        # stay unknown; local GPU profiles expose $0 local semantics).
+        try:
+            from . import billing
+            rec["profile_rates"] = billing.resolve_profile_rate_summary(cfg, name)
+        except Exception:
+            rec["profile_rates"] = None
         out.append(rec)
     return out
 

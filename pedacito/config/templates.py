@@ -129,6 +129,8 @@ _EXTRA_FIELD_HELP = {
                              "reporting and max_cost.",
     "price_cached_per_mtok": "USD per million cache-read tokens, used for "
                              "cost reporting.",
+    "price_reasoning_per_mtok": "Optional USD per million reasoning tokens, "
+                                "sourced/verified like the other price_* fields.",
     "strict_cost_budget": "Enforce max_cost strictly: reserve a conservative "
                           "maximum from known pricing/output bound before each "
                           "billable call and refuse unknown pricing, unknown "

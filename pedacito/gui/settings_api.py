@@ -774,6 +774,34 @@ def payload() -> dict:
     cal_map = out["calibration"]
     active_prof = out["active_profile"]
     merged_view = _merged_profile_view(cfg, out)
+    profile_rates: dict = {}
+    try:
+        from .. import billing as billing_mod
+        for name in sorted((merged_view.profiles or {})):
+            try:
+                profile_rates[name] = billing_mod.resolve_profile_rate_summary(
+                    merged_view, name)
+            except Exception:
+                profile_rates[name] = None
+    except Exception:
+        profile_rates = {}
+    out["profile_rates"] = profile_rates
+    for which in ("user", "project"):
+        finfo = out.get(which)
+        if not isinstance(finfo, dict):
+            continue
+        profs = finfo.get("profiles")
+        if isinstance(profs, dict):
+            for pname, pbody in profs.items():
+                if isinstance(pbody, dict) and pname in profile_rates:
+                    pbody["profile_rates"] = profile_rates[pname]
+        finfo["profile_rates"] = profile_rates
+
+    def _attach_rates(entries: list) -> None:
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("name"):
+                entry["profile_rates"] = profile_rates.get(entry["name"])
+
     merged_entries = _profile_org_entries(
         merged_view.profiles or {},
         cal_map,
@@ -781,6 +809,7 @@ def payload() -> dict:
         base_url_default=str(getattr(eff_cfg, "base_url", "") or ""),
         provider_default=str(getattr(eff_cfg, "provider", "") or ""),
     )
+    _attach_rates(merged_entries)
     out["profile_organization"] = organize_profiles(merged_entries, prefs)
     for which in ("user", "project"):
         finfo = out.get(which)
@@ -794,6 +823,7 @@ def payload() -> dict:
                 provider_default=str((finfo.get("settings") or {}).get("provider")
                                      or getattr(eff_cfg, "provider", "") or ""),
             )
+            _attach_rates(f_entries)
             finfo["profile_organization"] = organize_profiles(f_entries, prefs)
     return out
 
@@ -2941,13 +2971,55 @@ def _pos_int(val) -> int:
     return n if n > 0 else 0
 
 
-def _per_tok_to_mtok(val) -> float | None:
+def _per_tok_scalar(val) -> float | None:
+    if isinstance(val, bool):
+        return None
     try:
         n = float(val)
     except (TypeError, ValueError):
         return None
-    if n < 0:
+    if n != n or n in (float("inf"), float("-inf")) or n < 0:
         return None
+    return n
+
+
+def _per_tok_dict_values(val: dict) -> list[float]:
+    out: list[float] = []
+    for item in val.values():
+        if isinstance(item, dict):
+            out.extend(_per_tok_dict_values(item))
+        elif isinstance(item, (list, tuple)):
+            for sub in item:
+                if isinstance(sub, dict):
+                    out.extend(_per_tok_dict_values(sub))
+                else:
+                    n = _per_tok_scalar(sub)
+                    if n is not None:
+                        out.append(n)
+        else:
+            n = _per_tok_scalar(item)
+            if n is not None:
+                out.append(n)
+    return out
+
+
+def _per_tok_to_mtok(val) -> float | None:
+    """Convert a provider per-token price to USD per million tokens.
+
+    Nested dict forms (e.g. Anthropic-style
+    ``cache_creation = {"input_5m_tokens": ...}``) are reduced to the
+    minimum non-negative numeric leaf, giving deterministic safe handling for
+    multi-tier dicts without changing scalar behavior.
+    """
+    if isinstance(val, dict):
+        nums = _per_tok_dict_values(val)
+        if not nums:
+            return None
+        n = min(nums)
+    else:
+        n = _per_tok_scalar(val)
+        if n is None:
+            return None
     return round(n * 1_000_000, 6)
 
 
@@ -2979,12 +3051,38 @@ def _extract_provider_model_meta(item: dict) -> dict:
 
     pricing = item.get("pricing")
     if isinstance(pricing, dict):
-        p_in = _per_tok_to_mtok(pricing.get("prompt"))
-        p_out = _per_tok_to_mtok(pricing.get("completion"))
+        p_in = _per_tok_to_mtok(
+            pricing.get("prompt") if "prompt" in pricing
+            else pricing.get("input")
+        )
+        p_out = _per_tok_to_mtok(
+            pricing.get("completion") if "completion" in pricing
+            else pricing.get("output")
+        )
         p_cached = _per_tok_to_mtok(
             pricing.get("input_cache_read")
             if pricing.get("input_cache_read") is not None
-            else pricing.get("cache_read")
+            else (pricing.get("cache_read")
+                  if pricing.get("cache_read") is not None
+                  else pricing.get("cache_read_input"))
+        )
+        p_write = _per_tok_to_mtok(
+            pricing.get("input_cache_write")
+            if pricing.get("input_cache_write") is not None
+            else (pricing.get("cache_write")
+                  if pricing.get("cache_write") is not None
+                  else (pricing.get("cache_creation")
+                        if pricing.get("cache_creation") is not None
+                        else pricing.get("input_cache_creation")))
+        )
+        p_reason = _per_tok_to_mtok(
+            pricing.get("output_reasoning")
+            if pricing.get("output_reasoning") is not None
+            else (pricing.get("reasoning")
+                  if pricing.get("reasoning") is not None
+                  else (pricing.get("reasoning_output")
+                        if pricing.get("reasoning_output") is not None
+                        else pricing.get("completion_reasoning")))
         )
         if p_in is not None:
             meta["price_input_per_mtok"] = p_in
@@ -2992,6 +3090,27 @@ def _extract_provider_model_meta(item: dict) -> dict:
             meta["price_output_per_mtok"] = p_out
         if p_cached is not None:
             meta["price_cached_per_mtok"] = p_cached
+        if p_write is not None:
+            meta["price_cache_write_per_mtok"] = p_write
+        if p_reason is not None:
+            meta["price_reasoning_per_mtok"] = p_reason
+    # Some compatible servers report already-per-Mtok fields directly.
+    for src_key, dst_key in (
+        ("price_input_per_mtok", "price_input_per_mtok"),
+        ("price_output_per_mtok", "price_output_per_mtok"),
+        ("price_cached_per_mtok", "price_cached_per_mtok"),
+        ("price_cache_write_per_mtok", "price_cache_write_per_mtok"),
+        ("price_reasoning_per_mtok", "price_reasoning_per_mtok"),
+    ):
+        if dst_key in meta or item.get(src_key) is None:
+            continue
+        # Direct fields are already per-Mtok; preserve explicit zero too.
+        try:
+            raw_val = float(item.get(src_key))
+        except (TypeError, ValueError):
+            raw_val = None
+        if raw_val is not None and raw_val >= 0 and raw_val == raw_val:
+            meta[dst_key] = round(raw_val, 6)
     return meta
 
 
@@ -3093,7 +3212,13 @@ def _provider_rows(items, base_url: str, taken: set, imported: set,
             for k, v in native_meta[mid].items():
                 tier1.setdefault(k, v)
         tier2 = model_catalog.lookup_model_meta(base_url, mid, allow_fetch=False)
-        tier3_prices, tier3_src = providers.default_prices_with_source(base_url, mid)
+        if hasattr(providers, "default_prices_with_meta"):
+            tier3_prices, tier3_src, tier3_meta = \
+                providers.default_prices_with_meta(base_url, mid)
+        else:
+            tier3_prices, tier3_src = providers.default_prices_with_source(
+                base_url, mid)
+            tier3_meta = {}
 
         ctx = (tier1.get("context_tokens")
                or tier2.get("context_tokens")
@@ -3102,45 +3227,186 @@ def _provider_rows(items, base_url: str, taken: set, imported: set,
                    or tier2.get("output_tokens")
                    or 0)
 
-        has_t1_price = ("price_input_per_mtok" in tier1
-                        or "price_output_per_mtok" in tier1)
+        price_fields = (
+            "price_input_per_mtok", "price_output_per_mtok",
+            "price_cached_per_mtok", "price_cache_write_per_mtok",
+            "price_reasoning_per_mtok",
+        )
+        t1_prices = {k: tier1[k] for k in price_fields if k in tier1}
+        t2_prices = {k: tier2[k] for k in price_fields
+                     if k in tier2 and tier2[k] is not None}
+        has_t1_price = bool(
+            t1_prices.get("price_input_per_mtok") is not None
+            or t1_prices.get("price_output_per_mtok") is not None
+            or t1_prices.get("price_cached_per_mtok") is not None
+            or t1_prices.get("price_cache_write_per_mtok") is not None
+            or t1_prices.get("price_reasoning_per_mtok") is not None)
         has_t2_price = bool(
-            tier2 and (tier2.get("price_input_per_mtok")
-                       or tier2.get("price_output_per_mtok")))
-        if has_t1_price:
-            p_in = float(tier1.get("price_input_per_mtok") or 0.0)
-            p_cached = float(tier1.get("price_cached_per_mtok")
-                             if tier1.get("price_cached_per_mtok") is not None
-                             else (tier2.get("price_cached_per_mtok") or 0.0))
-            p_out = float(tier1.get("price_output_per_mtok") or 0.0)
-        elif has_t2_price:
-            p_in = float(tier2.get("price_input_per_mtok") or 0.0)
-            p_cached = float(tier2.get("price_cached_per_mtok") or 0.0)
-            p_out = float(tier2.get("price_output_per_mtok") or 0.0)
-        else:
-            p_in = float(tier3_prices.get("price_input_per_mtok") or 0.0)
-            p_cached = float(tier3_prices.get("price_cached_per_mtok") or 0.0)
-            p_out = float(tier3_prices.get("price_output_per_mtok") or 0.0)
+            tier2 and (
+                tier2.get("price_input_per_mtok") is not None
+                or tier2.get("price_output_per_mtok") is not None
+                or tier2.get("price_cached_per_mtok") is not None
+                or tier2.get("price_cache_write_per_mtok") is not None
+                or tier2.get("price_reasoning_per_mtok") is not None))
 
-        if tier1:
+        rate_source = "unknown"
+        verified = False
+        unknown = True
+        effective_date = ""
+        unverified_host = False
+        prices: dict = {k: None for k in price_fields}
+        if has_t1_price:
+            prices.update(t1_prices)
+            if prices.get("price_cached_per_mtok") is None \
+                    and tier2.get("price_cached_per_mtok") is not None:
+                prices["price_cached_per_mtok"] = tier2.get(
+                    "price_cached_per_mtok")
+            if prices.get("price_cache_write_per_mtok") is None \
+                    and tier2.get("price_cache_write_per_mtok") is not None:
+                prices["price_cache_write_per_mtok"] = tier2.get(
+                    "price_cache_write_per_mtok")
+            rate_source = "provider"
+            verified = True
+            unknown = False
+        elif has_t2_price:
+            prices.update({k: t2_prices.get(k) for k in price_fields})
+            catalog_src = str(tier2.get("source") or "").strip().lower()
+            if catalog_src.startswith("signed"):
+                rate_source = "signed_catalog"
+                verified = True
+            elif catalog_src in ("offline-fallback", "offline",
+                                 "builtin_estimate", "builtin"):
+                rate_source = "builtin_estimate"
+                verified = False
+            else:
+                rate_source = "models_dev"
+                verified = True
+            unknown = False
+            effective_date = str(tier2.get("effective_date") or "")
+        else:
+            if tier3_src == "unverified_host_estimate":
+                unverified_host = True
+                rate_source = "unknown"
+                verified = False
+                unknown = True
+            elif tier3_src == "builtin" or tier3_src == "builtin_estimate":
+                prices.update({k: tier3_prices.get(k) for k in price_fields})
+                rate_source = "builtin_estimate"
+                verified = False
+                unknown = False
+                effective_date = str(tier3_meta.get("effective_date") or "")
+            elif tier3_src == "catalog":
+                prices.update({k: tier3_prices.get(k) for k in price_fields})
+                catalog_src = str(
+                    tier3_meta.get("catalog_source") or "").strip().lower()
+                if catalog_src.startswith("signed"):
+                    rate_source = "signed_catalog"
+                    verified = True
+                elif catalog_src in ("offline-fallback", "offline",
+                                     "builtin_estimate", "builtin"):
+                    rate_source = "builtin_estimate"
+                    verified = False
+                else:
+                    rate_source = "models_dev"
+                    verified = True
+                unknown = False
+                effective_date = str(tier3_meta.get("effective_date") or "")
+
+        if has_t1_price:
+            meta_source = "provider"
+        elif has_t2_price:
+            meta_source = "catalog"
+        elif tier1:
             meta_source = "provider"
         elif tier2:
             meta_source = "catalog"
         else:
-            meta_source = "builtin" if (tier3_src or preset_ctx) else "builtin"
+            meta_source = "builtin"
 
-        rows.append({
+        row = {
             "id": mid,
             "suggested_profile_name": _suggest_profile_name(mid, taken),
             "already_imported": (skey, mid) in imported,
             "context_tokens": int(ctx or 0),
             "output_tokens": int(out_tok or 0),
-            "price_input_per_mtok": p_in,
-            "price_cached_per_mtok": p_cached,
-            "price_output_per_mtok": p_out,
+            "price_input_per_mtok": prices.get("price_input_per_mtok"),
+            "price_cached_per_mtok": prices.get("price_cached_per_mtok"),
+            "price_output_per_mtok": prices.get("price_output_per_mtok"),
+            "price_cache_write_per_mtok": prices.get(
+                "price_cache_write_per_mtok"),
             "meta_source": meta_source,
-        })
+            "rate_source": rate_source,
+            "source_marker": ("unverified_host_estimate" if unverified_host
+                              else rate_source),
+            "verified": bool(verified),
+            "unknown": bool(unknown),
+            "unverified_host_estimate": bool(unverified_host),
+            "effective_date": effective_date,
+        }
+        if prices.get("price_reasoning_per_mtok") is not None:
+            row["price_reasoning_per_mtok"] = prices.get(
+                "price_reasoning_per_mtok")
+        rows.append(row)
     return rows
+
+
+_IMPORT_PRICE_KEYS = (
+    "price_input_per_mtok",
+    "price_output_per_mtok",
+    "price_cached_per_mtok",
+    "price_cache_write_per_mtok",
+    "price_reasoning_per_mtok",
+)
+
+
+def _verified_provider_import_prices(sel: dict) -> dict:
+    """Verified Tier-1 provider-reported prices to persist on import.
+
+    Only explicit provider ``/models`` pricing is persisted as profile
+    overrides. Catalog/built-in estimates (especially the unverified per-host
+    fallback) are recomputed live by the rate resolver and must never be
+    frozen into the config. The GUI marks rows with ``meta_source="provider"``
+    / ``rate_source="provider"`` / ``price_verified=True``; callers that pass
+    numeric ``price_*`` fields directly without a source marker are treated
+    as an explicit provider quote, while any unknown/builtin/catalog marker is
+    rejected.
+    """
+    if not isinstance(sel, dict):
+        return {}
+    if sel.get("unverified_host_estimate") is True or sel.get("unknown") is True:
+        return {}
+    if sel.get("verified") is False or sel.get("price_verified") is False:
+        return {}
+    rs = str(sel.get("rate_source") or "").strip().lower()
+    ms = str(sel.get("meta_source") or "").strip().lower()
+    if rs in ("unknown", "builtin_estimate", "models_dev", "signed_catalog",
+              "unverified_host_estimate", "catalog", "builtin"):
+        return {}
+    if ms in ("builtin", "catalog", "models_dev", "signed_catalog",
+              "unverified_host_estimate"):
+        return {}
+    provider_marked = (
+        rs == "provider" or ms == "provider"
+        or sel.get("price_verified") is True or sel.get("verified") is True)
+    if not provider_marked and (rs or ms):
+        return {}
+    out: dict = {}
+    for key in _IMPORT_PRICE_KEYS:
+        if key not in sel or sel.get(key) is None:
+            continue
+        try:
+            n = float(sel.get(key))
+        except (TypeError, ValueError):
+            continue
+        if n != n or n in (float("inf"), float("-inf")) or n < 0:
+            continue
+        out[key] = n
+    if not out:
+        return {}
+    if not (out.get("price_input_per_mtok") is not None
+            or out.get("price_output_per_mtok") is not None):
+        return {}
+    return out
 
 
 _KNOWN_PROVIDER_ENV_VARS = frozenset(
@@ -3719,6 +3985,9 @@ def import_hosted_models(body: dict) -> dict:
             # The provider table wins where a surface deviates from the generic
             # hosted default (Anthropic rejects json_object and cannot cache).
             values.update(providers.profile_overrides(base_url, mid))
+            # WP-9806A: persist only verified Tier-1 provider-reported prices;
+            # catalog/built-in/unverified host estimates stay resolver-driven.
+            values.update(_verified_provider_import_prices(sel))
         if api_key:
             values["api_key"] = api_key
         elif api_key_env:

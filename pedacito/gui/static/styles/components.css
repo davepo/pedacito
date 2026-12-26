@@ -370,6 +370,25 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 .prow-cal.stale { color: var(--warning); }
 .prow-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
 .prow-chips .chip { font-size: 10.5px; padding: 1px 7px; max-width: 220px; }
+/* WP-9806A: visible model-rate pill on Discovery cards and Profiles rows. */
+.rate-pill { font-size: 10.5px; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--line2); color: var(--muted); flex: none;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rate-pill.unknown { color: var(--warning); border-color: var(--warning); }
+.rate-pill.local { color: var(--success); border-color: var(--success); }
+/* Profile editor Pricing & Rates section. */
+.rates-grid { display: grid; grid-template-columns: 170px minmax(0, 1fr);
+  gap: 4px 10px; align-items: center; margin: 2px 0 8px; }
+.rates-grid .rate-name { color: var(--muted); font-size: 12.5px; }
+.rates-grid .rate-resolved { font-size: 12.5px; }
+.rates-grid .rate-meta { border-top: 1px dashed var(--border); margin-top: 4px; padding-top: 4px; }
+.rates-grid .rate-meta .rate-name { margin-right: 4px; }
+.rates-grid .rate-meta .rate-provenance { display: inline; }
+.rates-grid .rate-provenance { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.rates-overrides { display: grid; grid-template-columns: 170px minmax(0, 1fr);
+  gap: 6px 10px; align-items: center; }
+.rates-overrides .rate-name { color: var(--muted); font-size: 12.5px; }
+.rates-overrides input[type=number] { max-width: 220px; }
 .chip.ok { color: var(--success);
   border-color: color-mix(in srgb, var(--success) 45%, var(--border)); }
 .chip.warn { color: var(--warning);

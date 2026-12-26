@@ -479,6 +479,13 @@ def _extract_cfg_price(
         return None, False, "", False
 
     if src and src != "default":
+        # Auto-filled provider price-table defaults are estimates, not user
+        # overrides: ignore their cached numbers completely and let
+        # resolve_rates() re-derive from catalog/model rows. This is critical
+        # for host-only fallbacks, which must resolve as unverified unknown
+        # rather than masquerading as an explicit verified rate.
+        if src.startswith("provider price table"):
+            return None, False, "", False
         # Explicitly configured (including explicit 0.0!).
         return val, True, src, False
 
@@ -664,17 +671,35 @@ def resolve_rates(
                         cat_cached = cc
                     if cw is not None and (cw > 0.0 or "price_cache_write_per_mtok" in meta):
                         cat_write = cw
-                    cat_source = str(meta.get("source") or "model_catalog")
+                    meta_src = str(
+                        meta.get("source") or meta.get("provenance") or ""
+                    ).strip().lower()
+                    if meta_src.startswith("signed"):
+                        cat_source = "signed_catalog"
+                    elif meta_src in ("offline-fallback", "offline",
+                                      "builtin_estimate", "builtin"):
+                        cat_source = "builtin_estimate"
+                    else:
+                        cat_source = "models_dev"
         except Exception:
             pass
 
+        unverified_host = False
         if cat_in is None and cat_out is None:
             try:
                 from . import providers as providers_mod
-                ptable = providers_mod.default_prices(
-                    str(getattr(cfg, "base_url", "") or ""), model
-                )
-                if isinstance(ptable, dict) and ptable:
+                if hasattr(providers_mod, "default_prices_with_meta"):
+                    ptable, psrc, _pmeta = providers_mod.default_prices_with_meta(
+                        str(getattr(cfg, "base_url", "") or ""), model
+                    )
+                else:
+                    ptable = providers_mod.default_prices(
+                        str(getattr(cfg, "base_url", "") or ""), model
+                    )
+                    psrc = "builtin" if ptable else ""
+                if psrc == "unverified_host_estimate":
+                    unverified_host = True
+                elif isinstance(ptable, dict) and ptable:
                     ci = _finite_nonneg(ptable.get("price_input_per_mtok"))
                     co = _finite_nonneg(ptable.get("price_output_per_mtok"))
                     if (ci is not None and ci > 0.0) or (co is not None and co > 0.0):
@@ -682,9 +707,30 @@ def resolve_rates(
                         cat_out = co if co is not None else 0.0
                         cat_cached = _finite_nonneg(ptable.get("price_cached_per_mtok"))
                         cat_write = _finite_nonneg(ptable.get("price_cache_write_per_mtok"))
-                        cat_source = "provider_table"
+                        cat_source = ("builtin_estimate"
+                                      if psrc in ("builtin", "builtin_estimate")
+                                      else "models_dev")
             except Exception:
                 pass
+        if unverified_host:
+            # WP-9806A: a per-host flagship guess is not model pricing. Keep
+            # the tag for diagnostics, but expose no bound rates and mark the
+            # quote unknown so strict cost caps always refuse it.
+            return ResolvedRates(
+                model=model,
+                endpoint=ep,
+                provider=provider,
+                billing_mode=billing_mode,
+                price_status=PRICE_STATUS_UNKNOWN,
+                input_per_mtok=None,
+                output_per_mtok=None,
+                cached_per_mtok=None,
+                cache_write_per_mtok=None,
+                rate_source="unverified_host_estimate",
+                resolved_at=now,
+                cache_storage_per_mtok_hour=storage_rate,
+                storage_source=storage_source,
+            )
 
         if cat_in is not None or cat_out is not None:
             p_in = cat_in
@@ -693,7 +739,7 @@ def resolve_rates(
                 p_cached = cat_cached
             if not exp_write and cat_write is not None:
                 p_write = cat_write
-            rate_source = cat_source or "model_catalog"
+            rate_source = cat_source or "models_dev"
 
     if p_in is None or p_out is None:
         return ResolvedRates(
@@ -746,6 +792,417 @@ def resolve_rates(
             cache_storage_per_mtok_hour=storage_rate,
             storage_source=storage_source,
     )
+
+
+# ------------------------------------------- shared profile-rate resolver ---
+
+RATE_SOURCE_EXPLICIT = "explicit"
+RATE_SOURCE_PROVIDER = "provider"
+RATE_SOURCE_SIGNED_CATALOG = "signed_catalog"
+RATE_SOURCE_MODELS_DEV = "models_dev"
+RATE_SOURCE_BUILTIN_ESTIMATE = "builtin_estimate"
+RATE_SOURCE_UNKNOWN = "unknown"
+RATE_SOURCE_VALUES = (
+    RATE_SOURCE_EXPLICIT,
+    RATE_SOURCE_PROVIDER,
+    RATE_SOURCE_SIGNED_CATALOG,
+    RATE_SOURCE_MODELS_DEV,
+    RATE_SOURCE_BUILTIN_ESTIMATE,
+    RATE_SOURCE_UNKNOWN,
+)
+_REASONING_PRICE_KEY = "price_reasoning_per_mtok"
+
+
+def _profile_rate_cfg(cfg, profile_name: str):
+    """A shallow copy of `cfg` with one profile's identity + price scope.
+
+    Zero I/O, no policy resolution, no auto-fit: just enough for
+    `resolve_rates()` to price that profile without letting the active
+    profile's endpoint/model/price overrides leak across profiles.
+    """
+    import copy
+
+    prof = str(profile_name or "").strip()
+    if not prof:
+        return cfg
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or prof not in profiles:
+        return cfg
+    body = profiles.get(prof) or {}
+    if not isinstance(body, dict):
+        body = {}
+    merged = dict(body)
+    preset_tier = ""
+    try:
+        from . import config as config_mod
+        merged, preset_tier = config_mod._apply_preset(
+            prof, body, "rate summary")
+    except Exception:
+        preset_tier = ""
+
+    new = copy.copy(cfg)
+    new.sources = dict(getattr(cfg, "sources", {}) or {})
+    new.profiles = profiles
+    active = str(getattr(cfg, "active_profile", "") or "")
+
+    for key in ("model", "base_url", "provider", "billing_mode",
+                "thinking_level", "max_thinking_level", "disable_thinking"):
+        if key in merged and merged.get(key) is not None:
+            try:
+                setattr(new, key, merged[key])
+            except (AttributeError, TypeError, ValueError):
+                pass
+            new.sources[key] = f"profile '{prof}' (rate summary)"
+        elif prof != active and key == "billing_mode" \
+                and str(new.sources.get(key, "default")).startswith(
+                    ("profile ", "role profile", "credential ")):
+            try:
+                setattr(new, key, "payg")
+            except (AttributeError, TypeError, ValueError):
+                pass
+            new.sources[key] = "default"
+
+    # `_apply_preset` consumes body["tier"] and returns it as the second tuple
+    # item; keep that explicit tier (e.g. tier="hosted" on a loopback hosted
+    # mock) so non-active profiles classify identically to the active one.
+    tier = str(preset_tier or merged.get("tier") or "").strip().lower()
+    if tier:
+        try:
+            new.tier = tier
+            new.active_tier = tier
+        except (AttributeError, TypeError, ValueError):
+            pass
+        try:
+            new._hosted_server = tier == "hosted"
+        except (AttributeError, TypeError, ValueError):
+            pass
+    elif prof != active:
+        # Do not inherit another profile's explicit tier/hosted flag.
+        try:
+            new.active_tier = ""
+            if str(new.sources.get("tier", "default")).startswith(
+                    ("profile ", "role profile")):
+                new.tier = ""
+                new.sources["tier"] = "default"
+            new._hosted_server = False
+        except (AttributeError, TypeError, ValueError):
+            pass
+    try:
+        new.active_profile = prof
+    except (AttributeError, TypeError, ValueError):
+        pass
+
+    price_keys = list(_PRICE_KEYS) + [_REASONING_PRICE_KEY]
+    for key in price_keys:
+        if key in merged and merged.get(key) is not None:
+            val = _finite_nonneg(merged.get(key))
+            if val is not None:
+                try:
+                    setattr(new, key, val)
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                new.sources[key] = f"profile '{prof}' (explicit)"
+                continue
+        if prof == active:
+            # cfg already carries the loader-resolved active profile fields.
+            continue
+        src = str(new.sources.get(key, "default") or "default")
+        if (src.startswith("profile ") or src.startswith("role profile")
+                or src.startswith("provider price table")
+                or src == "local endpoint (no hosted billing)"):
+            try:
+                setattr(new, key, 0.0)
+            except (AttributeError, TypeError, ValueError):
+                pass
+            new.sources[key] = "default"
+    return new
+
+
+def _summary_rate_source(raw_source: str, billing_mode: str,
+                         rates: ResolvedRates) -> str:
+    """Map billing.resolve_rates' raw source label to the public enum."""
+    if billing_mode in (BILLING_LOCAL_GPU, BILLING_FLAT_RATE_QUOTA):
+        return RATE_SOURCE_EXPLICIT
+    s = str(raw_source or "").strip().lower()
+    if not s or s == "unknown":
+        return RATE_SOURCE_UNKNOWN
+    # Explicit profile/config sources win FIRST: a profile name may legally
+    # contain words like "unverified", "offline", "provider", "invalid" or
+    # "signed", and its explicit override must still map to `explicit`.
+    if (s.startswith(("profile '", "role profile ", "user config",
+                      "project config", "--config", "env ", "gui ", "cli ",
+                      "config"))
+            or s in ("profile", "explicit", "config")
+            or "(explicit)" in s):
+        return RATE_SOURCE_EXPLICIT
+    if s == "invalid_price" or "invalid" in s:
+        return RATE_SOURCE_UNKNOWN
+    if "unverified" in s or "host estimate" in s:
+        return RATE_SOURCE_UNKNOWN
+    if "signed" in s:
+        return RATE_SOURCE_SIGNED_CATALOG
+    if ("provider price table" in s or "provider_table" in s
+            or "builtin" in s or "offline" in s):
+        return RATE_SOURCE_BUILTIN_ESTIMATE
+    if ("models.dev" in s or "models_dev" in s or "catalog" in s
+            or "model_catalog" in s):
+        return RATE_SOURCE_MODELS_DEV
+    if s == "provider" or "provider" in s:
+        return RATE_SOURCE_PROVIDER
+    if any(tok in s for tok in ("profile", "config", "explicit", "user",
+                                "project", "role", "gui", "cli", "env ")):
+        return RATE_SOURCE_EXPLICIT
+    if rates.price_status != PRICE_STATUS_UNKNOWN:
+        return RATE_SOURCE_EXPLICIT
+    return RATE_SOURCE_UNKNOWN
+
+
+def resolve_profile_rate_summary(cfg, profile_name: str = "") -> dict[str, Any]:
+    """Read-only resolved rates + provenance for one profile.
+
+    Zero network I/O on render paths: uses :func:`resolve_rates` (which reads
+    only the local models.dev cache) plus the bundled catalog/price-table
+    metadata. Explicit ``0.0`` is a real rate and stays ``0.0``; ``None``
+    means unset. A per-host flagship fallback (Tier 3 ``unverified_host_estimate``)
+    is never exposed as a price: it returns ``rate_source="unknown"``,
+    ``verified=False``, ``unknown=True`` and ``None`` rate fields.
+
+    Local GPU/flat-rate profiles expose explicit zero rates with
+    ``billing_mode`` naming the local/flat mode (``rate_source="explicit"``,
+    ``verified=True``, ``unknown=False``).
+    """
+    prof = str(profile_name or "").strip()
+    unknown_summary = {
+        "input_per_mtok": None,
+        "output_per_mtok": None,
+        "cached_per_mtok": None,
+        "cache_write_per_mtok": None,
+        "reasoning_per_mtok": None,
+        "billing_mode": "",
+        "rate_source": RATE_SOURCE_UNKNOWN,
+        "effective_date": "",
+        "verified": False,
+        "unknown": True,
+    }
+    if prof:
+        profiles = getattr(cfg, "profiles", None)
+        active = str(getattr(cfg, "active_profile", "") or "")
+        if isinstance(profiles, dict) and prof not in profiles and prof != active:
+            return unknown_summary
+    try:
+        eff = _profile_rate_cfg(cfg, prof) if prof else cfg
+    except Exception:
+        eff = cfg
+    model = str(getattr(eff, "model", "") or "").strip()
+    base_url = str(getattr(eff, "base_url", "") or "")
+    try:
+        rates = resolve_rates(eff, wire_model=model, endpoint=base_url)
+    except Exception:
+        return unknown_summary
+
+    billing_mode = str(rates.billing_mode or "")
+    mapped = _summary_rate_source(rates.rate_source, billing_mode, rates)
+    if rates.price_status == PRICE_STATUS_UNKNOWN or mapped == RATE_SOURCE_UNKNOWN:
+        out = dict(unknown_summary)
+        out["billing_mode"] = billing_mode
+        return out
+
+    is_local_zero = billing_mode in (BILLING_LOCAL_GPU, BILLING_FLAT_RATE_QUOTA)
+    if is_local_zero:
+        inp = out_v = cached = write = 0.0
+    else:
+        inp = rates.input_per_mtok
+        out_v = rates.output_per_mtok
+        cached = rates.cached_per_mtok
+        write = rates.cache_write_per_mtok
+
+    reasoning: float | None = None
+    if is_local_zero:
+        reasoning = 0.0
+    else:
+        try:
+            rv, rexp, _rsrc, _rinv = _extract_cfg_price(
+                eff, _REASONING_PRICE_KEY, wire_model=model,
+                is_local=billing_mode == BILLING_LOCAL_GPU)
+            if rexp:
+                reasoning = rv
+        except Exception:
+            reasoning = None
+        if reasoning is None:
+            try:
+                from . import model_catalog
+                meta = model_catalog.lookup_model_meta(
+                    base_url, model, allow_fetch=False, cfg=eff)
+                if isinstance(meta, dict) and meta:
+                    reasoning = _finite_nonneg(
+                        meta.get("price_reasoning_per_mtok"))
+            except Exception:
+                reasoning = None
+
+    effective_date = ""
+    if not is_local_zero:
+        try:
+            if mapped in (RATE_SOURCE_MODELS_DEV, RATE_SOURCE_SIGNED_CATALOG):
+                from . import model_catalog
+                meta = model_catalog.lookup_model_meta(
+                    base_url, model, allow_fetch=False, cfg=eff)
+                if isinstance(meta, dict):
+                    effective_date = str(meta.get("effective_date") or "")
+            elif mapped == RATE_SOURCE_BUILTIN_ESTIMATE:
+                from . import model_catalog
+                meta = model_catalog.lookup_model_meta(
+                    base_url, model, allow_fetch=False, cfg=eff)
+                if isinstance(meta, dict) and meta:
+                    effective_date = str(meta.get("effective_date") or "")
+                if not effective_date:
+                    from . import providers as providers_mod
+                    if hasattr(providers_mod, "model_price_effective_date"):
+                        effective_date = providers_mod.model_price_effective_date(model)
+                    else:
+                        effective_date = providers_mod.BUILTIN_PRICE_EFFECTIVE_DATE
+            else:
+                effective_date = str(
+                    getattr(eff, "price_effective_date", "") or "")
+        except Exception:
+            effective_date = ""
+
+    verified = mapped in (
+        RATE_SOURCE_EXPLICIT,
+        RATE_SOURCE_PROVIDER,
+        RATE_SOURCE_SIGNED_CATALOG,
+        RATE_SOURCE_MODELS_DEV,
+    )
+    return {
+        "input_per_mtok": inp,
+        "output_per_mtok": out_v,
+        "cached_per_mtok": cached,
+        "cache_write_per_mtok": write,
+        "reasoning_per_mtok": reasoning,
+        "billing_mode": billing_mode,
+        "rate_source": mapped,
+        "effective_date": effective_date,
+        "verified": bool(verified),
+        "unknown": False,
+    }
+
+
+def _format_rate_number(value: Any) -> str:
+    if value is None:
+        return "?"
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    if not math.isfinite(n):
+        return "?"
+    if n == 0.0:
+        return "$0"
+    if n >= 0.1:
+        return f"${n:.2f}"
+    text = f"{n:.4f}".rstrip("0").rstrip(".")
+    return "$" + text
+
+
+def format_rate_label(lang: str | None = None) -> str:
+    """Localized `rates:` line prefix (English output stays `rates:`)."""
+    try:
+        from . import i18n
+        code = i18n.normalize_lang(
+            lang if lang is not None else i18n.get_current_lang())
+        if code == "en":
+            return "rates:"
+        rendered = i18n.t("tui.rates.line", lang=code,
+                          rates="\x00", source="")
+        prefix = rendered.split("\x00", 1)[0].strip()
+        return prefix or "rates:"
+    except Exception:
+        return "rates:"
+
+
+def format_rate_summary(rates: Any, lang: str | None = None) -> str:
+    """One-line rate summary for CLI/model-card rendering.
+
+    English output is byte-identical to the historical plain-ASCII format.
+    Other active languages use the existing `settings.rates.*` catalog keys.
+    """
+    try:
+        from . import i18n
+        code = i18n.normalize_lang(
+            lang if lang is not None else i18n.get_current_lang())
+    except Exception:
+        code = "en"
+    if not isinstance(rates, dict):
+        if code == "en":
+            return "Unknown / unverified"
+        from . import i18n
+        return i18n.t("settings.rates.unknown", lang=code)
+    mode = str(rates.get("billing_mode") or "")
+    source = str(rates.get("rate_source") or RATE_SOURCE_UNKNOWN)
+    if code == "en":
+        if mode == BILLING_LOCAL_GPU and rates.get("unknown") is not True:
+            return ("$0 local (billing_mode=local_gpu, source=explicit, "
+                    "verified)")
+        if rates.get("unknown") is True or source == RATE_SOURCE_UNKNOWN:
+            return "Unknown / unverified"
+        inp = _format_rate_number(rates.get("input_per_mtok"))
+        outp = _format_rate_number(rates.get("output_per_mtok"))
+        text = f"{inp} in / {outp} out per Mtok"
+        cached = rates.get("cached_per_mtok")
+        if cached is not None:
+            text += f", cached {_format_rate_number(cached)}"
+        write = rates.get("cache_write_per_mtok")
+        if write is not None:
+            text += f", cache write {_format_rate_number(write)}"
+        reasoning = rates.get("reasoning_per_mtok")
+        if reasoning is not None:
+            text += f", reasoning {_format_rate_number(reasoning)}"
+        meta = [source]
+        eff = str(rates.get("effective_date") or "").strip()
+        if eff:
+            meta.append("effective " + eff)
+        meta.append("verified" if rates.get("verified") else "unverified")
+        if mode:
+            meta.append("billing_mode=" + mode)
+        return text + " [" + ", ".join(meta) + "]"
+
+    from . import i18n
+    tr = lambda key, **kw: i18n.t(key, lang=code, **kw)  # noqa: E731
+    if mode == BILLING_LOCAL_GPU and rates.get("unknown") is not True:
+        return (
+            f"{tr('settings.rates.local')} ("
+            f"{tr('settings.rates.billing_mode', mode='local_gpu')}, "
+            f"{tr('settings.rates.src.explicit')}, "
+            f"{tr('settings.rates.verified')})")
+    if rates.get("unknown") is True or source == RATE_SOURCE_UNKNOWN:
+        return tr("settings.rates.unknown")
+    inp = _format_rate_number(rates.get("input_per_mtok"))
+    outp = _format_rate_number(rates.get("output_per_mtok"))
+    parts = [tr("settings.rates.pill.in_out", inp=inp, out=outp)]
+    cached = rates.get("cached_per_mtok")
+    if cached is not None:
+        parts.append(tr("settings.rates.pill.cached",
+                        val=_format_rate_number(cached)))
+    write = rates.get("cache_write_per_mtok")
+    if write is not None:
+        parts.append(tr("settings.rates.pill.cache_write",
+                        val=_format_rate_number(write)))
+    reasoning = rates.get("reasoning_per_mtok")
+    if reasoning is not None:
+        parts.append(tr("settings.rates.pill.reasoning",
+                        val=_format_rate_number(reasoning)))
+    text = ", ".join(parts)
+    src_key = ("settings.rates.src." + source
+               if source in RATE_SOURCE_VALUES else
+               "settings.rates.src.unknown")
+    meta = [tr(src_key)]
+    eff = str(rates.get("effective_date") or "").strip()
+    meta.append(tr("settings.rates.effective", date=eff) if eff
+                else tr("settings.rates.effective_unknown"))
+    meta.append(tr("settings.rates.verified") if rates.get("verified")
+                else tr("settings.rates.unverified"))
+    if mode:
+        meta.append(tr("settings.rates.billing_mode", mode=mode))
+    return text + " [" + ", ".join(meta) + "]"
 
 
 # ------------------------------------------------------- payload estimation
@@ -6242,14 +6699,24 @@ __all__ = [
     "create_project_ledger",
     "create_task_ledger",
     "current_ledger",
+    "RATE_SOURCE_BUILTIN_ESTIMATE",
+    "RATE_SOURCE_EXPLICIT",
+    "RATE_SOURCE_MODELS_DEV",
+    "RATE_SOURCE_PROVIDER",
+    "RATE_SOURCE_SIGNED_CATALOG",
+    "RATE_SOURCE_UNKNOWN",
+    "RATE_SOURCE_VALUES",
     "estimate_local_electricity",
     "estimate_payload_tokens",
     "export_receipt",
+    "format_rate_label",
+    "format_rate_summary",
     "micro_to_usd",
     "normalize_usage_evidence",
     "outside_control_summary",
     "quote_attempt",
     "reconcile_receipts",
+    "resolve_profile_rate_summary",
     "reconcile_totals",
     "resolve_billing_mode",
     "resolve_rates",

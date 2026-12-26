@@ -5106,7 +5106,7 @@ def _is_honesty_note(note) -> bool:
     return bool(_HONESTY_NOTE_RE.search(str(note or "")))
 
 
-def render(card: dict) -> str:
+def render(card: dict, *, cfg=None, profile_rates: dict | None = None) -> str:
     m = card.get("measured", {})
     c = card.get("choices", {})
     age = (time.time() - float(card.get("ts", 0))) / 86400
@@ -5120,6 +5120,53 @@ def render(card: dict) -> str:
     if _card_missing_temperatures(card):
         lines.append("  (calibrated before temperature recording: re-calibrate)")
     lines.append("  choices: " + ", ".join(f"{k}={v}" for k, v in c.items()))
+    # WP-9806A: visible resolved rates + provenance/effective date on the card
+    # (or explicit Unknown / unverified; $0 local for local GPU endpoints).
+    rates = profile_rates if isinstance(profile_rates, dict) \
+        else card.get("profile_rates")
+    try:
+        from . import billing
+        if not isinstance(rates, dict):
+            if cfg is not None and str(
+                    getattr(cfg, "model", "") or "") == str(
+                    card.get("model") or cfg.model or ""):
+                active = str(getattr(cfg, "active_profile", "") or "")
+                rates = billing.resolve_profile_rate_summary(cfg, active)
+            else:
+                from . import config as config_mod
+                tmp = config_mod.Config()
+                tmp.base_url = str(card.get("url")
+                                   or card.get("base_url") or "")
+                tmp.model = str(card.get("model") or "")
+                tmp.active_profile = ""
+                for key in ("price_input_per_mtok",
+                            "price_output_per_mtok",
+                            "price_cached_per_mtok",
+                            "price_cache_write_per_mtok",
+                            "price_reasoning_per_mtok"):
+                    raw = card.get(key)
+                    if raw is None:
+                        continue
+                    try:
+                        val = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if val >= 0 and val == val:
+                        setattr(tmp, key, val)
+                        tmp.sources[key] = (
+                            f"profile '{tmp.model}' (model card explicit)")
+                rates = billing.resolve_profile_rate_summary(tmp, "")
+        lines.append("  " + billing.format_rate_label() + " "
+                     + billing.format_rate_summary(rates))
+    except Exception:
+        try:
+            from . import billing as _billing_fallback
+            _rates_label = _billing_fallback.format_rate_label()
+            _rates_unknown = _billing_fallback.format_rate_summary(None)
+        except Exception:
+            _rates_label = "rates:"
+            _rates_unknown = "Unknown / unverified"
+        lines.append("  " + _rates_label + " " + _rates_unknown)
     tags = m.get("specialties") or c.get("specialties")
     if tags:
         lines.append("  specialties: " + ", ".join(tags))

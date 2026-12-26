@@ -11,7 +11,7 @@ import {
   openHostedDialog, openHostedRescan, pickedRows,
   profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
-  hcImportBody,
+  hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
 } from './views/settings_providers.js';
 import {
   MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
@@ -86,6 +86,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
     if (rev) req.expected_revision = rev;
     return req;
   }
+  function ratePill(name, extraClass) { return ratePillCtx({ data: X.data, profilesOf: file }, name, extraClass); }
   // Dual-GPU Scout + Architect pairing form state (Profiles tab).
   var PAIR = { open: false, architect: '', scout: '', starter: false,
                newName: 'scout', base: 'http://localhost:11434/v1',
@@ -818,16 +819,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
   }
   function hcImport() {
     if (HC.importing) return;
-    var sel = hcPicked();
-    if (!sel.length) return;
-    var list = sel.map(function (m) {
-      return { model: m.id,
-               profile_name: HC.name[m.id] || m.suggested_profile_name || '',
-               context_tokens: m.context_tokens || 0,
-               set_default: HC.def === m.id };
-    });
-    var bad = list.filter(function (m) { return !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(m.profile_name); });
-    if (bad.length) { PDC.toast('Profile names may use letters, digits, - and _: ' + bad.map(function (m) { return '"' + m.profile_name + '"'; }).join(', '), true); return; }
+    var list = hcImportList(hcPicked().map(function (m) {
+      return hcImportStamp({ model: m.id, profile_name: HC.name[m.id] || m.suggested_profile_name || '', context_tokens: m.context_tokens || 0, set_default: HC.def === m.id }, m); })); if (!list) return;
     HC.importing = true; hcRenderRows();
     PDC.api('/api/providers/import', hcImportBody(list)).then(function (j) {
       HC.importing = false;
@@ -886,7 +879,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         h('td', {}, cb), h('td', {}, rd), h('td', {}, name),
         h('td', { class: 'mono small-text', text: m.id, title: m.id }),
         h('td', { class: 'small-text', text: fmtCtx(ctx), title: ctx ? PDC.fmtInt(ctx) + ' tokens' : 'context window not reported' }),
-        h('td', { class: 'small-text mono', text: fmtPricePair(m), title: t('settings.hosted.price_title', null, 'estimated USD per million tokens (input / output)') }),
+        hostedPriceCell(m, fmtPricePair(m)),
         h('td', {}, m.already_imported ? h('span', { class: 'tag', text: 'already imported' }) : null)));
     });
     box.appendChild(h('div', { class: 'hp-models' },
@@ -931,7 +924,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
               n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
               n === defName ? h('span', { class: 'tag', text: 'default' }) : null,
               isImg ? h('span', { class: 'tag image', text: '\uD83C\uDFA8 image' }) : null,
-              hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null),
+              hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null, ratePill(n)),
             h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
             h('div', { class: 'prow-chips' }, calChips(cal)),
             h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'), style: 'white-space:pre-wrap;overflow-wrap:anywhere',
@@ -1302,7 +1295,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         },
           h('span', { class: 'pdrag-handle', 'aria-hidden': 'true', text: '\u22EE\u22EE' }),
           h('span', { class: 'pname grow', text: n, title: n + model }),
-          scoreChip,
+          ratePill(n), scoreChip,
           n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
           n === defName ? h('span', { class: 'tag', text: 'default' }) : null,
           h('span', { class: 'pmove-group' }, mvBtn(-1, '\u2191', 'settings.profiles.move_up', 'Move ' + n + ' up'), mvBtn(1, '\u2193', 'settings.profiles.move_down', 'Move ' + n + ' down')));
@@ -1428,7 +1421,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       result.textContent = '';
     });
     var extras = Object.keys(body).filter(function (k) {
-      return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && k.charAt(0) !== '_' && k !== 'sort_order' && k !== 'model_size_bytes';
+      return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && PRICE_KEYS.indexOf(k) < 0 && k.charAt(0) !== '_' && k !== 'sort_order' && k !== 'model_size_bytes';
     });
     var adv = h('div', { style: 'margin-top:14px' });
     if (extras.length) {
@@ -1455,7 +1448,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       calBanner = h('div', { class: 'muted small-text', style: 'margin:0 0 8px',
         text: 'Calibrated card active' + famTag + ': ' + parts.join(' \u00b7 ') + ' \u2014 leave blank below to use these calibrated values, or type a number to override.' });
     }
-    return h('div', {},
+    return h('div', {}, pricingRatesSection({ data: X.data, profilesOf: file, pending: X.pending, setPending: setPending, save: save, which: X.which }, name, body),
       h('div', { class: 'ovr-group' },
         h('div', { class: 'ovr-head' },
           h('b', { text: 'Reasoning & Execution Overrides' }),

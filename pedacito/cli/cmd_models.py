@@ -416,11 +416,19 @@ def _cmd_models_show(args) -> int:
         print("  counters are objective observations, never savings claims")
     if cfg.profiles:
         print("\nProfiles")
+        from .. import billing
         for name in sorted(cfg.profiles):
             body = cfg.profiles.get(name) or {}
             model = str(body.get("model") or cfg.model or "")
             marker = "* " if name == cfg.active_profile else "  "
             print(f"  {marker}{name:<20} {model}")
+            try:
+                rates = billing.resolve_profile_rate_summary(cfg, name)
+                print(f"      {billing.format_rate_label()} "
+                      f"{billing.format_rate_summary(rates)}")
+            except Exception:
+                print(f"      {billing.format_rate_label()} "
+                      f"{billing.format_rate_summary(None)}")
     return 0
 
 

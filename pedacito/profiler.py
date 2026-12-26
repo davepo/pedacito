@@ -2230,6 +2230,14 @@ def build_report(cfg, *, snap: dict | None = None, probe: dict | None = None,
             if key not in shown and source.startswith("auto-tune"):
                 shown[key] = source
         tuning["sources"] = shown
+    profile_rates = None
+    if cfg is not None:
+        try:
+            from . import billing
+            active = str(getattr(cfg, "active_profile", "") or "")
+            profile_rates = billing.resolve_profile_rate_summary(cfg, active)
+        except Exception:
+            profile_rates = None
     return {
         "ok": True,
         "snapshot": snap,
@@ -2248,6 +2256,7 @@ def build_report(cfg, *, snap: dict | None = None, probe: dict | None = None,
         "model": str(getattr(cfg, "model", "") or "") if cfg else "",
         "profile": str(getattr(cfg, "active_profile", "") or "") if cfg else "",
         "base_url": str(getattr(cfg, "base_url", "") or "") if cfg else "",
+        "profile_rates": profile_rates,
     }
 
 
@@ -2300,6 +2309,15 @@ def format_profile_report(report: dict) -> str:
     lines.append(f"Active model: {report.get('model') or '—'}"
                  + (f"  (profile {report.get('profile')})"
                     if report.get("profile") else ""))
+    if "profile_rates" in report:
+        try:
+            from . import billing
+            rates_text = billing.format_rate_summary(report.get("profile_rates"))
+            rates_label = billing.format_rate_label()
+        except Exception:
+            rates_text = "Unknown / unverified"
+            rates_label = "rates:"
+        lines.append(f"  {rates_label} {rates_text}")
     meta = report.get("architecture") or {}
     if meta:
         lines.append(f"  architecture source: {meta.get('source') or 'unknown'}")

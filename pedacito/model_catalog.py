@@ -29,6 +29,11 @@ CATALOG_URL = "https://models.dev/api.json"
 FETCH_TIMEOUT = 3.0
 CACHE_TTL = 24 * 3600.0
 CACHE_NAME = "model_catalog.json"
+# WP-9806A: provenance date for the bundled offline snapshot. This is the
+# effective date of the list prices captured at bundle time; a live
+# models.dev refresh records its own fetched_at date instead.
+OFFLINE_FALLBACK_DATE = "2026-12-26"
+OFFLINE_FALLBACK_PROVENANCE = "builtin_estimate"
 
 # Map URL host patterns -> models.dev provider IDs in priority order.  Patterns
 # are exact hostnames, dot-boundary suffixes (".example.com") or "*" labels;
@@ -183,6 +188,10 @@ def _extract_model_record(entry: dict) -> dict | None:
         cost.get("cache_write") if "cache_write" in cost
         else entry.get("price_cache_write_per_mtok")
     )
+    p_reasoning = _num(
+        cost.get("reasoning") if "reasoning" in cost
+        else entry.get("price_reasoning_per_mtok")
+    )
     if not (ctx or out_tok or p_in or p_out or p_cached):
         return None
     rec: dict = {
@@ -194,6 +203,8 @@ def _extract_model_record(entry: dict) -> dict | None:
     }
     if p_write > 0:
         rec["price_cache_write_per_mtok"] = p_write
+    if p_reasoning > 0:
+        rec["price_reasoning_per_mtok"] = p_reasoning
     return rec
 
 
@@ -426,6 +437,31 @@ _OFFLINE_FALLBACK_INDEX: dict[str, dict] = {
                                    "price_input_per_mtok": 0.55,
                                    "price_cached_per_mtok": 0.14,
                                    "price_output_per_mtok": 2.19},
+    # WP-9806A: DeepSeek Flash vs Pro are distinct rates. Keep these rows
+    # separate from the bare v4/v4.1 family roots and from each other.
+    "deepseek|deepseek-flash": {"context_tokens": 131072, "output_tokens": 16384,
+                                "price_input_per_mtok": 0.15,
+                                "price_cached_per_mtok": 0.003,
+                                "price_output_per_mtok": 0.60},
+    "deepseek|deepseek-v4.1-flash": {"context_tokens": 131072,
+                                     "output_tokens": 16384,
+                                     "price_input_per_mtok": 0.15,
+                                     "price_cached_per_mtok": 0.003,
+                                     "price_output_per_mtok": 0.60},
+    "deepseek|deepseek-v4-flash": {"context_tokens": 131072,
+                                   "output_tokens": 16384,
+                                   "price_input_per_mtok": 0.15,
+                                   "price_cached_per_mtok": 0.003,
+                                   "price_output_per_mtok": 0.60},
+    "deepseek|deepseek-v4-pro": {"context_tokens": 131072,
+                                 "output_tokens": 16384,
+                                 "price_input_per_mtok": 0.66,
+                                 "price_cached_per_mtok": 0.022,
+                                 "price_output_per_mtok": 1.98},
+    "deepseek|deepseek-pro": {"context_tokens": 131072, "output_tokens": 16384,
+                              "price_input_per_mtok": 0.66,
+                              "price_cached_per_mtok": 0.022,
+                              "price_output_per_mtok": 1.98},
     "mistral|mistral-large-latest": {"context_tokens": 131072, "output_tokens": 8192,
                                      "price_input_per_mtok": 2.0,
                                      "price_cached_per_mtok": 0.2,
@@ -465,6 +501,12 @@ _OFFLINE_FALLBACK_INDEX: dict[str, dict] = {
                                      "price_cached_per_mtok": 0.059,
                                      "price_output_per_mtok": 0.79},
 }
+
+# Every bundled row carries the same provenance metadata so callers can show
+# an effective date and label the source as the built-in estimate.
+for _fallback_rec in _OFFLINE_FALLBACK_INDEX.values():
+    _fallback_rec.setdefault("effective_date", OFFLINE_FALLBACK_DATE)
+    _fallback_rec.setdefault("provenance", OFFLINE_FALLBACK_PROVENANCE)
 
 
 def offline_fallback_index() -> dict[str, dict]:
@@ -515,6 +557,33 @@ def update_catalog(cfg=None, *, force: bool = False,
     return out
 
 
+def _decorate_catalog_hit(rec: dict, cache: dict) -> dict:
+    """Attach lookup provenance/effective date without mutating the cache."""
+    out = dict(rec)
+    cache_source = str(cache.get("source") or "models.dev").strip().lower()
+    own_source = str(out.get("source") or "").strip().lower()
+    provenance = str(out.get("provenance") or "").strip().lower()
+    if own_source.startswith("signed") or cache_source.startswith("signed"):
+        source = "signed_catalog"
+    elif (cache_source == "offline-fallback"
+          or provenance in ("builtin_estimate", "offline-fallback")):
+        source = "offline-fallback"
+    else:
+        source = "models.dev"
+    out["source"] = source
+    if not str(out.get("effective_date") or "").strip():
+        if source == "offline-fallback":
+            out["effective_date"] = OFFLINE_FALLBACK_DATE
+        else:
+            fetched = cache.get("fetched_at")
+            try:
+                out["effective_date"] = time.strftime(
+                    "%Y-%m-%d", time.gmtime(float(fetched)))
+            except (TypeError, ValueError, OSError):
+                out["effective_date"] = ""
+    return out
+
+
 def lookup_model_meta(
     base_url: str,
     model: str,
@@ -523,6 +592,10 @@ def lookup_model_meta(
     cfg=None,
 ) -> dict:
     """Look up cached model metadata (context window, output limit, pricing).
+
+    Lookup is exact/alias-normalized (never greedy substring): a variant such
+    as ``deepseek-v4-pro`` or ``deepseek-v4.1-flash`` can only match its own
+    row, never a bare family root like ``deepseek-v4`` / ``deepseek-v4.1``.
 
     Never performs network I/O unless ``allow_fetch=True``, ``base_url`` is a
     non-local hosted endpoint, ``auto_refresh_model_catalog`` is enabled, and
@@ -548,13 +621,15 @@ def lookup_model_meta(
     pids = list(provider_ids_for_base_url(base_url))
     # If model has an org/vendor prefix (e.g. "anthropic/claude-sonnet-4-5" on
     # OpenRouter), check the endpoint provider first, then fall back to the
-    # vendor prefix + bare model name.
+    # vendor prefix + bare model name. `_candidate_model_ids` strips tags and
+    # date suffixes while keeping variant suffixes (-flash/-pro/-mini/...)
+    # distinct, so the exact key lookup is already most-specific-first.
     candidates = _candidate_model_ids(norm)
     for pid in pids:
         for cand in candidates:
             hit = index.get(f"{pid}|{cand}")
             if isinstance(hit, dict):
-                return dict(hit)
+                return _decorate_catalog_hit(hit, cache)
 
     if "/" in norm:
         vendor, bare = norm.split("/", 1)
@@ -562,9 +637,9 @@ def lookup_model_meta(
             for pid in pids:
                 hit = index.get(f"{pid}|{cand}")
                 if isinstance(hit, dict):
-                    return dict(hit)
+                    return _decorate_catalog_hit(hit, cache)
             hit = index.get(f"{vendor}|{cand}")
             if isinstance(hit, dict):
-                return dict(hit)
+                return _decorate_catalog_hit(hit, cache)
 
     return {}

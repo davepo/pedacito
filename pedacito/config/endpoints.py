@@ -45,7 +45,8 @@ def _hostname(base_url: str) -> str:
 
 
 _PRICE_FIELDS = ("price_input_per_mtok", "price_output_per_mtok",
-                 "price_cached_per_mtok", "price_cache_write_per_mtok")
+                 "price_cached_per_mtok", "price_cache_write_per_mtok",
+                 "price_reasoning_per_mtok")
 
 
 def fill_default_prices(cfg: Config) -> None:
@@ -59,11 +60,27 @@ def fill_default_prices(cfg: Config) -> None:
         return
     try:
         from .. import providers as providers_mod
-        prices = providers_mod.default_prices(cfg.base_url, cfg.model)
+        if hasattr(providers_mod, "default_prices_with_meta"):
+            prices, source, meta = providers_mod.default_prices_with_meta(
+                cfg.base_url, cfg.model)
+        else:
+            prices = providers_mod.default_prices(cfg.base_url, cfg.model)
+            source = "builtin" if prices else ""
+            meta = {}
     except Exception:
+        return
+    # WP-9806A: a host-only Tier-3 fallback is an unverified estimate, not a
+    # model price. Never stamp it onto the config as if it were known/exact.
+    if source == "unverified_host_estimate" or (
+            isinstance(meta, dict) and meta.get("unverified_host_estimate")):
+        return
+    if not prices:
         return
     host = _hostname(cfg.base_url)
     for key, value in prices.items():
+        if key == "price_reasoning_per_mtok" and not hasattr(
+                cfg, "price_reasoning_per_mtok"):
+            continue
         setattr(cfg, key, float(value))
         cfg.sources[key] = (
             f"provider price table ({host or cfg.model}); "

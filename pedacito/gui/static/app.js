@@ -204,7 +204,7 @@ PDC.FALLBACK_PROVIDER_CATALOG = [
   { id: 'deepseek', label: 'DeepSeek', provider: 'openai',
     base_url: 'https://api.deepseek.com/v1', api_key_env: 'DEEPSEEK_API_KEY',
     suggest: 'deepseek', context_tokens: 128000,
-    models: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4', 'deepseek-v4-flash'] },
+    models: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4', 'deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-pro'] },
   { id: 'qwen', label: 'Qwen (DashScope)', provider: 'openai',
     base_url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
     api_key_env: 'DASHSCOPE_API_KEY', suggest: 'qwen', context_tokens: 256000,

@@ -752,6 +752,380 @@ function fmtPricePair(m) {
   return fmtPrice(pin) + ' / ' + fmtPrice(pout);
 }
 
+// ----- WP-9806A: shared model-rate formatting --------------------------------
+// A rate renders only when it is a real number: an explicit 0.0 is a valid
+// price, while null/undefined/'' mean "unknown" and must never show as $0.
+function isRateNum(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return false;
+  const n = Number(v);
+  return Number.isFinite(n);
+}
+
+function fmtRate(v) {
+  if (!isRateNum(v)) return '\u2014';
+  const n = Number(v);
+  // Mirror billing._format_rate_number so GUI/TUI/CLI agree: 2 decimals at
+  // or above $0.10, 4-significant decimals below with trailing zeros
+  // stripped ($0.15, $0.60, $0.003, $0.0001; explicit zero stays $0).
+  if (n === 0) return '$0';
+  if (n >= 0.1) return '$' + n.toFixed(2);
+  return '$' + n.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+const RATE_SOURCES = ['explicit', 'provider', 'signed_catalog', 'models_dev',
+  'builtin_estimate', 'unknown', 'flat_rate_quota'];
+
+function rateSourceLabel(src) {
+  src = String(src || '');
+  // Backend resolver aliases (WP-9806A Slice 4A): a config override is the
+  // user's explicit rate; a local GPU endpoint is free, not unverified.
+  if (src === 'config') src = 'explicit';
+  if (src === 'local_gpu') return t('settings.rates.local', null, '$0 local');
+  if (src === 'unverified_host_estimate') src = 'unknown';
+  if (RATE_SOURCES.indexOf(src) < 0) return src || t('settings.rates.src.unknown', null, 'unverified');
+  return t('settings.rates.src.' + src, null, 'unverified');
+}
+
+function rateVerifiedFlag(rates) {
+  if (rates.verified !== undefined && rates.verified !== null) return !!rates.verified;
+  const pstat = String(rates.price_status || '').toLowerCase();
+  if (pstat) return pstat !== 'unknown';
+  return false;
+}
+
+function rateProvenanceTitle(rates) {
+  const src = String((rates && rates.rate_source) || '');
+  const aliased = src === 'unverified_host_estimate' ? 'unknown' : src;
+  const srcLabel = rateSourceLabel(src);
+  const parts = [srcLabel];
+  const eff = String((rates && rates.effective_date) || '').trim();
+  parts.push(eff
+    ? t('settings.rates.effective', { date: eff }, 'effective ' + eff)
+    : t('settings.rates.effective_unknown', null, 'no effective date'));
+  const verified = rateVerifiedFlag(rates || {});
+  // Don't repeat "unverified" when the source label already says it.
+  if (verified || (aliased !== 'unknown'
+      && srcLabel !== t('settings.rates.unverified', null, 'unverified'))) {
+    parts.push(verified ? t('settings.rates.verified', null, 'verified')
+      : t('settings.rates.unverified', null, 'unverified'));
+  }
+  const mode = String((rates && rates.billing_mode) || '').trim();
+  if (mode) {
+    parts.push(t('settings.rates.billing_mode', { mode: mode }, 'billing mode ' + mode));
+  }
+  return parts.join(' \u00b7 ');
+}
+
+// Compact one-line rate summary for pills/chips, shared by Discovery model
+// cards, the Profiles list and the profile editor. `isLocal` marks a local
+// GPU/server endpoint: its zero rates read as "$0 local", never "unknown".
+function rateSummary(rates, isLocal) {
+  const localText = t('settings.rates.local', null, '$0 local');
+  const unknownText = t('settings.rates.unknown', null, 'Unknown / unverified');
+  if (!rates || typeof rates !== 'object' || Array.isArray(rates)) {
+    return {
+      text: isLocal ? localText : t('settings.rates.unknown_rate', null, 'Unknown rate'),
+      title: isLocal
+        ? t('settings.rates.local_title', null, 'Local server: no per-token billing.')
+        : t('settings.rates.unknown_title', null, 'No verified rate is known for this model.'),
+      unknown: !isLocal, local: !!isLocal,
+    };
+  }
+  const source = String(rates.rate_source || '');
+  const mode = String(rates.billing_mode || '');
+  // A local GPU endpoint is free, never "unknown": the Slice 4A contract
+  // resolves it as billing_mode="local_gpu" with rate_source="explicit" and
+  // all-zero rates, which must still read "$0 local" (not "$0 / $0 /Mtok").
+  // A flat-rate quota keeps its explicit zero shown as a real rate.
+  if (mode === 'local_gpu' || source === 'local_gpu') {
+    return { text: localText, title: rateProvenanceTitle(rates), unknown: false, local: true };
+  }
+  const explicit = source === 'explicit' || source === 'config'
+    || source === 'flat_rate_quota';
+  const statusUnknown = rates.unknown === true
+    || String(rates.price_status || '').toLowerCase() === 'unknown';
+  const unverified = (statusUnknown && !explicit)
+    || source === 'unverified_host_estimate';
+  const inp = isRateNum(rates.input_per_mtok) ? Number(rates.input_per_mtok) : null;
+  const out = isRateNum(rates.output_per_mtok) ? Number(rates.output_per_mtok) : null;
+  const cached = isRateNum(rates.cached_per_mtok) ? Number(rates.cached_per_mtok) : null;
+  const write = isRateNum(rates.cache_write_per_mtok) ? Number(rates.cache_write_per_mtok) : null;
+  const reasoning = isRateNum(rates.reasoning_per_mtok) ? Number(rates.reasoning_per_mtok) : null;
+  if (unverified || (inp === null && out === null)) {
+    if (isLocal && !unverified && inp === null && out === null) {
+      return { text: localText, title: rateProvenanceTitle(rates), unknown: false, local: true };
+    }
+    return { text: unknownText, title: rateProvenanceTitle(rates), unknown: true, local: false };
+  }
+  let text = t('settings.rates.pill.in_out', { inp: fmtRate(inp), out: fmtRate(out) },
+    fmtRate(inp) + ' / ' + fmtRate(out) + ' /Mtok');
+  if (cached !== null) {
+    text += ' \u00b7 ' + t('settings.rates.pill.cached', { val: fmtRate(cached) },
+      'cached ' + fmtRate(cached));
+  }
+  if (write !== null) {
+    text += ' \u00b7 ' + t('settings.rates.pill.cache_write', { val: fmtRate(write) },
+      'cache write ' + fmtRate(write));
+  }
+  if (reasoning !== null) {
+    text += ' \u00b7 ' + t('settings.rates.pill.reasoning', { val: fmtRate(reasoning) },
+      'reasoning ' + fmtRate(reasoning));
+  }
+  return { text: text, title: rateProvenanceTitle(rates), unknown: false, local: false };
+}
+
+// Hosted-import preview rows (probe response): a row only reads as
+// "provider-reported (verified)" under the STRICT Slice 4A contract
+// (rate_source === "provider" && verified === true && !unknown). A row can
+// carry meta_source="provider" (any /models metadata) while its pricing fell
+// back to the unverified built-in estimate — that must never be labeled or
+// persisted as a provider quote (WP-9806A, Slice 4D P1 fix).
+function hostedVerifiedProvider(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (m.unverified_host_estimate === true || m.unknown === true) return false;
+  return String(m.rate_source || '').trim() === 'provider'
+    && m.verified === true;
+}
+
+function hostedRateSummary(m) {
+  const src = String((m && m.rate_source) || '').trim();
+  const verifiedProvider = hostedVerifiedProvider(m);
+  const unknownRow = (m && (m.unknown === true
+    || m.unverified_host_estimate === true))
+    || src === 'unknown' || src === 'unverified_host_estimate';
+  const inp = isRateNum(m && m.price_input_per_mtok) ? Number(m.price_input_per_mtok) : null;
+  const out = isRateNum(m && m.price_output_per_mtok) ? Number(m.price_output_per_mtok) : null;
+  const cached = isRateNum(m && m.price_cached_per_mtok) ? Number(m.price_cached_per_mtok) : null;
+  // No price at all, or only an all-zero unverified estimate: both read as
+  // Unknown / unverified (a provider-reported explicit zero still shows).
+  const noPrice = (inp === null && out === null)
+    || (!verifiedProvider && src !== 'signed_catalog' && src !== 'models_dev'
+      && inp === 0 && out === 0);
+  if (unknownRow || noPrice) {
+    return {
+      text: t('settings.rates.unknown', null, 'Unknown / unverified'),
+      title: t('settings.hosted.price_unknown_title', null,
+        'No provider-reported or catalog price for this model yet \u2014 it imports as Unknown / unverified.'),
+      unknown: true,
+    };
+  }
+  let text = t('settings.rates.pill.in_out', { inp: fmtRate(inp), out: fmtRate(out) },
+    fmtRate(inp) + ' / ' + fmtRate(out) + ' /Mtok');
+  if (cached !== null) {
+    text += ' \u00b7 ' + t('settings.rates.pill.cached', { val: fmtRate(cached) },
+      'cached ' + fmtRate(cached));
+  }
+  // Only a verified provider quote reads "verified — persisted at import";
+  // catalog rows stay catalog-provenance and everything else (builtin
+  // estimate, legacy rows without rate_source) stays explicitly unverified.
+  const title = verifiedProvider
+    ? t('settings.hosted.price_provider_title', null,
+      'Provider-reported price (verified) \u2014 persisted at import.')
+    : (src === 'signed_catalog' || src === 'models_dev' || src === 'catalog')
+      ? t('settings.hosted.price_catalog_title', null, 'Offline catalog price.')
+      : t('settings.hosted.price_estimate_title', null,
+        'Built-in per-host estimate (unverified) \u2014 never persisted as a price override.');
+  return { text: text, title: title, unknown: false, verified: verifiedProvider };
+}
+
+// Verified provider-reported prices worth persisting at import (WP-9806A):
+// ONLY the strict provider/verified/!unknown contract qualifies. Catalog and
+// built-in per-host estimates are never forwarded as user price overrides.
+const IMPORT_PRICE_FIELDS = ['price_input_per_mtok', 'price_output_per_mtok',
+  'price_cached_per_mtok', 'price_cache_write_per_mtok', 'price_reasoning_per_mtok'];
+
+function verifiedImportPrices(m) {
+  if (!hostedVerifiedProvider(m)) return null;
+  const out = {};
+  IMPORT_PRICE_FIELDS.forEach(function (k) {
+    if (isRateNum(m[k])) out[k] = Number(m[k]);
+  });
+  return Object.keys(out).length ? out : null;
+}
+
+// --- WP-9806A: Pricing & Rates profile-editor panel (moved from settings.js)
+// `ctx` carries the settings.js-scoped state this panel reads/writes:
+// {data, profilesOf, pending, setPending, save, which}. Behavior, DOM and
+// i18n keys are identical to the previous in-settings.js implementation.
+const PRICE_FIELDS = [
+  ['input_per_mtok', 'settings.rates.field.input', 'Input $/Mtok'],
+  ['output_per_mtok', 'settings.rates.field.output', 'Output $/Mtok'],
+  ['cached_per_mtok', 'settings.rates.field.cached_read', 'Cache read $/Mtok'],
+  ['cache_write_per_mtok', 'settings.rates.field.cache_write', 'Cache write $/Mtok'],
+  ['reasoning_per_mtok', 'settings.rates.field.reasoning', 'Reasoning $/Mtok'],
+];
+// Editable per-profile price override keys (persisted in the profile table by
+// /api/settings/set; "Reset to catalog" removes them again).
+const PRICE_KEYS = PRICE_FIELDS.map(function (f) { return 'price_' + f[0]; });
+
+// Explicit price overrides stored on the profile are always verified rates:
+// a resolved `profile_rates` object (Slice 4A backend contract) wins, then a
+// `profile_rates` block on the profile body, then the raw price_* overrides
+// (remapped to the resolver's field names so rateSummary can read them).
+function ratesFromBody(body) {
+  body = body || {};
+  const out = {};
+  PRICE_FIELDS.forEach(function (f) {
+    const v = body['price_' + f[0]];
+    if (isRateNum(v)) out[f[0]] = Number(v);
+  });
+  if (!Object.keys(out).length) return null;
+  out.rate_source = 'explicit';
+  out.verified = true;
+  return out;
+}
+
+function profileBody(ctx, name) {
+  return (((ctx.profilesOf() || {}).profiles || {})[name]) || {};
+}
+
+function profileIsHosted(ctx, name) {
+  const body = profileBody(ctx, name);
+  const cal = ((ctx.data && ctx.data.calibration) || {})[name] || {};
+  return !!(cal.is_hosted || String(body.tier || '').toLowerCase() === 'hosted');
+}
+
+function getProfileRates(ctx, name) {
+  if (!name) return null;
+  const d = ctx.data || {};
+  const map = d.profile_rates;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    const r = map[name];
+    if (r && typeof r === 'object' && !Array.isArray(r)) return r;
+  }
+  const cal = (d.calibration || {})[name];
+  if (cal && cal.profile_rates && typeof cal.profile_rates === 'object') return cal.profile_rates;
+  const body = profileBody(ctx, name);
+  if (body.profile_rates && typeof body.profile_rates === 'object') return body.profile_rates;
+  return ratesFromBody(body);
+}
+
+function ratePillCtx(ctx, name, extraClass) {
+  const summary = rateSummary(getProfileRates(ctx, name), !profileIsHosted(ctx, name));
+  return h('span', {
+    class: 'rate-pill' + (summary.unknown ? ' unknown' : '')
+      + (summary.local ? ' local' : '') + (extraClass ? ' ' + extraClass : ''),
+    text: summary.text, title: summary.title,
+  });
+}
+
+// Hosted-import dialog price cell: preview pill + provenance tooltip.
+// `legacyText` is the caller's pre-WP-9806A `$in / $out` fallback for old
+// probe payloads that carried no rate metadata at all.
+function hostedPriceCell(m, legacyText) {
+  const rate = hostedRateSummary(m);
+  return h('td', {
+    class: 'small-text mono' + (rate.unknown ? ' muted' : ''),
+    text: rate.text || legacyText || fmtPricePair(m), title: rate.title,
+  });
+}
+
+// hcImport: stamp verified provider prices onto one import item (strict 4D
+// contract inside verifiedImportPrices; unverified rows stay untouched) ...
+function hcImportStamp(item, m) {
+  const prices = verifiedImportPrices(m);
+  if (prices) {
+    Object.assign(item, prices, {
+      rate_source: 'provider',
+      price_verified: true,
+      price_meta_source: String(m.meta_source || 'provider'),
+    });
+  }
+  return item;
+}
+
+// ... and validate the mapped list's profile names (null + toast when any
+// name is invalid or the selection is empty).
+function hcImportList(list) {
+  list = list || [];
+  const bad = list.filter(function (m) {
+    return !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(m.profile_name);
+  });
+  if (bad.length) {
+    PDC.toast('Profile names may use letters, digits, - and _: '
+      + bad.map(function (m) { return '"' + m.profile_name + '"'; }).join(', '), true);
+    return null;
+  }
+  return list.length ? list : null;
+}
+
+function pricingRatesSection(ctx, name, body) {
+  const rates = getProfileRates(ctx, name);
+  const summary = rateSummary(rates, !profileIsHosted(ctx, name));
+  const box = h('div', { class: 'ovr-group' });
+  box.appendChild(h('div', { class: 'ovr-head' },
+    h('b', { text: t('settings.rates.title', null, 'Pricing & Rates') }),
+    h('span', {
+      class: 'rate-pill' + (summary.unknown ? ' unknown' : '') + (summary.local ? ' local' : ''),
+      text: summary.text, title: summary.title,
+    })));
+  box.appendChild(h('div', { class: 'muted small-text', style: 'margin:0 0 6px',
+    text: t('settings.rates.hint', null,
+      'Resolved from your overrides, the provider, or the offline catalog. '
+      + 'Blank price fields below use the resolved rate; type a number to override it.') }));
+  const grid = h('div', { class: 'rates-grid' });
+  PRICE_FIELDS.forEach(function (spec) {
+    const resolved = rates && isRateNum(rates[spec[0]]) ? fmtRate(rates[spec[0]]) : null;
+    // Cache write / reasoning show only when the backend resolved a value
+    // (applicable models only); input/output always show.
+    if (!resolved && spec[0] !== 'input_per_mtok' && spec[0] !== 'output_per_mtok') return;
+    grid.appendChild(h('div', { class: 'rate-row' },
+      h('span', { class: 'rate-name', text: t(spec[1], null, spec[2]) }),
+      h('span', { class: 'mono rate-resolved', text: resolved || t('settings.rates.unknown_rate', null, 'Unknown rate') })));
+  });
+  grid.appendChild(h('div', { class: 'rate-row rate-meta' },
+    h('span', { class: 'rate-name', text: t('settings.rates.source_label', null, 'Source') + ':' }),
+    h('span', { class: 'rate-provenance', text: rates && typeof rates === 'object'
+      ? rateProvenanceTitle(rates) : t('settings.rates.unknown', null, 'Unknown / unverified') })));
+  box.appendChild(grid);
+  const inputs = h('div', { class: 'rates-overrides' });
+  PRICE_FIELDS.forEach(function (spec) {
+    const key = 'price_' + spec[0];
+    const pend = ctx.pending[key];
+    const cur = pend !== undefined ? (pend === null ? '' : String(pend))
+      : (isRateNum(body[key]) ? String(body[key]) : '');
+    const inp = h('input', {
+      type: 'number', min: '0', step: 'any', value: cur,
+      placeholder: rates && isRateNum(rates[spec[0]]) ? fmtRate(rates[spec[0]]).replace('$', '') : '',
+      'data-setting-key': key, autocomplete: 'off', spellcheck: false,
+    });
+    inp.addEventListener('change', function () {
+      const raw = String(inp.value).trim();
+      if (!raw) { ctx.setPending(key, null); return; }
+      const n = Number(raw);
+      if (!isFinite(n) || n < 0) {
+        PDC.toast(t('settings.rates.invalid', { value: raw },
+          '"' + raw + '" is not a valid $/Mtok price.'), true);
+        inp.value = cur;
+        ctx.setPending(key, undefined);
+        return;
+      }
+      ctx.setPending(key, n);
+    });
+    inputs.appendChild(h('div', { class: 'rate-row' },
+      h('label', { class: 'rate-name', text: t(spec[1], null, spec[2]) }),
+      inp));
+  });
+  box.appendChild(inputs);
+  box.appendChild(h('div', { class: 'row', style: 'margin-top:8px' },
+    h('button', {
+      class: 'small',
+      text: t('settings.rates.reset', null, 'Reset to catalog'),
+      title: t('settings.rates.reset_title', null,
+        'Clear your price overrides so the resolved provider/catalog rate applies again'),
+      onclick: function () {
+        ctx.save({ file: ctx.which, profile: name, changes: {}, removes: PRICE_KEYS.slice() },
+          '/api/settings/set',
+          t('settings.rates.reset_done', null,
+            'Price overrides cleared \u2014 the resolved catalog rate applies again.'));
+      },
+    }),
+    h('span', { class: 'muted small-text grow',
+      text: t('settings.rates.override_hint', null,
+        'Overrides persist as price_* keys on this profile; Reset to catalog removes them.') })));
+  return box;
+}
+
 function profileCalibrating(name) {
   const job = PDC.S && PDC.S.status && PDC.S.status.job;
   if (!job || job.kind !== 'calibrate') return false;
@@ -1780,4 +2154,8 @@ export {
   loadPresets, loadUpdateState, normUrl, openHostedDialog, openHostedRescan,
   pickedRows, profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
   wizard, importKeepDefaultControl, hostedRescanButton, hcImportBody,
+  isRateNum, rateSummary, hostedRateSummary, verifiedImportPrices,
+  fmtRate, rateSourceLabel, rateProvenanceTitle,
+  PRICE_KEYS, ratePillCtx, pricingRatesSection, hostedPriceCell,
+  hcImportStamp, hcImportList,
 };

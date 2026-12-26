@@ -1003,6 +1003,9 @@ class Config:
     # Cache-write tokens (explicit prompt caching) are billed separately from
     # cache reads on Anthropic/DashScope-style providers.
     price_cache_write_per_mtok: float = 0.0
+    # Optional USD per million reasoning tokens, sourced and verified like the
+    # other price_* fields (0.0 = unset unless explicitly configured).
+    price_reasoning_per_mtok: float = 0.0
     # Strict (reservation-based) cost cap: when True, `max_cost` is enforced by
     # reserving a conservative maximum from KNOWN pricing/output bound before
     # every billable call and refusing unknown pricing, unknown usage, or

@@ -66,6 +66,110 @@ for _prefix, _completion in (("/as", "/ask "),
                              ("/ag", "/agents ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
+
+# --- WP-9806A: shared rate formatting (TUI side) ------------------------------
+# A rate renders only for a real number: an explicit 0.0 is a valid price,
+# while None/'' mean "unknown" and must never read as $0.
+_RATE_SOURCES = ("explicit", "provider", "signed_catalog", "models_dev",
+                 "builtin_estimate", "unknown", "flat_rate_quota")
+
+
+def _rate_num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _fmt_rate(value) -> str:
+    n = _rate_num(value)
+    if n is None:
+        return "\u2014"
+    # Mirror billing._format_rate_number so GUI/TUI/CLI agree: 2 decimals at
+    # or above $0.10, 4-significant decimals below with trailing zeros
+    # stripped ($0.15, $0.60, $0.003, $0.0001; explicit zero stays $0).
+    if n == 0.0:
+        return "$0"
+    if n >= 0.1:
+        return f"${n:.2f}"
+    text = f"{n:.4f}".rstrip("0").rstrip(".")
+    return "$" + text
+
+
+def _rates_summary_text(rates, local: bool, tr) -> str:
+    """Compact `in / out /Mtok · cached $x` summary, or the explicit
+    Unknown/unverified / `$0 local` placeholder (WP-9806A)."""
+    local_txt = tr("settings.rates.local")
+    unknown_txt = tr("settings.rates.unknown")
+    if not isinstance(rates, dict):
+        return local_txt if local else tr("settings.rates.unknown_rate")
+    source = str(rates.get("rate_source") or "")
+    mode = str(rates.get("billing_mode") or "")
+    # A local GPU endpoint is free, never "unknown": the Slice 4A contract
+    # resolves it as billing_mode="local_gpu" with rate_source="explicit" and
+    # all-zero rates, which must still read "$0 local" (not "$0 / $0 /Mtok").
+    # A flat-rate quota keeps its explicit zero shown as a real rate.
+    if source == "local_gpu" or mode == "local_gpu":
+        return local_txt
+    explicit = source in ("explicit", "config", "flat_rate_quota")
+    status_unknown = (rates.get("unknown") is True
+                      or str(rates.get("price_status") or "").lower() == "unknown")
+    unverified = ((status_unknown and not explicit)
+                  or source == "unverified_host_estimate")
+    inp = _rate_num(rates.get("input_per_mtok"))
+    out = _rate_num(rates.get("output_per_mtok"))
+    cached = _rate_num(rates.get("cached_per_mtok"))
+    if unverified or (inp is None and out is None):
+        if local and not unverified and inp is None and out is None:
+            return local_txt
+        return unknown_txt
+    text = tr("settings.rates.pill.in_out", inp=_fmt_rate(inp),
+              out=_fmt_rate(out))
+    if cached is not None:
+        text += " \u00b7 " + tr("settings.rates.pill.cached",
+                               val=_fmt_rate(cached))
+    return text
+
+
+def _rates_verified(rates) -> bool:
+    if rates.get("verified") is not None:
+        return bool(rates["verified"])
+    pstat = str(rates.get("price_status") or "").lower()
+    if pstat:
+        return pstat != "unknown"
+    return False
+
+
+def _rates_provenance_text(rates, tr) -> str:
+    if not isinstance(rates, dict):
+        return tr("settings.rates.unknown")
+    source = str(rates.get("rate_source") or "")
+    # Backend resolver aliases (WP-9806A Slice 4A): a config override is the
+    # user's explicit rate; a local GPU endpoint is free, not unverified.
+    if source == "config":
+        source = "explicit"
+    if source == "local_gpu":
+        return tr("settings.rates.local")
+    if source == "unverified_host_estimate":
+        source = "unknown"
+    src_key = ("settings.rates.src." + source if source in _RATE_SOURCES
+               else "")
+    src_label = tr(src_key) if src_key else (
+        source or tr("settings.rates.src.unknown"))
+    parts = [src_label]
+    eff = str(rates.get("effective_date") or "").strip()
+    parts.append(tr("settings.rates.effective", date=eff) if eff
+                 else tr("settings.rates.effective_unknown"))
+    verified = _rates_verified(rates)
+    # Don't repeat "unverified" when the source label already says it.
+    if verified or (source != "unknown"
+                    and src_label != tr("settings.rates.unverified")):
+        parts.append(tr("settings.rates.verified") if verified
+                     else tr("settings.rates.unverified"))
+    mode = str(rates.get("billing_mode") or "").strip()
+    if mode:
+        parts.append(tr("settings.rates.billing_mode", mode=mode))
+    return " \u00b7 ".join(parts)
+
 HELP_TEXT = """\
 Pedacito TUI commands
   /help                     this list and the keyboard shortcuts
@@ -3786,11 +3890,54 @@ class CommandsMixin:
                 status += " !"
             meta.append(f"status {status}")
             lines.append("  " + " \u00b7 ".join(meta))
+            # WP-9806A: visible per-token rates + provenance on every row
+            # (explicit "Unknown / unverified" when nothing resolved, "$0
+            # local" for local GPU endpoints).
+            rates = p.get("profile_rates")
+            lines.append("  " + self._profile_rates_line(
+                rates,
+                hosted=bool(p.get("is_hosted")),
+                tier=str(p.get("tier") or "")))
             tags = ", ".join(p.get("specialties") or ()) or "-"
             lines.append(f"  specialties: {tags}")
             for warning in p.get("warnings") or ():
                 lines.append(
                     f"  ! {profiles_mod._compact_warning(warning)}")
+        return "\n".join(lines)
+
+    def _profile_rates_line(self, rates, *, hosted: bool = False,
+                            tier: str = "") -> str:
+        """`/profiles` one-liner: resolved rates + provenance/effective date
+        (WP-9806A). Local GPU endpoints read "$0 local"; a missing or
+        unverified resolution reads "Unknown / unverified"."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(key, lang=lang, **kw)  # noqa: E731
+        local = (not hosted) and tier != "hosted"
+        summary = _rates_summary_text(rates, local, tr)
+        provenance = _rates_provenance_text(rates, tr)
+        return tr("tui.rates.line", rates=summary, source=provenance)
+
+    def _profile_rates_block(self, rates) -> str:
+        """`/profile show` Pricing & Rates block: the same resolved rates the
+        GUI editor shows, plus the provenance/effective date and a hint that
+        `price_*` overrides can pin or clear the rates (WP-9806A)."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(key, lang=lang, **kw)  # noqa: E731
+        name = str(getattr(self.cfg, "active_profile", "") or "")
+        hosted = False
+        try:
+            hosted = bool(roles_mod.profile_is_hosted(self.cfg, name)) \
+                if name else False
+        except Exception:
+            hosted = False
+        local = not hosted
+        lines = [
+            tr("tui.profile.rates_title"),
+            "  " + tr("tui.rates.line",
+                      rates=_rates_summary_text(rates, local, tr),
+                      source=_rates_provenance_text(rates, tr)),
+            "  " + tr("tui.profile.rates_hint"),
+        ]
         return "\n".join(lines)
 
     def _profiles(self, arg: str) -> None:
@@ -4657,6 +4804,9 @@ class CommandsMixin:
                 report = profiler.build_report(self.cfg, probe=probe,
                                                fetch_metadata=True)
                 self._append(profiler.format_profile_report(report), "system")
+                rates = (report.get("profile_rates")
+                         if isinstance(report, dict) else None)
+                self._append(self._profile_rates_block(rates), "system")
             # WP-9107: a local speed probe is a blocking LLM round-trip; run it
             # on the cancellable worker thread.
             self._run_heavy(work)
@@ -4664,6 +4814,9 @@ class CommandsMixin:
         report = profiler.build_report(self.cfg, probe=probe,
                                        fetch_metadata=True)
         self._append(profiler.format_profile_report(report), "system")
+        # WP-9806A: the same Pricing & Rates block the GUI editor shows.
+        rates = report.get("profile_rates") if isinstance(report, dict) else None
+        self._append(self._profile_rates_block(rates), "system")
 
     # --- servers -----------------------------------------------------------
     def _servers(self, arg: str = "") -> None:
