@@ -1962,3 +1962,321 @@ def test_gate0_help_documents_negative_controls(disk_scratch):
         assert flag in proc.stdout, f"gate0 --help missing contracted flag {flag}"
     assert re.search(r"(?i)s1|s2", proc.stdout), (
         "gate0 --help does not document the s1/s2 negative controls")
+
+
+# ==========================================================================
+# 9. WP-9707 repair 2 regressions: TUI quoting, hosted mock protocol,
+#    T02 config path, I04 control baseline, T03 undo wait/revert
+# ==========================================================================
+
+def test_tui_session_start_quotes_cmd_with_spaced_task(tmp_path):
+    gpu = require_script("lane_gpu_visual")
+    import shlex
+
+    task = ("Rename function f in alpha.py to f_renamed and update its "
+            "caller comment; also rename g in beta.py to g_renamed.")
+    cmd = [
+        "/venv/bin/pdc", "tui", str(tmp_path), "--config",
+        str(tmp_path / "config.toml"), "--profile", "local4b", "-t", task,
+    ]
+    tui = gpu.TuiSession(session="tui-quote-regression", cmd=cmd,
+                         cwd=tmp_path, env={})
+    seen = []
+
+    def fake_driver(*args, timeout=60.0):
+        seen.append((args, timeout))
+        return {"returncode": 0, "stdout": '{"ok": true}', "stderr": "",
+                "elapsed_s": 0.0, "timed_out": False}
+
+    tui._driver = fake_driver
+    res = tui.start()
+    assert res["ok"] is True
+    assert len(seen) == 1
+    args, _timeout = seen[0]
+    assert args[0] == "start"
+    cmd_arg = args[args.index("--cmd") + 1]
+    assert cmd_arg == shlex.join(cmd), (
+        "TuiSession.start must pass a shell-quoted command so spaced -t tasks "
+        "survive tui_driver's shlex.split")
+    assert shlex.split(cmd_arg) == cmd
+    assert shlex.split(cmd_arg)[-1] == task
+
+
+def test_hosted_mock_protocol_schema_tools_plain_and_fail_mode(tmp_path):
+    sh = require_script("sh_interactive")
+    import urllib.error
+    import urllib.request
+
+    def post(url, payload, timeout=10.0):
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8") or "{}"
+            return exc.code, json.loads(raw)
+
+    mock = sh.HostedMock(tmp_path / "mock", echo="T01-PLAN")
+    try:
+        url = mock.base_url + "/chat/completions"
+        base = {"model": "mock-chat",
+                "messages": [{"role": "user", "content": "draft a plan"}]}
+        with bounded(20, "HostedMock protocol test"):
+            status, data = post(url, dict(base))
+            assert status == 200
+            assert data["choices"][0]["message"]["content"] == \
+                "MOCK-PLAN-OK T01-PLAN"
+            assert mock.last_request["user_text"] == "draft a plan"
+            assert mock.last_request["tools"] is None
+
+            schema_base = dict(base)
+            schema_base["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "gather"}}
+            status, data = post(url, schema_base)
+            assert status == 200
+            action = json.loads(
+                data["choices"][0]["message"]["content"])
+            assert action == {
+                "action": "done", "file": "", "pattern": "", "symbol": "",
+                "start": 0, "end": 0, "content": "", "reasoning": "done"}
+            assert mock.last_request["response_format"]["type"] == "json_schema"
+
+            obj_base = dict(base)
+            obj_base["response_format"] = {"type": "json_object"}
+            status, data = post(url, obj_base)
+            assert status == 200
+            assert json.loads(
+                data["choices"][0]["message"]["content"])["action"] == "done"
+
+            tools_base = dict(base)
+            tools_base["tools"] = [{"type": "function",
+                                    "function": {"name": "finish"}}]
+            status, data = post(url, tools_base)
+            assert status == 200
+            call = json.loads(
+                data["choices"][0]["message"]["content"])
+            assert call == {"tool": "finish",
+                            "arguments": {"summary": "MOCK-PLAN-OK T01-PLAN"}}
+            assert mock.last_request["tools"] == tools_base["tools"]
+
+            assert len(mock.billed_calls) == 4
+            assert all(c["note"] == "chat" for c in mock.billed_calls)
+
+            mock.fail_mode = "pre-dispatch block"
+            status, _data = post(url, dict(base))
+            assert status == 403
+            assert len(mock.billed_calls) == 4
+            assert any(not c["billed"] and c["note"] == "pre-dispatch block"
+                       for c in mock.calls)
+
+            mock.fail_mode = ""
+            mock.delay_s = 0.05
+            started = time.monotonic()
+            status, _data = post(url, dict(base))
+            elapsed = time.monotonic() - started
+            assert status == 200
+            assert elapsed >= 0.04, "HostedMock delay_s was not honoured"
+            assert len(mock.billed_calls) == 5
+    finally:
+        mock.stop()
+
+
+def test_t02_uses_config_path_not_dict_repr(tmp_path, monkeypatch):
+    sh = require_script("sh_interactive")
+
+    class _FakeMock:
+        def __init__(self, *args, **kwargs):
+            self.base_url = "http://127.0.0.1:1/v1"
+            self.calls = []
+
+        @property
+        def billed_calls(self):
+            return [c for c in self.calls if c.get("billed")]
+
+        def stop(self):
+            return True
+
+    commands = []
+
+    def fake_run_cmd(cmd, **kwargs):
+        commands.append(list(cmd))
+        if "ask" in cmd:
+            root = Path(cmd[cmd.index("--root") + 1])
+            (root / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n", encoding="utf-8")
+            return {"returncode": 0, "stdout": "applied", "stderr": "",
+                    "elapsed_s": 0.01, "timed_out": False}
+        return {"returncode": 0, "stdout": "SEEDED-OK\n", "stderr": "",
+                "elapsed_s": 0.01, "timed_out": False}
+
+    monkeypatch.setattr(sh, "HostedMock", _FakeMock)
+    monkeypatch.setattr(sh, "run_cmd", fake_run_cmd)
+    rund = tmp_path / "run"
+    out = tmp_path / "out"
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    lemonade = {"reachable": True,
+                "models": ["Qwen3.5-4B-3D-Coder-Q8_0"]}
+    with bounded(10, "_case_t02 config path unit"):
+        result = sh._case_t02(
+            "pdc", clone, rund, out, time.time() + 300.0, [], [],
+            sys.executable, lemonade)
+    ask_cmd = next(c for c in commands if "ask" in c)
+    cfg_arg = ask_cmd[ask_cmd.index("--config") + 1]
+    expected = str(rund / "t02-config.toml")
+    assert cfg_arg == expected, (
+        f"T02 passed {cfg_arg!r} to --config instead of the config path "
+        f"{expected!r} (write_synthetic_config returns a dict)")
+    assert Path(cfg_arg).is_file()
+    assert result["status"] == "PASS", result["detail"]
+
+
+def test_i04_measures_control_per_ask_and_cleans_both_mocks(tmp_path, monkeypatch):
+    sh = require_script("sh_interactive")
+    mocks = []
+
+    class _FakeMock:
+        def __init__(self, log_dir, *, echo="", delay_s=0.0,
+                     fail_mode=""):
+            self.log_dir = log_dir
+            self.echo = echo
+            self.delay_s = delay_s
+            self.fail_mode = fail_mode
+            self.calls = []
+            self.stopped = False
+            self.base_url = f"http://127.0.0.1:1/{Path(log_dir).name}/v1"
+            mocks.append(self)
+
+        @property
+        def billed_calls(self):
+            return [c for c in self.calls if c.get("billed")]
+
+        def stop(self):
+            self.stopped = True
+            return True
+
+    class _FakeProc:
+        def __init__(self, *args, **kwargs):
+            self.pid = 4242
+            if len(mocks) > 1:
+                mocks[1].calls.append(
+                    {"billed": True, "note": "chat-inflight"})
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    clock = {"t": 100.0}
+    fake_time = SimpleNamespace(
+        time=lambda: 1000.0,
+        monotonic=lambda: clock["t"],
+        sleep=lambda s: clock.__setitem__(
+            "t", clock["t"] + max(float(s), 0.01)))
+
+    def fake_run_cmd(cmd, **kwargs):
+        if "ask" in cmd:
+            cfg = cmd[cmd.index("--config") + 1]
+            target = (mocks[0]
+                      if Path(cfg).name.startswith("i04-control")
+                      else mocks[1])
+            for _ in range(2):
+                target.calls.append({"billed": True, "note": "chat"})
+            return {"returncode": 0, "stdout": "READY", "stderr": "",
+                    "elapsed_s": 0.01, "timed_out": False}
+        return {"returncode": 0, "stdout": "[]", "stderr": "",
+                "elapsed_s": 0.01, "timed_out": False}
+
+    monkeypatch.setattr(sh, "HostedMock", _FakeMock)
+    monkeypatch.setattr(sh, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(sh, "time", fake_time)
+    monkeypatch.setattr(sh, "subprocess", SimpleNamespace(
+        Popen=_FakeProc, DEVNULL=-3, PIPE=-1, STDOUT=-2,
+        TimeoutExpired=subprocess.TimeoutExpired))
+    monkeypatch.setattr(sh, "os", SimpleNamespace(
+        killpg=lambda *a, **k: None, getpgid=lambda *a, **k: 1))
+    holder = []
+    with bounded(10, "_case_i04 control baseline unit"):
+        result = sh._case_i04(
+            "pdc", tmp_path / "clone", tmp_path / "run", tmp_path / "out",
+            time.time() + 300.0, holder)
+    assert len(holder) == 2, "both control and interrupt mocks must be tracked"
+    assert all(m.stopped for m in holder), "both mocks must be stopped"
+    assert "per_ask_billed=2" in result["detail"], result["detail"]
+    assert "rerun added=2" in result["detail"], result["detail"]
+    assert result["status"] == "PASS", result["detail"]
+
+
+def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
+    sh = require_script("sh_interactive")
+    rund = tmp_path / "run"
+    out = tmp_path / "out"
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    original_alpha = "def f():\n    return 'a'\n"
+    original_beta = "def g():\n    return 'b'\n"
+    sent = []
+    stopped = {"flag": False}
+
+    class _FakeTui:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.proj = Path(kwargs["cmd"][2])
+            self.alpha = self.proj / "alpha.py"
+            self.beta = self.proj / "beta.py"
+
+        def start(self, timeout=45.0):
+            self.alpha.write_text(
+                "def f_renamed():\n    return 'a'\n", encoding="utf-8")
+            self.beta.write_text(
+                "def g_renamed():\n    return 'b'\n", encoding="utf-8")
+            db = self.proj / ".pedacito" / "sessions.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            db.write_text("fake", encoding="utf-8")
+            return {"ok": True, "start": {}}
+
+        def screen(self, *args, **kwargs):
+            return {"returncode": 0, "stdout": json.dumps(
+                {"ok": True, "text": "pedacito tui idle", "alive": True})}
+
+        def send(self, text, enter=True, timeout=20.0):
+            sent.append(text)
+            if text == "/undo":
+                self.alpha.write_text(original_alpha, encoding="utf-8")
+                self.beta.write_text(original_beta, encoding="utf-8")
+            return {"returncode": 0, "stdout": '{"ok": true}'}
+
+        def stop(self, timeout=15.0):
+            stopped["flag"] = True
+            return {"returncode": 0}
+
+    clock = {"t": 10.0}
+    fake_time = SimpleNamespace(
+        time=lambda: 500.0,
+        monotonic=lambda: clock["t"],
+        sleep=lambda s: clock.__setitem__(
+            "t", clock["t"] + max(float(s), 0.01)))
+
+    def fake_run_cmd(cmd, **kwargs):
+        return {"returncode": 0, "stdout": "[]", "stderr": "",
+                "elapsed_s": 0.01, "timed_out": False}
+
+    monkeypatch.setattr(sh, "TuiSession", _FakeTui)
+    monkeypatch.setattr(sh, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(sh, "_sessions_db_columns", lambda *a, **k: True)
+    monkeypatch.setattr(sh, "time", fake_time)
+    lemonade = {"reachable": True,
+                "models": ["Qwen3.5-4B-3D-Coder-Q8_0"]}
+    with bounded(10, "_case_t03 undo revert unit"):
+        result = sh._case_t03(
+            "pdc", clone, rund, out, time.time() + 300.0, [], [],
+            lemonade)
+    assert "/undo" in sent and sent[-1] == "/quit", sent
+    assert stopped["flag"] is True
+    assert "task_done=True" in result["detail"], result["detail"]
+    assert "/undo reverted refactor=True" in result["detail"], result["detail"]
+    assert result["status"] == "PASS", result["detail"]

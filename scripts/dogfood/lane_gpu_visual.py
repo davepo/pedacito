@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -643,7 +644,7 @@ class TuiSession:
 
     def start(self, timeout: float = 60.0) -> dict:
         res = self._driver(
-            "start", "--session", self.session, "--cmd", " ".join(self.cmd),
+            "start", "--session", self.session, "--cmd", shlex.join(self.cmd),
             "--cwd", self.cwd, "--rows", str(self.rows), "--cols", str(self.cols),
             timeout=timeout)
         ok = res["returncode"] == 0 and '"ok": true' in res["stdout"]
@@ -1390,6 +1391,13 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
         st = tui.start(timeout=45.0)
         if st["ok"]:
             time.sleep(6.0)          # let the turn get into real work
+            try:
+                st_json = json.loads(tui.status().get("stdout") or "{}")
+            except Exception:
+                st_json = {}
+            alive_before_stop = bool(st_json.get("alive", True))
+            modified_before_stop = any(
+                (proj4 / n).read_bytes() != before[n] for n in before)
             tui.key("ctrl-c")
             time.sleep(1.0)
             tui.send("/undo", enter=True)
@@ -1398,9 +1406,12 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
             intact = all(after[n] == before[n] for n in before)
             lock = (proj4 / ".pedacito" / "run.lock")
             no_lock = not lock.exists()
-            gp4_status = "PASS" if (intact and no_lock) else "FAIL"
-            gp4_detail = (f"files byte-identical after Stop+Undo={intact}; "
-                          f"run.lock cleared={no_lock}")
+            gp4_status = "PASS" if (alive_before_stop and intact and no_lock) \
+                else "FAIL"
+            gp4_detail = (f"TUI alive before Stop={alive_before_stop}; "
+                          f"files modified before Stop="
+                          f"{modified_before_stop}; files byte-identical after "
+                          f"Stop+Undo={intact}; run.lock cleared={no_lock}")
             tui.stop()
         else:
             gp4_status = "FAIL"

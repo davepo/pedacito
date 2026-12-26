@@ -100,11 +100,14 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     def _reply(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def do_GET(self):  # noqa: N802
         if self.path.rstrip("/") in ("/v1/models", "/models"):
@@ -130,7 +133,48 @@ class _MockHandler(BaseHTTPRequestHandler):
                 return
             if mock.delay_s:
                 time.sleep(mock.delay_s)
-            text = ("MOCK-PLAN-OK " + mock.echo)
+            messages = body.get("messages") or []
+            flattened_messages: list[str] = []
+            for m in messages:
+                if not isinstance(m, dict):
+                    flattened_messages.append(str(m))
+                    continue
+                content = m.get("content")
+                if isinstance(content, list):
+                    content = " ".join(
+                        str(x.get("text", "")) if isinstance(x, dict) else str(x)
+                        for x in content)
+                flattened_messages.append(
+                    f"{m.get('role', '')}: {content or ''}")
+            user_text = "\n".join(
+                str(m.get("content") or "") for m in messages
+                if isinstance(m, dict) and m.get("role") == "user")
+            if not user_text:
+                user_text = "\n".join(flattened_messages)
+            tools = body.get("tools")
+            response_format = body.get("response_format") or {}
+            rf_type = (response_format.get("type")
+                       if isinstance(response_format, dict) else "")
+            with mock.lock:
+                mock.last_request = {
+                    "messages": flattened_messages,
+                    "user_text": user_text,
+                    "tools": tools,
+                    "response_format": response_format,
+                }
+            if rf_type in ("json_schema", "json_object") and not tools:
+                # Valid two-phase gather action; the follow-up plain chat
+                # call then supplies the answer text.
+                text = json.dumps({
+                    "action": "done", "file": "", "pattern": "", "symbol": "",
+                    "start": 0, "end": 0, "content": "", "reasoning": "done"})
+            elif tools:
+                # Native/interleaved tool channel: finish with the answer.
+                text = json.dumps({
+                    "tool": "finish",
+                    "arguments": {"summary": "MOCK-PLAN-OK " + mock.echo}})
+            else:
+                text = ("MOCK-PLAN-OK " + mock.echo)
             self._record(model, billed=True, note="chat")
             self._reply({
                 "id": "chatcmpl-mock", "object": "chat.completion",
@@ -162,6 +206,7 @@ class HostedMock:
         self.delay_s = delay_s
         self.fail_mode = fail_mode
         self.calls: list[dict] = []
+        self.last_request: dict | None = None
         self.lock = threading.Lock()
         self.port = free_port()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), _MockHandler)
@@ -366,40 +411,69 @@ def _case_i04(pdc, clone, rund, out, deadline, mock_holder) -> dict:
     proj = rund / "i04-proj"
     proj.mkdir(parents=True, exist_ok=True)
     (proj / "README.md").write_text("i04 baseline\n", encoding="utf-8")
+    env = isolated_env(rund / "i04-env")
+
+    # Control: one clean ask on a fresh zero-delay mock measures how many
+    # billable requests a single successful ask legitimately makes (two-phase
+    # gather + answer when tier-hosted auto-calibration is off).
+    control_mock = HostedMock(out / "i04-control", echo="i04-control")
+    mock_holder.append(control_mock)
+    control_cfg = _seed_hosted_config(
+        rund / "i04-control-config.toml", control_mock)
+    control = run_cmd(
+        [pdc, "ask", "--root", str(proj), "--config", str(control_cfg),
+         "--profile", "hosted-mock", "-t", "Say READY", "-p",
+         "--no-plan", "--quiet"],
+        env=env, timeout=120.0, cwd=str(proj))
+    per_ask_billed = len(control_mock.billed_calls)
+    control_ok = control["returncode"] == 0 and per_ask_billed >= 1
+
     mock = HostedMock(out / "i04", delay_s=2.5, echo="i04")
     mock_holder.append(mock)
-    env = isolated_env(rund / "i04-env")
     cfg = _seed_hosted_config(rund / "i04-config.toml", mock)
     ask_cmd = [pdc, "ask", "--root", str(proj), "--config", str(cfg),
                "--profile", "hosted-mock", "-t", "Say READY", "-p",
                "--no-plan", "--quiet"]
-    first = subprocess.Popen(
-        ask_cmd, env=env, cwd=str(proj), stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    time.sleep(1.6)                     # kill mid-flight, while priced call open
-    killed = first.poll() is None
+    killed = False
+    billed_after_kill = 0
+    second = {"returncode": -1}
+    recover = {"returncode": -1}
     try:
-        os.killpg(os.getpgid(first.pid), 9)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        first.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
-    time.sleep(3.0)                     # let the mock's delayed response lapse
-    billed_after_kill = len(mock.billed_calls)
-    second = run_cmd(ask_cmd, env=env, timeout=120.0, cwd=str(proj))
+        first = subprocess.Popen(
+            ask_cmd, env=env, cwd=str(proj), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        time.sleep(1.6)                 # kill mid-flight, while priced call open
+        killed = first.poll() is None
+        try:
+            os.killpg(os.getpgid(first.pid), 9)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            first.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(3.0)                 # let the mock's delayed response lapse
+        billed_after_kill = len(mock.billed_calls)
+        second = run_cmd(ask_cmd, env=env, timeout=120.0, cwd=str(proj))
+        recover = run_cmd([pdc, "recover", "list", str(proj)], env=env,
+                          timeout=60.0, cwd=str(proj))
+    finally:
+        control_mock.stop()
+        mock.stop()
     billed_total = len(mock.billed_calls)
-    recover = run_cmd([pdc, "recover", "list", str(proj)], env=env,
-                      timeout=60.0, cwd=str(proj))
+    added_after_kill = billed_total - billed_after_kill
     readme_intact = (proj / "README.md").read_text(encoding="utf-8") == \
         "i04 baseline\n"
     # the killed in-flight call must never be billed twice; the completed
-    # follow-up is billed exactly once
-    ok = (second["returncode"] == 0 and billed_total == billed_after_kill + 1
+    # follow-up costs exactly the control's per-ask billable request count
+    ok = (control_ok and second["returncode"] == 0
+          and added_after_kill == per_ask_billed
           and readme_intact and recover["returncode"] == 0)
-    detail = (f"killed mid-flight={killed}; billed before rerun="
-              f"{billed_after_kill}; billed after rerun={billed_total}; "
+    detail = (f"control ask exit={control['returncode']}; per_ask_billed="
+              f"{per_ask_billed}; killed mid-flight={killed}; billed before "
+              f"rerun={billed_after_kill}; billed after rerun={billed_total}; "
+              f"rerun added={added_after_kill} (expected {per_ask_billed}); "
               f"rerun exit={second['returncode']}; recover list exit="
               f"{recover['returncode']}; README intact={readme_intact}")
     return _case("I04", "Interruption: original delivers once, zero duplicate "
@@ -562,7 +636,7 @@ def _case_t02(pdc, clone, rund, out, deadline, mock_holder, sessions, python,
     cfg = write_synthetic_config(rund / "t02-config.toml", text_model=text_model)
     ask = run_cmd(
         [pdc, "ask", "--apply", "--root", str(proj),
-         "--config", str(cfg), "--profile", "local4b", "-t",
+         "--config", str(cfg["config"]), "--profile", "local4b", "-t",
          "calc.py's add() is broken: it subtracts. Fix add() so that "
          "python seeded_check.py prints SEEDED-OK, and do not touch "
          "seeded_check.py.", "-p", "--no-plan", "--quiet",
@@ -593,21 +667,22 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
                      "sessions", "BLOCKED", t0, blocked)
     proj = rund / "t03-proj"
     proj.mkdir(parents=True, exist_ok=True)
-    (proj / "alpha.py").write_text("def f():\n    return 'a'\n",
-                                   encoding="utf-8")
-    (proj / "beta.py").write_text("def g():\n    return 'b'\n",
-                                  encoding="utf-8")
+    alpha = proj / "alpha.py"
+    beta = proj / "beta.py"
+    original_alpha = "def f():\n    return 'a'\n"
+    original_beta = "def g():\n    return 'b'\n"
+    alpha.write_text(original_alpha, encoding="utf-8")
+    beta.write_text(original_beta, encoding="utf-8")
     readme = proj / "README.md"
     readme.write_text("dirty unrelated edit\n", encoding="utf-8")
     readme_before = readme.read_bytes()
     env = isolated_env(rund / "t03-env")
+    db_path = proj / ".pedacito" / "sessions.db"
     text_model = ""
     if lemonade.get("reachable") and lemonade.get("models"):
         text_model = _pick_text_model(lemonade["models"])
         cfg = str(write_synthetic_config(rund / "t03-config.toml",
                                          text_model=text_model)["config"])
-    alpha = proj / "alpha.py"
-    beta = proj / "beta.py"
 
     def _changed_files() -> list[str]:
         changed = []
@@ -623,7 +698,17 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
             pass
         return changed
 
-    tui_ok, refactor_detail = False, ""
+    def _screen_text(screen_res: dict) -> str:
+        raw = str((screen_res or {}).get("stdout") or "")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        return str(data.get("text") or data.get("frame") or "")
+
+    tui_ok, undo_reverted, refactor_detail = False, False, ""
     if text_model:
         tui = TuiSession(
             session=f"sh-t03-{int(t0)}",
@@ -636,23 +721,57 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
         st = tui.start(timeout=45.0)
         if st["ok"]:
             changed: list[str] = []
-            deadline = time.monotonic() + 150.0
-            while time.monotonic() < deadline:
+            task_done = False
+            wait_deadline = time.monotonic() + 120.0
+            while time.monotonic() < wait_deadline:
                 changed = _changed_files()
                 if changed:
-                    break
+                    if len(changed) == 2 and db_path.is_file():
+                        task_done = True
+                        break
+                    scr_text = _screen_text(tui.screen(tail=60))
+                    if scr_text.strip() and "RUNNING" not in scr_text.upper():
+                        time.sleep(2.0)
+                        changed = _changed_files()
+                        task_done = len(changed) == 2
+                        break
                 time.sleep(1.0)
             tui.send("/undo", enter=True)
             undo_sent = True
-            time.sleep(3.0)
+            undo_started_t = time.monotonic()
+            undo_deadline = undo_started_t + 15.0
+            alpha_after = ""
+            beta_after = ""
+            while True:
+                alpha_after = alpha.read_text(encoding="utf-8", errors="replace")
+                beta_after = beta.read_text(encoding="utf-8", errors="replace")
+                undo_reverted = (
+                    alpha_after == original_alpha
+                    and beta_after == original_beta
+                    and "f_renamed" not in alpha_after
+                    and "g_renamed" not in beta_after)
+                now = time.monotonic()
+                if now - undo_started_t >= 3.0 and undo_reverted:
+                    break
+                if now >= undo_deadline:
+                    break
+                time.sleep(0.5)
+            remaining = 3.0 - (time.monotonic() - undo_started_t)
+            if remaining > 0:
+                time.sleep(remaining)
             tui.send("/quit", enter=True)
             time.sleep(2.0)
             tui.stop()
-            tui_ok = bool(changed)
+            tui_ok = bool(changed) and task_done
+            final_changed = _changed_files()
             refactor_detail = (
-                f"PTY refactor observed changed="
+                f"PTY refactor task_done={task_done}; observed changed="
                 f"{'+'.join(changed) if changed else 'none'}; "
-                f"/undo request sent={undo_sent}")
+                f"/undo request sent={undo_sent}; /undo reverted refactor="
+                f"{undo_reverted} (remaining changed="
+                f"{'+'.join(final_changed) if final_changed else 'none'}); "
+                f"alpha byte-restored={alpha_after == original_alpha}; "
+                f"beta byte-restored={beta_after == original_beta}")
         else:
             refactor_detail = f"TUI start failed: {_excerpt(st['start'].get('stderr',''), 160)}"
     else:
@@ -675,9 +794,10 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
     # organized sessions: folders/tags + sessions.db model/profile columns
     s_list = run_cmd([pdc, "sessions", "list", "--json", "--all"], env=env,
                      timeout=60.0, cwd=str(proj))
-    db_path = proj / ".pedacito" / "sessions.db"
     cols_ok = _sessions_db_columns(db_path, timeout=15.0)
-    ok = tui_ok and readme_intact and s_list["returncode"] == 0 and cols_ok
+    undo_ok = undo_reverted if text_model else True
+    ok = (tui_ok and undo_ok and readme_intact
+          and s_list["returncode"] == 0 and cols_ok)
     detail = (f"{refactor_detail}; unrelated dirty README byte-preserved="
               f"{readme_intact}; sessions list exit={s_list['returncode']}; "
               f"sessions.db turns carry model/profile columns={cols_ok}")
