@@ -159,7 +159,9 @@ def test_bug016_api_campaign_run_is_non_blocking_async(
 def test_bug015_stall_watchdog_pauses_and_resets_around_permission_modal(
         monkeypatch):
     monkeypatch.setattr(jobs, "_STALL_POLL_S", 0.01)
-    monkeypatch.setattr(jobs, "STALL_NOTE_AFTER_S", 0.15)
+    # Generous margins so a loaded CI runner cannot overshoot the "still
+    # paused/reset" sleep past the watchdog threshold (macOS CI flake).
+    monkeypatch.setattr(jobs, "STALL_NOTE_AFTER_S", 1.2)
     job = core.Job(11, "task", "edit")
     job.started = time.time() - 10.0  # already past threshold if unpaused
     messages: list[str] = []
@@ -178,19 +180,19 @@ def test_bug015_stall_watchdog_pauses_and_resets_around_permission_modal(
     watcher.start()
     try:
         # While permission modal is open, no stall message is emitted.
-        time.sleep(0.22)
+        time.sleep(0.30)
         assert messages == []
         assert state.note == ""
 
         # Decide the permission: timer must reset cleanly from 0s.
         with state.lock:
             state.pending_permission = None
-        time.sleep(0.05)
+        time.sleep(0.30)
         assert messages == []
         assert state.note == ""
 
         # After a fresh STALL_NOTE_AFTER_S with no tokens, it emits once.
-        deadline = time.time() + 2.0
+        deadline = time.time() + 4.0
         while not messages and time.time() < deadline:
             time.sleep(0.01)
         assert messages and messages[0].startswith("waiting on model")
