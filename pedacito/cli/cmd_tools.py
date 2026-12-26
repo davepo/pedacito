@@ -2400,19 +2400,24 @@ def _cmd_domcheck(args) -> int:
 
 
 def _cmd_skills(args) -> int:
-    """`pedacito skills`: list, show, add, draft or rm skills.
+    """`pedacito skills`: list, show, add, draft, override or rm skills.
 
-    list (default) prints every skill with its scope badge; show prints one
+    list (default) prints every skill with its scope badge and WP-9802 gate
+    status (Active / Compact variant / Gated (reason)); show prints one
     skill's triggers and body; add writes a custom skill from flags; draft
-    asks the active model to write one from a sentence; rm deletes a custom
-    skill (built-ins are immutable). --global targets the user library."""
+    asks the active model to write one from a sentence; override persists a
+    per-profile enable/clear override strictly inside [profiles.<name>]; rm
+    deletes a custom skill (built-ins are immutable). --global targets the
+    user library."""
     from .. import skills
     words = list(getattr(args, "words", []) or [])
     action = "list"
-    if words and words[0].lower() in _SKILL_ACTIONS:
+    skill_actions = ("list", "show", "add", "create", "draft", "rm",
+                     "delete", "doctor", "override")
+    if words and words[0].lower() in skill_actions:
         action = words.pop(0).lower()
     name, prompt = "", ""
-    if action in ("show", "add", "create", "rm", "delete"):
+    if action in ("show", "add", "create", "rm", "delete", "override"):
         if not words:
             print(f"Usage: pedacito skills {action} NAME [PROJECT]",
                   file=sys.stderr)
@@ -2430,7 +2435,20 @@ def _cmd_skills(args) -> int:
     args.paths = words or ["."]
     root = _root(args)
     scope = "user" if getattr(args, "use_global", False) else "project"
-    cfg = _light_config(args)
+    try:
+        # Skills commands are read-mostly (override edits only the chosen
+        # profile key): do not append the config-upgrade template as a side
+        # effect of listing or overriding.
+        cfg = load_config(
+            root=root, explicit=getattr(args, "config", None),
+            profile=getattr(args, "profile", None),
+            require_hardware=False, warn_budgets=False,
+            upgrade_user_config=False)
+        if getattr(args, "safe_mode", False):
+            from ..config import apply_safe_mode
+            apply_safe_mode(cfg)
+    except TypeError:
+        cfg = _light_config(args)
 
     if action == "doctor":
         from dataclasses import asdict
@@ -2450,9 +2468,64 @@ def _cmd_skills(args) -> int:
         return 0
 
     if action == "list":
-        for row in skills.list_skills(root, cfg):
+        rows = skills.list_skills(root, cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(rows, ensure_ascii=False))
+            return 0
+        for row in rows:
+            if row.get("overridden"):
+                status = "Active (override)"
+            elif row.get("state") == "compact":
+                status = "Compact variant"
+            elif row.get("state") == "gated":
+                status = f"Gated ({row.get('reason') or 'gated'})"
+            else:
+                status = "Active"
             print(f"{row['name']:<28} [{row['scope']:<7}] "
-                  f"{row['description']}")
+                  f"{status:<42} {row['description']}")
+        return 0
+
+    if action == "override":
+        enable_flag = bool(getattr(args, "enable", False))
+        clear_flag = bool(getattr(args, "clear", False))
+        if enable_flag == clear_flag:
+            print("skills override: pass exactly one of --enable or --clear",
+                  file=sys.stderr)
+            return 2
+        profile_name = str(
+            getattr(args, "profile", None)
+            or getattr(cfg, "active_profile", "") or "").strip()
+        if not profile_name:
+            print("skills override: no active profile (pass --profile NAME)",
+                  file=sys.stderr)
+            return 2
+        known_profiles = getattr(cfg, "profiles", None) or {}
+        if isinstance(known_profiles, dict) and known_profiles \
+                and profile_name not in known_profiles:
+            print(f"skills override: unknown profile '{profile_name}'",
+                  file=sys.stderr)
+            return 2
+        key = name.strip().lower()
+        if key not in skills._scan(root, cfg):
+            print(f"skills override: unknown skill '{name}'", file=sys.stderr)
+            return 2
+        from .. import config as config_mod
+        if getattr(args, "use_global", False):
+            target = Path(config_mod.USER_CONFIG)
+        elif getattr(args, "config", None):
+            target = Path(str(args.config))
+        else:
+            target = Path(str(getattr(cfg, "_config_path", "")
+                              or config_mod.USER_CONFIG))
+        try:
+            saved = skills.set_profile_skill_override(
+                target, profile_name, key, enable_flag)
+        except (ValueError, OSError) as exc:
+            print(f"skills override: {exc}", file=sys.stderr)
+            return 2
+        verb = "Enabled" if enable_flag else "Cleared"
+        print(f"{verb} skill '{key}' override for profile "
+              f"'{profile_name}' (persisted to {saved}).")
         return 0
 
     if action == "show":

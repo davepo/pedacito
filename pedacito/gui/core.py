@@ -1777,6 +1777,9 @@ class State:
         self._lazy_index_event: threading.Event | None = None
         self._lazy_index_lock = threading.Lock()
         self.profile_request = ""
+        # WP-9802: per-profile, session-only skill gate overrides:
+        # {profile_name: {skill_name: True}}. Never persisted to config.toml.
+        self.skill_overrides_by_profile: dict[str, dict[str, bool]] = {}
         self.index_gen = 0
         self._monorepo_cache: tuple[str, str, dict[str, Any]] | None = None
         # auto-detected `.pedacito/index.db` metadata (see `set_root`):

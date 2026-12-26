@@ -117,6 +117,7 @@ _ROUTE_ORDER = {
         '/api/project/reset',
         '/api/memory',
         '/api/skills',
+        '/api/skills/override',
         '/api/skills/draft',
         '/api/skills/delete',
         '/api/evidence/impact',

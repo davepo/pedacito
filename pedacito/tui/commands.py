@@ -48,10 +48,14 @@ from .. import agent as agent_mod
 from ..command_aliases import TUI_COMMAND_ALIASES, resolve_tui_command
 from . import common as _tui_common
 from .common import sr_rows
-from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _fit, _meter, _safe_glyph, _truncate_visible
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
+# WP-9802: the Spanish skills alias lives beside the canonical /skills entry
+# so the slash popup offers it too (the shared alias table stays frozen here).
+if "/habilidades" not in _tui_common._SLASH_COMMANDS:
+    _tui_common._SLASH_COMMANDS.append("/habilidades")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   "/ignore", "/bell", "/think-view", "/agents", "/cutover",
                   "/control", "/hunks", "/revise-hunk", "/steer", "/pause"):
@@ -150,6 +154,10 @@ Pedacito TUI commands
                             test command, off clears it, status shows the
                             gates, repair rounds and ratchet
   /skills [list|show NAME|draft TEXT]
+  /skills override NAME [clear]
+                            tier status per skill; override forces a gated
+                            skill active for this session only (alias
+                            /habilidades; never touches config or profiles)
   /skill-doctor             audit skill token cost, triggers and usage
   /skill NAME               load a skill's full checklist into the next
                             task through the pinned-context block; /pin
@@ -378,6 +386,10 @@ Comandos de Pedacito TUI
   /apply [on|off]           escribir cambios en disco o solo previsualizar
   /verify [on|off|status]   verificación posterior a la edición
   /skills [list|show|draft] listar, inspeccionar o redactar habilidades
+  /skills override NOMBRE [clear]
+                            estado de nivel por habilidad; override activa una
+                            habilidad bloqueada solo en esta sesión
+                            (alias: /habilidades; no toca config ni perfiles)
   /skill-doctor             auditar coste, activaciones y uso de habilidades
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
@@ -3247,7 +3259,7 @@ class CommandsMixin:
         if cmd == "verify":
             self._verify(arg)
             return
-        if cmd == "skills":
+        if cmd in ("skills", "habilidades"):
             self._skills(arg)
             return
         if cmd == "voice":
@@ -4906,25 +4918,239 @@ class CommandsMixin:
         self._append("Usage: /verify on|off|status", "error")
 
     # --- memory, skills and pins -------------------------------------------
+    @staticmethod
+    def _skill_field(row, key: str, default=None):
+        """Read one skill row field from either a dict or an object row."""
+        if isinstance(row, dict):
+            return row.get(key, default)
+        return getattr(row, key, default)
+
+    def _skill_session_overrides(self) -> dict:
+        """Session-scoped skill overrides for this TUI session (WP-9802).
+
+        Prefers the backend helper when the skills module exposes it, then
+        falls back to the per-session dict kept on this session object. The
+        overrides never reach config.toml, sibling sessions or profiles.
+        """
+        try:
+            getter = getattr(skills_mod, "get_session_skill_overrides", None)
+            if callable(getter):
+                return dict(getter(self) or {})
+        except Exception:
+            pass
+        return dict(getattr(self, "_skill_tier_overrides", {}) or {})
+
+    def _skill_tier_label(self, row) -> str:
+        """Short tier status for a `/skills list` row (WP-9802)."""
+        if bool(self._skill_field(row, "overridden", False)):
+            return i18n.t("tui.skills.status_override", lang=self.lang)
+        state = str(self._skill_field(row, "state") or "").lower()
+        if state == "compact":
+            return i18n.t("tui.skills.status_compact", lang=self.lang)
+        if state == "gated":
+            return i18n.t("tui.skills.status_gated", lang=self.lang)
+        # "active", a missing tier state (older backend) and an explicit
+        # active=True all render as plain Active.
+        return i18n.t("tui.skills.status_active", lang=self.lang)
+
+    def _skills_rows(self, overrides: dict):
+        """List skills, passing the session overrides when the backend
+        supports them (WP-9802) and falling back cleanly when it does not.
+        On the legacy fallback the overrides are stamped onto the rows for
+        display only; the backend owns the real session state."""
+        try:
+            return skills_mod.list_skills(self.root, self.cfg,
+                                          session_overrides=overrides)
+        except TypeError:
+            rows = skills_mod.list_skills(self.root, self.cfg)
+            try:
+                for row in rows:
+                    name = str(self._skill_field(row, "name") or "")
+                    if name and overrides.get(name):
+                        if isinstance(row, dict):
+                            row["overridden"] = True
+                        else:
+                            try:
+                                row.overridden = True
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            return rows
+
+    def _skills_list(self) -> None:
+        """`/skills [list]`: per-skill tier status aligned to the pane width."""
+        overrides = self._skill_session_overrides()
+        try:
+            rows = self._skills_rows(overrides)
+        except Exception as exc:
+            self._append(f"could not list skills: {exc}", "error")
+            return
+        # 80x24 and 120x36 both fit: name, scope and status are fixed-width
+        # columns and the description takes only the width that is left.
+        width = int(getattr(self, "width", 0) or 0) or 80
+        lines = [i18n.t("tui.skills.header", lang=self.lang, count=len(rows))]
+        if overrides:
+            lines.append(i18n.t("tui.skills.overrides_note", lang=self.lang,
+                                count=len(overrides)))
+        for row in rows:
+            name = str(self._skill_field(row, "name") or "")
+            scope = str(self._skill_field(row, "scope") or "skill")
+            desc = str(self._skill_field(row, "description") or "")
+            status = self._skill_tier_label(row)
+            line = (f"{_fit(name, 26)} [{scope:<7}] {_fit(status, 18)}")
+            rest_w = max(0, width - 26 - 1 - 9 - 1 - 18 - 2)
+            if desc and rest_w:
+                line += "  " + _truncate_visible(desc, rest_w)
+            lines.append(line.rstrip())
+            # The exact gate reason belongs on the record, so gated rows get
+            # an indented reason line instead of a truncated status column.
+            if str(self._skill_field(row, "state") or "").lower() == "gated":
+                reason = str(self._skill_field(row, "reason") or "").strip()
+                if reason:
+                    hint = i18n.t("tui.skills.gated_hint", lang=self.lang,
+                                  name=name)
+                    lines.append(_truncate_visible(f"    {reason} \u2014 {hint}",
+                                                   width))
+        self._append("\n".join(lines), "system")
+
+    def _skills_override(self, rest: str) -> None:
+        """`/skills override NAME [clear]`: a session-only tier override.
+
+        The override lives strictly in this session's state: config.toml,
+        sibling sessions and profiles stay untouched.
+        """
+        parts = rest.split()
+        clear = False
+        if parts and parts[0].lower() in ("clear", "--clear", "off"):
+            clear = True
+            parts = parts[1:]
+        elif len(parts) > 1 and parts[-1].lower() in ("clear", "--clear",
+                                                      "off"):
+            clear = True
+            parts = parts[:-1]
+        if not parts:
+            self._append(i18n.t("tui.skills.override_usage", lang=self.lang),
+                         "error")
+            return
+        name = parts[0].lower()
+        try:
+            rows = self._skills_rows(self._skill_session_overrides())
+        except Exception as exc:
+            self._append(f"could not list skills: {exc}", "error")
+            return
+        if not any(str(self._skill_field(r, "name") or "").lower() == name
+                   for r in rows):
+            self._append(i18n.t("tui.skills.override_missing", lang=self.lang,
+                                name=name), "error")
+            return
+        enable = not clear
+        # Prefer the backend session-state helper, then sweep EVERY existing
+        # override container on the session object so a stale one can never
+        # keep the override alive after a clear (WP-9802 D1). Nothing here
+        # touches config.toml, sibling sessions or profiles.
+        setter = getattr(skills_mod, "set_session_skill_override", None)
+        if callable(setter):
+            try:
+                setter(self, name, enable)
+            except Exception:
+                pass
+        # Keep the local dict container alive even when the backend helper
+        # wrote into another attribute, so both views of the session state
+        # agree (WP-9802 D1: no stale container may win).
+        store = getattr(self, "_skill_tier_overrides", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._skill_tier_overrides = store
+        self._sweep_skill_override_containers(name, enable)
+        # Mirror the resulting session-only overrides onto the session cfg so
+        # evaluate_skill_gate (catalog/select/load/tool_skill) honors them
+        # in memory; never persisted to config.toml.
+        self._sync_cfg_skill_overrides()
+        key = ("tui.skills.override_cleared" if clear
+               else "tui.skills.override_set")
+        self._append(i18n.t(key, lang=self.lang, name=name), "system")
+        self._skills_list()
+
+    def _sweep_skill_override_containers(self, name: str, enable: bool) -> None:
+        """Apply enable/clear to every override container on this session
+        object (dict/list/set), keeping `_skill_tier_overrides` in sync and
+        dropping stale containers that would resurrect a cleared override."""
+        applier = getattr(skills_mod, "apply_session_override", None)
+        for attr in ("_skill_tier_overrides", "skill_overrides",
+                     "session_skill_overrides", "session_overrides"):
+            try:
+                container = getattr(self, attr, None)
+            except Exception:
+                container = None
+            if not isinstance(container, (dict, list, set)):
+                continue
+            applied = False
+            if callable(applier):
+                try:
+                    applier(container, name, enable)
+                    applied = True
+                except Exception:
+                    applied = False
+            if not applied:
+                if isinstance(container, dict):
+                    if enable:
+                        container[name] = True
+                    else:
+                        container.pop(name, None)
+                elif enable:
+                    try:
+                        container.add(name)
+                    except AttributeError:
+                        container.append(name)
+                else:
+                    try:
+                        container.discard(name)
+                    except AttributeError:
+                        try:
+                            container.remove(name)
+                        except ValueError:
+                            pass
+
+    def _sync_cfg_skill_overrides(self) -> None:
+        """Copy the session-only skill overrides onto the session cfg as the
+        in-memory `cfg._session_skill_overrides` attribute (WP-9802). An
+        empty mapping deletes the attribute so the gated default returns."""
+        cfg = getattr(self, "cfg", None)
+        if cfg is None or isinstance(cfg, dict):
+            return
+        try:
+            overrides = self._skill_session_overrides()
+            if overrides:
+                cfg._session_skill_overrides = dict(overrides)
+            else:
+                try:
+                    delattr(cfg, "_session_skill_overrides")
+                except AttributeError:
+                    cfg._session_skill_overrides = {}
+        except Exception:
+            pass
+
     def _skills(self, arg: str) -> None:
         words = arg.split(None, 1)
         action = words[0].lower() if words else "list"
         rest = words[1].strip() if len(words) > 1 else ""
         if action == "list":
-            try:
-                rows = skills_mod.list_skills(self.root, self.cfg)
-            except Exception as exc:
-                self._append(f"could not list skills: {exc}", "error")
-                return
-            for row in rows:
-                self._append(f"{row['name']:<28} [{row['scope']:<7}] "
-                             f"{row['description']}", "system")
+            self._skills_list()
+            return
+        if action == "override":
+            self._skills_override(rest)
             return
         if action == "show":
             if not rest:
                 self._append("Usage: /skills show <name>", "error")
                 return
-            text, _info = skills_mod.load(self.root, self.cfg, rest)
+            try:
+                text, _info = skills_mod.load(
+                    self.root, self.cfg, rest,
+                    session_overrides=self._skill_session_overrides())
+            except TypeError:
+                text, _info = skills_mod.load(self.root, self.cfg, rest)
             self._append(text, "system")
             return
         if action == "draft":
@@ -4947,7 +5173,7 @@ class CommandsMixin:
             # cancellable worker thread.
             self._run_heavy(work)
             return
-        self._append("Usage: /skills [list|show NAME|draft TEXT]", "error")
+        self._append(i18n.t("tui.skills.usage", lang=self.lang), "error")
 
     def _voice(self, arg: str) -> None:
         """Show local dictation status or transcribe an explicitly named WAV."""
@@ -4994,8 +5220,16 @@ class CommandsMixin:
                 "into the next task's pinned context. `/skills` lists names.",
                 "error")
             return
-        text, info = skills_mod.load(self.root, self.cfg, name)
-        if info is None:
+        try:
+            text, info = skills_mod.load(
+                self.root, self.cfg, name,
+                session_overrides=self._skill_session_overrides())
+        except TypeError:
+            # Older backend without the keyword: the cfg mirror
+            # (`cfg._session_skill_overrides`) still carries the override.
+            text, info = skills_mod.load(self.root, self.cfg, name)
+        if info is None or info.get("state") == "gated" \
+                or str(text).startswith("ERROR:"):
             self._append(text, "error")
             return
         ref = f"skill:{name}"

@@ -903,9 +903,102 @@ function createSkillsBrowser(opts) {
   const { list, detail, pinBox, note, filter, task, openEditor } = opts;
   let rows = [];
   let matchNames = [];
+  let openName = null;
+  // WP-9802 tier helpers: the backend may not send tier fields yet, so every
+  // read is defensive and a legacy row still renders as plain Active.
+  function tierReason(r) { return String((r && r.reason) || '').trim(); }
+  function tierBadge(r) {
+    const state = String((r && r.state) || '').toLowerCase();
+    if (r && r.overridden) {
+      return { cls: 'act', text: PDC.t('gui.skills.badge_override', null, 'Active (override)'), reason: tierReason(r) };
+    }
+    if (state === 'compact') {
+      return { cls: '', text: PDC.t('gui.skills.badge_compact', null, 'Compact variant'), reason: tierReason(r) };
+    }
+    if (state === 'gated' || (state !== 'active' && r && r.active === false)) {
+      const reason = tierReason(r);
+      return {
+        cls: 'warn',
+        text: reason ? PDC.t('gui.skills.badge_gated', { reason: reason }, 'Gated \u2014 ' + reason)
+                     : PDC.t('gui.skills.badge_gated_short', null, 'Gated'),
+        reason: reason,
+      };
+    }
+    return { cls: 'act', text: PDC.t('gui.skills.badge_active', null, 'Active'), reason: tierReason(r) };
+  }
+  function overrideTooltip() {
+    return PDC.t('gui.skills.override_tooltip', null,
+      'Only this session (or the selected profile view): nothing is written to your config or the skill.');
+  }
+  function activeProfile() {
+    const s = S.status || {};
+    return String(s.profile || s.default_profile || '').trim();
+  }
+  function profileTooltip() {
+    const prof = activeProfile();
+    return PDC.t('gui.skills.profile_tooltip', { profile: prof },
+      'Persists only to profile \u201c' + prof + '\u201d: no other profile, session or global setting is changed.');
+  }
+  function applyOverrideResult(j, enable) {
+    if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.skills.override_fail', null, 'Could not set the skill override.'), true); return false; }
+    rows = j.skills || rows;
+    paintList(); paintPins();
+    if (openName) { const fresh = rows.find((x) => x.name === openName); if (fresh) showDetail(fresh); }
+    return true;
+  }
+  function setOverride(r, enable) {
+    const run = () => {
+      const payload = { name: r.name, enable: !!enable, session: true };
+      const prof = activeProfile();
+      if (prof) payload.profile = prof;
+      PDC.api('/api/skills/override', payload).then((j) => {
+        if (applyOverrideResult(j, enable)) {
+          PDC.toast(PDC.t(enable ? 'gui.skills.override_toast_on' : 'gui.skills.override_toast_off',
+            { name: r.name }, enable ? '\u201c' + r.name + '\u201d is active for this session (override).'
+                                     : 'Override cleared for \u201c' + r.name + '\u201d.'));
+        }
+      }, () => PDC.toast(PDC.t('gui.skills.server_fail', null, 'The GUI server did not answer.'), true));
+    };
+    if (!enable) { run(); return; }
+    PDC.confirm(PDC.t('gui.skills.override_confirm', { name: r.name },
+      'Enable \u201c' + r.name + '\u201d for this session only? Overrides live in the current session and write nothing to your config or the skill.'),
+      PDC.t('gui.skills.override_confirm_ok', null, 'Enable anyway'), false).then((ok) => { if (ok) run(); });
+  }
+  function setProfileOverride(r, enable) {
+    const prof = activeProfile();
+    if (!prof) return;
+    // Keep the vars object outside the PDC.t(...) argument list: a literal
+    // with two properties would confuse the i18n key audit's naive splitter.
+    const nameVars = { name: r.name, profile: prof };
+    const run = () => {
+      // session:false: the backend persists skill_overrides strictly inside
+      // [profiles.<prof>] — never a sibling profile or the global config.
+      PDC.api('/api/skills/override', { name: r.name, enable: !!enable, session: false, profile: prof }).then((j) => {
+        if (applyOverrideResult(j, enable)) {
+          PDC.toast(PDC.t(enable ? 'gui.skills.profile_toast_on' : 'gui.skills.profile_toast_off',
+            nameVars,
+            enable ? '\u201c' + r.name + '\u201d is enabled for profile \u201c' + prof + '\u201d.'
+                   : 'Profile override cleared for \u201c' + r.name + '\u201d on \u201c' + prof + '\u201d.'));
+        }
+      }, () => PDC.toast(PDC.t('gui.skills.server_fail', null, 'The GUI server did not answer.'), true));
+    };
+    if (!enable) { run(); return; }
+    PDC.confirm(PDC.t('gui.skills.profile_confirm', nameVars,
+      'Enable \u201c' + r.name + '\u201d for profile \u201c' + prof + '\u201d? This writes the override only into that profile; sibling profiles and your global config are untouched.'),
+      PDC.t('gui.skills.profile_confirm_ok', null, 'Enable for profile'), false).then((ok) => { if (ok) run(); });
+  }
   function skillRef(name) { return 'skill:' + name; }
   function isSkillPinned(name) { return S.pinned.some((p) => p.insert === skillRef(name)); }
+  function skillGated(r) {
+    return !!(r && (r.state === 'gated' || r.active === false) && !r.overridden);
+  }
   function pinSkill(r) {
+    // WP-9802: a gated skill contributes zero prompt tokens and its body is
+    // never injected; refuse pinning instead of feeding an ERROR stub forward.
+    if (skillGated(r)) {
+      PDC.toast(tierBadge(r).reason || PDC.t('gui.skills.badge_gated_short', null, 'Gated'), true);
+      return;
+    }
     if (!isSkillPinned(r.name)) {
       S.pinned.push({
         kind: 'skill', label: r.name, insert: skillRef(r.name), skillName: r.name,
@@ -959,19 +1052,37 @@ function createSkillsBrowser(opts) {
   function paintList() {
     clear(list);
     const needle = (filter.value || '').trim().toLowerCase();
-    const shown = rows.filter((r) => !needle || r.name.indexOf(needle) >= 0 || (r.description || '').toLowerCase().indexOf(needle) >= 0);
+    // The filter also matches tier gating text, so "tier 2" or a reason
+    // fragment finds the gated skills it describes.
+    const shown = rows.filter((r) => {
+      if (!needle) return true;
+      const tier = tierBadge(r);
+      return r.name.indexOf(needle) >= 0
+        || (r.description || '').toLowerCase().indexOf(needle) >= 0
+        || tier.text.toLowerCase().indexOf(needle) >= 0
+        || (tier.reason || '').toLowerCase().indexOf(needle) >= 0;
+    });
     if (!shown.length) { list.appendChild(h('div', { class: 'tip', text: 'No skills match the filter.' })); return; }
     shown.forEach((r) => {
       const matched = matchNames.indexOf(r.name) >= 0;
       const custom = r.scope !== 'bundled';
       const pinned = isSkillPinned(r.name);
+      const tier = tierBadge(r);
       list.appendChild(h('div', { class: 'row small-text', style: 'padding:3px 0;cursor:pointer', onclick: () => showDetail(r) },
         h('span', { class: 'tag' + (matched ? ' act' : ''), text: r.scope }),
         h('b', { text: r.name, style: 'min-width:200px' }),
+        h('span', { class: 'tag ' + tier.cls, text: tier.text, title: tier.reason || overrideTooltip() }),
         matched ? h('span', { class: 'tag act', text: 'matches task' }) : null,
         h('span', { class: 'grow muted', text: r.description }),
-        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
-          onclick: (e) => { e.stopPropagation(); if (pinned) unpinSkill(r.name); else pinSkill(r); } }),
+        tier.cls === 'warn' ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.enable_anyway', null, 'Enable anyway (this session)'), title: overrideTooltip(),
+          onclick: (e) => { e.stopPropagation(); setOverride(r, true); } }) : null,
+        (r.overridden && r.session_overridden !== false) ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.disable_override', null, 'Disable override (this session)'), title: overrideTooltip(),
+          onclick: (e) => { e.stopPropagation(); setOverride(r, false); } }) : null,
+        r.profile_overridden ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.clear_profile_override', null, 'Clear profile override'), title: profileTooltip(),
+          onclick: (e) => { e.stopPropagation(); setProfileOverride(r, false); } }) : null,
+        (pinned || !skillGated(r)) ? h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
+          title: skillGated(r) ? (tierBadge(r).reason || '') : null,
+          onclick: (e) => { e.stopPropagation(); if (pinned) unpinSkill(r.name); else pinSkill(r); } }) : null,
         custom ? h('button', { class: 'ghost small', text: 'Edit', onclick: (e) => { e.stopPropagation(); openEditor(r); } }) : null,
         custom ? h('button', { class: 'ghost small danger', text: 'Delete', onclick: (e) => {
           e.stopPropagation();
@@ -987,13 +1098,43 @@ function createSkillsBrowser(opts) {
   }
   function showDetail(r) {
     clear(detail);
+    openName = r.name;
     const pinned = isSkillPinned(r.name);
+    const tier = tierBadge(r);
     detail.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
       h('div', { class: 'row' },
         h('b', { text: r.name }), h('span', { class: 'tag', text: r.scope }),
         h('span', { class: 'muted small-text grow', text: r.source || '' }),
-        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
-          onclick: () => { if (pinned) unpinSkill(r.name); else pinSkill(r); } })),
+        (pinned || !skillGated(r)) ? h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
+          title: skillGated(r) ? (tierBadge(r).reason || '') : null,
+          onclick: () => { if (pinned) unpinSkill(r.name); else pinSkill(r); } }) : null),
+      h('div', { class: 'row small-text', style: 'margin:4px 0' },
+        h('span', { class: 'tag ' + tier.cls, text: tier.text }),
+        tier.reason ? h('span', { class: 'muted small-text', text: tier.reason }) : null,
+        r.compact_available ? h('span', { class: 'muted small-text', text: PDC.t('gui.skills.compact_available', null, 'A compact variant fits the current model tier.') }) : null),
+      (() => {
+        const prof = activeProfile();
+        const sessionOverridden = !!r.overridden && r.session_overridden !== false;
+        const sessionBtn = sessionOverridden
+          ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.disable_override', null, 'Disable override (this session)'), title: overrideTooltip(),
+              onclick: () => setOverride(r, false) })
+          : (tier.cls === 'warn'
+              ? h('button', { class: 'primary small', text: PDC.t('gui.skills.enable_anyway', null, 'Enable anyway (this session)'), title: overrideTooltip(),
+                  onclick: () => setOverride(r, true) })
+              : null);
+        const profileBtn = prof
+          ? (r.profile_overridden
+              ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.clear_profile_override', null, 'Clear profile override'), title: profileTooltip(),
+                  onclick: () => setProfileOverride(r, false) })
+              : ((tier.cls === 'warn' || r.overridden)
+                  ? h('button', { class: 'ghost small', text: PDC.t('gui.skills.enable_profile', null, 'Enable for this profile'), title: profileTooltip(),
+                      onclick: () => setProfileOverride(r, true) })
+                  : null))
+          : null;
+        return (sessionBtn || profileBtn)
+          ? h('div', { class: 'row', style: 'margin:6px 0' }, sessionBtn, profileBtn)
+          : null;
+      })(),
       h('div', { class: 'small-text', style: 'margin:4px 0', text: 'triggers: ' + ((r.triggers || []).join(', ') || '(none)') }),
       h('pre', { class: 'diffwrap', style: 'max-height:26vh;overflow:auto;margin:0;white-space:pre-wrap', text: r.body || '' })));
   }

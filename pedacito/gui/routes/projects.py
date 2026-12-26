@@ -317,17 +317,180 @@ def _memory_post(q, body):
     out["ok"] = ok
     return 200, out
 
-def _skills_payload(root, task: str = "") -> dict:
+def _skills_profile_name(profile: str, cfg) -> str:
+    name = str(profile or "").strip()
+    if not name and cfg is not None:
+        name = str(getattr(cfg, "active_profile", "") or "").strip()
+    if not name:
+        with STATE.lock:
+            name = str(getattr(STATE, "profile_request", "") or "").strip()
+    return name
+
+
+def _skills_gui_session_overrides(profile_name: str) -> dict:
+    """Session-only GUI overrides for one profile view (never persisted)."""
+    from pedacito import skills
+    with STATE.lock:
+        buckets = getattr(STATE, "skill_overrides_by_profile", None)
+        if not isinstance(buckets, dict):
+            buckets = {}
+            STATE.skill_overrides_by_profile = buckets
+        bucket = buckets.get(profile_name or "")
+        return skills.get_session_skill_overrides(bucket) if bucket else {}
+
+
+def _skills_set_cfg_session_overrides(cfg, overrides: dict) -> None:
+    """Attach/clear the in-memory `_session_skill_overrides` cfg attr."""
+    if cfg is None:
+        return
+    try:
+        if overrides:
+            setattr(cfg, "_session_skill_overrides", dict(overrides))
+        elif hasattr(cfg, "_session_skill_overrides"):
+            try:
+                delattr(cfg, "_session_skill_overrides")
+            except Exception:
+                setattr(cfg, "_session_skill_overrides", {})
+    except Exception:
+        pass
+
+
+def _skills_attach_cfg_session_overrides(cfg, profile_name: str):
+    """Attach this profile's GUI session bucket to cfg, never another's."""
+    if cfg is None:
+        return cfg
+    _skills_set_cfg_session_overrides(
+        cfg, _skills_gui_session_overrides(profile_name or ""))
+    return cfg
+
+
+def _skills_override_config_path(cfg=None) -> Path:
+    """The config file a profile skill override will actually be written to.
+
+    Explicit --config wins, then the loaded cfg's `_config_path`, then the
+    user config.  Always resolves to the user config when STATE.cfg is None.
+    """
+    from pedacito import config as config_mod
+    with STATE.lock:
+        state_cfg = STATE.cfg if cfg is None else cfg
+        args = STATE.args
+        explicit = getattr(args, "config", None) if args is not None else None
+    if explicit:
+        return Path(str(explicit)).expanduser()
+    if state_cfg is not None:
+        raw = str(getattr(state_cfg, "_config_path", "") or "")
+        if raw:
+            return Path(raw).expanduser()
+    return Path(config_mod.USER_CONFIG).expanduser()
+
+
+def _skills_known_profiles_in_file(path) -> set[str]:
+    """Parse `[profiles.*]` table names directly from the target config."""
+    import tomllib
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+        data = tomllib.loads(text) if text.strip() else {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return set()
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(profiles, dict):
+        return set()
+    return {str(name) for name, body in profiles.items()
+            if isinstance(body, dict)}
+
+
+def _skills_config_for(profile: str = ""):
+    """Resolve the config a skills view/override targets for `profile`.
+
+    The returned cfg carries this profile's in-memory GUI session overrides
+    on `_session_skill_overrides` so downstream catalog/select/load/agent
+    paths honour them without any persistence.
+    """
+    from pedacito import config as config_mod
+    with STATE.lock:
+        cfg = STATE.cfg
+        root = STATE.root
+        args = STATE.args
+        profile_request = str(getattr(STATE, "profile_request", "") or "")
+        explicit = getattr(args, "config", None) if args is not None else None
+    requested = str(profile or "").strip()
+    if not requested and cfg is not None:
+        active = str(getattr(cfg, "active_profile", "") or
+                     profile_request or "").strip()
+        return _skills_attach_cfg_session_overrides(cfg, active)
+    load_profile = requested or (profile_request or None)
+    explicit_path = Path(str(explicit)) if explicit else None
+    if explicit_path is None and cfg is not None:
+        cfg_path = str(getattr(cfg, "_config_path", "") or "")
+        if cfg_path:
+            try:
+                candidate = Path(cfg_path)
+                user_cfg = Path(config_mod.USER_CONFIG)
+                if candidate.exists() and candidate.resolve() != user_cfg.resolve():
+                    explicit_path = candidate
+            except OSError:
+                pass
+    try:
+        loaded = config_mod.load(
+            root=(root if requested else (root if cfg is None else None)),
+            explicit=explicit_path,
+            profile=load_profile,
+            require_hardware=False, warn_budgets=False,
+            upgrade_user_config=False)
+        if loaded is not None:
+            active = str(requested
+                         or getattr(loaded, "active_profile", "")
+                         or profile_request or "").strip()
+            return _skills_attach_cfg_session_overrides(loaded, active)
+    except Exception:
+        pass
+    if requested and cfg is not None:
+        import copy as _copy
+        c2 = _copy.copy(cfg)
+        body = (getattr(cfg, "profiles", None) or {}).get(requested)
+        if isinstance(body, dict):
+            try:
+                valid = set(config_mod._FIELDS or {})
+            except Exception:
+                try:
+                    from dataclasses import fields as _dc_fields
+                    valid = {f.name for f in _dc_fields(config_mod.Config)}
+                except Exception:
+                    valid = set()
+            for key, value in body.items():
+                if key in valid:
+                    setattr(c2, key, value)
+            tier = str(body.get("tier") or "")
+            if tier:
+                c2.active_tier = tier
+        c2.active_profile = requested
+        return _skills_attach_cfg_session_overrides(c2, requested)
+    active = str(requested
+                 or (getattr(cfg, "active_profile", "") if cfg is not None else "")
+                 or profile_request or "").strip()
+    return _skills_attach_cfg_session_overrides(cfg, active)
+
+
+def _skills_payload(root, task: str = "", *, profile: str = "", cfg=None,
+                    session_overrides=None) -> dict:
     from pedacito import evidence_recipes, skills
+    if cfg is None:
+        cfg = _skills_config_for(profile)
+    profile_name = _skills_profile_name(profile, cfg)
+    if session_overrides is None:
+        session_overrides = _skills_gui_session_overrides(profile_name)
     out: dict = {
         "ok": True,
-        "skills": skills.list_skills(root),
+        "skills": skills.list_skills(
+            root, cfg, session_overrides=session_overrides),
         "evidence_recipes": [r.as_dict() for r in evidence_recipes.list_recipes(root)],
     }
     if task.strip():
         out["matches"] = [
-            {"name": r["name"], "score": r["score"]}
-            for r in skills.select_skills(root, task)]
+            {"name": r["name"], "score": r["score"],
+             "state": r.get("state"), "variant": r.get("variant")}
+            for r in skills.select_skills(
+                root, task, cfg, session_overrides=session_overrides)]
         out["evidence_matches"] = [
             {"name": r["name"], "score": r["score"], "variant": r["variant"]}
             for r in evidence_recipes.select_recipes(root, task)]
@@ -449,13 +612,16 @@ def _evidence_completion_post(q, body):
 
 @get("/api/skills")
 def _skills_get(q, body=None):
-    """Every skill (bundled / user / project) with its scope badge; an
-    optional `task` query previews which checklists select_skills injects.
+    """Every skill (bundled / user / project) with its scope badge and
+    WP-9802 tier status; an optional `task` query previews which checklists
+    select_skills injects and an optional `profile` selects a profile view.
 
     With no project open this reads the built-in library plus the user's
     global folder (and any skill saved into the scratchpad project)."""
     task = (q.get("task") or [""])[0]
-    return 200, _skills_payload(_effective_root(), str(task or ""))
+    profile = (q.get("profile") or [""])[0]
+    return 200, _skills_payload(_effective_root(), str(task or ""),
+                                profile=str(profile or ""))
 
 @post("/api/skills")
 def _skills_save(q, body):
@@ -489,6 +655,95 @@ def _skills_save(q, body):
         return 400, {"ok": False, "detail": str(e)}
     out = _skills_payload(_effective_root())
     out.update(saved=str(path), scope=scope)
+    return 200, out
+
+@post("/api/skills/override")
+def _skills_override(q, body):
+    """Enable/clear a skill gate override (WP-9802).
+
+    Body: {name, enable, profile?, session?}. `session` defaults true and
+    writes only the in-memory per-session/per-profile override map; session
+    false persists `skill_overrides = [...]` strictly inside the chosen
+    `[profiles.<profile>]` table without touching sibling profiles.
+    Returns {ok, skills: [...updated rows...]}.
+    """
+    from pedacito import skills
+    root = _effective_root()
+    name = str(body.get("name") or "").strip().lower()
+    if not name:
+        return 400, {"ok": False, "detail": "A skill name is required."}
+    enable = bool(body.get("enable"))
+    raw_session = body.get("session", True)
+    if isinstance(raw_session, str):
+        session_only = raw_session.strip().lower() not in (
+            "0", "false", "no", "off")
+    else:
+        session_only = bool(raw_session)
+    requested_profile = str(body.get("profile") or "").strip()
+    cfg = _skills_config_for(requested_profile)
+    profile_name = _skills_profile_name(requested_profile, cfg)
+    if name not in skills._scan(root, cfg):
+        return 400, {"ok": False, "detail": f"unknown skill '{name}'"}
+    if session_only:
+        with STATE.lock:
+            buckets = getattr(STATE, "skill_overrides_by_profile", None)
+            if not isinstance(buckets, dict):
+                buckets = {}
+                STATE.skill_overrides_by_profile = buckets
+            bucket = buckets.setdefault(profile_name, {})
+            skills.set_session_skill_override(bucket, name, enable)
+            if not bucket:
+                buckets.pop(profile_name, None)
+            active_cfg = STATE.cfg
+        overrides = _skills_gui_session_overrides(profile_name)
+        # Attach to the active per-session cfg only when this bucket belongs
+        # to its active profile; otherwise leave sibling profiles untouched.
+        for target_cfg in (cfg, active_cfg):
+            if target_cfg is None:
+                continue
+            target_profile = str(
+                getattr(target_cfg, "active_profile", "") or "").strip()
+            if target_profile == profile_name:
+                _skills_set_cfg_session_overrides(target_cfg, overrides)
+    else:
+        if not profile_name:
+            return 400, {"ok": False,
+                         "detail": "A profile is required for a profile "
+                                   "skill override."}
+        target = _skills_override_config_path(cfg)
+        known_profiles: set[str] = set()
+        loaded_profiles = getattr(cfg, "profiles", None)
+        if isinstance(loaded_profiles, dict):
+            known_profiles |= {
+                str(key) for key, body in loaded_profiles.items()
+                if isinstance(body, dict)}
+        known_profiles |= _skills_known_profiles_in_file(target)
+        if profile_name not in known_profiles:
+            return 400, {"ok": False,
+                         "detail": f"unknown profile '{profile_name}'"}
+        try:
+            skills.set_profile_skill_override(
+                target, profile_name, name, enable)
+        except (ValueError, OSError) as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+        fresh = _skills_config_for(profile_name)
+        if fresh is not None:
+            cfg = fresh
+        overrides = _skills_gui_session_overrides(profile_name)
+        # Keep the session attr honest after a profile-only write: this
+        # profile's live bucket is reflected (or cleared) and siblings never
+        # inherit it.
+        with STATE.lock:
+            active_cfg = STATE.cfg
+        if active_cfg is not None:
+            active_profile = str(
+                getattr(active_cfg, "active_profile", "") or "").strip()
+            if active_profile == profile_name:
+                _skills_set_cfg_session_overrides(active_cfg, overrides)
+    out = _skills_payload(root, profile=profile_name, cfg=cfg,
+                          session_overrides=overrides)
+    out.update(overridden=bool(enable), session=bool(session_only),
+               profile=profile_name)
     return 200, out
 
 @post("/api/skills/draft")

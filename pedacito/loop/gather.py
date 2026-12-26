@@ -1984,7 +1984,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             if not name:
                 continue
             text, info = skills_mod.load(agent.index.root, agent.cfg, name)
-            if info is None:
+            if info is None or info.get("state") == "gated" \
+                    or str(text).startswith("ERROR:"):
+                # WP-9802: never pin a gated skill's ERROR line as a
+                # checklist body (zero-token invariant for gated skills).
                 continue
             # `load` returns "SKILL name (source):\n<body>"; keep the
             # full body and let render_pinned_context supply the header.

@@ -1931,13 +1931,20 @@ COMMAND_SPECS = [
     {"name": "skills", "help": t_("cli.cmd.skills"), "args": [
         arg(("words",), nargs="*", default=[],
             help="[list | show NAME | add NAME | draft "
-                 "\"PROMPT\" | rm NAME] [PROJECT]"),
+                 "\"PROMPT\" | override NAME --enable|--clear | rm NAME] "
+                 "[PROJECT]"),
         arg(("--description",), default="", metavar="TEXT",
             help="one-line description (skills add)"),
         arg(("--triggers",), default="", metavar="K1,K2,...",
             help="comma-separated trigger keywords (skills add)"),
         arg(("--body",), default="", metavar="TEXT",
             help="the checklist body (skills add)"),
+        arg(("--enable",), action="store_true",
+            help="enable a skill override for the chosen profile "
+                 "(skills override)"),
+        arg(("--clear",), action="store_true",
+            help="clear a skill override for the chosen profile "
+                 "(skills override)"),
         arg(("--global",), dest="use_global", action="store_true",
             help="use the user-level skill library instead of "
                  "the project's"),
@@ -1947,7 +1954,7 @@ COMMAND_SPECS = [
         arg(("--config",), metavar="FILE"),
         arg(("--profile",), metavar="NAME"),
         arg(("--json",), action="store_true",
-            help="emit machine-readable output (skills doctor)"),
+            help="emit machine-readable output (skills list, doctor)"),
     ]},
     {"name": "rename", "help": t_("cli.cmd.rename"), "args": [
         arg(("old",), help="the existing identifier"),
