@@ -377,8 +377,8 @@ def wait_port(port: int, *, timeout: float = 20.0, host: str = "127.0.0.1",
     return False
 
 
-def _http_json(url: str, payload: dict | None = None, *,
-               timeout: float = 20.0) -> tuple[int, dict]:
+def _http_json_loopback(url: str, payload: dict | None = None, *,
+                        timeout: float = 20.0) -> tuple[int, dict]:
     """Loopback JSON GET/POST helper (stdlib urllib only, direct connection)."""
     headers = {"Accept": "application/json"}
     data = None
@@ -1547,7 +1547,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
             base = f"http://127.0.0.1:{port5}"
 
             def _req(path: str, payload: dict | None = None):
-                return _http_json(base + path, payload, timeout=20.0)
+                return _http_json_loopback(base + path, payload, timeout=20.0)
 
             root_str = str(proj5.resolve())
             ready = False

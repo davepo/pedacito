@@ -1918,6 +1918,7 @@ def test_gpu_lane_gp5_uses_gui_http_preview_binding():
     assert '"gui"' in gp5 and "isolated_env" in gp5 and "free_port()" in gp5
     assert "kill_proc(proc5)" in gp5
     assert "wait_port(port5" in gp5 and "want_open=False" in gp5
+    assert "_http_json_loopback" in gp5
     assert not re.search(r'run_cmd\(\s*\[pdc,\s*"commit"', gp5), (
         "GP5 must exercise the GUI/HTTP stale-commit 409 contract, not the "
         "unbound pdc commit CLI")
@@ -1926,10 +1927,36 @@ def test_gpu_lane_gp5_uses_gui_http_preview_binding():
         assert field in gp5, f"GP5 detail missing explicit field {field!r}"
 
 
-def test_gpu_lane_http_json_helper_returns_409_payload():
+def test_gpu_lane_http_json_not_shadowed_and_unload_uses_original(monkeypatch):
     gpu = require_script("lane_gpu_visual")
-    helper = getattr(gpu, "_http_json", None)
-    assert callable(helper), "lane_gpu_visual._http_json helper missing"
+    tree = ast.parse(script_source("lane_gpu_visual"))
+    module_defs = [
+        node.name for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    assert module_defs.count("_http_json") == 1, (
+        "module-level _http_json must be defined exactly once; a duplicate "
+        "GP5 helper shadows the unload_model/probe helper and breaks unloads")
+    assert module_defs.count("_http_json_loopback") == 1, (
+        "GP5 helper must have a unique name (_http_json_loopback)")
+    calls = []
+
+    def fake_http_json(url, *, method="GET", payload=None, timeout=5.0):
+        calls.append((url, method, payload, timeout))
+        return 200, {"ok": True}
+
+    monkeypatch.setattr(gpu, "_http_json", fake_http_json)
+    with bounded(5, "unload_model uses original _http_json"):
+        ok = gpu.unload_model("http://127.0.0.1:1", "Test-Model", timeout=2.0)
+    assert ok is True
+    assert calls == [("http://127.0.0.1:1/v1/unload", "POST",
+                      {"model_name": "Test-Model"}, 2.0)], calls
+
+
+def test_gpu_lane_http_json_loopback_helper_returns_409_payload():
+    gpu = require_script("lane_gpu_visual")
+    helper = getattr(gpu, "_http_json_loopback", None)
+    assert callable(helper), "lane_gpu_visual._http_json_loopback helper missing"
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):  # silence test server chatter
@@ -1959,7 +1986,7 @@ def test_gpu_lane_http_json_helper_returns_409_payload():
     thread.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        with bounded(10, "_http_json helper 409/200"):
+        with bounded(10, "_http_json_loopback helper 409/200"):
             code, body = helper(base + "/api/git/commit",
                                 {"stale": True, "stage_all": True}, timeout=5.0)
             assert code == 409
@@ -2337,12 +2364,16 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
         def screen(self, *args, **kwargs):
             screen_state["calls"] += 1
             if screen_state["calls"] <= 3:
-                text = "pedacito tui RUNNING task"
+                frame = "pedacito tui RUNNING task"
+                text = frame
             else:
                 screen_state["idle"] = True
-                text = "pedacito tui idle"
+                frame = "pedacito tui idle"
+                # Raw accumulated history keeps stale RUNNING lines forever;
+                # idle detection must prefer the rendered VT frame.
+                text = "pedacito tui RUNNING task\npedacito tui idle"
             return {"returncode": 0, "stdout": json.dumps(
-                {"ok": True, "text": text, "alive": True})}
+                {"ok": True, "frame": frame, "text": text, "alive": True})}
 
         def send(self, text, enter=True, timeout=20.0):
             sent.append(text)

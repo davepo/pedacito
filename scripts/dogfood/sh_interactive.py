@@ -706,7 +706,7 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
             return ""
         if not isinstance(data, dict):
             return ""
-        return str(data.get("text") or data.get("frame") or "")
+        return str(data.get("frame") or data.get("text") or "")
 
     tui_ok, undo_reverted, refactor_detail = False, False, ""
     if text_model:
