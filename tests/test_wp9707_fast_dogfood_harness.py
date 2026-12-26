@@ -1800,6 +1800,84 @@ def test_empty_vram_guard_against_fake_lemonade():
             f"server still reports loaded models after guard: {final}")
 
 
+def test_pick_text_model_prefers_small_4b_over_14b():
+    gpu = require_script("lane_gpu_visual")
+    pick = getattr(gpu, "_pick_text_model", None)
+    assert callable(pick), "lane_gpu_visual._pick_text_model missing"
+    models = ["Qwen3-14B-GGUF-Q4_K_M", "Qwen3.5-4B-3D-Coder-Q8_0",
+              "Qwen3-27B-GGUF-Q8_0"]
+    assert pick(models) == "Qwen3.5-4B-3D-Coder-Q8_0", (
+        "text-model picker chose a 14B/27B variant instead of the small 4B")
+    assert pick(["Qwen3-14B-GGUF-Q4_K_M", "Qwen3-27B-GGUF-Q8_0",
+                 "Llama-3-4B-Q4"]) == "Llama-3-4B-Q4"
+    assert pick(["Qwen3-14B-GGUF-Q4_K_M"]) == "Qwen3-14B-GGUF-Q4_K_M"
+    assert pick([]) == ""
+
+
+def test_pick_image_model_prefers_qwen_image_sd_cpp():
+    gpu = require_script("lane_gpu_visual")
+    pick = getattr(gpu, "_pick_image_model", None)
+    assert callable(pick), "lane_gpu_visual._pick_image_model missing"
+    models = ["some-image-model", "Qwen-Image-2512-GGUF", "flux-schnell"]
+    assert pick(models) == "Qwen-Image-2512-GGUF", (
+        "image-model picker did not prefer Qwen-Image-2512-GGUF")
+    assert pick(["sd-cpp-old", "flux-schnell"]) == "sd-cpp-old"
+    assert pick(["plain-text-model"]) == ""
+
+
+def test_isolated_env_sets_deterministic_git_identity(tmp_path):
+    gpu = require_script("lane_gpu_visual")
+    env = gpu.isolated_env(tmp_path / "iso")
+    assert env.get("GIT_AUTHOR_NAME") == "Pedacito Dogfood"
+    assert env.get("GIT_AUTHOR_EMAIL") == "dogfood@example.invalid"
+    assert env.get("GIT_COMMITTER_NAME") == "Pedacito Dogfood"
+    assert env.get("GIT_COMMITTER_EMAIL") == "dogfood@example.invalid"
+
+
+def test_gpu_lane_gp3_port_check_and_r2_nonblank_frame():
+    gpu = require_script("lane_gpu_visual")
+    src = script_source("lane_gpu_visual")
+    assert re.search(
+        r"port_closed\s*=\s*wait_port\(\s*gui_port[^)]*want_open\s*=\s*False",
+        src, re.DOTALL), "GP3 must use port_closed = wait_port(... want_open=False)"
+    assert not re.search(r"port_closed\s*=\s*not\s+wait_port", src), (
+        "GP3 port_closed check is inverted (wait_port(want_open=False) returns "
+        "True when the port is closed)")
+
+    frame_from = getattr(gpu, "_tui_frame_text", None)
+    poll = getattr(gpu, "_poll_nonblank_tui_frame", None)
+    assert callable(frame_from), "_tui_frame_text helper missing"
+    assert callable(poll), "_poll_nonblank_tui_frame helper missing"
+    blank = {"returncode": 0,
+             "stdout": json.dumps({"ok": True, "frame": "\n\n   "})}
+    nonblank = {"returncode": 0,
+                "stdout": json.dumps({"ok": True, "frame": "pedacito tui"})}
+    assert frame_from(blank).strip() == ""
+    assert frame_from(nonblank) == "pedacito tui"
+
+    class _FakeTui:
+        def __init__(self, frames):
+            self.frames = list(frames)
+            self.calls = 0
+
+        def frame(self):
+            value = self.frames[min(self.calls, len(self.frames) - 1)]
+            self.calls += 1
+            return value
+
+    tui = _FakeTui([blank, blank, nonblank])
+    with bounded(5, "_poll_nonblank_tui_frame"):
+        got = poll(tui, timeout=2.0, poll_s=0.01)
+    assert got == "pedacito tui"
+    assert tui.calls == 3
+
+    always_blank = _FakeTui([blank])
+    with bounded(5, "_poll_nonblank_tui_frame(always blank)"):
+        assert poll(always_blank, timeout=0.05, poll_s=0.01) == ""
+    assert always_blank.calls >= 1, (
+        "R2 frame poll must not treat blank JSON frames as a PASS")
+
+
 # ==========================================================================
 # 7. SH-interactive lane: I01-I05 / T01-T05 ids + dry-run smoke
 # ==========================================================================
@@ -1813,6 +1891,22 @@ def test_sh_case_ids_static():
     for cid in sorted(_EXPECTED_SH_IDS):
         assert re.search(rf"\b{cid}\b", src), (
             f"sh_interactive.py missing contracted case id {cid}")
+
+
+def test_hosted_mock_config_sets_hosted_tier_and_disables_micro_calibration(
+        tmp_path):
+    sh = require_script("sh_interactive")
+    seed = getattr(sh, "_seed_hosted_config", None)
+    assert callable(seed), "sh_interactive._seed_hosted_config missing"
+    mock = SimpleNamespace(base_url="http://127.0.0.1:12345/v1")
+    cfg = Path(seed(tmp_path / "hosted.toml", mock))
+    text = cfg.read_text(encoding="utf-8")
+    assert "[profiles.hosted-mock]" in text
+    assert 'tier = "hosted"' in text, (
+        "hosted loopback mock profile must declare tier = \"hosted\"")
+    assert "auto_micro_calibrate = false" in text, (
+        "hosted loopback mock config must disable local micro-calibration probes")
+    assert "model_policy_mode" in text and 'api_key = "sk-mock-loopback"' in text
 
 
 def test_sh_dry_run_smoke_exposes_all_ids(disk_scratch, mini_wheel, stub_pdc):

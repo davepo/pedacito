@@ -41,9 +41,11 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -60,6 +62,9 @@ GOLDEN_PATH_IDS = (
 )
 R13_097_CASE_ID = "R13-097-newuser"
 R13_097_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan Sec.0A)
+GP1_INJECTED_ERROR = (
+    "INJECTED_FULL_BACKEND_ERROR: image generation backend rejected request")
+R2_FRAME_WAIT_S = 15.0
 
 # Blind fresh-user task. HARD RULE: this text is fed to the visual driver as
 # the ONLY instruction. It must contain ZERO button / flag / settings hints -
@@ -395,6 +400,10 @@ def isolated_env(root: Path) -> dict:
         "PYTHONNOUSERSITE": "1",
         "PYTHONSAFEPATH": "1",
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "GIT_AUTHOR_NAME": "Pedacito Dogfood",
+        "GIT_AUTHOR_EMAIL": "dogfood@example.invalid",
+        "GIT_COMMITTER_NAME": "Pedacito Dogfood",
+        "GIT_COMMITTER_EMAIL": "dogfood@example.invalid",
     }
     for bad in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
         env.pop(bad, None)
@@ -674,6 +683,31 @@ class TuiSession:
                             timeout=timeout)
 
 
+def _tui_frame_text(frame_result: dict) -> str:
+    """Extract the rendered ``frame`` text from a tui_driver frame result."""
+    raw = str((frame_result or {}).get("stdout") or "")
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    frame = payload.get("frame")
+    return frame if isinstance(frame, str) else ""
+
+
+def _poll_nonblank_tui_frame(tui, timeout: float = R2_FRAME_WAIT_S,
+                             poll_s: float = 0.5) -> str:
+    """Poll ``tui.frame()`` until the rendered frame has non-whitespace text."""
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        frame_text = _tui_frame_text(tui.frame())
+        if frame_text.strip():
+            return frame_text
+        time.sleep(poll_s)
+    return ""
+
+
 # ------------------------------------------------------------ case helper
 def _case(cid: str, title: str, status: str, started: float, detail: str,
           artifacts: list[str] | None = None) -> dict:
@@ -721,13 +755,21 @@ def write_synthetic_config(path: Path, *, text_model: str,
 
 
 def _pick_text_model(models: list[str]) -> str:
+    """Pick the small 4B coding model, never a 14B/27B/etc. variant."""
+    preferred = "Qwen3.5-4B-3D-Coder-Q8_0"
+    if preferred in models:
+        return preferred
     for m in models:
-        if re.search(r"4b", m, re.IGNORECASE):
+        if re.search(r"(?<![0-9])4b(?![0-9])", m, re.IGNORECASE):
             return m
     return models[0] if models else ""
 
 
 def _pick_image_model(models: list[str]) -> str:
+    """Pick the sd-cpp image model, preferring Qwen-Image when offered."""
+    preferred = "Qwen-Image-2512-GGUF"
+    if preferred in models:
+        return preferred
     for m in models:
         if re.search(r"(sd-cpp|flux|sdxl|stable|diffusion|image)", m, re.IGNORECASE):
             return m
@@ -891,11 +933,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         r2_detail = f"start ok={r2['ok']}"
         r2_ok = r2["ok"]
         if r2_ok:
-            frame = tui.frame()
-            frame_text = frame.get("stdout", "")
+            frame_text = _poll_nonblank_tui_frame(
+                tui, timeout=R2_FRAME_WAIT_S)
             r2_ok = bool(frame_text.strip())
-            r2_detail += f"; frame bytes={len(frame_text)}"
-            _save_text(out, "r2-frame.txt", frame_text, "")
+            r2_detail += (f"; nonblank frame={r2_ok}; "
+                          f"frame chars={len(frame_text)}")
+            if r2_ok:
+                _save_text(out, "r2-frame.txt", frame_text, "")
         stop = tui.stop()
         r2_detail += f"; stop={_excerpt(stop.get('stdout', ''), 160)}"
         add("R2-tui-frames", "R2 real PTY TUI 2D frames",
@@ -1309,7 +1353,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                     exited = True
                     break
                 time.sleep(0.3)
-            port_closed = not wait_port(gui_port, timeout=8.0, want_open=False)
+            port_closed = wait_port(gui_port, timeout=8.0, want_open=False)
             gp3_ok = confirm and plain_cancel and exited and port_closed
             gp3_detail = (f"confirm labels={labels[:4]}; plain Cancel="
                           f"{plain_cancel}; process exited={exited}; "
@@ -1375,6 +1419,10 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
         proj5.mkdir(parents=True, exist_ok=True)
         env5 = isolated_env(rund / "env-gp5")
         run_cmd(["git", "init", "-q"], env=env5, cwd=str(proj5), timeout=30)
+        run_cmd(["git", "config", "user.email", "dogfood@example.invalid"],
+                env=env5, cwd=str(proj5), timeout=30)
+        run_cmd(["git", "config", "user.name", "Pedacito Dogfood"],
+                env=env5, cwd=str(proj5), timeout=30)
         (proj5 / "one.txt").write_text("one\n", encoding="utf-8")
         run_cmd(["git", "add", "one.txt"], env=env5, cwd=str(proj5), timeout=30)
         run_cmd(["git", "-c", "user.email=d@x", "-c", "user.name=d",
@@ -1451,24 +1499,78 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
         gp6_status, t0, gp6_detail)
 
 
+class _GP1ErrorMockHandler(BaseHTTPRequestHandler):
+    """Loopback mock returning an injected full-backend image error (no models)."""
+    server_version = "GP1ErrorMock/1.0"
+
+    def log_message(self, *args):  # silence default stderr chatter
+        pass
+
+    def _reply(self, payload: dict, status: int) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path.rstrip("/").endswith("/images/generations"):
+            self._reply({"error": {"message": GP1_INJECTED_ERROR}}, 500)
+            return
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+
 def _gp1_error_control(journal, add, pdc, proj, rund, out, base_env) -> None:
-    """GP1 control: an intentional failure surfaces a full actionable error."""
+    """GP1 control: an injected loopback backend error surfaces in full.
+
+    Uses a self-contained loopback HTTP mock instead of the real Lemonade
+    server so this error drill never auto-loads a model into GPU window 2.
+    """
     t0 = time.time()
-    bad = run_cmd(
-        [pdc, "image", "should not route to a text model",
-         "--size", IMAGE_SIZE, "--steps", str(IMAGE_MAX_STEPS),
-         "--config", str(rund / "config.toml"), "--profile", "local4b",
-         "--out", str(out / "gp1-control.png"), "--root", str(proj)],
-        env=isolated_env(rund / "env-gp1c"), timeout=90.0, cwd=str(proj))
-    surfaced = bad["returncode"] != 0 and bool(
-        (bad["stdout"] + bad["stderr"]).strip())
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _GP1ErrorMockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        mock_cfg = rund / "gp1-mock-config.toml"
+        mock_cfg.write_text(
+            "# GP1 injected-error control: loopback mock only\n"
+            "vram_gb = 16\n"
+            "auto_evict_servers = false\n"
+            "\n"
+            "[profiles.textmock]\n"
+            f'base_url = "http://127.0.0.1:{port}/v1"\n'
+            'model = "non-image-text-model"\n',
+            encoding="utf-8")
+        bad = run_cmd(
+            [pdc, "image", "should not route to a text model",
+             "--size", IMAGE_SIZE, "--steps", str(IMAGE_MAX_STEPS),
+             "--config", str(mock_cfg), "--profile", "textmock",
+             "--out", str(out / "gp1-control.png"), "--root", str(proj)],
+            env=isolated_env(rund / "env-gp1c"), timeout=90.0, cwd=str(proj))
+    finally:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        thread.join(timeout=2.0)
+    combined = bad["stdout"] + bad["stderr"]
+    surfaced = bad["returncode"] != 0 and GP1_INJECTED_ERROR in combined
     journal.records["golden_path_1"]["detail"] += (
-        f"; non-image error control surfaced actionable error={surfaced} "
-        f"(exit={bad['returncode']}); mid-load Cancel sub-check NOT RUN "
-        f"(needs precise timing control)")
-    add("gp1-error-control", "Golden Path #1 error control (non-image target)",
+        f"; injected-error control surfaced full backend message={surfaced} "
+        f"(exit={bad['returncode']}, loopback mock); mid-load Cancel sub-check "
+        f"NOT RUN (needs precise timing control)")
+    add("gp1-error-control", "Golden Path #1 error control (injected backend error)",
         "PASS" if surfaced else "FAIL", t0,
-        f"exit={bad['returncode']} excerpt="
+        f"exit={bad['returncode']} injected_surfaced={surfaced} excerpt="
         f"{_excerpt(bad['stderr'] or bad['stdout'])}",
         artifacts=[str(out / "gp1-control.png")]
         if (out / "gp1-control.png").exists() else [])

@@ -51,6 +51,7 @@ from lane_gpu_visual import (  # noqa: E402  (sibling dogfood helper module)
     ModelLoadLedger,
     _case,
     _excerpt,
+    _pick_text_model,
     _verify_png_candidate,
     ensure_empty_vram,
     find_chromium,
@@ -207,12 +208,14 @@ def _seed_hosted_config(path: Path, mock: HostedMock, *, local_model: str = "",
     lines = [
         "# synthetic $0 SH-Interactive config (loopback hosted mock only)",
         "vram_gb = 16",
+        "auto_micro_calibrate = false",
         "model_policy_mode = "
         + (f'"{policy_mode}"' if policy_mode else '""'),
         "",
         "[profiles.hosted-mock]",
         f'base_url = "{mock.base_url}"',
         'model = "mock-chat"',
+        'tier = "hosted"',
         'api_key = "sk-mock-loopback"',
         "",
     ]
@@ -225,6 +228,23 @@ def _seed_hosted_config(path: Path, mock: HostedMock, *, local_model: str = "",
         ]
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def _sessions_db_columns(db_path: Path, timeout: float = 15.0) -> bool:
+    """Poll until sessions.db exists and its turns table has model/profile."""
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        if db_path.is_file():
+            try:
+                con = sqlite3.connect(str(db_path))
+                cols = {r[1] for r in con.execute("PRAGMA table_info(turns)")}
+                con.close()
+                if {"model", "profile"} <= cols:
+                    return True
+            except sqlite3.Error:
+                pass
+        time.sleep(0.3)
+    return False
 
 
 def _deadline_block(stage: str, deadline: float) -> str | None:
@@ -528,14 +548,14 @@ def _case_t02(pdc, clone, rund, out, deadline, mock_holder, sessions, python,
                      "local-model task cannot run honestly in the $0 lane")
     mock = HostedMock(out / "t02", echo="T02")
     mock_holder.append(mock)
-    text_model = next((m for m in lemonade["models"]
-                       if re.search(r"4b", m, re.IGNORECASE)),
-                      lemonade["models"][0])
+    text_model = _pick_text_model(lemonade["models"])
     proj = rund / "t02-proj"
     proj.mkdir(parents=True, exist_ok=True)
     (proj / "calc.py").write_text(
         "def add(a, b):\n    return a - b\n", encoding="utf-8")
     (proj / "seeded_check.py").write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
         "from calc import add\nassert add(2, 3) == 5, 'seeded failure'\n"
         "print('SEEDED-OK')\n", encoding="utf-8")
     env = isolated_env(rund / "t02-env")
@@ -583,11 +603,26 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
     env = isolated_env(rund / "t03-env")
     text_model = ""
     if lemonade.get("reachable") and lemonade.get("models"):
-        text_model = next((m for m in lemonade["models"]
-                           if re.search(r"4b", m, re.IGNORECASE)),
-                          lemonade["models"][0])
+        text_model = _pick_text_model(lemonade["models"])
         cfg = str(write_synthetic_config(rund / "t03-config.toml",
                                          text_model=text_model)["config"])
+    alpha = proj / "alpha.py"
+    beta = proj / "beta.py"
+
+    def _changed_files() -> list[str]:
+        changed = []
+        try:
+            if "f_renamed" in alpha.read_text(encoding="utf-8", errors="replace"):
+                changed.append("alpha")
+        except OSError:
+            pass
+        try:
+            if "g_renamed" in beta.read_text(encoding="utf-8", errors="replace"):
+                changed.append("beta")
+        except OSError:
+            pass
+        return changed
+
     tui_ok, refactor_detail = False, ""
     if text_model:
         tui = TuiSession(
@@ -600,19 +635,27 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
         sessions.append(tui)
         st = tui.start(timeout=45.0)
         if st["ok"]:
-            tui.wait("g_renamed", timeout=180) or time.sleep(45)
+            changed: list[str] = []
+            deadline = time.monotonic() + 150.0
+            while time.monotonic() < deadline:
+                changed = _changed_files()
+                if changed:
+                    break
+                time.sleep(1.0)
             tui.send("/undo", enter=True)
+            undo_sent = True
             time.sleep(3.0)
             tui.send("/quit", enter=True)
             time.sleep(2.0)
             tui.stop()
-            tui_ok = True
-            refactor_detail = "PTY refactor + /undo executed"
+            tui_ok = bool(changed)
+            refactor_detail = (
+                f"PTY refactor observed changed="
+                f"{'+'.join(changed) if changed else 'none'}; "
+                f"/undo request sent={undo_sent}")
         else:
             refactor_detail = f"TUI start failed: {_excerpt(st['start'].get('stderr',''), 160)}"
     else:
-        refactor_detail = ("no local model available; refactor driven via "
-                           "hosted mock CLI instead of PTY 4B")
         mock = HostedMock(out / "t03", echo="T03")
         mock_holder.append(mock)
         cfg2 = _seed_hosted_config(rund / "t03-hosted.toml", mock)
@@ -621,22 +664,19 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
                  "Rename f in alpha.py to f_renamed and g in beta.py to "
                  "g_renamed.", "-p", "--no-plan", "--quiet"],
                 env=env, timeout=180.0, cwd=str(proj))
-        tui_ok = True
+        changed = _changed_files()
+        tui_ok = bool(changed)
+        refactor_detail = (
+            f"no local model available; hosted mock CLI refactor observed "
+            f"changed={'+'.join(changed) if changed else 'none'}; "
+            f"/undo request sent=False")
     readme_after = readme.read_bytes()
     readme_intact = readme_after == readme_before
     # organized sessions: folders/tags + sessions.db model/profile columns
     s_list = run_cmd([pdc, "sessions", "list", "--json", "--all"], env=env,
                      timeout=60.0, cwd=str(proj))
     db_path = proj / ".pedacito" / "sessions.db"
-    cols_ok = False
-    if db_path.is_file():
-        try:
-            con = sqlite3.connect(str(db_path))
-            cols = {r[1] for r in con.execute("PRAGMA table_info(turns)")}
-            con.close()
-            cols_ok = {"model", "profile"} <= cols
-        except sqlite3.Error:
-            cols_ok = False
+    cols_ok = _sessions_db_columns(db_path, timeout=15.0)
     ok = tui_ok and readme_intact and s_list["returncode"] == 0 and cols_ok
     detail = (f"{refactor_detail}; unrelated dirty README byte-preserved="
               f"{readme_intact}; sessions list exit={s_list['returncode']}; "
@@ -682,9 +722,16 @@ def _case_t04(pdc, clone, rund, out, deadline, mock_holder, sessions, lemonade,
                      "FAIL", t0, why)
     cfg = write_synthetic_config(
         rund / "t04-config.toml",
-        text_model=next((m for m in models if re.search(r"4b", m, re.IGNORECASE)),
-                        models[0]) if models else image_model,
+        text_model=_pick_text_model(models) if models else image_model,
         image_model=image_model)
+    ctx_sentinel = proj / ".pedacito" / "sessions" / "keep-ctx.json"
+    ctx_sentinel.parent.mkdir(parents=True, exist_ok=True)
+    ctx_sentinel.write_text('{"sentinel":"t04-context-keep"}\n',
+                            encoding="utf-8")
+    ctx_sentinel_before = ctx_sentinel.read_bytes()
+    context_txt = proj / "context.txt"
+    context_txt.write_text("t04 coding context sentinel\n", encoding="utf-8")
+    context_txt_before = context_txt.read_bytes()
     img_out = out / "t04-image.png"
     gen = run_cmd(
         [pdc, "image", "a tiny green circle", "--size", IMAGE_SIZE,
@@ -703,7 +750,11 @@ def _case_t04(pdc, clone, rund, out, deadline, mock_holder, sessions, lemonade,
     ctrl_surfaced = ctrl["returncode"] != 0 and bool(
         (ctrl["stdout"] + ctrl["stderr"]).strip())
     unload = ensure_empty_vram(LEMONADE_URL)
-    context_intact = (proj / ".pedacito").is_dir()
+    context_intact = (
+        ctx_sentinel.is_file()
+        and ctx_sentinel.read_bytes() == ctx_sentinel_before
+        and context_txt.is_file()
+        and context_txt.read_bytes() == context_txt_before)
     ok = gen["returncode"] == 0 and not png_err and unload["ok"] \
         and ctrl_surfaced and context_intact
     detail = (f"guarded {IMAGE_SIZE}/{IMAGE_MAX_STEPS}-step gen exit="
