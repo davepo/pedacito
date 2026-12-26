@@ -16,7 +16,7 @@ All notable changes to Pedacito (`pdc`) are documented here.
 - **WP-9707 (Fast Dogfooding Harness):** Fast-Track shared preflight and stage dispatcher with disk/wheel/venv guards, the fail-fast Gate 0 fresh-install usability gate, Stage B parallel non-GPU lanes, Stage C GPU/visual lanes, and the Stage D SH-Interactive self-hosting runner covering isolation and interactive real-surface gauntlets with honest BLOCKED results.
 
 ### Qualification Status
-- **Prerelease candidate:** this entry records the v0.9.7 candidate before final qualification; final Plan 09 dogfooding qualification and owner approval are pending, and no final-release or publication claims are made.
+- **Prerelease candidate:** Plan 09 fast-track dogfooding qualification (Gate 0, Lanes B1–B3, Stage C GPU/Visual + blind R13, Stage D SH-Interactive) and cross-OS CI are complete; final owner approval remains pending, and no final-release or publication claims are made.
 - The candidate remains 100% pure Python 3.11+ with zero Node.js; no breaking configuration changes are introduced on top of v0.9.6.
 
 ## v0.9.6 — 2026-12-20 (Prerelease)
