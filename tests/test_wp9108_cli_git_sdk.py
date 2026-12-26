@@ -290,8 +290,11 @@ def test_preparse_lang_does_not_call_load_config(tmp_path, monkeypatch):
     monkeypatch.delenv("PEDACITO_LANG", raising=False)
     monkeypatch.delenv("PEDACITO_LANGUAGE", raising=False)
     monkeypatch.setattr(config_mod, "USER_CONFIG", user_cfg)
-    monkeypatch.setattr(cli_common, "USER_CONFIG", user_cfg)
+    # Set the legacy package override BEFORE cli_common: resolving the package
+    # attribute triggers _sync_runtime_overrides(), which re-propagates the
+    # package override (or the import-time default) into cli_common.USER_CONFIG.
     monkeypatch.setattr(cli, "USER_CONFIG", user_cfg, raising=False)
+    monkeypatch.setattr(cli_common, "USER_CONFIG", user_cfg)
 
     def boom(*a, **k):
         raise AssertionError("load_config must not be called during _preparse_lang")

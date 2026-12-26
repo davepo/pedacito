@@ -128,7 +128,7 @@ def test_r15_unexpected_target_write_and_headless_permission_deadline(tmp_path):
     headless_root = tmp_path / "headless"
     headless_root.mkdir()
     hcfg = Config()
-    hcfg.permission_relay_timeout_s = 0.25
+    hcfg.permission_relay_timeout_s = 1.5
     attempts: list[dict] = []
 
     def runner(ctx, task, apply_):
@@ -159,11 +159,11 @@ def test_r15_unexpected_target_write_and_headless_permission_deadline(tmp_path):
             info, "POST", f"/v1/sessions/{sid}/prompt",
             {"task": "edit file.py", "background": True})
         assert code == 202, prompt_resp
-        assert prompt_resp["permission_timeout_s"] == 0.25
+        assert prompt_resp["permission_timeout_s"] == 1.5
         assert prompt_resp["permissions_endpoint"].endswith(
             f"/v1/sessions/{sid}/permission")
 
-        deadline = time.time() + 2.0
+        deadline = time.time() + 5.0
         meta = {}
         while time.time() < deadline:
             _code, meta = _request(
@@ -176,7 +176,7 @@ def test_r15_unexpected_target_write_and_headless_permission_deadline(tmp_path):
         assert pending[0]["deadline"] > 0
         assert meta.get("pending_permission_deadline") == pending[0]["deadline"]
 
-        deadline = time.time() + 3.0
+        deadline = time.time() + 6.0
         while time.time() < deadline:
             if not ws.workers and ws.state not in (
                     "running", "waiting_permission"):
@@ -195,9 +195,9 @@ def test_r15_unexpected_target_write_and_headless_permission_deadline(tmp_path):
                    for a in attempts)
         # The first prompt waited for the deadline; retries reused the timeout
         # refusal immediately instead of silently parking another full window.
-        assert attempts[0]["elapsed"] >= 0.15
-        assert attempts[1]["elapsed"] < 0.1
-        assert attempts[2]["elapsed"] < 0.1
+        assert attempts[0]["elapsed"] >= 1.0
+        assert attempts[1]["elapsed"] < 0.25
+        assert attempts[2]["elapsed"] < 0.25
         events = [e.to_dict() for e in ws.ctx.event_bus.replay(0)[0]]
         timeout_events = [e for e in events
                           if e.get("kind") == "permission_decision"

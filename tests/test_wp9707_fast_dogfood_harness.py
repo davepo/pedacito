@@ -2000,7 +2000,7 @@ def test_gpu_synthetic_config_defaults_to_local4b(tmp_path):
     text = (tmp_path / "cfg.toml").read_text(encoding="utf-8")
     assert 'default_profile = "local4b"' in text
     assert "[profiles.local4b]" in text
-    assert info["config"] == (tmp_path / "cfg.toml").as_posix()
+    assert Path(info["config"]) == tmp_path / "cfg.toml"
 
 
 def test_gpu_lane_http_json_loopback_helper_returns_409_payload():
