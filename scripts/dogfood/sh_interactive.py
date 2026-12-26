@@ -722,50 +722,76 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
         if st["ok"]:
             changed: list[str] = []
             task_done = False
+            idle_seen = False
+            undo_sent = False
+            alpha_after = ""
+            beta_after = ""
             wait_deadline = time.monotonic() + 120.0
             while time.monotonic() < wait_deadline:
                 changed = _changed_files()
+                if len(changed) == 2 and db_path.is_file():
+                    break
                 if changed:
-                    if len(changed) == 2 and db_path.is_file():
-                        task_done = True
-                        break
                     scr_text = _screen_text(tui.screen(tail=60))
                     if scr_text.strip() and "RUNNING" not in scr_text.upper():
                         time.sleep(2.0)
                         changed = _changed_files()
                         task_done = len(changed) == 2
+                        idle_seen = task_done
                         break
                 time.sleep(1.0)
-            tui.send("/undo", enter=True)
-            undo_sent = True
-            undo_started_t = time.monotonic()
-            undo_deadline = undo_started_t + 15.0
-            alpha_after = ""
-            beta_after = ""
-            while True:
-                alpha_after = alpha.read_text(encoding="utf-8", errors="replace")
-                beta_after = beta.read_text(encoding="utf-8", errors="replace")
-                undo_reverted = (
-                    alpha_after == original_alpha
-                    and beta_after == original_beta
-                    and "f_renamed" not in alpha_after
-                    and "g_renamed" not in beta_after)
-                now = time.monotonic()
-                if now - undo_started_t >= 3.0 and undo_reverted:
-                    break
-                if now >= undo_deadline:
-                    break
-                time.sleep(0.5)
-            remaining = 3.0 - (time.monotonic() - undo_started_t)
-            if remaining > 0:
-                time.sleep(remaining)
-            tui.send("/quit", enter=True)
-            time.sleep(2.0)
+            if (not task_done and len(changed) == 2
+                    and db_path.is_file()):
+                # Edits landed, but /undo mid-run is ignored by the TUI.
+                # Wait for the screen to stop showing RUNNING before sending
+                # it (bounded by the overall wait cap and a ~30s idle grace).
+                idle_deadline = min(wait_deadline, time.monotonic() + 30.0)
+                while time.monotonic() < idle_deadline:
+                    scr_text = _screen_text(tui.screen(tail=60))
+                    if scr_text.strip() and "RUNNING" not in scr_text.upper():
+                        idle_seen = True
+                        task_done = True
+                        break
+                    time.sleep(0.5)
+            if task_done:
+                time.sleep(1.5)
+                tui.send("/undo", enter=True)
+                undo_sent = True
+                undo_started_t = time.monotonic()
+                undo_deadline = undo_started_t + 15.0
+                while True:
+                    alpha_after = alpha.read_text(
+                        encoding="utf-8", errors="replace")
+                    beta_after = beta.read_text(
+                        encoding="utf-8", errors="replace")
+                    undo_reverted = (
+                        alpha_after == original_alpha
+                        and beta_after == original_beta
+                        and "f_renamed" not in alpha_after
+                        and "g_renamed" not in beta_after)
+                    now = time.monotonic()
+                    if now - undo_started_t >= 3.0 and undo_reverted:
+                        break
+                    if now >= undo_deadline:
+                        break
+                    time.sleep(0.5)
+                remaining = 3.0 - (time.monotonic() - undo_started_t)
+                if remaining > 0:
+                    time.sleep(remaining)
+                tui.send("/quit", enter=True)
+                time.sleep(2.0)
+            else:
+                alpha_after = alpha.read_text(
+                    encoding="utf-8", errors="replace")
+                beta_after = beta.read_text(
+                    encoding="utf-8", errors="replace")
+                undo_reverted = False
             tui.stop()
             tui_ok = bool(changed) and task_done
             final_changed = _changed_files()
             refactor_detail = (
-                f"PTY refactor task_done={task_done}; observed changed="
+                f"PTY refactor task_done={task_done}; idle_seen={idle_seen}; "
+                f"observed changed="
                 f"{'+'.join(changed) if changed else 'none'}; "
                 f"/undo request sent={undo_sent}; /undo reverted refactor="
                 f"{undo_reverted} (remaining changed="

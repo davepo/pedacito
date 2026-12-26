@@ -2221,6 +2221,8 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
     original_beta = "def g():\n    return 'b'\n"
     sent = []
     stopped = {"flag": False}
+    undo_state = {"after_idle": None}
+    screen_state = {"calls": 0, "idle": False}
 
     class _FakeTui:
         def __init__(self, **kwargs):
@@ -2240,12 +2242,19 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
             return {"ok": True, "start": {}}
 
         def screen(self, *args, **kwargs):
+            screen_state["calls"] += 1
+            if screen_state["calls"] <= 3:
+                text = "pedacito tui RUNNING task"
+            else:
+                screen_state["idle"] = True
+                text = "pedacito tui idle"
             return {"returncode": 0, "stdout": json.dumps(
-                {"ok": True, "text": "pedacito tui idle", "alive": True})}
+                {"ok": True, "text": text, "alive": True})}
 
         def send(self, text, enter=True, timeout=20.0):
             sent.append(text)
             if text == "/undo":
+                undo_state["after_idle"] = screen_state["idle"]
                 self.alpha.write_text(original_alpha, encoding="utf-8")
                 self.beta.write_text(original_beta, encoding="utf-8")
             return {"returncode": 0, "stdout": '{"ok": true}'}
@@ -2276,7 +2285,75 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
             "pdc", clone, rund, out, time.time() + 300.0, [], [],
             lemonade)
     assert "/undo" in sent and sent[-1] == "/quit", sent
+    assert undo_state["after_idle"] is True, (
+        "T03 sent /undo while the TUI screen still showed RUNNING")
+    assert screen_state["calls"] >= 4
     assert stopped["flag"] is True
     assert "task_done=True" in result["detail"], result["detail"]
+    assert "idle_seen=True" in result["detail"], result["detail"]
     assert "/undo reverted refactor=True" in result["detail"], result["detail"]
     assert result["status"] == "PASS", result["detail"]
+
+
+def test_t03_never_idle_does_not_send_undo(tmp_path, monkeypatch):
+    sh = require_script("sh_interactive")
+    rund = tmp_path / "run"
+    out = tmp_path / "out"
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    original_alpha = "def f():\n    return 'a'\n"
+    original_beta = "def g():\n    return 'b'\n"
+    sent = []
+
+    class _FakeTui:
+        def __init__(self, **kwargs):
+            self.proj = Path(kwargs["cmd"][2])
+            self.alpha = self.proj / "alpha.py"
+            self.beta = self.proj / "beta.py"
+
+        def start(self, timeout=45.0):
+            self.alpha.write_text(
+                "def f_renamed():\n    return 'a'\n", encoding="utf-8")
+            self.beta.write_text(
+                "def g_renamed():\n    return 'b'\n", encoding="utf-8")
+            db = self.proj / ".pedacito" / "sessions.db"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            db.write_text("fake", encoding="utf-8")
+            return {"ok": True, "start": {}}
+
+        def screen(self, *args, **kwargs):
+            return {"returncode": 0, "stdout": json.dumps(
+                {"ok": True, "text": "pedacito tui RUNNING task",
+                 "alive": True})}
+
+        def send(self, text, enter=True, timeout=20.0):
+            sent.append(text)
+            return {"returncode": 0, "stdout": '{"ok": true}'}
+
+        def stop(self, timeout=15.0):
+            return {"returncode": 0}
+
+    clock = {"t": 10.0}
+    fake_time = SimpleNamespace(
+        time=lambda: 500.0,
+        monotonic=lambda: clock["t"],
+        sleep=lambda s: clock.__setitem__(
+            "t", clock["t"] + max(float(s), 0.01)))
+
+    monkeypatch.setattr(sh, "TuiSession", _FakeTui)
+    monkeypatch.setattr(sh, "run_cmd", lambda *a, **k: {
+        "returncode": 0, "stdout": "[]", "stderr": "",
+        "elapsed_s": 0.01, "timed_out": False})
+    monkeypatch.setattr(sh, "_sessions_db_columns", lambda *a, **k: True)
+    monkeypatch.setattr(sh, "time", fake_time)
+    lemonade = {"reachable": True,
+                "models": ["Qwen3.5-4B-3D-Coder-Q8_0"]}
+    with bounded(10, "_case_t03 never-idle unit"):
+        result = sh._case_t03(
+            "pdc", clone, rund, out, time.time() + 300.0, [], [],
+            lemonade)
+    assert sent == [], f"T03 sent commands while TUI stayed RUNNING: {sent}"
+    assert "task_done=False" in result["detail"], result["detail"]
+    assert "idle_seen=False" in result["detail"], result["detail"]
+    assert "/undo request sent=False" in result["detail"], result["detail"]
+    assert result["status"] == "FAIL", result["detail"]
