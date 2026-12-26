@@ -1878,6 +1878,99 @@ def test_gpu_lane_gp3_port_check_and_r2_nonblank_frame():
         "R2 frame poll must not treat blank JSON frames as a PASS")
 
 
+def test_gpu_lane_gp4_uses_alpha_beta_prompt_and_checks_lock_after_stop():
+    require_script("lane_gpu_visual")
+    src = script_source("lane_gpu_visual")
+    start = src.index("# GP4 -")
+    gp4 = src[start:src.index("# GP5 -", start)]
+    assert "alpha.py" in gp4 and "beta.py" in gp4
+    assert "def f():" in gp4 and "def g():" in gp4
+    assert ("Rename function f in alpha.py to f_renamed and update its "
+            in gp4 and "caller comment; also rename g in beta.py to g_renamed."
+            in gp4), (
+        "GP4 must use the known-good T03-style multi-file rename prompt")
+    assert "Append the line '# touched'" not in gp4
+    assert 'tui.key("ctrl-c")' in gp4
+    assert '"/undo"' in gp4 and '"/quit"' in gp4
+    assert "tui.stop()" in gp4
+    assert "modified_before_stop" in gp4
+    assert "40.0" in gp4, "GP4 must poll up to ~40s for the first real edit"
+    stop_pos = gp4.index("tui.stop()")
+    lock_pos = gp4.index('"run.lock"')
+    assert lock_pos > stop_pos, (
+        "GP4 must check run.lock only after /quit + tui.stop(); run.lock is "
+        "a process-level TUI claim held while the TUI is still alive")
+    assert "time.sleep(6" not in gp4, (
+        "GP4 must poll for real file modification instead of a fixed 6s wait")
+
+
+def test_gpu_lane_gp5_uses_gui_http_preview_binding():
+    require_script("lane_gpu_visual")
+    src = script_source("lane_gpu_visual")
+    start = src.index("# GP5 -")
+    gp5 = src[start:src.index("# GP6 -", start)]
+    assert "/api/git/status" in gp5
+    assert "/api/git/status?stage_all=1" in gp5
+    assert "/api/git/commit" in gp5
+    assert '"stage_all": True' in gp5
+    assert "409" in gp5 and 'body.get("stale")' in gp5
+    assert '"--no-open"' in gp5 and '"--browser"' in gp5
+    assert '"gui"' in gp5 and "isolated_env" in gp5 and "free_port()" in gp5
+    assert "kill_proc(proc5)" in gp5
+    assert "wait_port(port5" in gp5 and "want_open=False" in gp5
+    assert not re.search(r'run_cmd\(\s*\[pdc,\s*"commit"', gp5), (
+        "GP5 must exercise the GUI/HTTP stale-commit 409 contract, not the "
+        "unbound pdc commit CLI")
+    for field in ("non_stage_all_409=", "stage_all_409=",
+                  "fresh_commit_ok=", "gui_port_closed="):
+        assert field in gp5, f"GP5 detail missing explicit field {field!r}"
+
+
+def test_gpu_lane_http_json_helper_returns_409_payload():
+    gpu = require_script("lane_gpu_visual")
+    helper = getattr(gpu, "_http_json", None)
+    assert callable(helper), "lane_gpu_visual._http_json helper missing"
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):  # silence test server chatter
+            pass
+
+        def _reply(self, status, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            self._reply(200, {"ok": True})
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8"))
+            self._reply(409, {"ok": False, "stale": payload.get("stale"),
+                              "stage_all": payload.get("stage_all")})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with bounded(10, "_http_json helper 409/200"):
+            code, body = helper(base + "/api/git/commit",
+                                {"stale": True, "stage_all": True}, timeout=5.0)
+            assert code == 409
+            assert body.get("stale") is True and body.get("stage_all") is True
+            code, body = helper(base + "/api/git/status", timeout=5.0)
+            assert code == 200 and body.get("ok") is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ==========================================================================
 # 7. SH-interactive lane: I01-I05 / T01-T05 ids + dry-run smoke
 # ==========================================================================

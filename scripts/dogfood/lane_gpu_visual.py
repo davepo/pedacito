@@ -377,6 +377,34 @@ def wait_port(port: int, *, timeout: float = 20.0, host: str = "127.0.0.1",
     return False
 
 
+def _http_json(url: str, payload: dict | None = None, *,
+               timeout: float = 20.0) -> tuple[int, dict]:
+    """Loopback JSON GET/POST helper (stdlib urllib only, direct connection)."""
+    headers = {"Accept": "application/json"}
+    data = None
+    method = "GET"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        method = "POST"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        status = int(exc.code)
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        body = {"raw": raw}
+    if not isinstance(body, dict):
+        body = {"value": body}
+    return status, body
+
+
 def isolated_env(root: Path) -> dict:
     """Completely isolated per-case HOME/XDG with zero hosted egress."""
     dirs = {}
@@ -1378,41 +1406,83 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     try:
         proj4 = rund / "gp4-proj"
         proj4.mkdir(parents=True, exist_ok=True)
-        (proj4 / "a.txt").write_text("alpha\n", encoding="utf-8")
-        (proj4 / "b.txt").write_text("beta\n", encoding="utf-8")
-        before = {n: (proj4 / n).read_bytes() for n in ("a.txt", "b.txt")}
+        originals = {
+            "alpha.py": "def f():\n    return 'a'\n",
+            "beta.py": "def g():\n    return 'b'\n",
+        }
+        for name, content in originals.items():
+            (proj4 / name).write_text(content, encoding="utf-8")
+        before = {name: (proj4 / name).read_bytes() for name in originals}
         tui = TuiSession(
             session=f"gpu-gp4-{int(t0)}",
             cmd=[pdc, "tui", str(proj4), "--config", config_path,
                  "--profile", "local4b", "-t",
-                 "Append the line '# touched' to a.txt and b.txt."],
+                 "Rename function f in alpha.py to f_renamed and update its "
+                 "caller comment; also rename g in beta.py to g_renamed."],
             cwd=proj4, env=isolated_env(rund / "env-gp4"))
         sessions.append(tui)
         st = tui.start(timeout=45.0)
         if st["ok"]:
-            time.sleep(6.0)          # let the turn get into real work
+            def _any_modified() -> bool:
+                try:
+                    return any((proj4 / n).read_bytes() != before[n]
+                               for n in before)
+                except OSError:
+                    return True
+
+            def _restored() -> bool:
+                try:
+                    return all((proj4 / n).read_bytes() == before[n]
+                               for n in before)
+                except OSError:
+                    return False
+
+            modified_before_stop = False
+            modify_deadline = time.monotonic() + 40.0
+            while time.monotonic() < modify_deadline:
+                if _any_modified():
+                    modified_before_stop = True
+                    break
+                time.sleep(0.2)
             try:
                 st_json = json.loads(tui.status().get("stdout") or "{}")
             except Exception:
                 st_json = {}
             alive_before_stop = bool(st_json.get("alive", True))
-            modified_before_stop = any(
-                (proj4 / n).read_bytes() != before[n] for n in before)
             tui.key("ctrl-c")
             time.sleep(1.0)
             tui.send("/undo", enter=True)
-            time.sleep(3.0)
-            after = {n: (proj4 / n).read_bytes() for n in ("a.txt", "b.txt")}
-            intact = all(after[n] == before[n] for n in before)
-            lock = (proj4 / ".pedacito" / "run.lock")
-            no_lock = not lock.exists()
-            gp4_status = "PASS" if (alive_before_stop and intact and no_lock) \
-                else "FAIL"
+            undo_deadline = time.monotonic() + 15.0
+            while time.monotonic() < undo_deadline and not _restored():
+                time.sleep(0.2)
+            intact = _restored()
+            tui.send("/quit", enter=True)
+            time.sleep(2.0)
+            try:
+                st_after = json.loads(tui.status().get("stdout") or "{}")
+            except Exception:
+                st_after = {}
+            echo_restored = bool(st_after.get("echo_restored", True))
+            returncode = st_after.get("returncode")
+            stop_res = tui.stop()
+            if returncode is None:
+                try:
+                    stop_json = json.loads(stop_res.get("stdout") or "{}")
+                except Exception:
+                    stop_json = {}
+                returncode = stop_json.get("returncode")
+                if not echo_restored:
+                    echo_restored = bool(stop_json.get("echo_restored"))
+            no_lock = not (proj4 / ".pedacito" / "run.lock").exists()
+            gp4_ok = (alive_before_stop and modified_before_stop and intact
+                      and no_lock)
+            gp4_status = "PASS" if gp4_ok else "FAIL"
             gp4_detail = (f"TUI alive before Stop={alive_before_stop}; "
                           f"files modified before Stop="
                           f"{modified_before_stop}; files byte-identical after "
-                          f"Stop+Undo={intact}; run.lock cleared={no_lock}")
-            tui.stop()
+                          f"Stop+Undo={intact}; run.lock cleared={no_lock}; "
+                          f"echo_restored={echo_restored}; "
+                          f"returncode={returncode}")
         else:
             gp4_status = "FAIL"
             gp4_detail = f"TUI session failed to start: {st}"
@@ -1422,46 +1492,205 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     add("gp4-inline", "Golden Path #4 (Stop mid-work, intact files, Undo)",
         gp4_status, t0, gp4_detail)
 
-    # GP5 - stage/unstage -> external drift -> stale commit refused; --all recovers.
+    # GP5 - GUI HTTP preview binding: stale commit refused, fresh commits ok.
     t0 = journal.start("golden_path_5")
+    gp5_ok = False
     gp5_detail = ""
+    gp5_port_closed = False
+    gp5_non_stage_all_409 = False
+    gp5_stage_all_409 = False
+    gp5_fresh_commit_ok = False
+    gp5_missing_preview_409 = False
+    proc5 = None
+    port5 = None
     try:
         proj5 = rund / "gp5-proj"
         proj5.mkdir(parents=True, exist_ok=True)
         env5 = isolated_env(rund / "env-gp5")
-        run_cmd(["git", "init", "-q"], env=env5, cwd=str(proj5), timeout=30)
-        run_cmd(["git", "config", "user.email", "dogfood@example.invalid"],
-                env=env5, cwd=str(proj5), timeout=30)
-        run_cmd(["git", "config", "user.name", "Pedacito Dogfood"],
-                env=env5, cwd=str(proj5), timeout=30)
+
+        def _git5(*args: str) -> dict:
+            return run_cmd(["git", *args], env=env5, cwd=str(proj5),
+                           timeout=30.0)
+
+        _git5("init", "-q")
+        _git5("config", "user.email", "dogfood@example.invalid")
+        _git5("config", "user.name", "Pedacito Dogfood")
         (proj5 / "one.txt").write_text("one\n", encoding="utf-8")
-        run_cmd(["git", "add", "one.txt"], env=env5, cwd=str(proj5), timeout=30)
-        run_cmd(["git", "-c", "user.email=d@x", "-c", "user.name=d",
-                 "commit", "-qm", "init"], env=env5, cwd=str(proj5), timeout=30)
-        (proj5 / "two.txt").write_text("two\n", encoding="utf-8")
-        run_cmd(["git", "add", "two.txt"], env=env5, cwd=str(proj5), timeout=30)
-        # external drift: rewrite the staged content after staging
-        (proj5 / "two.txt").write_text("two-drifted\n", encoding="utf-8")
-        run_cmd(["git", "add", "two.txt"], env=env5, cwd=str(proj5), timeout=30)
-        stale = run_cmd([pdc, "commit", "-m", "stale", "-y", "--no-model",
-                         "--root", str(proj5)],
-                        env=env5, timeout=60.0, cwd=str(proj5))
-        stale_refused = stale["returncode"] != 0 or "conflict" in (
-            stale["stdout"] + stale["stderr"]).lower() or "409" in (
-            stale["stdout"] + stale["stderr"])
-        fresh = run_cmd([pdc, "commit", "--all", "-m", "fresh", "-y",
-                         "--no-model", "--root", str(proj5)],
-                        env=env5, timeout=60.0, cwd=str(proj5))
-        fresh_ok = fresh["returncode"] == 0
-        gp5_ok = stale_refused and fresh_ok
-        gp5_detail = (f"stale commit refused={stale_refused} "
-                      f"(exit={stale['returncode']}, "
-                      f"excerpt={_excerpt(stale['stderr'] or stale['stdout'], 160)}); "
-                      f"stage_all fresh commit ok={fresh_ok}")
+        _git5("add", "one.txt")
+        _git5("commit", "-qm", "init")
+
+        def _head_count() -> int:
+            res = _git5("rev-list", "--count", "HEAD")
+            try:
+                return int((res.get("stdout") or "0").strip().splitlines()[-1])
+            except (IndexError, ValueError):
+                return -1
+
+        port5 = free_port()
+        log5 = out / "gp5-gui.log"
+        try:
+            with log5.open("w", encoding="utf-8") as log_f:
+                proc5 = subprocess.Popen(
+                    [pdc, "gui", str(proj5), "--port", str(port5),
+                     "--no-open", "--browser"],
+                    env=env5, cwd=str(proj5), stdin=subprocess.DEVNULL,
+                    stdout=log_f, stderr=subprocess.STDOUT,
+                    start_new_session=True)
+            if not wait_port(port5, timeout=45.0):
+                try:
+                    tail = log5.read_text(encoding="utf-8",
+                                          errors="replace")[-400:]
+                except OSError:
+                    tail = ""
+                raise RuntimeError(
+                    f"pdc gui did not open port {port5}: {tail}")
+            base = f"http://127.0.0.1:{port5}"
+
+            def _req(path: str, payload: dict | None = None):
+                return _http_json(base + path, payload, timeout=20.0)
+
+            root_str = str(proj5.resolve())
+            ready = False
+            ready_deadline = time.monotonic() + 20.0
+            last_ready = ""
+            while time.monotonic() < ready_deadline:
+                if proc5.poll() is not None:
+                    last_ready = f"gui exited rc={proc5.returncode}"
+                    break
+                try:
+                    code, body = _req("/api/git/status")
+                    last_ready = f"HTTP {code} {_excerpt(json.dumps(body), 160)}"
+                    if (code == 200 and body.get("ok") is True
+                            and body.get("is_git") is True
+                            and str(body.get("root") or "") == root_str):
+                        ready = True
+                        break
+                except Exception as exc:
+                    last_ready = str(exc)
+                time.sleep(0.2)
+            if not ready:
+                raise RuntimeError(f"GUI git status not ready: {last_ready}")
+            idle = False
+            idle_deadline = time.monotonic() + 30.0
+            while time.monotonic() < idle_deadline:
+                if proc5.poll() is not None:
+                    break
+                try:
+                    code, state = _req("/api/state?lite=1")
+                    if code == 200 and not state.get("job"):
+                        idle = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            if not idle:
+                raise RuntimeError("GUI project-open job did not settle")
+
+            # (a) non-stage_all: index drift after preview -> 409; fresh ok.
+            (proj5 / "two.txt").write_text("two\n", encoding="utf-8")
+            _git5("add", "two.txt")
+            code, preview = _req("/api/git/status")
+            preview_tree = str(preview.get("staged_tree") or "")
+            preview_branch = str(preview.get("branch") or "")
+            if (code != 200 or preview.get("ok") is not True
+                    or not preview_tree or not preview_branch):
+                raise RuntimeError(
+                    f"non-stage_all preview failed: HTTP {code} "
+                    f"{_excerpt(json.dumps(preview), 200)}")
+            head_before = _head_count()
+            (proj5 / "two.txt").write_text("two-drifted\n", encoding="utf-8")
+            _git5("add", "two.txt")
+            drifted_tree = (_git5("write-tree").get("stdout") or "").strip()
+            if drifted_tree == preview_tree:
+                raise RuntimeError("non-stage_all drift kept the preview tree")
+            code, body = _req("/api/git/commit", {
+                "message": "stale non-all",
+                "staged_tree": preview_tree,
+                "branch": preview_branch,
+            })
+            gp5_non_stage_all_409 = (
+                code == 409 and bool(body.get("stale"))
+                and _head_count() == head_before)
+            code, fresh = _req("/api/git/status")
+            fresh_non_all = False
+            if code == 200 and fresh.get("ok") is True:
+                code, done = _req("/api/git/commit", {
+                    "message": "fresh non-all",
+                    "staged_tree": fresh.get("staged_tree"),
+                    "branch": fresh.get("branch"),
+                })
+                shown = _git5("show", "HEAD:two.txt")
+                fresh_non_all = (
+                    code == 200 and done.get("ok") is True
+                    and shown.get("returncode") == 0
+                    and "two-drifted" in str(shown.get("stdout") or ""))
+
+            # (b) stage_all: preview drift after untracked file -> 409; fresh ok.
+            (proj5 / "c.txt").write_text("c\n", encoding="utf-8")
+            code, staging = _req("/api/git/status?stage_all=1")
+            all_tree = str(staging.get("staged_tree") or "")
+            all_branch = str(staging.get("branch") or "")
+            if (code != 200 or staging.get("ok") is not True
+                    or not all_tree or not all_branch):
+                raise RuntimeError(
+                    f"stage_all preview failed: HTTP {code} "
+                    f"{_excerpt(json.dumps(staging), 200)}")
+            head_before_all = _head_count()
+            code, body = _req("/api/git/commit", {
+                "message": "no preview stage all",
+                "stage_all": True,
+                "branch": all_branch,
+            })
+            gp5_missing_preview_409 = (
+                code == 409 and bool(body.get("stale"))
+                and _head_count() == head_before_all)
+            (proj5 / "d.txt").write_text("d\n", encoding="utf-8")
+            code, body = _req("/api/git/commit", {
+                "message": "stale stage all",
+                "stage_all": True,
+                "staged_tree": all_tree,
+                "branch": all_branch,
+            })
+            gp5_stage_all_409 = (
+                code == 409 and bool(body.get("stale"))
+                and _head_count() == head_before_all)
+            code, fresh_all = _req("/api/git/status?stage_all=1")
+            fresh_stage_all = False
+            if code == 200 and fresh_all.get("ok") is True:
+                code, done = _req("/api/git/commit", {
+                    "message": "fresh stage all",
+                    "stage_all": True,
+                    "staged_tree": fresh_all.get("staged_tree"),
+                    "branch": fresh_all.get("branch"),
+                })
+                files = str(
+                    _git5("ls-tree", "-r", "--name-only", "HEAD").get(
+                        "stdout") or "").split()
+                fresh_stage_all = (
+                    code == 200 and done.get("ok") is True
+                    and "c.txt" in files and "d.txt" in files)
+            gp5_fresh_commit_ok = bool(fresh_non_all and fresh_stage_all)
+        finally:
+            if proc5 is not None:
+                kill_proc(proc5)
+            gp5_port_closed = wait_port(port5, timeout=10.0,
+                                        want_open=False)
+        gp5_ok = (gp5_non_stage_all_409 and gp5_stage_all_409
+                  and gp5_fresh_commit_ok and gp5_port_closed
+                  and gp5_missing_preview_409)
+        gp5_detail = (
+            f"non_stage_all_409={gp5_non_stage_all_409}; "
+            f"stage_all_409={gp5_stage_all_409}; "
+            f"fresh_commit_ok={gp5_fresh_commit_ok}; "
+            f"gui_port_closed={gp5_port_closed}; "
+            f"missing_preview_409={gp5_missing_preview_409}")
     except Exception as exc:
-        gp5_detail = f"gp5 error: {exc}"
+        gp5_detail = (f"gp5 error: {exc}; gui_port_closed={gp5_port_closed}; "
+                      f"non_stage_all_409={gp5_non_stage_all_409}; "
+                      f"stage_all_409={gp5_stage_all_409}; "
+                      f"fresh_commit_ok={gp5_fresh_commit_ok}")
     journal.finish("golden_path_5", "PASS" if gp5_ok else "FAIL", gp5_detail)
-    add("gp5-inline", "Golden Path #5 (stale-commit drift refused, --all recovers)",
+    add("gp5-inline", "Golden Path #5 (GUI stale-commit drift refused, fresh ok)",
         "PASS" if gp5_ok else "FAIL", t0, gp5_detail)
 
     # GP6 - PTY coding, nested /copy code, Ctrl-C, echo restored, no lock.
