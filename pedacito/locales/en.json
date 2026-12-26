@@ -424,7 +424,7 @@
   "cli.opt.image": "attach an image (PNG/JPEG/WebP/GIF, <=10 MB, max 4; repeatable)",
   "cli.opt.lang": "interface language (en, es, fr, de, pt-br, ja or zh)",
   "cli.opt.screen_reader": "linear plain-text output for screen readers: no cursor moves, box drawing or spinners (also ACCESSIBLE=1 or PEDACITO_SCREEN_READER=1)",
-  "cli.opt.execution_mode": "execution engine for this run: two_phase (gather then answer), interleaved (one agentic read/edit/test conversation) or auto (pick by model class); overrides execution_mode in the config",
+  "cli.opt.execution_mode": "execution loop for this run: two_phase (gather then answer), interleaved (one agentic read/edit/test conversation), direct (minimal read/edit/verify), micro_step (single-file ratchet for small or tight-context models), deep_refactor (discovery/impact-map/staged patchset) or auto (deterministic pick from measured model, context and task signals); overrides execution_mode in the config",
   "cli.opt.task": "task description for the model",
   "cli.opt.apply": "write edits to disk",
   "cli.opt.review": "open a side-by-side review page and apply from there",

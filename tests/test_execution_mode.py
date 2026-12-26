@@ -98,9 +98,7 @@ def test_auto_json_mode_object_on_local_stays_two_phase():
 
 
 @pytest.mark.parametrize("model", [
-    "qwen2.5-coder-1.5b",       # tiny
-    "llama-3.2-3b",             # small
-    "qwen2.5-coder-7b",         # small
+    "qwen2.5-coder-1.5b",       # tiny (below the 2.5B constrained band)
     "some-14b-model",           # medium
     "llama-3.3-70b",            # large but UNCALIBRATED (no card on disk)
     "mystery-model",            # unclassifiable
@@ -108,6 +106,17 @@ def test_auto_json_mode_object_on_local_stays_two_phase():
 ])
 def test_auto_stays_two_phase_for_small_and_uncalibrated_local(model):
     assert config_mod.resolve_execution_mode(_ns(model=model)) == "two_phase"
+
+
+@pytest.mark.parametrize("model", [
+    "qwen2.5-coder-7b",         # 4B-9B constrained local band
+    "llama-3.2-3b",             # also inside the 2.5B-9.5B constrained band
+])
+def test_auto_constrained_small_local_resolves_micro_step(model):
+    # WP-9801: a 2.5B-9.5B local model is a constrained fixture, so auto
+    # picks the bounded single-file micro_step ratchet instead of the
+    # two_phase ladder (edit_ratchet defaults to True).
+    assert config_mod.resolve_execution_mode(_ns(model=model)) == "micro_step"
 
 
 def test_auto_interleaves_large_local_only_with_a_native_card():
@@ -147,7 +156,8 @@ def test_config_field_default_validation_and_enum():
     cfg = Config()
     assert cfg.execution_mode == "auto"
     assert config_mod._ENUM_FIELDS["execution_mode"] == (
-        "two_phase", "interleaved", "auto")
+        "two_phase", "interleaved", "auto", "direct", "micro_step",
+        "deep_refactor")
     assert config_mod._coerce("execution_mode", " INTERLEAVED ") == "interleaved"
     with pytest.raises(ConfigError) as exc:
         config_mod._coerce("execution_mode", "bogus")
@@ -162,7 +172,7 @@ def _sentinel_result(agent):
 @pytest.mark.parametrize("mode,model", [
     ("two_phase", ""),                    # the untouched default
     ("two_phase", "qwen2.5-coder-7b"),
-    ("auto", "qwen2.5-coder-7b"),         # auto resolves small -> two_phase
+    ("auto", "qwen2.5-coder-1.5b"),       # auto resolves tiny -> two_phase
     ("auto", "llama-3.3-70b"),            # large but uncalibrated
 ])
 def test_two_phase_path_is_untouched_for_small_local_models(
@@ -431,7 +441,8 @@ def test_tui_mode_command_sets_reports_aliases_and_rejects(tmp_path):
         before = cfg.execution_mode
         session.handle_line("/mode banana")
         assert cfg.execution_mode == before
-        assert "Usage: /mode two_phase|interleaved|auto" in text()
+        assert ("Usage: /mode two_phase|interleaved|auto|direct|"
+                "micro_step|deep_refactor") in text()
 
         # /status shows the configured and the resolved mode
         session.handle_line("/status")
@@ -507,9 +518,9 @@ def test_gui_state_and_sse_expose_execution_mode(gui):
     assert state["execution_mode"] == "interleaved"
     assert state["resolved_execution_mode"] == "interleaved"
 
-    # auto resolves by model class: a small local model stays two_phase.
+    # auto resolves by model class: a tiny local model stays two_phase.
     cfg.execution_mode = "auto"
-    cfg.model = "qwen2.5-coder-7b"
+    cfg.model = "qwen2.5-coder-1.5b"
     state = gui.get("/api/state")[1]
     assert state["execution_mode"] == "auto"
     assert state["resolved_execution_mode"] == "two_phase"

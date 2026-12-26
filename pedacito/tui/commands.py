@@ -116,9 +116,10 @@ Pedacito TUI commands
                             high, or xhigh (no argument shows model support)
   /effort [LEVEL]           compatibility alias for /think (default, off,
                             minimal, low, medium, high, max)
-  /mode [MODE]              execution engine: two_phase, interleaved or auto
+  /mode [MODE]              execution loop: two_phase, interleaved, auto,
+                            direct, micro_step or deep_refactor
                             (alias /exec-mode; no argument shows the active
-                            and the resolved mode)
+                            and the resolved loop)
   /servers                  live VRAM/RAM and each local server's status
   /servers pin|unpin SERVER [MODEL]
                             pin/unpin a loaded Lemonade model; LRU eviction
@@ -343,8 +344,9 @@ Comandos de Pedacito TUI
                             high o xhigh (sin argumento muestra soporte del modelo)
   /effort [NIVEL]           alias compatible de /think (default, off, minimal,
                             low, medium, high, max)
-  /mode [MODO]              motor de ejecución: two_phase, interleaved o auto
-                            (alias /exec-mode; sin argumento muestra el modo
+  /mode [MODO]              bucle de ejecución: two_phase, interleaved, auto,
+                            direct, micro_step o deep_refactor
+                            (alias /exec-mode; sin argumento muestra el bucle
                             activo y el resuelto)
   /servers                  VRAM/RAM en vivo y estado de servidores locales
   /servers pin|unpin SERVER [MODELO]
@@ -4322,21 +4324,25 @@ class CommandsMixin:
             "system")
 
     def _mode(self, arg: str) -> None:
-        """`/mode [two_phase|interleaved|auto]` (alias `/exec-mode`): switch
-        the task execution engine live. No argument shows the configured mode
-        and what it resolves to for the active model."""
+        """`/mode [two_phase|interleaved|auto|direct|micro_step|deep_refactor]`
+        (alias `/exec-mode`): switch the task execution engine live. No
+        argument shows the configured mode and what it resolves to for the
+        active model."""
         from .. import config as config_mod
         value = arg.strip().lower().replace("-", "_")
+        usage = ("Usage: /mode two_phase|interleaved|auto|direct|"
+                 "micro_step|deep_refactor")
         if not value:
             current = str(getattr(self.cfg, "execution_mode", "two_phase")
                           or "two_phase")
             self._append(
                 f"Execution mode: {current} "
-                f"(resolved: {self._resolved_execution_mode()})\n"
-                "Usage: /mode two_phase|interleaved|auto", "system")
+                f"(resolved: {self._resolved_execution_mode()})\n{usage}",
+                "system")
             return
-        if value not in ("two_phase", "interleaved", "auto"):
-            self._append("Usage: /mode two_phase|interleaved|auto", "error")
+        if value not in ("two_phase", "interleaved", "auto", "direct",
+                         "micro_step", "deep_refactor"):
+            self._append(usage, "error")
             return
         self.cfg.execution_mode = value
         try:

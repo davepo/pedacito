@@ -145,14 +145,29 @@ class Config:
     # here to force one.
     tool_mode: str = "grammar"
     # Which execution engine runs a task:
-    #   "auto" -- the default: interleaved for hosted APIs, local-MoE servers
-    #     and calibrated large local models whose card chose native tool
-    #     calls; two_phase for tiny/small/medium local models.
+    #   "auto" -- the default: a deterministic selector picks one of the five
+    #     loops below from measured model/context/task signals (constrained
+    #     local models -> micro_step, capable bounded tasks -> direct,
+    #     high-context complex refactors -> deep_refactor, hosted/local-MoE
+    #     or calibrated-native defaults -> interleaved, unclassifiable local
+    #     models -> two_phase).
     #   "two_phase" -- the classic gather-then-answer ladder, still the right
     #     engine for tiny/small/medium local models.
     #   "interleaved" -- the agentic loop: one conversation where the model
     #     reads, edits, runs tests and fixes until the task is done.
+    #   "direct" -- minimal-overhead read -> edit -> verify loop for capable
+    #     large/frontier models on bounded tasks.
+    #   "micro_step" -- tightly bounded single-symbol/single-file
+    #     plan -> edit -> static-check -> verify ratchet for 4B-9B local
+    #     models or tight (<=16K) context windows.
+    #   "deep_refactor" -- discovery -> dependency/impact map -> staged
+    #     patchset -> full verification for complex multi-file changes on
+    #     high-context capable models.
     execution_mode: str = "auto"
+    # In `auto` mode, constrained local cases (4B-9B model / <=16K effective
+    # context / low edit-fidelity card) choose the tighter micro_step loop when
+    # true; false keeps the classic two_phase ladder for those cases.
+    edit_ratchet: bool = True
     # Target maximum prompt-prefill latency in seconds for local models (e.g.
     # 10.0 caps map/gather budgets using the card's measured prefill tok/s so
     # interactive turns stay responsive). 0.0 = disabled.
@@ -1739,7 +1754,8 @@ _ENUM_FIELDS = {
     "thinking_level": ("default", "off", "on", "low", "medium", "high", "xhigh"),
     "max_thinking_level": ("off", "on", "low", "medium", "high", "xhigh"),
     "edit_mode": ("legacy", "structured"),
-    "execution_mode": ("two_phase", "interleaved", "auto"),
+    "execution_mode": ("two_phase", "interleaved", "auto", "direct",
+                       "micro_step", "deep_refactor"),
     "update_channel": ("stable", "any"),
     "language": ("en", "es", "fr", "de", "pt-br", "ja", "zh"),
     "llm_reply_language": ("match_ui", "auto", "en", "es"),

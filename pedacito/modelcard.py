@@ -1177,6 +1177,77 @@ def apply(cfg) -> dict | None:
     return card
 
 
+def refresh_context_window(cfg, measured_context) -> bool:
+    """Raise a non-explicit ``context_tokens`` pin to a larger calibrated window.
+
+    WP-9801: quick calibration can measure a larger real server window (e.g.
+    18432) while the config still carries the inherited universal default
+    (8192) or a model-card/auto-fit fallback.  That is not a user pin, so the
+    stale-pin warning is misleading; refresh it to the measured window and mark
+    the source non-explicit.  An explicit user CLI/config/profile pin smaller
+    than the measured window is deliberately preserved (and still warned
+    about).  A zero/absent context window is filled from the measurement.
+    Returns True when ``cfg`` was updated.  Never raises.
+    """
+    try:
+        if cfg is None:
+            return False
+        try:
+            measured = int(measured_context or 0)
+        except (TypeError, ValueError):
+            return False
+        if measured <= 0:
+            return False
+        try:
+            current = int(getattr(cfg, "context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            current = 0
+        if current > 0 and measured <= current:
+            return False
+        sources = getattr(cfg, "sources", None)
+        if not isinstance(sources, dict):
+            try:
+                sources = {}
+                cfg.sources = sources
+            except Exception:
+                sources = None
+        src = str((sources or {}).get("context_tokens", "default")
+                  or "default")
+        try:
+            from .config import _is_explicit_limit
+            from .config.budgets import _context_pin_scope
+            explicit_limit = bool(_is_explicit_limit(src))
+            scope = str(_context_pin_scope(cfg) or "")
+        except Exception:
+            low = src.strip().lower()
+            explicit_limit = bool(
+                src and src != "default" and "preset" not in low
+                and not low.startswith(("auto-fit", "auto-detected",
+                                        "model card",
+                                        "max_output_tokens"))
+                and not low.endswith(" default"))
+            scope = ("default" if src == "default"
+                     or low.startswith(("user config", "project config",
+                                        "tier "))
+                     or "preset" in low else "explicit")
+        # CFG-02: an inherited universal default (scope "default") is not an
+        # explicit user pin even when `_is_explicit_limit` sees a real source.
+        inherited_default = (scope == "default")
+        if current > 0 and explicit_limit and not inherited_default:
+            return False
+        try:
+            cfg.context_tokens = measured
+            if isinstance(sources, dict):
+                # "model card ..." keeps `_is_explicit_limit` False so later
+                # calibration/card refresh can still supersede it.
+                sources["context_tokens"] = "model card (calibrated)"
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
 def stale_context_pin_warning(cfg, card_context: int = 0) -> str:
     """A loud warning for an explicit ``context_tokens`` pin that is stale.
 
@@ -1191,7 +1262,11 @@ def stale_context_pin_warning(cfg, card_context: int = 0) -> str:
     from .config.budgets import _context_pin_scope
     src = (getattr(cfg, "sources", None) or {}).get(
         "context_tokens", "default")
-    if not _is_explicit_limit(src):
+    # A bare/inherited default (`"default"`) can still be stale against a
+    # calibrated model-card window and should be called out (as "default",
+    # not "explicit"); auto-fit / model-card fills are machine-derived and
+    # are not warned about.
+    if not _is_explicit_limit(src) and src != "default":
         return ""
     # CFG-02: an inherited universal default (e.g. 8192) is not an explicit
     # user pin; say "default context_tokens" instead of "explicit".
@@ -3694,7 +3769,19 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  {warn_msg}")
     # WP-8106: call out a stale explicit context pin loudly during calibration
     # (the card window is the measured evidence the pin should match).
-    pin_warn = stale_context_pin_warning(cfg, final_ctx)
+    # WP-9801: refresh a non-explicit/inherited default to the measured window
+    # before warning, so a stale 8192 default never contradicts a 18432
+    # calibrated card.  Warn against a shallow copy: calibration's probe
+    # window remains temporary for the caller's cfg.
+    try:
+        import copy as _copy
+        _warn_cfg = _copy.copy(cfg)
+        _src = getattr(cfg, "sources", None)
+        _warn_cfg.sources = dict(_src) if isinstance(_src, dict) else {}
+    except Exception:
+        _warn_cfg = cfg
+    refresh_context_window(_warn_cfg, final_ctx)
+    pin_warn = stale_context_pin_warning(_warn_cfg, final_ctx)
     if pin_warn:
         priority_notes.append(pin_warn)
         say(f"  {pin_warn}")
@@ -4390,7 +4477,17 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
     if "context_tokens" not in choices and final_ctx > 0:
         choices["context_tokens"] = final_ctx
 
-    pin_warn = stale_context_pin_warning(cfg, final_ctx)
+    # WP-9801: refresh an inherited/non-explicit context default before the
+    # stale-pin check; an explicit smaller user pin is preserved and warned.
+    try:
+        import copy as _copy
+        _warn_cfg = _copy.copy(cfg)
+        _src = getattr(cfg, "sources", None)
+        _warn_cfg.sources = dict(_src) if isinstance(_src, dict) else {}
+    except Exception:
+        _warn_cfg = cfg
+    refresh_context_window(_warn_cfg, final_ctx)
+    pin_warn = stale_context_pin_warning(_warn_cfg, final_ctx)
     if pin_warn:
         priority_notes.append(pin_warn)
         say(f"  {pin_warn}")

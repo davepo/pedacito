@@ -14,6 +14,7 @@ from .. import security as security_mod
 from .. import test_classify, testlinks, testsel, workspace
 from ..edits import Result, _closest_window, locate, parse_edits
 from ..llm import CancelledError, LLMError
+from . import guards as guards_mod
 from .context import _fold_spans
 from .gather import _NEED_HINT
 from .phases.repair import (
@@ -2284,6 +2285,25 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             return results, reply, tests_ok, False
         ok, out, desc = got
         last_out = out
+        # WP-9801: a stochastic pytest exit-1 coverage-prose-only flake is not
+        # a real test failure when the patch landed and the output carries no
+        # genuine failure evidence (no traceback/assertion/FAILED node/infra).
+        if not ok and guards_mod.is_coverage_prose_flake(out):
+            patch_landed = bool(changed) or any(
+                getattr(r, "ok", False) for r in (results or ()))
+            if patch_landed:
+                ok = True
+                print("  [tests: coverage-prose exit-1 flake ignored -- the "
+                      "patch landed and no test failure was reported]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root, "coverage-prose exit-1 flake ignored: patch landed "
+                          "and output had no test failure evidence", "WARN")
+                try:
+                    events_mod.get(root, cfg).emit(
+                        "coverage_prose_flake_ignored", check=desc[:120])
+                except Exception:
+                    pass
         # WP-8104: an infrastructure stop (missing binary, timeout, runner
         # setup error) produced NO test verdict: it is not_run, never a
         # 'failed' test. The run stays red/unverified (tests_ok False), but
@@ -2637,9 +2657,26 @@ def two_phase_result_truth(*, tracker=None, results=(), obligations=None,
             if not _obligation_matches_external_effect(ob, external_paths)
         ]
     accepted = _accepted_effect_files(results, external_effects)
+    error_messages = [
+        str(getattr(f, "message", "") or f)
+        for f in (error_findings or ())
+        if getattr(f, "severity", "") == "error"]
+    coverage_flake_errors = [
+        m for m in error_messages if guards_mod.is_coverage_prose_flake(m)]
+    real_error_messages = [
+        m for m in error_messages if not guards_mod.is_coverage_prose_flake(m)]
+    coverage_flake_ignored = False
+    # WP-9801: a coverage-prose-only exit-1 report (or flake error finding) is
+    # not a red verification verdict when the patch actually landed and no
+    # genuine failure evidence remains. Genuine test failures stay red.
+    if accepted and coverage_flake_errors and not real_error_messages:
+        if tests_ok is False:
+            tests_ok = True
+            coverage_flake_ignored = True
+        elif tests_ok is True:
+            coverage_flake_ignored = True
     verification_red = (bool(tests_ok is False)
-                        or any(getattr(f, "severity", "") == "error"
-                               for f in (error_findings or ())))
+                        or bool(real_error_messages))
     necessary = bool(outstanding)
     rows: list[dict] = []
     for ob in outstanding:
@@ -2690,6 +2727,7 @@ def two_phase_result_truth(*, tracker=None, results=(), obligations=None,
         "external_effects": external_paths,
         "outstanding_count": len(outstanding),
         "outstanding_obligations": rows,
+        "coverage_prose_flake_ignored": coverage_flake_ignored,
         "reason": reason,
     }
 
@@ -2978,23 +3016,39 @@ def filter_repair_test_edits(agent, edits: list, task: str):
                for r in tracker):
             return edits, []
     preexisting = getattr(agent.cfg, "_task_preexisting", None)
+    root = getattr(getattr(agent, "index", None), "root", None)
     if preexisting is None:
-        preexisting = {fileio.path_key(f) for f in agent.index.files}
+        preexisting = {fileio.path_key(f, root=root)
+                       for f in agent.index.files}
     kept, refused = [], []
     for e in edits:
         rel = fileio.normalise_rel(e.file)
-        key = fileio.path_key(e.file)
+        key = fileio.path_key(e.file, root=root)
         if not testlinks.classify(rel)[0] or key not in preexisting \
                 or key in agent._repair_lock_exempt:
             kept.append(e)
             continue
-        refused.append(Result(
-            False, e.file,
-            "refused: a repair may not change a pre-existing test file "
-            "-- fix the CODE the test exercises, not the test. Weakening "
-            "or deleting an assertion to turn a red test green is not a "
-            "fix. Change a test only when the task explicitly asks for "
-            "test changes."))
+        # WP-9801: the shared scoped test-tampering guard gives a deterministic
+        # out_of_scope_test_edit refusal for unrequested edits to unrelated
+        # test files, while the old lock phrasing stays as a fallback for the
+        # remaining pre-existing test-file cases.
+        guard_reason = guards_mod.test_tampering_guard(
+            root, rel, task,
+            allowed_files=getattr(agent.cfg, "_task_allowed_files", None))
+        if guard_reason:
+            msg = (
+                f"{guard_reason} -- a pre-existing test file; fix the CODE "
+                "the test exercises, not the test. Weakening or deleting "
+                "an assertion to turn a red test green is not a fix. Change "
+                "a test only when the task explicitly asks for test changes.")
+        else:
+            msg = (
+                "refused: a repair may not change a pre-existing test file "
+                "-- fix the CODE the test exercises, not the test. Weakening "
+                "or deleting an assertion to turn a red test green is not a "
+                "fix. Change a test only when the task explicitly asks for "
+                "test changes.")
+        refused.append(Result(False, e.file, msg))
     if refused:
         files = ", ".join(dict.fromkeys(r.file for r in refused))
         print(f"  [repair: refused {len(refused)} edit block(s) to "

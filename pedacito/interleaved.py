@@ -339,6 +339,7 @@ class InterleavedResult:
     applied: bool = True
     incomplete: bool = False
     finish_reason: str = ""
+    loop_mode: str = "interleaved"
 
 
 # =========================================================================
@@ -1604,7 +1605,9 @@ class _ToolRunner:
     """Executes one tool call against the workspace and the existing tools."""
 
     def __init__(self, agent, ws: VirtualWorkspace, schemas: list[dict],
-                 emit, gates: _Gates, *, attempt_id: int | None = None):
+                 emit, gates: _Gates, *, attempt_id: int | None = None,
+                 loop_mode: str = "interleaved", task: str = "",
+                 loop_profile: dict | None = None):
         self.agent = agent
         self.ws = ws
         self.cfg = agent.cfg
@@ -1613,6 +1616,16 @@ class _ToolRunner:
         self.valid = frozenset(tool_names(schemas)) | {"move"}
         self.emit = emit
         self.gates = gates
+        self.loop_mode = str(loop_mode or "interleaved").strip().lower()
+        self.task = str(task or getattr(self.cfg, "_task_text", "") or "")
+        if loop_profile is None:
+            try:
+                from .loop.modes import loop_profile as _lp
+                loop_profile = _lp(self.loop_mode, self.cfg, self.task)
+            except Exception:
+                loop_profile = {}
+        self.loop_profile = dict(loop_profile or {})
+        self._micro_ratchet_file: str | None = None
         self.tests_run = 0
         self.tests_green: bool | None = None
         self.last_test_output = ""
@@ -1635,6 +1648,108 @@ class _ToolRunner:
             except Exception:
                 attempt_id = 1
         self._attempt_id: int = attempt_id
+
+    def _loop_explicit_task_files(self) -> set[str]:
+        out: set[str] = set()
+        try:
+            for p in (self.agent._task_file_targets(self.task) or ()):
+                rel = fileio.normalise_rel(str(p))
+                if rel:
+                    out.add(rel)
+        except Exception:
+            pass
+        try:
+            for m in re.finditer(
+                    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|jsx|"
+                    r"ts|tsx|go|rs|java|rb|php|c|h|cpp|hpp|cs|kt|swift|json|"
+                    r"toml|yaml|yml|md|txt|sql|sh|css|html|xml|ini|cfg|conf))",
+                    self.task or "", re.I):
+                rel = fileio.normalise_rel(m.group(1))
+                if rel:
+                    out.add(rel)
+        except Exception:
+            pass
+        return out
+
+    def _loop_edit_guard(self, file: str) -> ToolOutcome | None:
+        """Micro-step test-tampering guard + single-file ratchet.
+
+        Refusals happen before any snapshot/mutation, so the workspace stays
+        byte-identical and the model receives a clean tool error.
+        """
+        profile = self.loop_profile or {}
+        if not (profile.get("test_tampering_guard")
+                or profile.get("require_single_file_ratchet")):
+            return None
+        raw = str(file or "").strip().strip("`\"'")
+        try:
+            rel = self.ws.resolve(raw, allow_sensitive=True)
+        except Exception:
+            try:
+                rel = fileio.normalise_rel(raw)
+            except Exception:
+                rel = raw
+        try:
+            rel = fileio.normalise_rel(rel)
+        except Exception:
+            pass
+        allowed = self._loop_explicit_task_files()
+        if profile.get("test_tampering_guard"):
+            reason = None
+            guard_fn = None
+            try:
+                from .loop.guards import test_tampering_guard as guard_fn
+            except Exception:
+                guard_fn = None
+            if guard_fn is not None:
+                try:
+                    reason = guard_fn(
+                        str(self.ws.root), rel, self.task,
+                        allowed_files=(sorted(allowed) if allowed else None))
+                except TypeError:
+                    try:
+                        reason = guard_fn(str(self.ws.root), rel, self.task)
+                    except Exception:
+                        reason = None
+                except Exception:
+                    reason = None
+            else:
+                low = rel.lower()
+                base = Path(rel).name.lower()
+                is_test = (
+                    low.startswith("tests/") or "/tests/" in low
+                    or base.startswith("test_") or base.endswith("_test.py")
+                    or base == "conftest.py")
+                if is_test and rel not in allowed:
+                    reason = (f"edit to unrelated test file {rel} was not "
+                              "requested by the task")
+            if reason:
+                self.emit("guard_refusal", guard="test_tampering", file=rel,
+                          reason=str(reason)[:500])
+                return ToolOutcome(
+                    f"ERROR: refused edit to {rel}: {reason}. The file is "
+                    "unchanged.", ok=False, file=rel)
+        if profile.get("require_single_file_ratchet"):
+            if self._micro_ratchet_file is None:
+                if allowed and rel not in allowed:
+                    reason = (f"{rel} is not the requested target "
+                              f"({', '.join(sorted(allowed))})")
+                    self.emit("guard_refusal", guard="single_file_ratchet",
+                              file=rel, reason=reason)
+                    return ToolOutcome(
+                        f"ERROR: refused edit to {rel}: {reason}. The file "
+                        "is unchanged.", ok=False, file=rel)
+                self._micro_ratchet_file = rel
+            elif rel != self._micro_ratchet_file and rel not in allowed:
+                reason = (f"single-file ratchet is pinned to "
+                          f"{self._micro_ratchet_file}; {rel} is not an "
+                          "explicitly requested target")
+                self.emit("guard_refusal", guard="single_file_ratchet",
+                          file=rel, reason=reason)
+                return ToolOutcome(
+                    f"ERROR: refused edit to {rel}: {reason}. The file is "
+                    "unchanged.", ok=False, file=rel)
+        return None
 
     def _attempt_fenced(self) -> bool:
         """True when this attempt was cancelled or superseded by a newer attempt_id."""
@@ -2129,6 +2244,9 @@ class _ToolRunner:
         policy_err = self._policy_deny("write", file)
         if policy_err:
             return ToolOutcome(policy_err, ok=False)
+        loop_refused = self._loop_edit_guard(file)
+        if loop_refused is not None:
+            return loop_refused
         first = last = None
         if not symbol and anchored:
             first = _as_int(start, 0) or None
@@ -2185,6 +2303,11 @@ class _ToolRunner:
         policy_err = self._policy_deny("write", file)
         if policy_err:
             return ToolOutcome(policy_err, ok=False)
+        # WP-9801: loop guards run only AFTER PolicyEngine/allowlist approval,
+        # so a denied write cannot bypass policy or pin the micro ratchet.
+        loop_refused = self._loop_edit_guard(file)
+        if loop_refused is not None:
+            return loop_refused
         self.gates.prepare_frontend(file)
         snap = self.ws.snapshot()
         res = self.ws.write(file, _as_text(args.get("content")))
@@ -2206,6 +2329,9 @@ class _ToolRunner:
         policy_err = self._policy_deny("delete", file)
         if policy_err:
             return ToolOutcome(policy_err, ok=False)
+        loop_refused = self._loop_edit_guard(file)
+        if loop_refused is not None:
+            return loop_refused
         snap = self.ws.snapshot()
         res = self.ws.delete(file)
         return self._after_mutation(res, snap)
@@ -2248,6 +2374,10 @@ class _ToolRunner:
             or self._policy_deny("write", dst)
         if policy_err:
             return ToolOutcome(policy_err, ok=False)
+        loop_refused = self._loop_edit_guard(src) \
+            or self._loop_edit_guard(dst)
+        if loop_refused is not None:
+            return loop_refused
         self.gates.prepare_frontend(dst)
         snap = self.ws.snapshot()
         try:
@@ -3076,14 +3206,41 @@ def _interleaved_target(call) -> tuple[str | None, list[str]]:
 
 class _Loop:
     def __init__(self, agent, task: str, ws: VirtualWorkspace, *,
-                 cancel_event, on_event):
+                 cancel_event, on_event, loop_mode: str = "interleaved"):
         self.agent = agent
         self.cfg = agent.cfg
         self.task = task
         self.ws = ws
         self.cancel_event = cancel_event
         self.on_event = on_event
-        self.result = InterleavedResult(workspace=ws, applied=ws.apply)
+        self.loop_mode = str(loop_mode or "interleaved").strip().lower()
+        if self.loop_mode not in ("two_phase", "interleaved", "direct",
+                                  "micro_step", "deep_refactor"):
+            self.loop_mode = "interleaved"
+        try:
+            from .loop.modes import loop_profile as _loop_profile
+            self.loop_profile = _loop_profile(self.loop_mode, self.cfg, task)
+        except Exception:
+            self.loop_profile = {
+                "mode": self.loop_mode,
+                "max_protocol_reminders": 1 if self.loop_mode == "micro_step" else 2,
+                "deterministic_verdict": self.loop_mode == "micro_step",
+                "require_single_file_ratchet": self.loop_mode == "micro_step",
+                "test_tampering_guard": self.loop_mode == "micro_step",
+                "system_overlay": "",
+            }
+        self.result = InterleavedResult(workspace=ws, applied=ws.apply,
+                                        loop_mode=self.loop_mode)
+        self._protocol_limiter = None
+        self._protocol_reminders = 0
+        if self.loop_mode == "micro_step":
+            try:
+                from .loop.guards import MicroStepRetryLimiter
+                self._protocol_limiter = MicroStepRetryLimiter(
+                    max_protocol_reminders=int(
+                        self.loop_profile.get("max_protocol_reminders", 1) or 1))
+            except Exception:
+                self._protocol_limiter = None
         self.schemas = build_tool_schemas(self.cfg, apply=ws.apply)
         self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.io = _ModelIO(agent.client, self.cfg)
@@ -3094,7 +3251,9 @@ class _Loop:
         except Exception:
             self._attempt_id = 1
         self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates,
-                                  attempt_id=self._attempt_id)
+                                  attempt_id=self._attempt_id,
+                                  loop_mode=self.loop_mode, task=task,
+                                  loop_profile=self.loop_profile)
         # WP-9306 §3: the root-scoped economy execution state (None unless the
         # opt-in cfg._economy_execution_state is present; then every economy
         # hook below is inert and existing behaviour is unchanged).
@@ -3265,9 +3424,13 @@ class _Loop:
         protocol (native / JSON) and reused verbatim, so every request of a
         run starts with the same bytes."""
         if self._system is None:
-            self._system = build_system_prompt(
+            system = build_system_prompt(
                 self.cfg, self.schemas, native=self.io.mode == "native",
                 root=self.ws.root)
+            overlay = str(self.loop_profile.get("system_overlay") or "")
+            if overlay:
+                system = system + overlay
+            self._system = system
         return [{"role": "system", "content": self._system},
                 {"role": "user", "content": self._user0}]
 
@@ -3883,6 +4046,41 @@ class _Loop:
         self._append({"turn": ModelTurn(), "calls": [call],
                       "results": [outcome.text], "content": ""})
 
+    def _protocol_reminder_allowed(self, kind: str = "schema") -> bool:
+        """Bound repeated protocol/schema reminders in micro_step mode.
+
+        Uses the guards module's MicroStepRetryLimiter when present, and
+        always enforces the profile's own cap so a missing/changed guard
+        helper can never reintroduce the unbounded retry loop.
+        """
+        if self.loop_mode != "micro_step":
+            return True
+        cap = int(self.loop_profile.get("max_protocol_reminders", 1) or 1)
+        if self._protocol_reminders >= cap:
+            return False
+        lim = self._protocol_limiter
+        if lim is not None:
+            for name in ("allow_protocol_reminder", "allow_reminder",
+                         "can_remind", "allow"):
+                fn = getattr(lim, name, None)
+                if callable(fn):
+                    try:
+                        res = fn(kind)
+                    except TypeError:
+                        try:
+                            res = fn()
+                        except Exception:
+                            res = True
+                    except Exception:
+                        res = True
+                    if res is False:
+                        return False
+                    if isinstance(res, dict) and res.get("allowed") is False:
+                        return False
+                    break
+        self._protocol_reminders += 1
+        return True
+
     def _text_only(self, turn: ModelTurn) -> str:
         """A reply with no tool call. Nudge once (it may be a plan); a second
         consecutive one is taken as the final answer, unless the pre-stop
@@ -3912,7 +4110,8 @@ class _Loop:
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="tool_calls_text",
                       message=msg)
-            if self.envelope_nudges < 1 and self._total_schema_nudges < 4:
+            if (self.envelope_nudges < 1 and self._total_schema_nudges < 4
+                    and self._protocol_reminder_allowed("schema")):
                 self.envelope_nudges += 1
                 self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
@@ -3931,7 +4130,8 @@ class _Loop:
                 '{"tool": "read", "arguments": {"file": "a.py"}}).\n'
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="xml_tool_call", message=msg)
-            if self.xml_nudges < 1 and self._total_schema_nudges < 4:
+            if (self.xml_nudges < 1 and self._total_schema_nudges < 4
+                    and self._protocol_reminder_allowed("schema")):
                 self.xml_nudges += 1
                 self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
@@ -3951,7 +4151,8 @@ class _Loop:
                 f"Valid tool names: {names}.")
             self.emit("schema_error", protocol="arguments_wrapper",
                       message=msg)
-            if self.wrapper_nudges < 1 and self._total_schema_nudges < 4:
+            if (self.wrapper_nudges < 1 and self._total_schema_nudges < 4
+                    and self._protocol_reminder_allowed("schema")):
                 self.wrapper_nudges += 1
                 self._total_schema_nudges += 1
                 self._append({"turn": turn, "calls": [], "results": [],
@@ -3973,7 +4174,8 @@ class _Loop:
                 )
                 self.emit("schema_error", protocol="malformed_json_tool_call",
                           message=msg)
-                if self.envelope_nudges < 1 and self._total_schema_nudges < 4:
+                if (self.envelope_nudges < 1 and self._total_schema_nudges < 4
+                    and self._protocol_reminder_allowed("schema")):
                     self.envelope_nudges += 1
                     self._total_schema_nudges += 1
                     self._append({"turn": turn, "calls": [], "results": [],
@@ -4016,6 +4218,15 @@ class _Loop:
                 return self._progress_stop()
             self.result.summary = text
             return STOP_TEXT
+        if (self.loop_mode == "micro_step"
+                and not self._protocol_reminder_allowed("text")):
+            msg = ("stopped: repeated protocol reminder limit reached; reply "
+                   "with ONE valid tool call or call `finish`.")
+            self.result.error = msg
+            self.result.summary = "ERROR: " + msg
+            self.emit("schema_error", protocol="protocol_reminder_limit",
+                      message=msg)
+            return STOP_ERROR
         nudge = ("Reply with a tool call. If the task is complete, call "
                  "`finish` with a short summary.")
         if self._is_edit_task() and not self.ws.changed_files():
@@ -4632,9 +4843,68 @@ class _Loop:
         return out
 
     # ---------------------------------------------------------- finish
+    def _apply_deterministic_verdict(self, res: InterleavedResult) -> None:
+        """Micro-step: patch + green tests wins over coverage-prose flakes."""
+        try:
+            from .loop.guards import deterministic_completion_verdict
+        except Exception:
+            return
+        changed = list(res.changed_files or [])
+        kwargs = {
+            "tests_ok": self.runner.tests_green,
+            "changed": changed,
+            "patch_applied": bool(changed),
+            "reply": res.summary or "",
+            "error": res.error or "",
+        }
+        try:
+            verdict = deterministic_completion_verdict(**kwargs)
+        except TypeError:
+            try:
+                verdict = deterministic_completion_verdict(
+                    self.runner.tests_green, changed, bool(changed),
+                    res.summary or "", res.error or "")
+            except Exception:
+                return
+        except Exception:
+            return
+        ok = None
+        if isinstance(verdict, dict):
+            for key in ("ok", "success", "verdict"):
+                if key in verdict:
+                    ok = bool(verdict[key])
+                    break
+        elif isinstance(verdict, bool):
+            ok = verdict
+        elif isinstance(verdict, tuple) and verdict:
+            ok = bool(verdict[0])
+        else:
+            for attr in ("ok", "success", "verdict"):
+                if hasattr(verdict, attr):
+                    ok = bool(getattr(verdict, attr))
+                    break
+        if ok is None:
+            return
+        verified_green = (
+            self.runner.tests_green is True and bool(changed)
+            and not res.gate_errors)
+        if ok and verified_green:
+            res.ok = True
+            if res.error and not res.gate_errors:
+                res.error = ""
+        elif ok is False and self.runner.tests_green is False:
+            res.ok = False
+        try:
+            self.emit("completion_verdict", ok=bool(res.ok),
+                      deterministic=True, tests_ok=self.runner.tests_green,
+                      changed=changed, loop_mode=self.loop_mode)
+        except Exception:
+            pass
+
     def _finalize(self, stop: str) -> InterleavedResult:
         res = self.result
         ws = self.ws
+        res.loop_mode = self.loop_mode
         res.stop_reason = stop or STOP_ERROR
         res.completion_tokens = self.completion_tokens
         res.folds = self.folds
@@ -4693,6 +4963,9 @@ class _Loop:
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
+        if (stop in (STOP_FINISH, STOP_TEXT)
+                and self.loop_profile.get("deterministic_verdict")):
+            self._apply_deterministic_verdict(res)
         if self._economy is not None:
             # WP-9306 §3: expose the objective counter snapshot (telemetry /
             # explanation surface). Counters are observations, never savings.
@@ -4776,7 +5049,8 @@ def _take_checkpoint(checkpoint, ws: VirtualWorkspace, task: str) -> str:
 
 def run_interleaved(agent, task: str, *, apply: bool = True,
                     review: bool = False, checkpoint=None, cancel_event=None,
-                    on_event=None, backup_dir=None) -> InterleavedResult:
+                    on_event=None, backup_dir=None,
+                    loop_mode: str = "interleaved") -> InterleavedResult:
     """Run `task` as one interleaved native-tool conversation.
 
     `apply=False` (or `review=True`, which implies it) stages every edit in a
@@ -4845,7 +5119,7 @@ def run_interleaved(agent, task: str, *, apply: bool = True,
         with contextlib.suppress(Exception):
             agent.events = events_mod.get(root, cfg)
     loop = _Loop(agent, task, ws, cancel_event=cancel_event,
-                 on_event=on_event)
+                 on_event=on_event, loop_mode=loop_mode)
     try:
         loop.result.checkpoint_id = _take_checkpoint(checkpoint, ws, task)
         if journal is not None and loop.result.checkpoint_id:

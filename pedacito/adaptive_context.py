@@ -1495,14 +1495,61 @@ def select_tool_plan(
         if not tool_mode:
             tool_mode = _norm_str(getattr(cfg, "tool_mode", "") or "grammar") or "grammar"
 
-    suggested_exec = "interleaved" if tool_mode == "native" else "two_phase"
     execution_override = _norm_str(ov.get("execution_mode"))
     if execution_override:
         manual.append("execution_mode")
-    execution_mode = execution_override or _norm_str(
-        getattr(cfg, "execution_mode", "") or "auto") or "auto"
-    if execution_mode == "auto":
-        execution_mode = suggested_exec
+    cfg_exec = _norm_str(getattr(cfg, "execution_mode", "") or "") if cfg is not None else ""
+    if cfg_exec and cfg_exec.strip().lower() != "auto":
+        manual.append("execution_mode")
+    try:
+        from .config import select_execution_loop
+    except Exception:  # pragma: no cover - defensive for partial imports
+        select_execution_loop = None
+    decision = None
+    if select_execution_loop is not None:
+        try:
+            import copy as _copy
+            from types import SimpleNamespace as _SimpleNamespace
+            if cfg is not None:
+                plan_cfg = _copy.copy(cfg)
+                try:
+                    plan_cfg.tool_mode = tool_mode
+                except Exception:
+                    pass
+            else:
+                plan_cfg = _SimpleNamespace(
+                    execution_mode="auto", tool_mode=tool_mode,
+                    active_tier="", active_profile="", model="",
+                    base_url="http://localhost:1234/v1", provider="",
+                    profiles={}, sources={}, json_mode="schema",
+                    _hosted_server=False)
+            decision = select_execution_loop(
+                plan_cfg, task=str(task or ""),
+                override=(execution_override if execution_override else None))
+        except Exception:
+            decision = None
+    if decision is not None:
+        suggested_exec = decision.mode
+        execution_mode = decision.mode
+        execution_decision = {
+            "selected_loop": decision.selected_loop,
+            "rationale": decision.rationale,
+            "signals": decision.signals,
+            "override_applied": decision.override_applied,
+            "fallback_from": decision.fallback_from,
+        }
+    else:
+        suggested_exec = "interleaved" if tool_mode == "native" else "two_phase"
+        execution_mode = execution_override or cfg_exec or "auto"
+        if execution_mode == "auto":
+            execution_mode = suggested_exec
+        execution_decision = {
+            "selected_loop": execution_mode,
+            "rationale": "fallback: adaptive selector unavailable",
+            "signals": {},
+            "override_applied": bool(execution_override),
+            "fallback_from": "",
+        }
     return {
         "version": ADAPTIVE_CONTEXT_VERSION,
         "offline_evidence": True,
@@ -1513,6 +1560,7 @@ def select_tool_plan(
         "tool_mode": tool_mode,
         "suggested_execution_mode": suggested_exec,
         "execution_mode": execution_mode,
+        "execution_decision": execution_decision,
         "manual_overrides": sorted(set(manual)),
         "reason": (
             f"task={prof['kind']} tools={len(selected_names)}/{len(tools)} "

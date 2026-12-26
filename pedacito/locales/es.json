@@ -424,7 +424,7 @@
   "cli.opt.image": "adjuntar una imagen (PNG/JPEG/WebP/GIF, <=10 MB, máx 4; repetible)",
   "cli.opt.lang": "idioma de la interfaz (en, es, fr, de, pt-br, ja o zh)",
   "cli.opt.screen_reader": "salida lineal de texto plano para lectores de pantalla: sin movimiento del cursor, dibujo de cajas ni animaciones (también ACCESSIBLE=1 o PEDACITO_SCREEN_READER=1)",
-  "cli.opt.execution_mode": "motor de ejecución de esta ejecución: two_phase (recopilar y luego responder), interleaved (una conversación agéntica de leer/editar/probar) o auto (elegir según la clase del modelo); anula execution_mode de la configuración",
+  "cli.opt.execution_mode": "bucle de ejecución de esta ejecución: two_phase (recopilar y luego responder), interleaved (una conversación agéntica de leer/editar/probar), direct (leer/editar/verificar mínimo), micro_step (trinquete de un archivo para modelos pequeños o de contexto ajustado), deep_refactor (descubrir/mapa de impacto/parche por etapas) o auto (elección determinista según modelo, contexto y tarea medidos); anula execution_mode de la configuración",
   "cli.opt.task": "descripción de la tarea para el modelo",
   "cli.opt.apply": "escribir los cambios en disco",
   "cli.opt.review": "abrir una página de revisión lado a lado y aplicar desde allí",

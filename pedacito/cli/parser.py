@@ -198,7 +198,9 @@ def _add_common(p, paths_nargs="+", dest="paths", include_no_think: bool = True)
 def _add_execution_mode(p):
     """--execution-mode: the task engine for this run (ask/auto/new/eval)."""
     p.add_argument("--execution-mode", dest="execution_mode",
-                   choices=("two_phase", "interleaved", "auto"), default=None,
+                   choices=("two_phase", "interleaved", "auto", "direct",
+                            "micro_step", "deep_refactor"),
+                   default=None,
                    help=i18n.t("cli.opt.execution_mode"))
 
 

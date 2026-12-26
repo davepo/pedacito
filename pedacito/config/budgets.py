@@ -7,7 +7,9 @@ re-exported from `pedacito.config`, so existing imports keep working.
 from __future__ import annotations
 
 import copy
+import re
 import sys
+from dataclasses import dataclass, field
 
 from .. import kvcache as kv_cache_mod
 from . import endpoints as _endpoints
@@ -1184,58 +1186,457 @@ def _scale_large_context_budgets(cfg, ctx: int, usable: int,
         notes.append(f"{key}: {cur:,} -> {val:,} (large context)")
 
 
-def resolve_execution_mode(cfg) -> str:
-    """The execution engine a config actually runs: "two_phase" or
-    "interleaved". Explicit modes pass through unchanged; "auto" picks
-    interleaved for hosted APIs, local-MoE servers and calibrated large
-    local models whose card chose native tool calls, and two_phase for
-    tiny/small/medium local models and anything uncalibrated or
-    unclassifiable (the safe default). The open-ended band comes from
-    ``tiers.resolve_model_band``, so a calibrated 27B/35B (``15b-39b``) or
-    40B+ model is handled the same as a legacy ``large`` model.
+EXECUTION_MODES = ("two_phase", "interleaved", "direct", "micro_step",
+                   "deep_refactor")
+
+# Task-complexity and constrained-local thresholds used by the deterministic
+# auto selector. They are module-level so tests/fixtures can assert the exact
+# decision boundaries without parsing rationale prose.
+CONSTRAINED_MODEL_MIN_B = 2.5
+CONSTRAINED_MODEL_MAX_B = 9.5
+TIGHT_CONTEXT_TOKENS = 16_384
+CAPABLE_CONTEXT_TOKENS = 32_768
+DEEP_CONTEXT_TOKENS = 65_536
+LOW_EDIT_FIDELITY = 0.5
+
+_COMPLEX_TASK_RE = re.compile(
+    r"\b(?:refactor\w*|architect\w*|migrat\w*|redesign\w*|reorgani[sz]\w*|"
+    r"restructur\w*|multi[- ]?file|across (?:the )?(?:codebase|repo|files|"
+    r"modules)|throughout (?:the )?(?:codebase|repo|project)|dependency|"
+    r"dependencies|impact map|extract (?:a |the )?module|split (?:into )?"
+    r"modules?|rename across|extends? modules?)\b", re.I)
+_FILE_TOKEN_RE = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|jsx|ts|tsx|go|rs|java|"
+    r"rb|php|c|h|cpp|hpp|cs|kt|swift|json|toml|yaml|yml|md|txt|sql|sh|css|"
+    r"html|xml|ini|cfg|conf))", re.I)
+_BOUNDED_TASK_RE = re.compile(
+    r"\b(?:fix|typo|threshold|function|method|symbol|class|constant|value|"
+    r"line|bug|single|rename|adjust|tweak|correct)\b", re.I)
+
+
+@dataclass
+class LoopDecision:
+    """Canonical, deterministic loop-selection result for UI/CLI/trace."""
+
+    mode: str
+    rationale: str
+    signals: dict = field(default_factory=dict)
+    override_applied: bool = False
+    fallback_from: str = ""
+
+    @property
+    def selected_loop(self) -> str:
+        return self.mode
+
+    def to_dict(self) -> dict:
+        return {
+            "mode": self.mode,
+            "selected_loop": self.mode,
+            "rationale": self.rationale,
+            "signals": dict(self.signals or {}),
+            "override_applied": self.override_applied,
+            "fallback_from": self.fallback_from,
+        }
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(value or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value):
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_card(cfg, card) -> dict | None:
+    if isinstance(card, dict):
+        return card
+    stored = getattr(cfg, "_card", None)
+    if isinstance(stored, dict):
+        return stored
+    try:
+        from .. import modelcard
+        loaded = modelcard.load(cfg)
+        return loaded if isinstance(loaded, dict) else None
+    except Exception:
+        return None
+
+
+def _card_grammar_only(card) -> bool:
+    if not isinstance(card, dict):
+        return False
+    choices = card.get("choices") or {}
+    if not isinstance(choices, dict):
+        return False
+    if str(choices.get("tool_mode") or "").strip().lower() != "grammar":
+        return False
+    measured = card.get("measured") or {}
+    native = measured.get("tool_choice_native") if isinstance(measured, dict) else None
+    if native is None:
+        return True
+    try:
+        return float(native) < 0.85
+    except (TypeError, ValueError):
+        return True
+
+
+def _card_native_reliable(card) -> bool:
+    if not isinstance(card, dict) or card.get("_needs_recalibrate"):
+        return False
+    choices = card.get("choices") or {}
+    if not isinstance(choices, dict):
+        return False
+    if str(choices.get("tool_mode") or "").strip().lower() != "native":
+        return False
+    measured = card.get("measured") or {}
+    native = measured.get("tool_choice_native") if isinstance(measured, dict) else None
+    if native is None:
+        return True
+    try:
+        return float(native) >= 0.85
+    except (TypeError, ValueError):
+        return False
+
+
+def _card_edit_fidelity(card):
+    if not isinstance(card, dict):
+        return None
+    for container in (card.get("measured") or {}, card,
+                      card.get("choices") or {}):
+        if not isinstance(container, dict):
+            continue
+        for key in ("edit_format_structured", "edit_accuracy",
+                    "edit_fidelity"):
+            if key in container and container.get(key) is not None:
+                val = _safe_float(container.get(key))
+                if val is not None:
+                    return val
+    return None
+
+
+def _effective_context_info(cfg, card) -> tuple[int, bool]:
+    """Return ``(effective_context, has_local_context_evidence)``.
+
+    A ``cfg.context_tokens`` value counts as evidence only when it came from
+    an explicit/measured source or differs from the built-in 8192 default; a
+    calibrated card's ``choices.context_tokens`` is measured evidence.
     """
-    mode = str(getattr(cfg, "execution_mode", "two_phase")
-               or "two_phase").strip().lower()
-    if mode in ("two_phase", "interleaved"):
-        return mode
-    if mode != "auto":
-        return "two_phase"
-    # A model card that measured its native tool channel as unusable must
-    # never be dropped into the interleaved engine (where there is no grammar
-    # fallback): stay on the two_phase ladder that speaks the JSON step
-    # grammar.
-    if _grammar_only_card(cfg):
-        return "two_phase"
+    sources = getattr(cfg, "sources", None)
+    source = (str(sources.get("context_tokens", "default") or "default")
+              if isinstance(sources, dict) else "default")
+    low = source.strip().lower()
+    explicit = (_is_explicit_limit(source)
+                or low.startswith(("auto-detected", "model card", "auto-fit")))
+    cfg_ctx = _safe_int(getattr(cfg, "context_tokens", 0), 0)
+    card_ctx = 0
+    if isinstance(card, dict):
+        choices = card.get("choices") or {}
+        if isinstance(choices, dict):
+            card_ctx = _safe_int(choices.get("context_tokens"), 0)
+        if card_ctx <= 0:
+            card_ctx = _safe_int(card.get("context_tokens"), 0)
+        if card_ctx <= 0:
+            measured = card.get("measured") or {}
+            if isinstance(measured, dict):
+                card_ctx = _safe_int(measured.get("context_tokens"), 0)
+    if card_ctx > 0 and not explicit:
+        return card_ctx, True
+    if cfg_ctx > 0:
+        return cfg_ctx, bool(explicit or cfg_ctx != 8192)
+    if card_ctx > 0:
+        return card_ctx, True
+    return 0, False
+
+
+def _model_family_name(cfg, card) -> str:
+    if isinstance(card, dict):
+        choices = card.get("choices") or {}
+        if isinstance(choices, dict):
+            for key in ("arch_family", "arch_library", "family"):
+                val = choices.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        for key in ("arch_family", "arch_library", "family"):
+            val = card.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    model = str(getattr(cfg, "model", "") or "").strip()
+    if model:
+        try:
+            from .. import arch_defaults
+            arch = arch_defaults.match_arch(model)
+            if isinstance(arch, dict) and arch.get("family"):
+                return str(arch["family"])
+        except Exception:
+            pass
+    return model
+
+
+def _task_complexity(task: str) -> str:
+    text = str(task or "").strip()
+    if not text:
+        return "unknown"
+    low = text.lower()
+    if _COMPLEX_TASK_RE.search(low):
+        return "complex"
+    files = list(dict.fromkeys(m.group(1) for m in _FILE_TOKEN_RE.finditer(text)))
+    if len(files) >= 3:
+        return "complex"
+    if files:
+        return "bounded"
+    if _BOUNDED_TASK_RE.search(low):
+        return "bounded"
+    if len(re.findall(r"[A-Za-z0-9_]+", text)) <= 8:
+        return "bounded"
+    return "unknown"
+
+
+def _signal_headroom_mb(cfg, resources, key: str, attrs: tuple[str, ...],
+                        gb_attrs: tuple[str, ...] = ()):
+    if isinstance(resources, dict):
+        for k in (key, key.replace("_headroom_mb", "_free_mb"),
+                  key.replace("_headroom_mb", "_mb")):
+            if k in resources and resources.get(k) is not None:
+                return _safe_float(resources.get(k))
+    for attr in attrs:
+        val = getattr(cfg, attr, None)
+        if val is not None:
+            num = _safe_float(val)
+            if num is not None:
+                return num
+    for attr in gb_attrs:
+        val = getattr(cfg, attr, None)
+        if val is not None:
+            num = _safe_float(val)
+            if num is not None and num > 0:
+                return num * 1024.0
+    return None
+
+
+def select_execution_loop(cfg, *, task: str = "", card=None,
+                          resources=None, override=None) -> LoopDecision:
+    """Deterministically select one execution loop for this config/task.
+
+    Offline and side-effect free: no server probes, no hardware probes, no
+    model calls. Explicit overrides always win; unknown/empty explicit values
+    preserve the historical ``two_phase`` safe fallback.
+    """
+    task_text = str(task or "")
+    resolved_card = _resolve_card(cfg, card)
+    hosted = False
+    local_moe = False
+    try:
+        hosted = bool(_live("is_hosted")(cfg))
+    except Exception:
+        hosted = False
+    try:
+        local_moe = (not hosted) and bool(_endpoints.is_local_moe(cfg))
+    except Exception:
+        local_moe = False
+    band = None
     try:
         from .. import tiers
-        card = getattr(cfg, "_card", None)
-        band = tiers.resolve_model_band(cfg, card=card if isinstance(card, dict) else None)
+        band = tiers.resolve_model_band(
+            cfg, card=resolved_card if isinstance(resolved_card, dict) else None)
     except Exception:
         band = None
-    if band is not None:
-        if band.band == "hosted" or band.legacy_tier == "local-moe":
-            return "interleaved"
-        if band.band not in ("15b-39b", "40b+"):
-            return "two_phase"
-        return "interleaved" if _calibrated_native(cfg) else "two_phase"
-    # Fallback to the legacy tier-based logic (should not be reached).
+    band_name = str(getattr(band, "band", "") or "")
+    model_tier = str(getattr(band, "legacy_tier", "") or
+                     getattr(cfg, "active_tier", "") or
+                     getattr(cfg, "tier", "") or "").strip().lower()
+    if band_name == "hosted":
+        hosted = True
+    if model_tier == "local-moe":
+        local_moe = True
+    total_b = active_b = 0.0
+    is_moe = False
     try:
-        if _live("is_hosted")(cfg) or _endpoints.is_local_moe(cfg):
-            return "interleaved"
+        from .. import tiers
+        total_b, active_b, is_moe = tiers.model_param_counts(cfg)
     except Exception:
-        return "two_phase"
-    tier = str(getattr(cfg, "active_tier", "") or "")
-    if not tier:
-        name = str(getattr(cfg, "active_profile", "") or "")
-        profiles = getattr(cfg, "profiles", None) or {}
-        body = dict(profiles.get(name) or {}) if isinstance(profiles, dict) else {}
-        body.setdefault("model", getattr(cfg, "model", "") or "")
-        body.setdefault("base_url", getattr(cfg, "base_url", "") or "")
-        body.setdefault("provider", getattr(cfg, "provider", "") or "")
-        tier = _endpoints._guess_tier(name, body) or ""
-    if tier != "large":
-        return "two_phase"
-    return "interleaved" if _calibrated_native(cfg) else "two_phase"
+        pass
+    effective_context, context_evidence = _effective_context_info(
+        cfg, resolved_card)
+    grammar_only = (_card_grammar_only(resolved_card)
+                    or (resolved_card is None and _grammar_only_card(cfg)))
+    calibrated_native = _card_native_reliable(resolved_card)
+    if not calibrated_native and resolved_card is None:
+        calibrated_native = _calibrated_native(cfg)
+    config_tool_mode = str(getattr(cfg, "tool_mode", "") or "").strip().lower()
+    native_tools = bool(
+        not grammar_only and (
+            hosted or local_moe or calibrated_native
+            or config_tool_mode == "native"))
+    native_verified = bool(
+        not grammar_only and (
+            hosted or local_moe or calibrated_native or native_tools))
+    edit_fidelity = _card_edit_fidelity(resolved_card)
+    edit_ratchet = bool(getattr(cfg, "edit_ratchet", True))
+    model_family = _model_family_name(cfg, resolved_card)
+    complexity = _task_complexity(task_text)
+    vram_headroom = _signal_headroom_mb(
+        cfg, resources, "vram_headroom_mb",
+        ("vram_headroom_mb", "vram_free_mb"),
+        ("vram_gb", "vram_free_gb"))
+    ram_headroom = _signal_headroom_mb(
+        cfg, resources, "ram_headroom_mb",
+        ("ram_headroom_mb", "ram_free_mb"),
+        ("ram_gb", "ram_free_gb"))
+
+    signals: dict = {
+        "model": str(getattr(cfg, "model", "") or ""),
+        "model_tier": model_tier,
+        "model_band": band_name,
+        "model_family": model_family,
+        "model_params_b": round(float(total_b or 0.0), 2),
+        "effective_context": int(effective_context),
+        "native_tools": bool(native_tools),
+        "edit_fidelity": (round(float(edit_fidelity), 4)
+                          if edit_fidelity is not None else None),
+        "task_complexity": complexity,
+        "vram_headroom_mb": vram_headroom,
+        "ram_headroom_mb": ram_headroom,
+        "edit_ratchet": edit_ratchet,
+        "hosted": bool(hosted),
+        "local_moe": bool(local_moe),
+        "context_evidence": bool(context_evidence),
+    }
+
+    # Explicit override precedence: call arg first, then cfg.execution_mode.
+    explicit_raw = override if override is not None else getattr(
+        cfg, "execution_mode", "auto")
+    explicit = str(explicit_raw if explicit_raw is not None else "").strip().lower()
+    if explicit in EXECUTION_MODES:
+        return LoopDecision(
+            mode=explicit,
+            rationale=f"explicit override: {explicit}",
+            signals=signals,
+            override_applied=True,
+            fallback_from="",
+        )
+    if explicit == "auto":
+        pass
+    elif explicit == "":
+        # An empty cfg.execution_mode keeps the historical two_phase default;
+        # an empty explicit override argument is treated as auto.
+        if override is None:
+            return LoopDecision(
+                mode="two_phase",
+                rationale="empty execution_mode fallback: two_phase",
+                signals=signals,
+                override_applied=False,
+                fallback_from="",
+            )
+    else:
+        return LoopDecision(
+            mode="two_phase",
+            rationale=f"unknown execution_mode {explicit!r}; falling back to two_phase",
+            signals=signals,
+            override_applied=False,
+            fallback_from=explicit,
+        )
+
+    constrained_reasons: list[str] = []
+    if not hosted and not local_moe:
+        # A tight context is only evidence of a constrained *local* model when
+        # the model itself is classifiable (size band or explicit tier). An
+        # unclassifiable local/loopback model with the starter 8192 default
+        # keeps the safe two_phase fallback.
+        model_known = bool(
+            float(total_b or 0.0) > 0.0
+            or model_tier in ("tiny", "small", "medium", "large",
+                              "local-moe", "hosted")
+            or band_name in ("15b-39b", "40b+", "hosted")
+            or effective_context > 16384 and context_evidence)
+        if CONSTRAINED_MODEL_MIN_B <= float(total_b or 0.0) <= CONSTRAINED_MODEL_MAX_B:
+            constrained_reasons.append(
+                f"4B-9B model ({float(total_b):g}B)")
+        if context_evidence and 0 < effective_context <= TIGHT_CONTEXT_TOKENS \
+                and model_known:
+            constrained_reasons.append(
+                f"context={effective_context}<=16384")
+        if edit_fidelity is not None and edit_fidelity < LOW_EDIT_FIDELITY:
+            constrained_reasons.append(
+                f"low edit_fidelity={edit_fidelity:g}")
+    if constrained_reasons:
+        detail = "; ".join(constrained_reasons)
+        if edit_ratchet:
+            return LoopDecision(
+                mode="micro_step",
+                rationale=f"constrained local: {detail}",
+                signals=signals,
+                override_applied=False,
+                fallback_from="",
+            )
+        return LoopDecision(
+            mode="two_phase",
+            rationale=f"constrained local: {detail}; edit_ratchet disabled -> two_phase",
+            signals=signals,
+            override_applied=False,
+            fallback_from="",
+        )
+
+    capable = bool(
+        not grammar_only and (
+            native_verified or hosted or local_moe
+            or band_name in ("40b+", "hosted")
+            or model_tier in ("large", "local-moe", "hosted")
+            or float(total_b or 0.0) >= 40.0))
+
+    if (effective_context >= DEEP_CONTEXT_TOKENS
+            and complexity == "complex" and capable):
+        return LoopDecision(
+            mode="deep_refactor",
+            rationale=(f"capable high-context ({effective_context}>=65536) "
+                       f"+ complex task"),
+            signals=signals,
+            override_applied=False,
+            fallback_from="",
+        )
+
+    if (effective_context >= CAPABLE_CONTEXT_TOKENS
+            and complexity == "bounded" and capable):
+        return LoopDecision(
+            mode="direct",
+            rationale=(f"capable model + bounded task at "
+                       f"{effective_context}>=32768 context"),
+            signals=signals,
+            override_applied=False,
+            fallback_from="",
+        )
+
+    if native_verified:
+        return LoopDecision(
+            mode="interleaved",
+            rationale="ambiguous/mid-tier with native tools verified",
+            signals=signals,
+            override_applied=False,
+            fallback_from="",
+        )
+    return LoopDecision(
+        mode="two_phase",
+        rationale="ambiguous/mid-tier without calibrated native tools; safe two_phase default",
+        signals=signals,
+        override_applied=False,
+        fallback_from="",
+    )
+
+
+def resolve_execution_mode(cfg) -> str:
+    """The execution loop a config actually runs.
+
+    Explicit modes pass through unchanged. ``auto`` delegates to
+    :func:`select_execution_loop` with the current task when one is attached
+    to the config (``cfg._current_task``); unknown/empty values keep the
+    historical ``two_phase`` safe fallback.
+    """
+    task = str(getattr(cfg, "_current_task", "") or "")
+    return select_execution_loop(cfg, task=task).mode
 
 
 def _grammar_only_card(cfg) -> bool:

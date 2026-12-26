@@ -329,3 +329,9 @@ from .orchestrator import (
 from .agent_core import (
     Agent as Agent,
 )
+from .modes import (
+    EXTENDED_LOOP_MODES as EXTENDED_LOOP_MODES,
+    is_extended_loop as is_extended_loop,
+    loop_profile as loop_profile,
+    loop_system_overlay as loop_system_overlay,
+)

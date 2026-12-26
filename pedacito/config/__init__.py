@@ -149,6 +149,8 @@ from .endpoints import (
 # --- budgets ----------------------------------------------------------------
 from .budgets import (
     CONTEXT_CLAMP_RATIO,
+    EXECUTION_MODES,
+    LoopDecision,
     _GIB,
     _is_explicit_limit,
     apply_local_moe_defaults,
@@ -160,6 +162,7 @@ from .budgets import (
     missing_hardware,
     oversized_context_pin,
     resolve_execution_mode,
+    select_execution_loop,
 )
 
 # --- loader -----------------------------------------------------------------
@@ -256,6 +259,8 @@ __all__ = [
     "local_moe_output_budget",
     "model_profile",
     # budgets
+    "EXECUTION_MODES",
+    "LoopDecision",
     "apply_local_moe_defaults",
     "auto_fit",
     "budget_warnings",
@@ -265,6 +270,7 @@ __all__ = [
     "missing_hardware",
     "oversized_context_pin",
     "resolve_execution_mode",
+    "select_execution_loop",
     # loader
     "TRUST_FILE",
     "add_project_shell_pattern",

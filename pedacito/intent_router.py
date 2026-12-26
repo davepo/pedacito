@@ -1531,9 +1531,11 @@ def select_execution_strategy(
 
     exp_mode = str(explicit_mode or "").strip().lower()
     cfg_mode = str(getattr(cfg, "execution_mode", "auto") or "auto").strip().lower()
+    _pinnable = ("two_phase", "interleaved", "direct", "micro_step",
+                 "deep_refactor")
     pinned_exec_mode = (
-        exp_mode if exp_mode in ("two_phase", "interleaved")
-        else (cfg_mode if cfg_mode in ("two_phase", "interleaved") else "")
+        exp_mode if exp_mode in _pinnable
+        else (cfg_mode if cfg_mode in _pinnable else "")
     )
     explicit_override = bool(pinned_exec_mode or (explicit_model is not None and str(explicit_model).strip()))
 
@@ -1554,6 +1556,12 @@ def select_execution_strategy(
         legacy_mode = "two_phase"
 
     if not bool(getattr(cfg, "adaptive_execution", False)):
+        # Invariant 2 parity: the non-adaptive intent router keeps its
+        # historical two_phase/interleaved vocabulary. The extended loops are
+        # selected by budgets.select_execution_loop at dispatch time.
+        if legacy_mode in ("direct", "micro_step", "deep_refactor") \
+                and not explicit_override:
+            legacy_mode = "interleaved" if cfg_is_hosted else "two_phase"
         return StrategyDecision(
             strategy=legacy_mode,
             execution_mode=legacy_mode,

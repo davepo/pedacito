@@ -38,6 +38,7 @@ from ..planner import (
     _hybrid_stage1,
     hybrid_active,
 )
+from ..modes import is_extended_loop
 from ..repair import (
     _emit_two_phase_close,
     _external_effect_paths,
@@ -969,9 +970,27 @@ def _attach_post_edit_context(reply: str, post) -> str:
     return (reply.rstrip() + "\n\n" + note) if reply else note
 
 
+def _emit_loop_selected(root: Path, cfg, task: str, decision) -> None:
+    """Record the one canonical loop_selected trace event for this task."""
+    try:
+        events_mod.get(root, cfg).emit(
+            "loop_selected",
+            mode=decision.mode,
+            selected_loop=decision.mode,
+            rationale=decision.rationale,
+            signals=dict(decision.signals or {}),
+            override_applied=bool(decision.override_applied),
+            fallback_from=str(decision.fallback_from or ""),
+            task=(task or "")[:200],
+        )
+    except Exception:
+        pass
+
+
 def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                           apply: bool = True, review: bool = False,
-                          capture=None) -> TaskResult:
+                          capture=None,
+                          loop_mode: str | None = None) -> TaskResult:
     """Run ONE task through the interleaved engine and adapt its result to
     the TaskResult contract run_loop, the CLI and the GUI already consume.
 
@@ -1038,9 +1057,13 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                     or getattr(client, "cancel_event", None))
     print("\n--- interleaved run ---", file=sys.stderr)
     try:
+        _ikw = {}
+        if loop_mode:
+            _ikw["loop_mode"] = loop_mode
         res = interleaved_mod.run_interleaved(
             agent, task, apply=apply, review=review, checkpoint=None,
-            cancel_event=cancel_event, on_event=None, backup_dir=backup_dir)
+            cancel_event=cancel_event, on_event=None, backup_dir=backup_dir,
+            **_ikw)
     finally:
         if elog is not None:
             try:
@@ -1338,6 +1361,17 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         # skips the hybrid handoff entirely.
         from ... import config as config_mod
         ctx = task_context(cfg)
+        loop_dec = None
+        try:
+            cfg._current_task = task
+            loop_dec = config_mod.select_execution_loop(cfg, task=task)
+            cfg._last_loop_decision = loop_dec
+            cfg._execution_loop = (
+                loop_dec.mode if is_extended_loop(loop_dec.mode) else "")
+            _emit_loop_selected(root, cfg, task, loop_dec)
+            cfg._loop_selected_task = (task or "")[:200]
+        except Exception:
+            loop_dec = None
         strategy_dec = None
         if bool(getattr(cfg, "adaptive_execution", False)):
             try:
@@ -1375,12 +1409,38 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                     pass
             except Exception:
                 strategy_dec = None
-        if strategy_dec is not None:
-            interleaved = (answer_system is None
-                           and strategy_dec.execution_mode == "interleaved")
+        loop_mode = None
+        if answer_system is not None:
+            interleaved = False
+        elif strategy_dec is not None:
+            _smode = str(getattr(strategy_dec, "execution_mode", "") or "")
+            if is_extended_loop(_smode):
+                interleaved = True
+                loop_mode = _smode
+                cfg._execution_loop = _smode
+            else:
+                interleaved = _smode == "interleaved"
         else:
-            interleaved = (answer_system is None
-                           and config_mod.resolve_execution_mode(cfg) == "interleaved")
+            _selected = (loop_dec.mode if loop_dec is not None
+                         else config_mod.resolve_execution_mode(cfg))
+            if is_extended_loop(_selected):
+                try:
+                    from ...config.budgets import _grammar_only_card
+                except Exception:
+                    def _grammar_only_card(_cfg):
+                        return False
+                if (_selected == "micro_step"
+                        and _grammar_only_card(cfg)):
+                    # Grammar-only local models keep the two_phase ladder;
+                    # cfg._execution_loop still activates its micro ratchet
+                    # guards and deterministic verdict path.
+                    interleaved = False
+                    cfg._execution_loop = _selected
+                else:
+                    interleaved = True
+                    loop_mode = _selected
+            else:
+                interleaved = _selected == "interleaved"
         hybrid = None
         if ((apply or review) and not is_repair and answer_system is None
                 and not interleaved and _svc.hybrid_active(cfg)):
@@ -1444,9 +1504,12 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             cfg.answer_mode = "rebuild"
         try:
             if interleaved:
+                _ikw = {}
+                if loop_mode:
+                    _ikw["loop_mode"] = loop_mode
                 tr = _svc._run_interleaved_task(root, cfg, client, agent, idx, task,
                                            apply=apply, review=review,
-                                           capture=capture)
+                                           capture=capture, **_ikw)
             else:
                 tr = _svc._run_ladder(root, cfg, client, agent, idx, task, apply=apply,
                                  review=review, answer_system=answer_system,
@@ -2658,6 +2721,20 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                         answer_system: str | None, is_repair: bool,
                         when: str, wants_write: bool, backup_dir,
                         t_started: float, usage0) -> TaskResult:
+    # Record loop selection/decision once per task even when the ladder is
+    # entered directly (run_task normally already emitted it before dispatch).
+    try:
+        from ... import config as config_mod
+        _token = (task or "")[:200]
+        if getattr(cfg, "_loop_selected_task", None) != _token:
+            _loop_dec = config_mod.select_execution_loop(cfg, task=task)
+            cfg._last_loop_decision = _loop_dec
+            cfg._execution_loop = (
+                _loop_dec.mode if is_extended_loop(_loop_dec.mode) else "")
+            _emit_loop_selected(root, cfg, task, _loop_dec)
+            cfg._loop_selected_task = _token
+    except Exception:
+        pass
     gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
     try:
         _gather_fingerprint = _workspace_fingerprint(root)

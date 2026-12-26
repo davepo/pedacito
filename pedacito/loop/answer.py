@@ -55,6 +55,7 @@ from ..llm import (
     estimate_tokens,
 )
 from ..tools import mcp_injection
+from . import guards as guards_mod
 from .context import _trim_gathered
 from .gather import _NEED_HINT
 from .types import _clause_names_file, _is_prose_doc, _norm_key, _same_rel, LoopServices
@@ -1930,7 +1931,7 @@ def noop_edit_signature(reply: str, root=None) -> str:
 
 def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        backup_dir=None, verbose: bool = False,
-                       _followup: bool = False):
+                       _followup: bool = False):  # noqa: C901
     """Apply a planned intent list one symbol at a time.
 
     Each target is resolved against the CURRENT index/disk, its exact source
@@ -2080,6 +2081,11 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         last_findings: list = []
         last_reason = ""               # why the last draft was rejected
         last_noop_sig = ""             # C5-H6: signature of the last no-op reply
+        # WP-9801: bound repetitive edit-protocol reminders per target. Each
+        # distinct protocol failure gets at most ONE crisp correction prompt;
+        # a model repeating the same prose/malformed shape fails cleanly
+        # instead of looping three times.
+        protocol_limiters: dict[str, guards_mod.MicroStepRetryLimiter] = {}
         accepted = None
         shell_done = False             # BUG-207: satisfied by a shell edit
         for attempt in range(attempts):
@@ -2248,6 +2254,25 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             last_noop_sig = noop_sig
             if attempt + 1 >= attempts:
                 break
+            protocol_shape, _protocol_detail = _incremental_reply_problem(
+                agent, reply, rel, symbol)
+            if protocol_shape in ("prose_only", "malformed", "empty",
+                                  "wrong_target"):
+                limiter = protocol_limiters.get(protocol_shape)
+                if limiter is None:
+                    limiter = guards_mod.MicroStepRetryLimiter(
+                        max_protocol_reminders=1)
+                    protocol_limiters[protocol_shape] = limiter
+                if not limiter.allow_protocol_reminder():
+                    last_results = [Result(
+                        False, rel,
+                        f"stopped after a repeated edit-protocol failure "
+                        f"({protocol_shape}) for {rel}:{symbol or '(file)'}; "
+                        "the single protocol reminder was already spent. "
+                        "Emit exactly ONE complete search/replace block for "
+                        "this target, or reply 'No changes: <reason>'.")]
+                    last_findings = []
+                    break
             result_problems = "\n".join(
                 f"- {r.file}: {r.message}" for r in hunk_results
                 if not getattr(r, "ok", False))
@@ -3499,6 +3524,12 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                                       backup_dir=backup_dir)
     if repair_rounds is None:
         repair_rounds = agent.cfg.repair_rounds
+    # WP-9801: remember the task text for the per-apply test-tampering guard
+    # (apply_once also sees cfg._task_text set by gather).
+    try:
+        agent._last_apply_task = str(task or "")
+    except Exception:
+        pass
     agent._set_site("repair")
     # Files whose blocks in this reply were no-ops (SEARCH == REPLACE) and
     # dropped by parse_edits; loop.run_task reads this to treat fabricated
@@ -3687,6 +3718,10 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
     # its empty SEARCH is the point, not an accident (BUG-008's guard is for
     # the un-asked empty-SEARCH the model invents on its own).
     allow_whole = False
+    # WP-9801: bound repeated edit-protocol re-anchor prompts to ONE crisp
+    # reminder per apply loop; repeated malformed-format replies stop cleanly.
+    protocol_limiter = guards_mod.MicroStepRetryLimiter(
+        max_protocol_reminders=1)
     for _round in range(repair_rounds):
         failures = [r for r in results if not r.ok]
         if not failures:
@@ -3749,6 +3784,19 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             print(f"\n[{flood.message}]", file=sys.stderr)
             print("[malformed-format failure: aborting re-anchor repair for "
                   "this reply]", file=sys.stderr)
+            break
+        protocol_markers = (
+            "malformed edit block", "no `--- file:", "no edit block",
+            "did not contain a usable edit block", "no usable block",
+            "expected edit representation")
+        is_protocol_failure = any(
+            any(marker in str(getattr(r, "message", "") or "").lower()
+                for marker in protocol_markers)
+            for r in failures)
+        if is_protocol_failure and not protocol_limiter.allow_protocol_reminder():
+            print("  [edit protocol reminder already spent; stopping the "
+                  "re-anchor loop with a concise failure instead of looping]",
+                  file=sys.stderr)
             break
         if agent._task_budget_exceeded("repair"):
             break
@@ -4176,6 +4224,14 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     discards: list = []
     parsed = _svc.parse_edits(reply, discards=discards)
     failed, edits = agent._resolve_symbol_anchors(parsed)
+    guard_root = getattr(getattr(agent, "index", None), "root", None)
+    guard_task = str(getattr(agent, "_last_apply_task", "") or "") \
+        or str(getattr(agent.cfg, "_task_text", "") or "")
+    guard_lock_exempt = set(getattr(agent, "_repair_lock_exempt", set()) or ())
+    guard_preexisting = getattr(agent.cfg, "_task_preexisting", None)
+    if guard_preexisting is None:
+        guard_preexisting = {fileio.path_key(f, root=guard_root)
+                             for f in getattr(agent.index, "files", ())}
     # Repair test-lock (TECHNIQUES.md #46): a gate-repair reply may not
     # rewrite pre-existing test files unless the task asks for test
     # changes. One-shot: armed by the repair re-ask, consumed by the
@@ -4184,14 +4240,68 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
     if agent._repair_lock_task is not None:
         if not dry_run:
             lock_task = agent._repair_lock_task
+            guard_task = lock_task or guard_task
             edits, locked = agent._filter_repair_test_edits(edits, lock_task)
             agent._repair_lock_task = None
             agent._repair_lock_exempt = set()
             failed.extend(locked)
         else:
+            guard_task = agent._repair_lock_task or guard_task
             edits, locked = agent._filter_repair_test_edits(
                 edits, agent._repair_lock_task)
             failed.extend(locked)
+    # WP-9801 4B edit-safety: refuse unrequested edits to pre-existing test
+    # files in the micro_step ratchet (the constrained loop). The task's own
+    # created files and deterministic-gate exemptions stay allowed, as do
+    # tasks that explicitly ask for test changes. Other loops keep their
+    # historical test-lock/anti-tamper behavior (eval protected-file tests).
+    cfg_mode = str(getattr(agent.cfg, "execution_mode", "") or "").strip().lower()
+    active_mode = str(getattr(agent.cfg, "_execution_loop", "") or "").strip().lower()
+    guard_loop_active = ("micro_step" in (cfg_mode, active_mode))
+    if edits and guard_task and guard_loop_active:
+        try:
+            from .. import verify as verify_mod
+            tracker = getattr(agent, "requirements", None)
+            wants_tests = prompts_mod.wants_test_changes(guard_task)
+            if not wants_tests and verify_mod.tracker_matches_task(
+                    tracker, guard_task):
+                wants_tests = any(
+                    getattr(r, "is_edit", False)
+                    and prompts_mod.wants_test_changes(getattr(r, "text", ""))
+                    for r in tracker)
+        except Exception:
+            wants_tests = prompts_mod.wants_test_changes(guard_task)
+        if not wants_tests:
+            kept_guard: list = []
+            guard_refused: list[tuple[str, str]] = []
+            allowed_files = getattr(agent.cfg, "_task_allowed_files", None)
+            for e in edits:
+                key = fileio.path_key(e.file, root=guard_root)
+                if key not in guard_preexisting or key in guard_lock_exempt:
+                    kept_guard.append(e)
+                    continue
+                reason = guards_mod.test_tampering_guard(
+                    guard_root, e.file, guard_task,
+                    allowed_files=allowed_files)
+                if reason:
+                    failed.append(Result(False, e.file, reason))
+                    guard_refused.append((e.file, reason))
+                else:
+                    kept_guard.append(e)
+            edits = kept_guard
+            if guard_refused:
+                names = ", ".join(dict.fromkeys(
+                    str(f) for f, _r in guard_refused))
+                print(f"  [refused unrequested test-file edit(s): {names}; "
+                      "the task does not ask to change tests]",
+                      file=sys.stderr)
+                emit = getattr(agent, "_emit", None)
+                if callable(emit):
+                    try:
+                        emit("test_tamper_refused", files=names,
+                             reason=guard_refused[0][1])
+                    except Exception:
+                        pass
     # Static-site build-hijack guard: a workspace that had no
     # package.json before the task may not gain one (nor a Tailwind /
     # PostCSS build config) unless the task asks for Node tooling.

@@ -5234,7 +5234,8 @@ def _attach_conversation_context(
     return ctx
 
 
-_EXECUTION_MODES = ("two_phase", "interleaved", "auto")
+_EXECUTION_MODES = ("two_phase", "interleaved", "auto", "direct",
+                    "micro_step", "deep_refactor")
 
 
 def _apply_execution_mode(cfg, opts: dict) -> None:
@@ -5244,9 +5245,10 @@ def _apply_execution_mode(cfg, opts: dict) -> None:
     `cfg` is the per-run clone built by `jobs._project` / `_global_project`
     (`session_ctx.clone_config(STATE.cfg)`), so setting `execution_mode` here
     never mutates a sibling tab, the shared project config, or the on-disk
-    config. A valid value (`two_phase`, `interleaved`, `auto`) is applied
-    verbatim and recorded in `sources`; an absent, empty, or invalid value is
-    ignored so the run keeps the config's existing engine choice.
+    config. A valid value (`two_phase`, `interleaved`, `auto`, `direct`,
+    `micro_step`, `deep_refactor`) is applied verbatim and recorded in
+    `sources`; an absent, empty, or invalid value is ignored so the run keeps
+    the config's existing engine choice.
     """
     value = opts.get("execution_mode")
     if value is None or value == "":
