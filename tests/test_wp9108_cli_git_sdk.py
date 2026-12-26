@@ -291,6 +291,7 @@ def test_preparse_lang_does_not_call_load_config(tmp_path, monkeypatch):
     monkeypatch.delenv("PEDACITO_LANGUAGE", raising=False)
     monkeypatch.setattr(config_mod, "USER_CONFIG", user_cfg)
     monkeypatch.setattr(cli_common, "USER_CONFIG", user_cfg)
+    monkeypatch.setattr(cli, "USER_CONFIG", user_cfg, raising=False)
 
     def boom(*a, **k):
         raise AssertionError("load_config must not be called during _preparse_lang")
