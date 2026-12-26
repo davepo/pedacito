@@ -2475,8 +2475,6 @@ def test_t03_never_idle_does_not_send_undo(tmp_path, monkeypatch):
     out = tmp_path / "out"
     clone = tmp_path / "clone"
     clone.mkdir()
-    original_alpha = "def f():\n    return 'a'\n"
-    original_beta = "def g():\n    return 'b'\n"
     sent = []
 
     class _FakeTui:
