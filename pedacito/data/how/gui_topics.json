@@ -2085,31 +2085,50 @@
   },
   {
     "id": "execution-mode",
-    "title": "Choose the task engine: two_phase, interleaved or auto (execution_mode)",
-    "summary": "two_phase gathers context then answers with edit blocks; interleaved runs one agentic conversation where the model reads, edits, runs tests and fixes until the task is done. auto picks interleaved for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls; tiny/small/medium local models stay two_phase.",
+    "title": "Choose the execution loop: auto, micro_step, direct, deep_refactor, interleaved or two_phase (execution_mode, --loop)",
+    "summary": "Each task runs through one of five shared-safety loops. auto picks deterministically from measured model/context/task signals: constrained local 4B-9B / <=16K-context / low-edit-fidelity models -> micro_step (single-symbol ratchet with static checks and test-tampering guard); capable >=32K models on bounded tasks -> direct; capable >=64K models on complex multi-file refactors -> deep_refactor; mid-tier with verified native tools -> interleaved; otherwise two_phase. Explicit user choices always win.",
     "steps": [
-      "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → execution_mode",
-      "Or per run: pedacito ask . -t \"...\" --execution-mode interleaved",
-      "In the TUI: /mode interleaved (alias /exec-mode); /status shows the active and the resolved mode",
-      "The GUI Activity pane shows live tool-call cards while an interleaved run works; review and dry-run use the same sign-off page as two_phase"
+      "CLI: pedacito ask . -t \"...\" --loop micro_step (also auto, two_phase, interleaved, direct, deep_refactor; --execution-mode is the same override). The selected loop and rationale print on stderr as \"Loop: <mode> (auto — ...)\" or \"Loop: <mode> (manual override)\".",
+      "GUI: Settings -> Profiles -> Reasoning & Execution Overrides -> execution_mode, or the Composer Options loop selector; the run header and Trace Inspector show the selected loop badge plus its rationale (loop_selected event).",
+      "TUI: /loop shows the effective loop and rationale; /loop MODE sets an explicit override for the session (alias /bucle); /status shows the active loop.",
+      "pdc ask without --apply is a dry run: proposed edits are printed with a final reminder that no files were modified and to re-run with --apply to write them.",
+      "All loops share the same PolicyEngine, sandbox, review sign-off and verification gates; switching loops never bypasses permissions or checks."
     ],
     "keywords": [
       "execution mode",
+      "execution loop",
+      "loop",
       "interleaved",
       "two phase",
+      "direct",
+      "micro step",
+      "deep refactor",
       "agentic",
       "agent loop",
       "engine",
       "tool loop",
-      "auto mode"
+      "auto mode",
+      "override",
+      "rationale",
+      "/loop",
+      "/bucle",
+      "/mode",
+      "micro_step",
+      "deep_refactor",
+      "loop override",
+      "loop badge",
+      "--loop",
+      "dry run"
     ],
     "settings": [
       "execution_mode",
-      "tool_mode"
+      "tool_mode",
+      "edit_ratchet"
     ],
     "cli": [
       "ask",
-      "auto"
+      "auto",
+      "goal"
     ]
   },
   {
@@ -3978,6 +3997,35 @@
     ],
     "cli": [
       "evolve"
+    ]
+  },
+  {
+    "id": "trace-loop",
+    "title": "See which execution loop a run used and why (Trace Inspector)",
+    "summary": "Every run records one canonical loop_selected event naming the execution loop the engine picked (auto selection or an explicit override) plus the exact rationale. The run header's Loop pill shows the effective loop with the rationale in its tooltip; the Trace Inspector shows the same pill on the run, so a surprising result can be traced to the loop choice.",
+    "steps": [
+      "Open the Trace panel (⌕ Trace) — the Execution loop card lists the mode, a 'manual override' badge when an explicit choice won, and the why line",
+      "Hover the Loop pill in the run header (top bar) for the same rationale without opening the trace",
+      "Override the loop for a run from Composer Options → Execution loop, or persistently in Settings → Profiles → execution_mode"
+    ],
+    "keywords": [
+      "trace",
+      "loop selected",
+      "loop_selected",
+      "rationale",
+      "execution loop",
+      "why this loop",
+      "manual override",
+      "auto selector",
+      "trace inspector"
+    ],
+    "settings": [
+      "execution_mode"
+    ],
+    "cli": [
+      "ask",
+      "auto",
+      "tui"
     ]
   }
 ]

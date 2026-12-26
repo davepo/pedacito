@@ -330,8 +330,11 @@ from .agent_core import (
     Agent as Agent,
 )
 from .modes import (
+    ALL_LOOP_MODES as ALL_LOOP_MODES,
     EXTENDED_LOOP_MODES as EXTENDED_LOOP_MODES,
     is_extended_loop as is_extended_loop,
     loop_profile as loop_profile,
     loop_system_overlay as loop_system_overlay,
+    normalize_loop_mode as normalize_loop_mode,
+    resolve_loop_override as resolve_loop_override,
 )

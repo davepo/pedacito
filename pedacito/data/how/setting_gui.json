@@ -43,7 +43,7 @@
   "edit_style": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → edit_style",
   "edit_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → edit_mode",
   "tool_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → tool_mode",
-  "execution_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → execution_mode (or --execution-mode per run, TUI /mode live)",
+  "execution_mode": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → execution_mode, or the Composer Options loop selector (alias: --loop MODE per CLI run, /loop in the TUI)",
   "best_of": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → best_of",
   "fuzzy_match": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → fuzzy_match",
   "temperature": "⚙ Settings → Profiles → [Select Profile] → Reasoning & Execution Overrides → temperature",

@@ -5,6 +5,47 @@ import { PDC } from '../app.js';
 const t = (key, vars, fb) => (PDC.t ? PDC.t(key, vars, fb) : (fb !== undefined ? fb : key));
 const h = (...args) => PDC.h(...args);
 
+// Thinking-level choice labels shared by the settings select builders.
+const THINKING_FALLBACKS = {
+  default: 'Default', off: 'Off', on: 'On',
+  low: 'Low', medium: 'Medium', high: 'High', xhigh: 'xHigh'
+};
+function thinkingLabel(c) {
+  const k = String(c || '').trim().toLowerCase();
+  return t('gui.thinking.level.' + k, null, THINKING_FALLBACKS[k] || c);
+}
+
+// WP-9801: the Settings -> Profiles execution-loop override select. Plain
+// mode labels, a rationale tooltip per option and the __inherit__ option for
+// profile semantics; `auto` keeps the deterministic loop selector, a named
+// loop is an explicit manual override that wins over auto.
+function executionModeControl(item, value, onchange, inheritLabel, hint) {
+  const loopValues = ['auto', 'two_phase', 'interleaved', 'direct',
+                      'micro_step', 'deep_refactor'];
+  const loopFallbacks = { auto: 'Auto (recommended)', two_phase: 'Two-Phase',
+                          interleaved: 'Interleaved', direct: 'Direct',
+                          micro_step: 'Micro-Step',
+                          deep_refactor: 'Deep Refactor' };
+  const loopOpts = loopValues.map((c) => h('option', {
+    value: c,
+    title: t('gui.loop.mode_tip.' + c, null, ''),
+    text: t('gui.loop.mode.' + c, null, loopFallbacks[c]),
+  }));
+  if (inheritLabel) {
+    loopOpts.unshift(h('option', { value: '__inherit__', text: inheritLabel }));
+  }
+  const el = h('select', {
+    title: hint || t('gui.settings.execution_mode_hint', null,
+      'Execution loop for this profile: Auto picks deterministically from '
+      + 'the measured model, context and task; a named loop is an explicit '
+      + 'override that wins over Auto.'),
+  }, loopOpts);
+  el.value = (value === undefined || value === null || value === '')
+    ? (inheritLabel ? '__inherit__' : 'auto') : String(value);
+  el.addEventListener('change', () => onchange(el.value === '__inherit__' ? null : el.value));
+  return el;
+}
+
 // Model discovery state survives tab switches.
 const SCAN = {
   busy: false, rows: [], err: '', custom: '', vram: '',
@@ -1731,6 +1772,7 @@ function routerCard(d, save) {
 export {
   CLOUD, HC, SCAN,
   currentCalibration, modelError, modelField,
+  executionModeControl, thinkingLabel,
   autotuneTab, buildHcRender, calChips, calLine, calTitle, calibrateAllModal,
   calibrateModal, checkUpdateNow, checkedAtText, credentialsTab, depsSection,
   doImport, doScan, fmtCtx, fmtPrice, fmtPricePair, fmtSize, groupRows,

@@ -119,11 +119,12 @@ class QueuedPrompt:
     text: str
     mode: str = "task"           # "task" | "ask" | "auto" | "explain"
     pinned: list[str] = field(default_factory=list)
+    execution_mode: str = ""     # optional per-prompt loop override
     created_at: float = field(default_factory=time.time)
     held: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "item_id": self.item_id,
             "text": self.text,
             "mode": self.mode,
@@ -131,6 +132,9 @@ class QueuedPrompt:
             "held": self.held,
             "created_at": self.created_at,
         }
+        if self.execution_mode:
+            out["execution_mode"] = self.execution_mode
+        return out
 
 
 _PROMPT_REVIEW_MODES = frozenset({
@@ -142,6 +146,64 @@ _PROMPT_DRY_MODES = frozenset({
 _PROMPT_APPLY_MODES = frozenset({
     "task", "auto", "apply", "write", "code",
 })
+_LOOP_MODES = ("auto", "two_phase", "interleaved", "direct",
+               "micro_step", "deep_refactor")
+_DAEMON_MISSING = object()
+
+
+def resolve_execution_mode_override(body: dict[str, Any] | None = None, *,
+                                    execution_mode: Any = None,
+                                    loop: Any = None) -> tuple[str, str]:
+    """Validate a per-request loop override from a daemon body/runner call.
+
+    Returns ``(mode, error)``; mode is ``""`` when the request did not ask
+    for an override. Uses the shared precedence rule: canonical
+    ``execution_mode`` wins when explicitly supplied (non-empty), otherwise
+    the ``loop`` alias applies. Unknown values are rejected with the
+    valid-mode list rather than silently running a different loop.
+    """
+    from .loop.modes import resolve_loop_override
+    data = dict(body or {}) if body is not None else {}
+    if execution_mode is None:
+        execution_mode = data.get("execution_mode")
+        if execution_mode is None or (
+                isinstance(execution_mode, str)
+                and not execution_mode.strip()):
+            execution_mode = data.get("executionMode")
+    if loop is None:
+        loop = data.get("loop")
+    return resolve_loop_override(
+        execution_mode=execution_mode, loop=loop)
+
+
+def _loop_fields_from_decision(decision: Any) -> dict[str, Any]:
+    """Canonical loop-selection fields for daemon result payloads."""
+    if decision is None:
+        return {}
+    if hasattr(decision, "to_dict"):
+        try:
+            data = dict(decision.to_dict() or {})
+        except Exception:
+            data = {}
+    elif isinstance(decision, dict):
+        data = dict(decision)
+    else:
+        data = {}
+    mode = str(data.get("mode") or data.get("selected_loop") or "")
+    if not mode:
+        return {}
+    data.setdefault("mode", mode)
+    data["selected_loop"] = str(data.get("selected_loop") or mode)
+    data.setdefault("rationale", "")
+    data.setdefault("signals", {})
+    data.setdefault("override_applied", False)
+    data.setdefault("fallback_from", "")
+    return {
+        "selected_loop": mode,
+        "loop_selected": mode,
+        "loop_rationale": str(data.get("rationale") or ""),
+        "execution_decision": data,
+    }
 
 
 def _mode_bool(value: Any, default: bool = False) -> bool:
@@ -207,7 +269,7 @@ def resolve_prompt_mode(body: dict[str, Any] | None, *,
 
 def _call_daemon_runner(runner: Callable[..., Any], ctx: Any, task: str,
                         apply_: bool, pins: list[str],
-                        review: bool) -> Any:
+                        review: bool, execution_mode: str = "") -> Any:
     """Invoke a daemon runner while keeping legacy signatures working.
 
     The stock runner accepts an explicit ``review`` flag; older custom/test
@@ -254,6 +316,13 @@ def _call_daemon_runner(runner: Callable[..., Any], ctx: Any, task: str,
         kwargs["pinned"] = list(pins)
     elif has_var_kw:
         kwargs["pinned"] = list(pins)
+    if execution_mode:
+        if "execution_mode" in params:
+            kwargs["execution_mode"] = str(execution_mode)
+        elif "loop" in params:
+            kwargs["loop"] = str(execution_mode)
+        elif has_var_kw:
+            kwargs["execution_mode"] = str(execution_mode)
 
     def _binds(args: list[Any], kw: dict[str, Any]) -> bool:
         try:
@@ -273,8 +342,8 @@ def _call_daemon_runner(runner: Callable[..., Any], ctx: Any, task: str,
         cand = args[:len(pos_params)]
         if _binds(cand, kwargs):
             return runner(*cand, **kwargs)
-    # Last compatibility path: drop the review/pinned extras and trim.
-    for key in ("review", "review_", "pinned"):
+    # Last compatibility path: drop the review/pinned/loop extras and trim.
+    for key in ("review", "review_", "pinned", "execution_mode", "loop"):
         if key in kwargs:
             trial = dict(kwargs)
             trial.pop(key)
@@ -759,6 +828,10 @@ class WorkspaceSession:
     workers: list[threading.Thread] = field(default_factory=list, repr=False)
     # --- WP-4202A additive supervision fields ------------------------------
     task: str = ""
+    # Session-level execution-loop override (explicit create/attach setting).
+    # Empty means "use ctx.cfg.execution_mode"; per-request prompt overrides
+    # are snapshotted at task start and never written here.
+    session_execution_mode: str = ""
     progress: dict = field(default_factory=lambda: {
         "phase": "", "step": 0, "max_steps": 0})
     tokens: dict = field(default_factory=lambda: {
@@ -770,6 +843,7 @@ class WorkspaceSession:
     journal_wal_id: str = ""
     rate_limit_apply: bool = True
     rate_limit_review: bool = False
+    rate_limit_execution_mode: str = ""
     # WP-9105 5C (W041/W074): credential-slot identity and hard-quota flag for
     # the paused call, and the in-place resume signal. A worker parked on a
     # cooldown sets `_rate_limit_worker_parked` and waits on `_rate_limit_resume`;
@@ -860,6 +934,15 @@ class WorkspaceSession:
             "attached_clients": sorted(self.attached_clients),
             "worktree_branch": self.worktree_branch,
             "profile": str(getattr(cfg, "active_profile", "") or ""),
+            # `execution_mode` is the effective session default; the explicit
+            # session-level override (if any) is surfaced separately so
+            # clients can distinguish it from config/profile defaults.
+            "execution_mode": (
+                str(self.session_execution_mode or "")
+                or str(getattr(cfg, "execution_mode", "auto") or "auto")),
+            "session_execution_mode": str(self.session_execution_mode or ""),
+            "config_execution_mode": str(
+                getattr(cfg, "execution_mode", "auto") or "auto"),
             "created_at": self.ctx.created_at,
             "last_activity": self.last_activity,
             # --- WP-4202A additive supervision fields ----------------------
@@ -875,6 +958,8 @@ class WorkspaceSession:
             "journal_wal_id": self.journal_wal_id,
             "rate_limit_apply": bool(self.rate_limit_apply),
             "rate_limit_review": bool(self.rate_limit_review),
+            "rate_limit_execution_mode": str(
+                self.rate_limit_execution_mode or ""),
             "last_apply": bool(self.last_apply),
             "last_review": bool(self.last_review),
             "rate_limit_credential_id": self.rate_limit_credential_id,
@@ -1004,7 +1089,8 @@ class WorkspaceSession:
     # WP-5403b: busy-session prompt queue (thread-safe)
     # ------------------------------------------------------------------ #
     def enqueue_prompt(
-        self, text: str, *, mode: str = "task", pinned: list[str] | None = None
+        self, text: str, *, mode: str = "task", pinned: list[str] | None = None,
+        execution_mode: str = "",
     ) -> QueuedPrompt:
         """Append a prompt to the queue, enforcing ``MAX_QUEUED_PROMPTS``.
 
@@ -1019,6 +1105,7 @@ class WorkspaceSession:
             text=text,
             mode=str(mode or "task"),
             pinned=[str(p) for p in (pinned or []) if str(p)],
+            execution_mode=str(execution_mode or "").strip().lower(),
         )
         with self._queue_lock:
             if len(self.prompt_queue) >= MAX_QUEUED_PROMPTS:
@@ -1412,6 +1499,7 @@ class DaemonServer:
         *,
         profile: str = "",
         permission_mode: str = "",
+        execution_mode: str = "",
         worktree_name: str = "",
         dirty_policy: str = "refuse",
         relay_channels: Any = None,
@@ -1429,9 +1517,21 @@ class DaemonServer:
         final_root = (
             Path(_root_override).expanduser().resolve()
             if _root_override is not None else root_path)
+        mode, mode_error = resolve_execution_mode_override(
+            execution_mode=execution_mode)
+        if mode_error:
+            raise ValueError(mode_error)
         cfg = self._load_cfg(root_path, profile)
         if permission_mode:
             cfg.permission_mode = str(permission_mode).strip().lower()
+        if mode:
+            cfg.execution_mode = mode
+            try:
+                if not isinstance(getattr(cfg, "sources", None), dict):
+                    cfg.sources = {}
+                cfg.sources["execution_mode"] = "daemon /v1/sessions"
+            except (AttributeError, TypeError, ValueError):
+                pass
         # WP-9009 (ARCH-21): `permission_relay_channels` from the HTTP body may
         # only NARROW the daemon's trusted relay set (session config + daemon
         # `--channels`); an arbitrary channel never survives the gate.
@@ -1492,6 +1592,8 @@ class DaemonServer:
                               project_root=root_path,
                               last_activity=time.time(),
                               budget_mode=_daemon_budget_mode(cfg))
+        if mode:
+            ws.session_execution_mode = mode
         ws.relay = self._build_relay(cfg)
         if worktree_name:
             from . import worktree as worktree_mod
@@ -1572,11 +1674,13 @@ class DaemonServer:
                 created_at = float(getattr(item, "created_at", 0.0) or 0.0)
             except (TypeError, ValueError):
                 created_at = 0.0
+            item_mode = str(getattr(item, "execution_mode", "") or "")
             out.append({
                 "item_id": item_id,
                 "text": safe_text,
                 "mode": str(getattr(item, "mode", "task") or "task"),
                 "pinned": [str(p) for p in pinned if str(p)],
+                **({"execution_mode": item_mode} if item_mode else {}),
                 "held": bool(getattr(item, "held", False)),
                 "created_at": created_at,
             })
@@ -1604,6 +1708,9 @@ class DaemonServer:
             pinned = (
                 [str(p) for p in raw_pinned if str(p)]
                 if isinstance(raw_pinned, list) else [])
+            loop_mode, loop_error = resolve_execution_mode_override(entry)
+            if loop_error:
+                loop_mode = ""
             held = bool(entry.get("held", False))
             try:
                 created_at = float(entry.get("created_at") or 0.0)
@@ -1616,6 +1723,7 @@ class DaemonServer:
                 text=text,
                 mode=mode,
                 pinned=pinned,
+                execution_mode=loop_mode,
                 created_at=created_at,
                 held=held,
             ))
@@ -3346,10 +3454,15 @@ class DaemonServer:
             text = str(body.get("text") or body.get("prompt") or "").strip()
             if not text:
                 return 400, {"error": "text is required"}
+            execution_mode, mode_error = resolve_execution_mode_override(body)
+            if mode_error:
+                return 400, {"ok": False, "error": mode_error,
+                             "valid_modes": list(_LOOP_MODES)}
             try:
                 item = ws.enqueue_prompt(
                     text, mode=str(body.get("mode") or "task"),
-                    pinned=body.get("pinned"))
+                    pinned=body.get("pinned"),
+                    execution_mode=execution_mode)
             except ValueError:
                 return 429, {"error": f"prompt queue is full "
                                       f"({MAX_QUEUED_PROMPTS} max)"}
@@ -3430,6 +3543,7 @@ class DaemonServer:
                      safety.redact(i.text)),
                  "mode": i.mode,
                  "pinned": list(i.pinned),
+                 "execution_mode": getattr(i, "execution_mode", ""),
                  "created_at": i.created_at}
                 for i in ws.prompt_queue
             ]
@@ -3450,6 +3564,10 @@ class DaemonServer:
         root = (body.get("root") or body.get("project")
                 or body.get("workspace") or body.get("path")
                 or body.get("cwd") or "")
+        execution_mode, mode_error = resolve_execution_mode_override(body)
+        if mode_error:
+            return 400, {"ok": False, "error": mode_error,
+                         "valid_modes": list(_LOOP_MODES)}
         if sid:
             if sid.lower() == "local":
                 return 400, {
@@ -3470,6 +3588,25 @@ class DaemonServer:
             ws.attached_clients.add(client)
             ws.last_activity = time.time()
             ws.persist_snapshot = True
+            if execution_mode:
+                # Session-level override is snapshotted by each task start.
+                # Mutate the live cfg only while no task is in flight; during
+                # a run this only affects FUTURE tasks (the in-flight worker
+                # keeps its snapshot and restores/syncs in its finally block).
+                with self._lock:
+                    ws.session_execution_mode = execution_mode
+                    if (ws.state not in _ACTIVE_STATES
+                            and not getattr(ws, "workers", None)):
+                        try:
+                            ws.ctx.cfg.execution_mode = execution_mode
+                            if not isinstance(
+                                    getattr(ws.ctx.cfg, "sources", None),
+                                    dict):
+                                ws.ctx.cfg.sources = {}
+                            ws.ctx.cfg.sources["execution_mode"] = (
+                                "daemon /v1/sessions")
+                        except (AttributeError, TypeError, ValueError):
+                            pass
             self._persist_durable_session(ws)
             return 200, self._session_view(
                 ws, extra={"attached": True, "resolved": True,
@@ -3508,6 +3645,7 @@ class DaemonServer:
                 profile=str(body.get("profile") or ""),
                 permission_mode=str(body.get("permission_mode")
                                     or body.get("permissionMode") or ""),
+                execution_mode=execution_mode,
                 worktree_name=str(body.get("worktree")
                                   or body.get("worktree_name") or ""),
                 dirty_policy=str(body.get("dirty_policy") or "refuse"),
@@ -3544,6 +3682,10 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
+        execution_mode, mode_error = resolve_execution_mode_override(body)
+        if mode_error:
+            return 400, {"ok": False, "error": mode_error,
+                         "valid_modes": list(_LOOP_MODES)}
         apply_, review_, mode_name = resolve_prompt_mode(
             body, default_apply=False)
         # R15-F4: a session whose config asks for review sign-off must never
@@ -3592,19 +3734,28 @@ class DaemonServer:
                                          f"session(s) already running; cancel "
                                          f"one or wait for it to finish"}
                     ws.attached_clients.add(client)
+                    spawn_extra = ({"execution_mode": execution_mode}
+                                   if execution_mode else {})
                     if review_:
-                        self._spawn_prompt(ws, task, apply_, review=True)
+                        self._spawn_prompt(ws, task, apply_, review=True,
+                                           **spawn_extra)
                     else:
-                        self._spawn_prompt(ws, task, apply_)
+                        self._spawn_prompt(ws, task, apply_, **spawn_extra)
                     state = ws.state
                     break
             current = threading.current_thread()
             for worker in finishing:
                 if worker is not current and worker.is_alive():
                     worker.join(timeout=max(0.01, deadline - time.monotonic()))
+        effective_mode = (
+            execution_mode
+            or str(getattr(ws, "session_execution_mode", "") or "")
+            or str(getattr(ws.ctx.cfg, "execution_mode", "auto") or "auto"))
         return 202, {
             "ok": True, "session_id": ws.session_id,
             "state": state, "mode": mode_name,
+            "execution_mode": effective_mode,
+            "requested_execution_mode": execution_mode,
             "apply": bool(apply_), "review": bool(review_),
             "permission_timeout_s": float(getattr(
                 ws.ctx.cfg, "permission_relay_timeout_s", 120.0) or 120.0),
@@ -3615,11 +3766,16 @@ class DaemonServer:
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
                       apply_: bool, pinned: list[str] | None = None,
-                      review: bool = False) -> None:
+                      review: bool = False,
+                      execution_mode: str = "") -> None:
         """Mark `ws` running and start a worker for `task` (no busy/parallel
         checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
         if ws.control is not None and ws.control.fenced:
             ws.control = None
+        mode, mode_error = resolve_execution_mode_override(
+            execution_mode=execution_mode)
+        if mode_error:
+            raise ValueError(mode_error)
         ws.ensure_control().start_turn()
         ws.last_apply = bool(apply_)
         ws.last_review = bool(review)
@@ -3652,9 +3808,15 @@ class DaemonServer:
             # Spawn and append atomically with respect to the worker's own
             # finally-prune (which takes self._lock), so a fast finishing
             # worker can never be appended after it already pruned itself.
+            # Snapshot the session-level override into the worker: an attach
+            # during the run then only changes future tasks, never this one.
+            task_execution_mode = (
+                mode
+                or str(getattr(ws, "session_execution_mode", "") or ""))
             worker = spawn_thread_with_context(
                 self._prompt_worker,
-                args=(ws.session_id, task, apply_, ws.pinned, bool(review)),
+                args=(ws.session_id, task, apply_, ws.pinned, bool(review),
+                      task_execution_mode),
                 name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
             ws.workers.append(worker)
 
@@ -3737,15 +3899,20 @@ class DaemonServer:
                             continue
                         else:
                             # Restored session (no live worker): re-dispatch.
+                            resume_mode = str(getattr(
+                                ws, "rate_limit_execution_mode", "") or "")
+                            spawn_extra = ({"execution_mode": resume_mode}
+                                           if resume_mode else {})
                             if ws.rate_limit_review:
                                 self._spawn_prompt(
                                     ws, ws.task, ws.rate_limit_apply,
                                     pinned=getattr(ws, "pinned", None),
-                                    review=True)
+                                    review=True, **spawn_extra)
                             else:
                                 self._spawn_prompt(
                                     ws, ws.task, ws.rate_limit_apply,
-                                    pinned=getattr(ws, "pinned", None))
+                                    pinned=getattr(ws, "pinned", None),
+                                    **spawn_extra)
                             resumed = True
                 if resumed and journal is not None:
                     try:
@@ -3943,7 +4110,8 @@ class DaemonServer:
     def _park_for_rate_limit(self, ws: WorkspaceSession, exc: RateLimitPausedError,
                              task: str, apply_: bool,
                              parked_worker: bool = False,
-                             review: bool = False) -> bool:
+                             review: bool = False,
+                             execution_mode: str = "") -> bool:
         """Record a rate-limit pause and report whether to auto-resume in-place.
 
         W041: stores the pause metadata + journal WAL, clears run-scoped
@@ -3958,6 +4126,7 @@ class DaemonServer:
         ws.rate_limit_reset_at = exc.reset_at or (time.time() + exc.retry_after_s)
         ws.rate_limit_apply = bool(apply_)
         ws.rate_limit_review = bool(review)
+        ws.rate_limit_execution_mode = str(execution_mode or "")
         ws.rate_limit_credential_id = str(getattr(exc, "credential_id", "") or "")
         ws.rate_limit_hard_quota = bool(getattr(exc, "hard_quota", False))
         ws.auto_resume_rate_limits = bool(
@@ -3974,12 +4143,15 @@ class DaemonServer:
             journal = TaskJournal(
                 Path(ws.ctx.root or ws.project_root or Path.cwd()),
                 task or "rate-limited task", session_id=ws.session_id)
+            _resume_payload = {"task": task, "apply": bool(apply_),
+                               "review": bool(review)}
+            if execution_mode:
+                _resume_payload["execution_mode"] = str(execution_mode)
             journal.record_pause(
                 str(exc), provider=exc.provider,
                 retry_after_s=exc.retry_after_s,
                 reset_at=ws.rate_limit_reset_at,
-                resume_payload={"task": task, "apply": bool(apply_),
-                                "review": bool(review)})
+                resume_payload=_resume_payload)
             ws.journal_wal_id = journal.wal_id
         except _DAEMON_BEST_EFFORT_ERRORS as exc2:
             logger.debug("Could not record rate-limit pause: %s", exc2)
@@ -3993,7 +4165,8 @@ class DaemonServer:
 
     def _make_rate_limit_pause_hook(self, ws: WorkspaceSession, ctx: Any,
                                     task: str, apply_: bool,
-                                    review: bool = False) -> Callable[..., bool]:
+                                    review: bool = False,
+                                    execution_mode: str = "") -> Callable[..., bool]:
         """Return the in-place pause hook the LLM client calls when a long
         cooldown cannot be waited out against a wall-clock budget (W041).
 
@@ -4012,7 +4185,8 @@ class DaemonServer:
             exc.credential_id = str(cred_id or "")
             exc.hard_quota = bool(hard_quota)
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=True, review=review)
+                                      parked_worker=True, review=review,
+                                      execution_mode=execution_mode)
             if not self._wait_rate_limit_resume(ws, ctx):
                 # Cancelled during the wakeup race: park cleanly and abort.
                 ws.error = "cancelled during the rate-limit wait"
@@ -4032,13 +4206,21 @@ class DaemonServer:
 
     def _prompt_worker(self, session_id: str, task: str,
                        apply_: bool, pinned: list[str] | None = None,
-                       review: bool = False) -> None:
+                       review: bool = False,
+                       execution_mode: str = "") -> None:
         ws = self.get_session(session_id)
         if ws is None or ws.state == "closed":
             return
         ctx = ws.ctx
         bus = ctx.event_bus
         cfg = ctx.cfg
+        requested_mode, _mode_error = resolve_execution_mode_override(
+            execution_mode=execution_mode)
+        saved_execution_mode = getattr(cfg, "execution_mode", _DAEMON_MISSING)
+        _sources = getattr(cfg, "sources", None)
+        saved_execution_source = (
+            _sources.get("execution_mode", _DAEMON_MISSING)
+            if isinstance(_sources, dict) else _DAEMON_MISSING)
         pins = [str(p) for p in (pinned or []) if str(p)]
         from .steering import ControlInbox
         plane = ws.ensure_control()
@@ -4051,11 +4233,20 @@ class DaemonServer:
         pending_head = None
         result = None
         try:
+            if requested_mode:
+                try:
+                    cfg.execution_mode = requested_mode
+                    if not isinstance(getattr(cfg, "sources", None), dict):
+                        cfg.sources = {}
+                    cfg.sources["execution_mode"] = "daemon /v1/prompts"
+                except (AttributeError, TypeError, ValueError):
+                    pass
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
                          review=bool(review),
                          mode=("review" if review else
                                "apply" if apply_ else "dry_run"),
+                         execution_mode=requested_mode,
                          pinned=list(pins))
             # W041: install the in-place pause hook so a long cooldown during
             # the task's LLM calls parks + resumes INSIDE the pending call
@@ -4063,7 +4254,8 @@ class DaemonServer:
             # (which would duplicate already-completed edits).
             try:
                 cfg._rate_limit_pause_hook = self._make_rate_limit_pause_hook(
-                    ws, ctx, task, apply_, review=review)
+                    ws, ctx, task, apply_, review=review,
+                    execution_mode=requested_mode)
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not install rate-limit pause hook: %s", exc)
                 pass
@@ -4075,7 +4267,8 @@ class DaemonServer:
                     plane.begin_atomic()
                 if self._runner is not None:
                     result = _call_daemon_runner(
-                        self._runner, ctx, task, apply_, pins, bool(review))
+                        self._runner, ctx, task, apply_, pins, bool(review),
+                        execution_mode=requested_mode)
                 else:
                     result = None
                 detail = budget.check_refusal(result)
@@ -4193,7 +4386,8 @@ class DaemonServer:
                                "max_steps": 0}
                 return
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=False, review=review)
+                                      parked_worker=False, review=review,
+                                      execution_mode=requested_mode)
             ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
@@ -4236,6 +4430,31 @@ class DaemonServer:
         finally:
             plane.finish_turn()
             self._clear_run_grants(ws)
+            with self._lock:
+                latest_session_mode = str(
+                    getattr(ws, "session_execution_mode", "") or "")
+            try:
+                if requested_mode:
+                    if saved_execution_mode is _DAEMON_MISSING:
+                        cfg.__dict__.pop("execution_mode", None)
+                    else:
+                        cfg.execution_mode = saved_execution_mode
+                    _cur_sources = getattr(cfg, "sources", None)
+                    if isinstance(_cur_sources, dict):
+                        if saved_execution_source is _DAEMON_MISSING:
+                            _cur_sources.pop("execution_mode", None)
+                        else:
+                            _cur_sources["execution_mode"] = (
+                                saved_execution_source)
+                # Apply any session-level attach that landed mid-run to the
+                # live config only now, after this task finished.
+                if latest_session_mode:
+                    cfg.execution_mode = latest_session_mode
+                    if not isinstance(getattr(cfg, "sources", None), dict):
+                        cfg.sources = {}
+                    cfg.sources["execution_mode"] = "daemon /v1/sessions"
+            except (AttributeError, TypeError, ValueError):
+                pass
             ws.last_activity = time.time()
             self._persist_durable_session(ws)
             try:
@@ -4275,13 +4494,19 @@ class DaemonServer:
                         # the pins on every auto-drained prompt.
                         apply_nxt, review_nxt, _mode = resolve_prompt_mode(
                             {"mode": nxt.mode}, default_apply=False)
+                        next_mode = str(getattr(
+                            nxt, "execution_mode", "") or "")
+                        spawn_extra = ({"execution_mode": next_mode}
+                                       if next_mode else {})
                         if review_nxt:
                             self._spawn_prompt(
                                 ws, nxt.text, apply_nxt,
-                                pinned=list(nxt.pinned), review=True)
+                                pinned=list(nxt.pinned), review=True,
+                                **spawn_extra)
                         else:
                             self._spawn_prompt(ws, nxt.text, apply_nxt,
-                                               pinned=list(nxt.pinned))
+                                               pinned=list(nxt.pinned),
+                                               **spawn_extra)
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         with self._lock:
@@ -4742,11 +4967,15 @@ def _task_result_failure(tr: Any, *, apply_: bool, review: bool) -> str:
 
 def run_task_in_session(ctx, task: str, apply_: bool = True,
                         pinned: list[str] | None = None,
-                        review: bool = False) -> dict:
+                        review: bool = False,
+                        execution_mode: str = "",
+                        loop: str = "") -> dict:
     """The daemon's default worker runner: run `task` in the session's context.
 
     Builds the LLM client and agent from the session's (warm, shared) index and
-    runs the standard task ladder. Returns a JSON-safe result the worker turns
+    runs the standard task ladder. An explicit per-request ``execution_mode``
+    (or its ``loop`` alias) overrides the session config for this task only
+    and is restored afterwards. Returns a JSON-safe result the worker turns
     into `reply` / `changed_files` / `tokens` / `cost_usd`. Every exception
     propagates to the worker, which records it as `failed`.
     """
@@ -4755,8 +4984,25 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
     from .agent import Agent
     from .llm import LLMClient
 
+    mode, mode_error = resolve_execution_mode_override(
+        execution_mode=execution_mode, loop=loop)
+    if mode_error:
+        raise ValueError(mode_error)
     root = ctx.root
     cfg = ctx.cfg
+    saved_execution_mode = getattr(cfg, "execution_mode", _DAEMON_MISSING)
+    _cfg_sources = getattr(cfg, "sources", None)
+    saved_execution_source = (
+        _cfg_sources.get("execution_mode", _DAEMON_MISSING)
+        if isinstance(_cfg_sources, dict) else _DAEMON_MISSING)
+    if mode:
+        try:
+            cfg.execution_mode = mode
+            if not isinstance(getattr(cfg, "sources", None), dict):
+                cfg.sources = {}
+            cfg.sources["execution_mode"] = "daemon runner"
+        except (AttributeError, TypeError, ValueError):
+            pass
     idx = ctx.idx
     if idx is None:
         try:
@@ -4776,9 +5022,36 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
         logger.debug("Could not attach daemon event stream: %s", exc)
         pass
     agent = Agent(idx, client, cfg)
-    tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
-                           apply=bool(apply_), review=bool(review),
-                           pinned=[str(p) for p in (pinned or []) if str(p)])
+    decision = None
+    try:
+        tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
+                               apply=bool(apply_), review=bool(review),
+                               pinned=[str(p) for p in (pinned or [])
+                                       if str(p)])
+        decision = getattr(cfg, "_last_loop_decision", None)
+        if decision is None:
+            try:
+                from . import config as config_mod
+                decision = config_mod.select_execution_loop(
+                    cfg, task=str(task))
+            except Exception:
+                decision = None
+    finally:
+        if mode:
+            try:
+                if saved_execution_mode is _DAEMON_MISSING:
+                    cfg.__dict__.pop("execution_mode", None)
+                else:
+                    cfg.execution_mode = saved_execution_mode
+                _cur_sources = getattr(cfg, "sources", None)
+                if isinstance(_cur_sources, dict):
+                    if saved_execution_source is _DAEMON_MISSING:
+                        _cur_sources.pop("execution_mode", None)
+                    else:
+                        _cur_sources["execution_mode"] = (
+                            saved_execution_source)
+            except (AttributeError, TypeError, ValueError):
+                pass
     results_list = list(getattr(tr, "results", None) or ())
     if hasattr(tr, "settled") or hasattr(tr, "applied"):
         landed = bool(getattr(tr, "applied", False)
@@ -4820,7 +5093,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
                          or stats.get("output_tokens") or 0)
     except (TypeError, ValueError):
         completion = 0
-    return {
+    out = {
         "ok": not bool(failure),
         "error": failure,
         "applied": bool(getattr(tr, "applied", False)),
@@ -4833,6 +5106,10 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
                    "total": prompt + completion},
         "cost_usd": float(stats.get("cost") or 0.0),
     }
+    if mode:
+        out["requested_execution_mode"] = mode
+    out.update(_loop_fields_from_decision(decision))
+    return out
 
 
 __all__ = [
@@ -4846,6 +5123,7 @@ __all__ = [
     "daemon_request",
     "daemon_status",
     "read_daemon_info",
+    "resolve_execution_mode_override",
     "resolve_prompt_mode",
     "resolve_session",
     "run_task_in_session",

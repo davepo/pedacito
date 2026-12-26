@@ -18,6 +18,51 @@ overlays are static strings: identical for the same mode on every call/turn.
 from __future__ import annotations
 
 EXTENDED_LOOP_MODES = ("direct", "micro_step", "deep_refactor")
+ALL_LOOP_MODES = ("auto", "two_phase", "interleaved", "direct",
+                  "micro_step", "deep_refactor")
+
+
+def normalize_loop_mode(value) -> str:
+    """Normalize one explicit loop mode spelling (case/hyphens)."""
+    if value is None:
+        return ""
+    return str(value).strip().lower().replace("-", "_")
+
+
+def resolve_loop_override(*, execution_mode=None,
+                          loop=None) -> tuple[str, str]:
+    """Unified precedence + validation for loop overrides across surfaces.
+
+    The canonical ``execution_mode`` field wins whenever it is explicitly
+    supplied (non-empty). The ``loop`` compatibility alias is used only when
+    ``execution_mode`` is absent or empty. Returns ``(mode, error)``:
+
+    * ``("", "")`` when neither field supplied a value;
+    * ``(normalized_mode, "")`` when the winning value is valid;
+    * ``("", message)`` when the winning value is invalid. The message names
+      the offending value and lists every valid mode.
+    """
+    def _present(value) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, str):
+            return bool(value.strip())
+        return True
+
+    canonical_present = _present(execution_mode)
+    if not canonical_present and not _present(loop):
+        return "", ""
+    if canonical_present:
+        raw, field = execution_mode, "execution_mode"
+    else:
+        raw, field = loop, "loop"
+    mode = normalize_loop_mode(raw)
+    if mode not in ALL_LOOP_MODES:
+        label = ("execution_mode" if field == "execution_mode"
+                 else "execution_mode/loop")
+        return "", (f"invalid {label} {raw!r}: valid modes are "
+                    + ", ".join(ALL_LOOP_MODES))
+    return mode, ""
 
 _DIRECT_OVERLAY = (
     "\n\nLOOP MODE: direct\n"

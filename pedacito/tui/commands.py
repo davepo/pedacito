@@ -120,6 +120,10 @@ Pedacito TUI commands
                             direct, micro_step or deep_refactor
                             (alias /exec-mode; no argument shows the active
                             and the resolved loop)
+  /loop [MODE]              show the active loop and why it was picked, or
+                            set an explicit override for this session:
+                            auto, two_phase, interleaved, direct,
+                            micro_step or deep_refactor (alias /bucle)
   /servers                  live VRAM/RAM and each local server's status
   /servers pin|unpin SERVER [MODEL]
                             pin/unpin a loaded Lemonade model; LRU eviction
@@ -348,6 +352,10 @@ Comandos de Pedacito TUI
                             direct, micro_step o deep_refactor
                             (alias /exec-mode; sin argumento muestra el bucle
                             activo y el resuelto)
+  /loop [MODO]              muestra el bucle activo y por qué se eligió, o fija
+                            una anulación explícita para esta sesión: auto,
+                            two_phase, interleaved, direct, micro_step o
+                            deep_refactor (alias /bucle)
   /servers                  VRAM/RAM en vivo y estado de servidores locales
   /servers pin|unpin SERVER [MODELO]
                             fijar/liberar un modelo Lemonade cargado; la
@@ -3215,6 +3223,9 @@ class CommandsMixin:
         if cmd in ("mode", "exec-mode"):
             self._mode(arg)
             return
+        if cmd in ("loop", "bucle"):
+            self._loop(arg)
+            return
         if cmd == "hybrid":
             self._hybrid(arg)
             return
@@ -3498,6 +3509,7 @@ class CommandsMixin:
                  effort=effort_val, streams=streams_val),
             f"  {tr('mode'):<8}: {getattr(self.cfg, 'execution_mode', 'two_phase') or 'two_phase'}"
             f" {_safe_glyph(_SWAP_ARROW, '->')} {self._resolved_execution_mode()}",
+            f"  {tr('loop'):<8}: {self._loop_value()}",
         ]
         card = getattr(self.cfg, "_card", None)
         if not isinstance(card, dict):
@@ -4355,6 +4367,54 @@ class CommandsMixin:
             resolved = value
         self._append(f"Execution mode: {value} (resolved: {resolved})",
                      "system")
+
+    _LOOP_MODES = ("auto", "two_phase", "interleaved", "direct",
+                   "micro_step", "deep_refactor")
+
+    def _loop_value(self, override: str | None = None) -> str:
+        """The `<mode> (<why>)` half of the loop line for /loop and /status."""
+        from .. import config as config_mod
+        lang = self.lang
+        manual = i18n.t("tui.loop.manual_override", lang=lang)
+        try:
+            decision = config_mod.select_execution_loop(
+                self.cfg, task=str(getattr(self.cfg, "_current_task", "") or ""))
+        except Exception:
+            decision = None
+        if decision is None:
+            return self._resolved_execution_mode()
+        reason = (manual if override or decision.override_applied
+                  else decision.rationale)
+        fallback = ""
+        if decision.fallback_from:
+            fallback = " " + i18n.t("tui.loop.fallback_from", lang=lang,
+                                    mode=decision.fallback_from)
+        return f"{decision.mode} ({reason}){fallback}"
+
+    def _loop_report(self, override: str | None = None) -> str:
+        """One compact `Loop: <mode> (<why>)` line for /loop and /status."""
+        label = i18n.t("tui.status.loop", lang=self.lang)
+        return f"{label}: {self._loop_value(override)}"
+
+    def _loop(self, arg: str) -> None:
+        """`/loop [MODE]` (alias `/bucle`): show the current effective loop and
+        why the selector picked it, or set an explicit override for this
+        session. Explicit overrides win over the auto selector for every
+        later turn."""
+        value = arg.strip().lower().replace("-", "_")
+        usage = ("Usage: /loop " + "|".join(self._LOOP_MODES))
+        if not value:
+            self._append(f"{self._loop_report()}\n{usage}", "system")
+            return
+        if value not in self._LOOP_MODES:
+            self._append(usage, "error")
+            return
+        self.cfg.execution_mode = value
+        try:
+            self.cfg.sources["execution_mode"] = "tui /loop"
+        except Exception:
+            pass
+        self._append(self._loop_report(override=value), "system")
 
     def _hybrid(self, arg: str) -> None:
         """`/hybrid [off | <architect_provider> <architect_model>]`: arm the

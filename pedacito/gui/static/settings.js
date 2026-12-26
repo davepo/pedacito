@@ -6,8 +6,9 @@ import {
   autotuneTab as renderAutotuneTab, buildHcRender, calChips, calLine, calTitle,
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
-  doImport, doScan, fmtCtx, fmtPricePair, fmtSize, groupRows, hcPicked, hcVisible,
-  loadUpdateState, normUrl, openHostedDialog, openHostedRescan, pickedRows,
+  doImport, doScan, executionModeControl, fmtCtx, fmtPricePair, fmtSize,
+  groupRows, hcPicked, hcVisible, thinkingLabel, loadUpdateState, normUrl,
+  openHostedDialog, openHostedRescan, pickedRows,
   profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody,
@@ -36,16 +37,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
     'thinking_suffix', 'step_reasoning_first',
     'incremental_edit_loop', 'edit_plan_brief', 'dynamic_tool_pruning',
     'prompt_pack', 'answer_mode', 'edit_style', 'tool_mode', 'best_of',
-    'fuzzy_match', 'temperature', 'temperature_answer',
+    'execution_mode', 'fuzzy_match', 'temperature', 'temperature_answer',
     'max_output_tokens', 'context_tokens'];
-  var THINKING_FALLBACKS = {
-    default: 'Default', off: 'Off', on: 'On',
-    low: 'Low', medium: 'Medium', high: 'High', xhigh: 'xHigh'
-  };
-  function thinkingLabel(c) {
-    var k = String(c || '').trim().toLowerCase();
-    return t('gui.thinking.level.' + k, null, THINKING_FALLBACKS[k] || c);
-  }
   function profileThinkingSpec() {
     if (!X || X.tab !== 'profiles' || !X.profile) return null;
     return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
@@ -468,6 +461,11 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       el.value = (value === undefined || value === null) ? (inheritLabel ? '__inherit__' : '') : String(value);
       el.addEventListener('change', function () { onchange(el.value === '__inherit__' ? null : el.value); });
       return el;
+    }
+    if (item.name === 'execution_mode') {
+      // WP-9801: the override select lives in the profile-form module (localized labels + rationale tooltips).
+      return executionModeControl(item, value, onchange, inheritLabel,
+        t('gui.settings.execution_mode_hint', null, 'Execution loop for this profile: Auto picks deterministically from the measured model, context and task; a named loop is an explicit override that wins over Auto.'));
     }
     if (item.name === 'specialties') {
       var canon = (X.data && X.data.specialty_tags) || [];

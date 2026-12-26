@@ -296,13 +296,16 @@ class AcpServer:
             root = Path.cwd().resolve()
 
         profile = str(params.get("profile") or "").strip()
-        mode = str(params.get("executionMode")
-                   or params.get("execution_mode") or "").strip().lower()
-        if mode:
-            allowed = ("two_phase", "interleaved", "auto")
-            if mode not in allowed:
-                raise AcpError(-32602,
-                               f"executionMode must be one of {list(allowed)}")
+        from .loop.modes import resolve_loop_override
+        canonical_mode = params.get("execution_mode")
+        if canonical_mode is None or (
+                isinstance(canonical_mode, str)
+                and not canonical_mode.strip()):
+            canonical_mode = params.get("executionMode")
+        mode, mode_error = resolve_loop_override(
+            execution_mode=canonical_mode, loop=params.get("loop"))
+        if mode_error:
+            raise AcpError(-32602, mode_error)
 
         sid = uuid.uuid4().hex
         ctx = self._new_session_context(sid, root, profile, mode)
@@ -453,10 +456,10 @@ class AcpServer:
             raise AcpError(-32602, f"cannot use profile {profile!r}: {exc}") from exc
 
     def _apply_execution_mode(self, mode: str) -> None:
-        allowed = ("two_phase", "interleaved", "auto")
-        if mode not in allowed:
-            raise AcpError(-32602,
-                           f"executionMode must be one of {list(allowed)}")
+        from .loop.modes import resolve_loop_override
+        mode, mode_error = resolve_loop_override(execution_mode=mode)
+        if mode_error:
+            raise AcpError(-32602, mode_error)
         if self._set_execution_mode is None:
             return
         try:

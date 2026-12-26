@@ -89,6 +89,9 @@ class ExecutionTrace:
     spans: tuple[TraceSpan, ...]
     # Semantic-routing telemetry of the run ({} when no router ran).
     routing: dict[str, Any] = field(default_factory=dict)
+    # WP-9801: the run's execution-loop decision from the canonical
+    # `loop_selected` event ({} when the run recorded none).
+    loop: dict[str, Any] = field(default_factory=dict)
     # W088: JSONL completeness diagnostics for the selected run log. Malformed
     # or mid-write-truncated records are never silently dropped from view.
     malformed_records: int = 0
@@ -600,6 +603,27 @@ def _event_routing(ev: dict) -> dict:
         telemetry, route=str(ev.get("router_route") or "")))
 
 
+def _loop_meta(events) -> dict:
+    """The run's execution-loop decision (WP-9801).
+
+    The canonical `loop_selected` event Part A records carries `mode`,
+    `rationale`, `signals`, `override_applied` and `fallback_from`; the latest
+    one in the run wins. Bounded and redacted; {} when the run recorded none.
+    """
+    found: dict = {}
+    for ev in events:
+        if str(ev.get("kind") or "") != "loop_selected":
+            continue
+        try:
+            raw = {k: v for k, v in ev.items() if k not in _EXCLUDED_PAYLOAD}
+        except Exception:
+            continue
+        block = _redact_payload(raw) if raw else {}
+        if block:
+            found = block
+    return found
+
+
 def _routing_meta(events, report) -> dict:
     """The run's routing record: the latest routing-carrying event wins over
     the saved prompt report's block. Bounded and redacted; {} when no router
@@ -871,6 +895,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
     meta = _prompt_meta(report)
     prefix_hash = meta["prefix_hash"] if meta else ""
     routing = _routing_meta(events, report)
+    loop_meta = _loop_meta(events)
 
     # Every string field of the trace is redacted/bounded, including the
     # session/run-id fallbacks (which can carry a caller-supplied value when no
@@ -903,6 +928,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             schema_actions=meta["schema_actions"] if meta else (),
             spans=(),
             routing=routing,
+            loop=loop_meta,
             malformed_records=diag.malformed_records,
             truncated_records=diag.truncated_records,
             total_lines=diag.total_lines,
@@ -932,6 +958,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         schema_actions=meta["schema_actions"] if meta else (),
         spans=tuple(spans),
         routing=routing,
+        loop=loop_meta,
         malformed_records=diag.malformed_records,
         truncated_records=diag.truncated_records,
         total_lines=diag.total_lines,
@@ -1093,6 +1120,7 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "prompt_sections": list(trace.prompt_sections),
         "schema_actions": list(trace.schema_actions),
         "routing": dict(trace.routing),
+        "loop": dict(getattr(trace, "loop", None) or {}),
         "spans": [_span_to_dict(s) for s in trace.spans],
         "malformed_records": int(getattr(trace, "malformed_records", 0) or 0),
         "truncated_records": int(getattr(trace, "truncated_records", 0) or 0),

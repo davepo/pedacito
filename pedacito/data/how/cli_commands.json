@@ -283,15 +283,18 @@
   },
   {
     "name": "ask",
-    "usage": "pedacito ask PROJECT -t \"TASK\" [--apply | --review]",
-    "summary": "Run one coding task end to end. Without --apply it is a dry run that prints the proposed edits.",
+    "usage": "pedacito ask PROJECT -t \"TASK\" [--loop MODE] [--apply | --review]",
+    "summary": "Run one coding task end to end. Without --apply it is a dry run that prints the proposed edits and finishes with \"Dry run — no files were modified. Re-run with --apply to write these changes.\"",
     "keywords": [
       "task",
       "edit",
       "apply",
       "write",
       "review",
-      "dry run"
+      "dry run",
+      "loop",
+      "execution loop",
+      "--loop"
     ],
     "examples": [
       "pedacito ask . -t \"add retries to the sync client\"",
@@ -299,7 +302,9 @@
       "pedacito ask . -t \"add retries\" --review",
       "pedacito ask . -t \"refactor pricing and billing\" --plan --review-plan",
       "pedacito ask . -t \"finish the previous task\" --continue",
-      "pedacito ask . -t \"fix the parser tests\" --apply --json --verify-cmd \"pytest -q\""
+      "pedacito ask . -t \"fix the parser tests\" --apply --json --verify-cmd \"pytest -q\"",
+      "pedacito ask . -t \"add retries\" --loop direct --apply",
+      "pedacito ask . -t \"add retries\" --json --loop auto"
     ],
     "flags": [
       {
@@ -352,10 +357,17 @@
       },
       {
         "flag": "--execution-mode MODE",
-        "help": "task engine for this run: two_phase, interleaved or auto (overrides execution_mode in the config)"
+        "help": "task engine for this run: auto, two_phase, interleaved, direct, micro_step or deep_refactor (overrides execution_mode in the config; same as --loop)"
+      },
+      {
+        "flag": "--loop MODE",
+        "help": "execution loop override: auto, two_phase, interleaved, direct, micro_step or deep_refactor; prints Loop: <mode> and the rationale (manual override wins over auto selection)"
       }
     ],
-    "common": true
+    "common": true,
+    "notes": [
+      "Loop behavior: auto deterministically picks micro_step for constrained 4B-9B / <=16K-context local models, direct for capable >=32K bounded tasks, deep_refactor for capable >=64K complex multi-file refactors, interleaved when native tools are verified, and two_phase otherwise. An explicit --loop/--execution-mode always wins and prints \"Loop: <mode> (manual override)\"; --json carries selected_loop, loop_rationale and execution_decision."
+    ]
   },
   {
     "name": "explain",
@@ -381,8 +393,8 @@
   },
   {
     "name": "auto",
-    "usage": "pedacito auto PROJECT -t \"GOAL\" [--apply] [--verify CMD] [--force-auto]",
-    "summary": "Turn a goal into a checklist, then implement each task in a fresh context. Without --apply it only writes/prints the plan.",
+    "usage": "pedacito auto PROJECT -t \"GOAL\" [--loop MODE] [--apply] [--verify CMD] [--force-auto]",
+    "summary": "Turn a goal into a checklist, then implement each task in a fresh context. Without --apply it only writes/prints the plan. Prints the selected execution loop and rationale (or manual override).",
     "keywords": [
       "autonomous",
       "plan",
@@ -391,14 +403,19 @@
       "loop",
       "task mode",
       "single pass",
-      "suitability"
+      "suitability",
+      "execution loop",
+      "--loop",
+      "micro_step",
+      "direct"
     ],
     "examples": [
       "pedacito auto . -t \"add CSV export with tests\"",
       "pedacito auto . -t \"add CSV export\" --apply --verify \"pytest -q\"",
       "pedacito auto . --plan PLAN.md --apply --max-tasks 5",
       "pedacito auto . -t \"risky refactor\" --apply --worktree risky",
-      "pedacito auto . -t \"restyle the buttons in index.html\" --force-auto"
+      "pedacito auto . -t \"restyle the buttons in index.html\" --force-auto",
+      "pedacito auto . -t \"fix discount threshold in pricing.py\" --loop direct --apply"
     ],
     "flags": [
       {
@@ -464,17 +481,22 @@
       {
         "flag": "-y, --yes",
         "help": "assume yes: skip interactive confirmations, including the Task-vs-Auto nudge"
+      },
+      {
+        "flag": "--loop MODE",
+        "help": "execution loop for this run: auto, two_phase, interleaved, direct, micro_step or deep_refactor; same as --execution-mode and wins over auto selection"
       }
     ],
     "notes": [
-      "Task-vs-Auto suitability: a prompt that targets 1-2 existing files, uses localized edit verbs (fix, restyle, rename, ...), or tweaks content/styling in a tiny project (<=5 source files) is flagged as single-pass Task work. On a TTY, auto asks 'Run as a single-pass Task instead? [Y/n]' and Enter/y runs it as one ask pass; a non-TTY stdin only logs a note and keeps Auto. --force-auto (or --yes) bypasses the check; prompts that say 'multi-step plan', 'create a plan', 'from scratch', or name >=4 new files/modules always keep Auto."
+      "Task-vs-Auto suitability: a prompt that targets 1-2 existing files, uses localized edit verbs (fix, restyle, rename, ...), or tweaks content/styling in a tiny project (<=5 source files) is flagged as single-pass Task work. On a TTY, auto asks 'Run as a single-pass Task instead? [Y/n]' and Enter/y runs it as one ask pass; a non-TTY stdin only logs a note and keeps Auto. --force-auto (or --yes) bypasses the check; prompts that say 'multi-step plan', 'create a plan', 'from scratch', or name >=4 new files/modules always keep Auto.",
+      "Loop behavior: asks/auto/goal print one \"Loop: <mode> (<auto rationale>|manual override)\" summary line to stderr so the selected loop is never opaque; explicit --loop or --execution-mode takes precedence over the deterministic auto selector."
     ],
     "common": true
   },
   {
     "name": "goal",
-    "usage": "pedacito goal [PROJECT] -c \"CONDITION\" [--verify CMD] [--max-iterations N] [--max-cost USD] [--max-minutes M] [--no-verifier] [--json]",
-    "summary": "Continuous /goal loop: iterate until the condition holds (goal_max_iterations defaults to 10 and goal_max_minutes to 30.0); each iteration is snapshotted, run as a task, gated by deterministic checks (the explicit --verify command, impacted tests, diagnostics), then optionally confirmed by a fast scout/verifier. Bounded by iterations, cost and minutes; a stall cap stops repeated identical failures.",
+    "usage": "pedacito goal [PROJECT] -c \"CONDITION\" [--loop MODE] [--verify CMD] [--max-iterations N] [--max-cost USD] [--max-minutes M] [--no-verifier] [--json]",
+    "summary": "Continuous /goal loop: iterate until the condition holds (goal_max_iterations defaults to 10 and goal_max_minutes to 30.0); each iteration is snapshotted, run as a task, gated by deterministic checks (the explicit --verify command, impacted tests, diagnostics), then optionally confirmed by a fast scout/verifier. Prints the selected execution loop and rationale (or manual override); --json includes selected_loop, loop_rationale and execution_decision. Bounded by iterations, cost and minutes; a stall cap stops repeated identical failures.",
     "keywords": [
       "goal loop",
       "until condition",
@@ -483,12 +505,18 @@
       "loop",
       "iterate",
       "scout verifier",
-      "converge"
+      "converge",
+      "--loop",
+      "execution loop",
+      "direct",
+      "micro_step",
+      "deep_refactor"
     ],
     "examples": [
       "pedacito goal . -c \"all auth tests pass and ruff is clean\"",
       "pedacito goal . -c \"make the build green\" --verify \"pytest -q\"",
-      "pedacito goal . -c \"all tests pass\" --max-iterations 5 --max-minutes 10 --json"
+      "pedacito goal . -c \"all tests pass\" --max-iterations 5 --max-minutes 10 --json",
+      "pedacito goal . -c \"all tests pass\" --loop direct --json"
     ],
     "flags": [
       {
@@ -518,9 +546,16 @@
       {
         "flag": "--json",
         "help": "one JSON summary object at loop end"
+      },
+      {
+        "flag": "--loop MODE",
+        "help": "execution loop per iteration: auto, two_phase, interleaved, direct, micro_step or deep_refactor; explicit modes win over auto selection"
       }
     ],
-    "common": true
+    "common": true,
+    "notes": [
+      "Loop behavior: each iteration runs the goal task through the chosen execution loop; --loop sets an explicit override (precedence over auto) and the selected loop plus rationale is printed before iteration 1 and included in --json."
+    ]
   },
   {
     "name": "plan",
@@ -1346,12 +1381,30 @@
     "name": "instance",
     "usage": "pedacito instance [status|list|inspect|create|restart|cleanup] [NAME] [--temporary] [--yes] [--json]",
     "summary": "Show the active runtime identity and manage stored instances. Restart preserves named state but recreates stale temporary instances. Cleanup removes the instance root. Active and live resources are protected.",
-    "keywords": ["instance", "temporary", "cleanup", "isolation"],
-    "examples": ["pedacito instance create demo", "pedacito instance inspect demo --json", "pedacito instance cleanup demo --yes"],
+    "keywords": [
+      "instance",
+      "temporary",
+      "cleanup",
+      "isolation"
+    ],
+    "examples": [
+      "pedacito instance create demo",
+      "pedacito instance inspect demo --json",
+      "pedacito instance cleanup demo --yes"
+    ],
     "flags": [
-      {"flag": "--temporary", "help": "Create a process-owned instance that becomes stale when the command exits."},
-      {"flag": "--yes", "help": "Confirm deletion or temporary recreation."},
-      {"flag": "--json", "help": "Print a JSON object."}
+      {
+        "flag": "--temporary",
+        "help": "Create a process-owned instance that becomes stale when the command exits."
+      },
+      {
+        "flag": "--yes",
+        "help": "Confirm deletion or temporary recreation."
+      },
+      {
+        "flag": "--json",
+        "help": "Print a JSON object."
+      }
     ]
   },
   {

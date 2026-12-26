@@ -55,6 +55,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import i18n
 from . import kvcache as kv_cache_mod
 from . import servers
 from ._lazy import LazyModule
@@ -74,6 +75,20 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger("pedacito.profiler")
+
+
+def _localized(key: str, fallback: str, **kwargs) -> str:
+    """`i18n.t(key)` with an English fallback when a catalog lacks the key."""
+    try:
+        text = i18n.t(key, **kwargs)
+    except Exception:
+        text = key
+    if text == key:
+        try:
+            return fallback.format(**kwargs) if kwargs else fallback
+        except (KeyError, ValueError):
+            return fallback
+    return text
 
 # The shared KV-cache model (also used by config.hardware_context_tokens).
 kv_bytes_per_token = kv_cache_mod.kv_bytes_per_token
@@ -2005,20 +2020,33 @@ def tune_profile(cfg, snapshot: dict | None, footprint: dict | None,
                                                 * pressure)))
             gathered_chars = int(min(24000, max(2048, gathered_tokens * 4)))
             if previous != gathered_chars:
+                reason = _localized(
+                    "loop.budget.max_gathered_reason",
+                    "capped so the project map, gathered source and reply "
+                    "fit the {context}-token window",
+                    context=f"{tuned_ctx:,}")
+                override = _localized(
+                    "loop.budget.max_gathered_override_hint",
+                    "Raise max_gathered_chars in config.toml or "
+                    ".pedacito.toml, point --config FILE at another config, "
+                    "or set PEDACITO_MAX_GATHERED_CHARS=<chars>.")
                 if confident:
                     values["max_gathered_chars"] = gathered_chars
+                    moe_note = ", local-moe smaller window" if moe else ""
                     sources["max_gathered_chars"] = (
                         f"auto-tune (retrieval scaled to {tuned_ctx:,} tok"
-                        + (", local-moe smaller window" if moe else "") + ")")
+                        f"{moe_note}; override: max_gathered_chars / "
+                        "PEDACITO_MAX_GATHERED_CHARS)")
                     applied = True
-                    notes.append("max_gathered_chars: "
-                                 f"{previous:,} -> {gathered_chars:,}")
+                    notes.append(
+                        f"max_gathered_chars: {previous:,} -> "
+                        f"{gathered_chars:,} chars ({reason}). {override}")
                 else:
                     verb = "shrink" if gathered_chars < previous else "grow"
                     notes.append(
                         f"max_gathered_chars: would {verb} {previous:,} -> "
-                        f"{gathered_chars:,} (confidence {confidence:.2f} < "
-                        "0.50, proposal only)")
+                        f"{gathered_chars:,} ({reason}; confidence "
+                        f"{confidence:.2f} < 0.50, proposal only). {override}")
         if not _is_explicit(cfg, "flat_map_token_budget"):
             previous = values["flat_map_token_budget"]
             map_tokens = int(min(4000, max(800, tuned_ctx / 16.0 * pressure)))

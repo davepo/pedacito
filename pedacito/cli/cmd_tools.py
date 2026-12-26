@@ -2936,10 +2936,28 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         except (OSError, ValueError, RuntimeError):
             pass
 
-    def _rpc_run(task, apply=False, refine=False, plan=None):
+    def _rpc_run(task, apply=False, refine=False, plan=None,
+                 execution_mode="", loop=""):
         s = server_box["s"]
         s.set_client(locals_ref["client"])
         cur = locals_ref["cfg"]
+        mode, mode_error = rpc_mod._resolve_loop_override(
+            {"execution_mode": execution_mode, "loop": loop})
+        if mode_error:
+            raise ValueError(mode_error)
+        _missing = object()
+        saved_mode = getattr(cur, "execution_mode", _missing)
+        sources = getattr(cur, "sources", None)
+        saved_source = (sources.get("execution_mode", _missing)
+                        if isinstance(sources, dict) else _missing)
+        if mode:
+            cur.execution_mode = mode
+            try:
+                if not isinstance(getattr(cur, "sources", None), dict):
+                    cur.sources = {}
+                cur.sources["execution_mode"] = "rpc ask"
+            except (AttributeError, TypeError, ValueError):
+                pass
         # steer() pushes into the queue; the agent drains it at a step
         # boundary, which never rewrites sent history -> prompt cache safe
         cur._steer = s.steer_queue()
@@ -2953,9 +2971,30 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
                     # A cross-process race between the busy-check and the hold
                     # (another pedacito grabbed the lock): fail this request.
                     raise RuntimeError(str(e)) from e
-            return run(task, apply=apply, refine=refine, plan=plan)
+            tr = run(task, apply=apply, refine=refine, plan=plan)
+            decision = getattr(cur, "_last_loop_decision", None)
+            if decision is not None:
+                try:
+                    setattr(tr, "_loop_decision", decision)
+                except Exception:
+                    pass
+            return tr
         finally:
             cur.__dict__.pop("_steer", None)
+            if mode:
+                try:
+                    if saved_mode is _missing:
+                        cur.__dict__.pop("execution_mode", None)
+                    else:
+                        cur.execution_mode = saved_mode
+                    cur_sources = getattr(cur, "sources", None)
+                    if isinstance(cur_sources, dict):
+                        if saved_source is _missing:
+                            cur_sources.pop("execution_mode", None)
+                        else:
+                            cur_sources["execution_mode"] = saved_source
+                except (AttributeError, TypeError, ValueError):
+                    pass
             if locked:
                 try:
                     workspace.release_lock(root)
@@ -2979,6 +3018,12 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         now = locals_ref["idx"]
         s = c.stats or {}
         roles = dict(cur.roles or {})
+        try:
+            from ..config import resolve_execution_mode
+            resolved_mode = resolve_execution_mode(cur)
+        except Exception:
+            resolved_mode = str(
+                getattr(cur, "execution_mode", "auto") or "auto")
         out = {
             "pid": os.getpid(),
             "profile": cur.active_profile or "(none)",
@@ -2987,6 +3032,9 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
             "scout": (str(getattr(cur, "scout_profile", "") or "").strip()
                       or roles.get("scout") or "(none)"),
             "steps": cur.max_steps,
+            "execution_mode": str(
+                getattr(cur, "execution_mode", "auto") or "auto"),
+            "resolved_execution_mode": resolved_mode,
             "writes": "per request (ask params.apply)",
             "index": {"units": len(now.chunks), "files": len(now.files),
                       "code_files": len(now.code_files),

@@ -138,6 +138,23 @@ _AGENT_ROLE_FLAG = arg(
     ),
 )
 
+# WP-9801: `--loop` is the explicit per-run execution-loop override for
+# ask/auto/goal. It shares the `execution_mode` config field with
+# `--execution-mode`; an explicit choice always beats the auto-selector.
+_LOOP_CHOICES = ("auto", "two_phase", "interleaved", "direct",
+                 "micro_step", "deep_refactor")
+_LOOP_FLAG = arg(
+    ("--loop",), dest="loop", choices=_LOOP_CHOICES, default=SUPPRESS,
+    metavar="MODE",
+    help=ot_(
+        "cli.opt.loop",
+        "execution loop for this run: auto (pick from measured model/context/"
+        "task signals), two_phase, interleaved, direct, micro_step or "
+        "deep_refactor; prints the selected loop and rationale and overrides "
+        "execution_mode in the config",
+    ),
+)
+
 
 # WP-9014 (CLI-05): the grouped `pdc --help` surface. Every top-level
 # command is listed here (or appended to "Other Commands" by the formatter),
@@ -708,6 +725,7 @@ COMMAND_SPECS = [
                  "for SFT/GRPO dataset filtering; same as "
                  "record_trajectories = true for this run only"),
         grp("execution_mode"),
+        _LOOP_FLAG,
         grp("allow_tool"),
         grp("persona"),
         _AGENT_ROLE_FLAG,
@@ -870,6 +888,7 @@ COMMAND_SPECS = [
             help="assume yes: skip interactive confirmations, "
                  "including the Task-vs-Auto nudge"),
         grp("execution_mode"),
+        _LOOP_FLAG,
         grp("allow_tool"),
         _AGENT_ROLE_FLAG,
         _PERSONA_PACK_FLAG,
@@ -894,6 +913,7 @@ COMMAND_SPECS = [
         arg(("--no-verifier",), dest="no_verifier", action="store_true",
             help=t_("cli.opt.goal_no_verifier")),
         arg(("--json",), action="store_true", help=t_("cli.opt.goal_json")),
+        _LOOP_FLAG,
         grp("sandbox_mode"),
     ]},
     {"name": "plan", "help": t_("cli.cmd.plan"), "args": [

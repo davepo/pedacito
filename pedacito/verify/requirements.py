@@ -8,7 +8,22 @@ from pathlib import Path
 from typing import Any
 
 from .. import fileio
+from .. import i18n
 from .common import (Finding, _edit_evidence_text, _prose, _same_file, _spans_overlap)
+def _localized(key: str, fallback: str, **kwargs) -> str:
+    """`i18n.t(key)` with an English fallback when a catalog lacks the key."""
+    try:
+        text = i18n.t(key, **kwargs)
+    except Exception:
+        text = key
+    if text == key:
+        try:
+            return fallback.format(**kwargs) if kwargs else fallback
+        except (KeyError, ValueError):
+            return fallback
+    return text
+
+
 # ----------------------------------------------------- requirement ledger
 _REQ_SPLIT_RE = re.compile(
     r"(?:\n\s*(?:[-*]|\d+[.)])\s+|;\s+|\.\s+(?=[A-Z])|,?\s+and then\s+|"
@@ -4058,14 +4073,21 @@ def check_coverage(task: str, reply: str, edits,
         elif getattr(req, "prose_only", False):
             out.append(Finding(
                 "coverage", "warn", "",
-                f"you described '{req.text}' in prose but no edit implements "
-                f"it (still {req.state}); description is not implementation "
-                "-- emit the edit for it"))
+                _localized(
+                    "loop.coverage.prose_only",
+                    "task clause described in prose only: '{clause}' -- no "
+                    "edit implements it, and describing a change is not "
+                    "implementing it. Make the code change.",
+                    clause=req.text)))
         else:
             out.append(Finding(
                 "coverage", "warn", "",
-                f"no edit or sentence addresses: '{req.text}' "
-                f"(still {req.state})"))
+                _localized(
+                    "loop.coverage.unaddressed",
+                    "task clause not implemented: '{clause}' -- no edit or "
+                    "sentence addresses it. Make the edit, or explain why "
+                    "the clause is out of scope.",
+                    clause=req.text)))
     return out
 
 

@@ -529,6 +529,7 @@ const S = {
   profile_availability: {},
   memory: null,
   msgs: [], msgTick: 0,
+  loop: null,
   plan: { path: '', exists: false, text: '', tasks: [] },
   review: null, diff: null, diffRel: '', sel: {}, hsel: {}, editing: false,
   editAfterLoad: false,
@@ -720,6 +721,8 @@ const OPTS = {
   task: [
     { k: 'write', label: 'Writing', type: 'select', def: 'review', opts: [['review', 'Review before writing'], ['apply', 'Write directly (backup first)']] },
     { k: 'plan', label: 'Planning', type: 'select', def: 'auto', opts: [['auto', 'Automatic'], ['always', 'Always plan'], ['never', 'Never']], note: 'Planning runs only with direct writes.' },
+    { k: 'execution_mode', label: 'Execution loop', type: 'select', def: 'auto', span2: true,
+      opts: [['auto', 'Auto (recommended)'], ['two_phase', 'Two-Phase'], ['interleaved', 'Interleaved'], ['direct', 'Direct'], ['micro_step', 'Micro-Step'], ['deep_refactor', 'Deep Refactor']] },
     { k: 'steps', label: 'Max lookups (0 = config)', type: 'number', def: '' },
     { k: 'reindex', label: 'Refresh index first', type: 'check', def: false },
     { k: 'hybrid', label: 'Hybrid Architect (a strong model plans, the editor implements)', type: 'check', def: false, span2: true },
@@ -728,6 +731,8 @@ const OPTS = {
   explain: [],
   auto: [
     { k: 'plan_only', label: 'Plan only (write the checklist, change no files)', type: 'check', def: false, span2: true },
+    { k: 'execution_mode', label: 'Execution loop', type: 'select', def: 'auto', span2: true,
+      opts: [['auto', 'Auto (recommended)'], ['two_phase', 'Two-Phase'], ['interleaved', 'Interleaved'], ['direct', 'Direct'], ['micro_step', 'Micro-Step'], ['deep_refactor', 'Deep Refactor']] },
     { k: 'plan_file', label: 'Use an existing plan file', type: 'text', browse: 'file', span2: true, ph: 'optional (default PLAN.md)' },
     { k: 'verify', label: 'Verify command after each task', type: 'text', span2: true, ph: 'e.g. pytest -q' },
     { k: 'repair', label: 'Repair rounds', type: 'number', def: '' },
@@ -998,6 +1003,7 @@ RT.beginThreadSwitch = function beginThreadSwitch(kind) {
   if (inputEl && inputEl.value !== '') inputEl.value = '';
   S.msgs = [];
   S.msgTick++;
+  S.loop = null;               // a new thread starts with a fresh loop pill
   emit();
   return { threadEpoch: RT.threadEpoch, revAtStart };
 };
@@ -1179,6 +1185,7 @@ function applyStatus(s) {
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
     S.msgs = [];
     S.msgTick++;
+    S.loop = null;             // thread switch: drop the previous run's loop
   }
   if (!RT.pendingNewThread) {
     if (Array.isArray(s.messages)) reconcileMessages(s.messages);
@@ -1367,6 +1374,7 @@ function switchGuiSession(sid, opts) {
   RT.peeked = '';
   S.msgs = []; S.msgTick++;
   S.rateLimit = null;
+  S.loop = null;               // the previous run's loop pill must not leak here
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
   // GUI-03: load the fresh snapshot (which reconnects the SSE stream at the
   // right seq) instead of `connect(0)` + `refreshState({ full: true });`
@@ -2704,6 +2712,60 @@ function PolicyIndicatorChip() {
   </span>`;
 }
 
+// WP-9801: execution-loop labels, tooltips and the reusable loop pill.
+const LOOP_MODE_FALLBACKS = {
+  auto: 'Auto (recommended)',
+  two_phase: 'Two-Phase',
+  interleaved: 'Interleaved',
+  direct: 'Direct',
+  micro_step: 'Micro-Step',
+  deep_refactor: 'Deep Refactor',
+};
+const LOOP_MODE_TIPS = {
+  auto: 'Auto (recommended): reads the measured model, context window and task shape, then picks the loop deterministically.',
+  two_phase: 'Two-Phase: gathers the context first, then answers or edits from it.',
+  interleaved: 'Interleaved: one agentic read/edit/test conversation.',
+  direct: 'Direct: minimal read/edit/verify for a bounded single-file task.',
+  micro_step: 'Micro-Step: single-file ratchet for small or tight-context models, with static checks after each edit.',
+  deep_refactor: 'Deep Refactor: discovery, impact map, staged patchset and full verification for multi-file changes.',
+};
+function loopModeKey(mode) {
+  const k = String(mode || 'auto').trim().toLowerCase();
+  return LOOP_MODE_FALLBACKS.hasOwnProperty(k) ? k : 'auto';
+}
+function loopModeLabel(mode) {
+  const k = loopModeKey(mode);
+  return PDC.t('gui.loop.mode.' + k, null, LOOP_MODE_FALLBACKS[k]);
+}
+function loopModeTip(mode) {
+  const k = loopModeKey(mode);
+  return PDC.t('gui.loop.mode_tip.' + k, null, LOOP_MODE_TIPS[k]);
+}
+// The run-header loop pill: shows the effective loop with the exact selector
+// rationale in the tooltip when a `loop_selected` event arrived this run.
+function loopPill(s, live) {
+  if (!s) return null;
+  const configured = String(s.execution_mode || 'auto').trim().toLowerCase();
+  const effective = String(s.resolved_execution_mode || '').trim().toLowerCase()
+    || loopModeKey(configured);
+  const why = live && String(live.rationale || '').trim();
+  const shown = loopModeLabel(why ? (live.mode || live.selected_loop || effective) : effective);
+  const override = !!(live && (live.override_applied
+    || (why && String(why).indexOf('explicit override') === 0)));
+  const tip = why
+    ? PDC.t('gui.loop.pill_reason', { mode: shown, reason: why },
+        'Execution loop: {mode} \u2014 {reason}')
+    : PDC.t('gui.loop.pill_title', { mode: shown, tip: loopModeTip(effective) },
+        'Execution loop: {mode} \u2014 {tip}');
+  return html`<span class="chip loop-chip" id="loopChip"
+      title=${tip}
+      onClick=${() => callSettings({ tab: 'all', search: 'execution_mode' })}>
+    <b>${PDC.t('gui.loop.pill', null, 'Loop')}:</b>
+    <span class="tag">${shown}</span>
+    ${override ? html`<span class="tag warn">${PDC.t('gui.loop.override', null, 'manual override')}</span>` : null}
+  </span>`;
+}
+
 function TopBar() {
   const s = S.status, j = job();
   const pathRef = useRef(null);
@@ -2899,6 +2961,7 @@ function TopBar() {
           <span class="tag act">${eng.specialist.specialty}</span>
         </span>` : null}
         <${PolicyIndicatorChip} />
+        ${loopPill(s, S.loop)}
         <div class="tb-right">
           <button class="chip" id="indexChip" title=${idxTitle} disabled=${!!j || !s.root}
                   onClick=${(e) => { if (s.root && !j) { if (e.shiftKey) confirmAiSummaries(); else buildIndex(false); } }}>
@@ -3390,4 +3453,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loopModeKey, loopModeLabel, loopModeTip, loopPill, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

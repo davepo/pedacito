@@ -9,6 +9,40 @@ import importlib
 from . import get, post
 from ._context import *  # noqa: F403
 
+_LOOP_MODES = ("auto", "two_phase", "interleaved", "direct",
+               "micro_step", "deep_refactor")
+
+
+def _normalize_loop_override(body):
+    """Resolve `execution_mode` / `loop` on the GUI run/chat/plan APIs.
+
+    Returns ``(normalized_body, error)``. Precedence matches every other
+    surface: canonical ``execution_mode`` wins when explicitly provided
+    (non-empty); otherwise the ``loop`` alias applies. Legacy invalid
+    ``execution_mode`` values stay passthrough (the per-run applier ignores
+    them, preserving the existing `/api/run` contract); an invalid explicit
+    ``loop`` alias is rejected with the shared valid-modes error.
+    """
+    from pedacito.loop.modes import resolve_loop_override
+    if not isinstance(body, dict):
+        return body, ""
+    canonical = body.get("execution_mode")
+    if canonical is not None and str(canonical).strip():
+        return body, ""
+    raw_loop = body.get("loop")
+    if raw_loop is None:
+        return body, ""
+    if isinstance(raw_loop, str) and not raw_loop.strip():
+        return body, ""
+    mode, error = resolve_loop_override(
+        execution_mode=None, loop=raw_loop)
+    if error:
+        return body, error
+    out = dict(body)
+    out["execution_mode"] = mode
+    return out, ""
+
+
 def _busy_reply(job):
     return (202, {"ok": True, "job": job.id}) if job else (
         409, {"ok": False, "detail": "Another job is running. Wait for it "
@@ -853,6 +887,10 @@ def _run(q, body):
 
 
 def _run_impl(q, body):
+    body, loop_error = _normalize_loop_override(body or {})
+    if loop_error:
+        return 400, {"ok": False, "detail": loop_error,
+                     "valid_modes": list(_LOOP_MODES)}
     idem_key = str(body.get("idempotency_key") or "").strip()
     sid = str(getattr(STATE, "session_id", "") or "").strip()
     if idem_key:
@@ -930,6 +968,10 @@ def _chat(q, body):
 
 def _chat_impl(q, body):
     from .. import intent_router
+    body, loop_error = _normalize_loop_override(body or {})
+    if loop_error:
+        return 400, {"ok": False, "detail": loop_error,
+                     "valid_modes": list(_LOOP_MODES)}
     prompt = str(body.get("prompt") or body.get("text") or "").strip()
     if not prompt:
         return 400, {"ok": False, "detail": "Type a message first."}
@@ -1395,6 +1437,14 @@ def _plan_execute(q, body):
         # `run_auto` must not double-echo a second user bubble.
         "_echoed": True,
     }
+    _exec_body, loop_error = _normalize_loop_override(body or {})
+    if loop_error:
+        return 400, {"ok": False, "detail": loop_error,
+                     "valid_modes": list(_LOOP_MODES)}
+    if _exec_body.get("execution_mode") not in (None, ""):
+        opts["execution_mode"] = _exec_body["execution_mode"]
+    elif _exec_body.get("loop") not in (None, ""):
+        opts["loop"] = _exec_body["loop"]
     job = jobs.spawn(
         "auto", "executing reviewed plan",
         lambda current_job: jobs.run_auto(current_job, opts),

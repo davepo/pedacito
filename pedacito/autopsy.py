@@ -107,6 +107,10 @@ _TIMELINE_FIELDS = (
     "root_task_id", "child_id", "attempt_id", "request_id",
     "workspace_revision", "strategy_reason", "useful_action",
     "cache_hit_measured", "usage_reported", "estimated",
+    # WP-9801: the canonical execution-loop decision event's scalar fields
+    # (signals stay in the recorded event; the trace inspector reads the rest).
+    "mode", "selected_loop", "rationale", "override_applied",
+    "fallback_from",
 )
 
 _NEXT_STEPS = {

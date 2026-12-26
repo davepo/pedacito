@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, loopPill, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { scopeKey } from './sessions.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
@@ -2404,6 +2404,7 @@ function RunPreflightCard() {
       <div class="row" style="margin-bottom:6px;gap:6px;align-items:center">
         <b>${es ? 'Preverificacion de ejecucion' : 'Run Preflight'}</b>
         <span class="tag">${pf.execution_mode === 'auto' ? 'Auto' : 'Task'}</span>
+        ${loopPill(S.status, S.loop)}
         <span class="mono muted small-text grow">${pf.plan_id || ''}</span>
         <button id="cancelPreflightBtn" type="button" class="ghost small"
                 disabled=${!!pfState.launching}
@@ -2871,6 +2872,7 @@ function Composer() {
       <${RateLimitCard} />
       <${RunPreflightCard} />
       <div id="modeBar">
+        ${loopPill(s, S.loop)}
         <button id="modePill" type="button" class=${'mode-pill' + (menuOpen ? ' open' : '')}
                 aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
                 aria-label=${PDC.t('gui.mode.pill_aria', null, 'Chat mode: ' + (S.mode === 'new' ? 'New Project' : (MODES[S.mode] || m).label) + '. Change mode')}
@@ -3196,7 +3198,15 @@ function OptField(props) {
   const val = opt(mode, o.k);
   const set = useCallback((v) => { S.opts[mode][o.k] = v; saveOpts(); emit(); }, [o.k, mode]);
   let el;
-  if (o.k === 'architect_provider') {
+  if (o.k === 'execution_mode') {
+    // WP-9801: execution-loop override for this run. `auto` keeps the
+    // deterministic selector; a named loop is an explicit manual override
+    // that always wins over the auto pick.
+    const choices = (o.opts || []).length ? o.opts : [['auto', 'auto']];
+    el = html`<select value=${val == null || val === '' ? 'auto' : val} title=${PDC.t('gui.loop.composer_title', null, 'Execution loop for this run: Auto picks deterministically from the measured model, context and task; a named loop is an explicit override that wins over Auto.')} onchange=${(e) => set(e.target.value)}>
+      ${choices.map((x) => html`<option key=${x[0]} value=${x[0]}>${PDC.t('gui.loop.mode.' + x[0], null, x[1] || x[0])}</option>`)}
+    </select>`;
+  } else if (o.k === 'architect_provider') {
     // Hybrid Stage-1 planner: exclude image-only models and group Local / Hosted consistently.
     const s = S.status || {};
     const org = PDC.organizeProfiles ? PDC.organizeProfiles(s) : { groups: { local: [], hosted: [], image: [] } };

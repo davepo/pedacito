@@ -163,6 +163,50 @@ function thinkingPolicyCard(r, compact) {
     </section>`;
 }
 
+// WP-9801: the run's execution loop. The `loop_selected` event Part A records
+// carries mode / rationale / override_applied; the trace payload exposes it as
+// a `loop` block (and Slice 2A may surface `selected_loop` + `loop_rationale`
+// directly). Every shape is read gracefully and nothing throws on absence.
+function loopInfo(d) {
+  if (!d || typeof d !== 'object') return null;
+  let loop = (d.loop && typeof d.loop === 'object') ? d.loop
+    : (d.loop_selected && typeof d.loop_selected === 'object') ? d.loop_selected
+    : null;
+  if (!loop) {
+    const mode = d.selected_loop || d.loop_mode || d.execution_mode;
+    if (!mode) return null;
+    loop = { mode: mode, rationale: d.loop_rationale || d.loop_reason || d.reason || '',
+             override_applied: d.loop_override_applied || d.override_applied,
+             fallback_from: d.loop_fallback_from };
+  }
+  const mode = String(loop.mode || loop.selected_loop || '').trim();
+  if (!mode) return null;
+  return {
+    mode: mode,
+    rationale: String(loop.rationale || loop.reason || '').trim(),
+    override: !!(loop.override_applied
+      || (loop.rationale && String(loop.rationale).indexOf('explicit override') === 0)),
+    fallback: String(loop.fallback_from || '').trim(),
+  };
+}
+
+function loopCard(info) {
+  if (!info) return null;
+  const tip = info.rationale
+    ? tt('loop_reason', 'Execution loop: {mode} \u2014 {reason}', { mode: info.mode, reason: info.rationale })
+    : tt('loop_title', 'Execution loop: {mode}', { mode: info.mode });
+  return html`
+    <section class="tr-card tr-loop" id="traceLoopCard" aria-label=${tt('loop', 'Execution loop')}>
+      <h4>${tt('loop', 'Execution loop')}</h4>
+      <div class="tr-meta mono">
+        <span class="tr-badge tr-loop-pill" title=${tip}>${tt('loop_pill', 'Loop')}: ${info.mode}</span>
+        ${info.override ? html`<span class="tr-badge">${tt('loop_override', 'manual override')}</span>` : null}
+        ${info.fallback ? html`<span class="muted small-text">${tt('loop_fallback', 'unknown {from} fell back to two_phase', { from: info.fallback })}</span>` : null}
+        ${info.rationale ? html`<span class="muted small-text">${tt('loop_why', 'why')}: ${info.rationale}</span>` : null}
+      </div>
+    </section>`;
+}
+
 function spanDetail(span) {
   const text = payloadText(span.payload);
   const routed = span.payload && (span.payload.routing || span.payload.router);
@@ -378,6 +422,13 @@ function traceEvent(type, ev) {
   const t = S.trace;
   if (!t.mounted) return;
   if (type === 'finish') { scheduleReload(); return; }
+  if (type === 'loop_selected') {
+    // WP-9801: the loop decision event — keep the live pill in sync until the
+    // next full trace load reconciles it with the recorded event.
+    t.loop = loopInfo(ev) || t.loop;
+    emit();
+    return;
+  }
   const kind = LIVE_KIND[type];
   if (!kind) return;
   const d = t.data;
@@ -424,7 +475,7 @@ function TraceView() {
   useEffect(() => {
     if (t.sid !== S.activeSessionId) {
       t.sid = S.activeSessionId;
-      t.run = ''; t.runs = []; t.data = null; t.error = '';
+      t.run = ''; t.runs = []; t.data = null; t.error = ''; t.loop = null;
       t.collapsed = new Set(); t.open = new Set();
     }
     t.mounted = true;
@@ -480,6 +531,7 @@ function TraceView() {
         ${d ? html`
           ${incompleteBanner(d)}
           ${runSummary(d)}
+          ${loopCard(loopInfo(d) || t.loop)}
           ${routingCard(d.routing)}
           ${thinkingPolicyCard(d.routing)}
           ${autopsyCard(d)}

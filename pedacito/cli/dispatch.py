@@ -200,10 +200,23 @@ def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
 def _interleaved_ask(cfg) -> bool:
     """True when this config resolves to the interleaved execution engine
     (B-19): the native tool channel has no stdout echo sink, so the CLI must
-    print a read-only prose answer itself."""
+    print a read-only prose answer itself. WP-9801 extends the same engine to
+    direct / micro_step / deep_refactor, so those share the same handling."""
     try:
         from .. import config as config_mod
-        return config_mod.resolve_execution_mode(cfg) == "interleaved"
+        mode = config_mod.resolve_execution_mode(cfg)
+        if mode == "interleaved":
+            return True
+        if mode not in ("direct", "micro_step", "deep_refactor"):
+            return False
+        if mode == "micro_step":
+            try:
+                from ..config.budgets import _grammar_only_card
+                if _grammar_only_card(cfg):
+                    return False
+            except Exception:
+                pass
+        return True
     except Exception:
         return False
 
@@ -1282,6 +1295,26 @@ def _dispatch_main(argv=None) -> int:
         _default_codemod_action_light(raw_argv))
     if wait_lock_timeout is not None:
         args.wait_lock = wait_lock_timeout
+    # WP-9801: unify `--execution-mode` (canonical) and `--loop` (alias)
+    # precedence before config loading so every path (ask, auto, goal,
+    # background checks) sees the same manual override. argparse choices
+    # reject unknown values with exit 2; the shared resolver gives the same
+    # "canonical wins, alias fallback" rule as daemon/RPC/ACP/GUI routes.
+    _raw_exec = getattr(args, "execution_mode", None)
+    _raw_loop = getattr(args, "loop", None)
+    if _raw_exec is not None or _raw_loop is not None:
+        from ..loop.modes import resolve_loop_override
+        _loop_mode, _loop_mode_error = resolve_loop_override(
+            execution_mode=_raw_exec, loop=_raw_loop)
+        if _loop_mode_error:
+            print(f"ERROR: {_loop_mode_error}", file=sys.stderr)
+            return 2
+        if _loop_mode:
+            args.execution_mode = _loop_mode
+            args._loop_override_source = (
+                "--execution-mode"
+                if _raw_exec is not None and str(_raw_exec).strip()
+                else "--loop")
     try:
         _isolation.enforce_after_parse(
             args, raw_argv, isolated_env=isolated_env,
@@ -1651,6 +1684,12 @@ def _dispatch_main(argv=None) -> int:
         err_msg = _redact_cli_text(f"Config error: {e}")
         print(err_msg, file=sys.stderr)
         return _emit_ask_json_early_error(err_msg, 2, None)
+    _loop_source = str(getattr(args, "_loop_override_source", "") or "")
+    if _loop_source:
+        try:
+            cfg.sources["execution_mode"] = _loop_source
+        except Exception:
+            pass
 
     no_think = bool(getattr(args, "no_think", False))
     cli_effort = getattr(args, "effort", None)
@@ -2393,6 +2432,15 @@ def _dispatch_main(argv=None) -> int:
                     and plan_mod.should_plan(task, idx, cfg))
             else:
                 want_plan = bool(plan)
+            from .cmd_run import (_loop_summary_line,
+                                  _select_loop_decision)
+            _loop_decision = _select_loop_decision(cfg, task=task)
+            locals_ref["loop_decision"] = _loop_decision
+            if args.cmd == "ask" and not locals_ref.get("_loop_line_printed"):
+                _loop_line = _loop_summary_line(_loop_decision)
+                if _loop_line:
+                    print(_loop_line, file=sys.stderr)
+                    locals_ref["_loop_line_printed"] = True
             if want_plan and not _wants_review(args, cfg):
                 if (getattr(args, "review_plan", False)
                         and (sys.stdin is None
@@ -2643,6 +2691,16 @@ def _dispatch_main(argv=None) -> int:
                                            if state["verify_ran"] else None),
                             tests_status=_tests_status(
                                 tr_now, state["verify"], state["verify_ran"]))
+                        try:
+                            from .cmd_run import (_attach_loop_json_fields,
+                                                  _should_expose_loop_fields)
+                            _loop_dec = locals_ref.get("loop_decision")
+                            if _loop_dec is not None and \
+                                    _should_expose_loop_fields(args, _loop_dec):
+                                payload = _attach_loop_json_fields(
+                                    payload, _loop_dec)
+                        except Exception:
+                            pass
                         if not ok:
                             err_text = str(error or "").strip()
                             if not err_text and tr_now is not None:
@@ -2845,6 +2903,13 @@ def _dispatch_main(argv=None) -> int:
                 print(f"ERROR: {terminal_error}", file=sys.stderr)
                 elog.emit("exit", code=1)
                 return _finish(1, ok=False, error=terminal_error)
+            try:
+                from .cmd_run import (_dry_run_apply_hint,
+                                      _dry_run_apply_hint_needed)
+                if _dry_run_apply_hint_needed(args, cfg, tr):
+                    print("\n" + _dry_run_apply_hint(), file=sys.stderr)
+            except Exception:
+                pass
             elog.emit("exit", code=0)
             return _finish(0)
 

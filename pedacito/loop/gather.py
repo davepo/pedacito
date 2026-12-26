@@ -12,6 +12,7 @@ from pathlib import Path
 from .. import action_log as action_log_mod
 from .. import autopsy as autopsy_mod
 from .. import events as events_mod
+from .. import i18n
 from .. import fileio
 from .. import gitinfo
 from .. import imagegen as imagegen_mod
@@ -70,6 +71,20 @@ from .types import (
     LoopServices,
     _agent_attr,
 )
+
+
+def _localized(key: str, fallback: str, **kwargs) -> str:
+    """`i18n.t(key)` with an English fallback when a catalog lacks the key."""
+    try:
+        text = i18n.t(key, **kwargs)
+    except Exception:
+        text = key
+    if text == key:
+        try:
+            return fallback.format(**kwargs) if kwargs else fallback
+        except (KeyError, ValueError):
+            return fallback
+    return text
 
 
 _MAX_GATHER_RECOVERIES = 2
@@ -2399,6 +2414,33 @@ def run_gather(agent, task: str, verbose: bool = True,
                     + (len("### Explicitly Pinned Context\n\n")
                        if agent.pinned_context else 0))
     budget = max(0, int(agent.cfg.max_gathered_chars) - pinned_chars)
+    _budget_note_shown = False
+
+    def _explain_gather_budget_once() -> None:
+        """Say plainly why gather stopped reading and how to raise the cap."""
+        nonlocal _budget_note_shown
+        if _budget_note_shown or not verbose:
+            return
+        _budget_note_shown = True
+        try:
+            cap = max(0, int(getattr(agent.cfg, "max_gathered_chars", 0) or 0))
+            remaining = max(0, int(budget))
+            override = _localized(
+                "loop.budget.max_gathered_override_hint",
+                "Raise max_gathered_chars in config.toml or .pedacito.toml, "
+                "point --config FILE at another config, or set "
+                "PEDACITO_MAX_GATHERED_CHARS=<chars>.")
+            msg = _localized(
+                "loop.gather.budget_cap_hint",
+                "[gather stopped early: max_gathered_chars={cap} chars is "
+                "the per-task source cap (pinned context uses {pinned}; "
+                "{remaining} left), so further source will not fit. "
+                "Moving to answer with what was gathered. {override}]",
+                cap=f"{cap:,}", pinned=f"{pinned_chars:,}",
+                remaining=f"{remaining:,}", override=override)
+            print("  " + msg, file=sys.stderr)
+        except Exception:
+            pass
 
     def nudge(step: int) -> str:
         """Suffix telling the model how many lookups remain."""
@@ -2705,6 +2747,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                     obs = ((obs[:budget] if budget > 0 else "") +
                            "\n[truncated: context budget reached]")
                     budget = 0
+                    _explain_gather_budget_once()
                 else:
                     budget = max(0, budget - delta)
                 # BUG-309: credit only the lines that survived the cut.
@@ -3319,10 +3362,12 @@ def run_gather(agent, task: str, verbose: bool = True,
                           "now.]"})
                     if _requirement_assist():
                         if verbose:
-                            print("  (a requirement was still "
-                                  f"{req.state}; the harness fetched the "
-                                  "cheapest lookup before accepting done)",
-                                  file=sys.stderr)
+                            print("  " + _localized(
+                                "loop.gather.requirement_located_note",
+                                "(task requirement was only located, not "
+                                "read yet; fetching the matching source "
+                                "automatically before answering)"),
+                                file=sys.stderr)
                         continue
             break
 
@@ -3883,9 +3928,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                           file=sys.stderr)
                 break
             if budget <= 0:
-                if verbose:
-                    print("  [context budget exhausted; moving to answer]",
-                          file=sys.stderr)
+                _explain_gather_budget_once()
                 break
             if note_progress(False):      # an ERROR showed no new source
                 break
@@ -3906,6 +3949,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 obs = ((obs[:budget] if budget > 0 else "") +
                        "\n[truncated: context budget reached]")
                 budget = 0
+                _explain_gather_budget_once()
                 # BUG-309: the span ledger already credited the header's
                 # range; the cut just removed lines the model never saw.
                 # Shrink the entry to the delivered lines so a later read
@@ -3924,6 +3968,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 obs = ((obs[:budget] if budget > 0 else "") +
                        "\n[truncated: context budget reached]")
                 budget = 0
+                _explain_gather_budget_once()
             else:
                 budget = max(0, budget - len(obs))
 
@@ -4004,8 +4049,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         agent._fit(messages, gclient)
 
         if budget <= 0:
-            if verbose:
-                print("  [context budget exhausted; moving to answer]", file=sys.stderr)
+            _explain_gather_budget_once()
             break
 
         if note_progress(step_progress):

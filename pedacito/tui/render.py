@@ -1742,6 +1742,7 @@ class RenderMixin:
             return [line1]
 
         if width >= 120:
+            loop_badge = self._loop_badge()
             line1 = (
                 f"{ctx_label} {painted} {prompt:,} / {context:,} "
                 f"({pct:.1f}%) | {turn_label} +{prompt:,} {input_label} / "
@@ -1756,7 +1757,8 @@ class RenderMixin:
                 f"{output_label} | "
                 f"{kv_label} {cache:.0f}% | "
                 f"{folds_label} {folds} | {active_label_t} "
-                f"{active_text}")
+                f"{active_text}"
+                + (f" | {loop_badge}" if loop_badge else ""))
         else:
             line1 = (f"{ctx_label} {prompt:,} / {context:,} ({pct:.1f}%) "
                      f"{painted} {speed:.1f} tok/s{state_note}")
@@ -2074,6 +2076,36 @@ class RenderMixin:
         lines.append("/hunks: list staged changes · /revise-hunk ID BASE REPLACEMENT")
         return "\n".join(lines)
 
+    def _loop_segment(self) -> dict:
+        """The compact execution-loop pill for header line 1.
+
+        Priority 34 drops it before the calibration badge (40) and the fixed
+        [CODE]/[PLAN] badge when the viewport is tight (80x24), so showing the
+        loop never clips those badges; at ES 120x36 it always fits."""
+        return {"id": "loop", "text": self._loop_badge(), "priority": 34}
+
+    def _loop_badge(self) -> str:
+        """`Loop: <resolved>` (or `<configured> -> <resolved>`) or ""."""
+        from .. import config as config_mod
+        try:
+            configured = str(
+                getattr(self.cfg, "execution_mode", "") or "").strip().lower()
+            resolved = config_mod.resolve_execution_mode(self.cfg)
+        except Exception:
+            return ""
+        resolved = str(resolved or "").strip().lower()
+        if not resolved or resolved == "?":
+            return ""
+        label = i18n.t("tui.header.loop", lang=self.lang)
+        arrow = _safe_glyph("\u2192", "->")
+        if configured == "auto" and resolved != "auto":
+            text = f"{label}: auto{arrow}{resolved}"
+        elif configured and configured != resolved:
+            text = f"{label}: {configured}{arrow}{resolved}"
+        else:
+            text = f"{label}: {resolved}"
+        return self._style(text, "accent")
+
     def header_lines(self, width: int | None = None) -> list[str]:
         width = width or self._size()[0]
         if self._control_remote:
@@ -2186,6 +2218,7 @@ class RenderMixin:
              "flex": True,
              "min_width": max(12, _display_width(line1_model + ":") + 4)},
             {"id": "badge", "text": badge_text, "priority": 40},
+            self._loop_segment(),
             {"id": "mode", "text": mode_seg, "priority": 100, "fixed": True},
         ])
         line1 = self._compose_header_line(line1_segs, width)

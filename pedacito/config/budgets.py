@@ -11,6 +11,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+from .. import i18n
 from .. import kvcache as kv_cache_mod
 from . import endpoints as _endpoints
 from .endpoints import (
@@ -19,6 +20,28 @@ from .endpoints import (
     LOCAL_MOE_TIMEOUT,
 )
 from .schema import Config, ConfigError
+
+
+def _localized(key: str, fallback: str, **kwargs) -> str:
+    """`i18n.t(key)` with an English fallback when a catalog lacks the key."""
+    try:
+        text = i18n.t(key, **kwargs)
+    except Exception:
+        text = key
+    if text == key:
+        try:
+            return fallback.format(**kwargs) if kwargs else fallback
+        except (KeyError, ValueError):
+            return fallback
+    return text
+
+
+def _max_gathered_override_hint() -> str:
+    return _localized(
+        "loop.budget.max_gathered_override_hint",
+        "Raise max_gathered_chars in config.toml or .pedacito.toml, point "
+        "--config FILE at another config, or set "
+        "PEDACITO_MAX_GATHERED_CHARS=<chars>.")
 
 
 def _live(name):
@@ -897,8 +920,21 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
         if hosted and value < cur:
             return
         setattr(cfg, key, value)
-        cfg.sources[key] = f"auto-fit (window {ctx:,} tok)"
-        notes.append(f"{key}: {cur:,} -> {value:,}")
+        if key == "max_gathered_chars" and value < cur:
+            reason = _localized(
+                "loop.budget.max_gathered_reason",
+                "capped so the project map, gathered source and reply fit "
+                "the {context}-token window",
+                context=f"{ctx:,}")
+            cfg.sources[key] = (
+                f"auto-fit (max_gathered_chars {reason}; override: "
+                "max_gathered_chars / PEDACITO_MAX_GATHERED_CHARS)")
+            notes.append(
+                f"{key}: {cur:,} -> {value:,} chars ({reason}). "
+                + _max_gathered_override_hint())
+        else:
+            cfg.sources[key] = f"auto-fit (window {ctx:,} tok)"
+            notes.append(f"{key}: {cur:,} -> {value:,}")
 
     # Reserve: needs at least ~512 tokens of reply room; ideally >= answer.
     reserve = min(cfg.reserve_tokens, max(512, ctx // 4))
@@ -1020,9 +1056,31 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
             if cur == value:
                 continue
             setattr(cfg, key, value)
-            cfg.sources[key] = (
-                f"auto-fit (hardware budget, window {ctx:,} tok)")
-            notes.append(f"{key}: {cur:,} -> {value:,} (hardware)")
+            if key == "max_gathered_chars":
+                if int(value) <= 1024:
+                    reason = _localized(
+                        "loop.budget.max_gathered_safety_floor",
+                        "capped to the 1,024-character safety minimum "
+                        "because the project map and reply leave almost no "
+                        "room in the {context}-token window",
+                        context=f"{ctx:,}")
+                else:
+                    reason = _localized(
+                        "loop.budget.max_gathered_reason",
+                        "capped so the project map, gathered source and "
+                        "reply fit the {context}-token window",
+                        context=f"{ctx:,}")
+                cfg.sources[key] = (
+                    f"auto-fit (hardware budget, window {ctx:,} tok; "
+                    "override: max_gathered_chars / "
+                    "PEDACITO_MAX_GATHERED_CHARS)")
+                notes.append(
+                    f"max_gathered_chars: {cur:,} -> {value:,} chars "
+                    f"({reason}). " + _max_gathered_override_hint())
+            else:
+                cfg.sources[key] = (
+                    f"auto-fit (hardware budget, window {ctx:,} tok)")
+                notes.append(f"{key}: {cur:,} -> {value:,} (hardware)")
             changed = True
         if changed and floors_fit:
             notes.append(

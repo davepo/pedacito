@@ -28,6 +28,107 @@ _BUDGET_REFUSAL_MARKERS = (
 )
 
 
+def _localized(key: str, fallback: str, **kwargs) -> str:
+    """`i18n.t(key)` with an English fallback when a catalog lacks the key."""
+    try:
+        text = i18n.t(key, **kwargs)
+    except Exception:
+        text = key
+    if text == key:
+        try:
+            return fallback.format(**kwargs) if kwargs else fallback
+        except (KeyError, ValueError):
+            return fallback
+    return text
+
+
+def _select_loop_decision(cfg, task: str = "", override=None):
+    """Resolve the canonical LoopDecision without side effects (or None)."""
+    try:
+        from ..config import select_execution_loop
+        return select_execution_loop(cfg, task=task, override=override)
+    except Exception:
+        return None
+
+
+def _loop_summary_line(decision) -> str:
+    """One concise human line: selected loop plus why it was chosen."""
+    if decision is None:
+        return ""
+    mode = str(getattr(decision, "mode", "")
+               or getattr(decision, "selected_loop", "") or "").strip()
+    if not mode:
+        return ""
+    if bool(getattr(decision, "override_applied", False)):
+        reason = _localized("cli.loop.manual_override", "manual override")
+    else:
+        rationale = " ".join(str(getattr(decision, "rationale", "") or "").split())
+        reason = f"auto \u2014 {rationale}" if rationale else "auto"
+    return _localized("cli.loop.selected", "Loop: {loop} ({reason})",
+                      loop=mode, reason=reason)
+
+
+def _loop_decision_dict(decision) -> dict:
+    if decision is None:
+        return {}
+    mode = str(getattr(decision, "mode", "")
+               or getattr(decision, "selected_loop", "") or "").strip()
+    return {
+        "mode": mode,
+        "selected_loop": mode,
+        "rationale": str(getattr(decision, "rationale", "") or ""),
+        "signals": dict(getattr(decision, "signals", None) or {}),
+        "override_applied": bool(getattr(decision, "override_applied", False)),
+        "fallback_from": str(getattr(decision, "fallback_from", "") or ""),
+    }
+
+
+def _attach_loop_json_fields(payload: dict, decision) -> dict:
+    """Add the canonical loop decision fields to a `--json` payload."""
+    if not isinstance(payload, dict) or decision is None:
+        return payload
+    info = _loop_decision_dict(decision)
+    if not info.get("selected_loop"):
+        return payload
+    payload["selected_loop"] = info["selected_loop"]
+    payload["loop_selected"] = info["selected_loop"]
+    payload["loop_rationale"] = info["rationale"]
+    payload["execution_decision"] = info
+    return payload
+
+
+def _should_expose_loop_fields(args, decision) -> bool:
+    """Keep the legacy default-ask JSON key set stable while exposing loop
+    selection whenever the loop is explicit or differs from the legacy
+    two_phase fallback."""
+    if (getattr(args, "loop", None) is not None
+            or getattr(args, "execution_mode", None) is not None):
+        return True
+    if decision is None:
+        return False
+    mode = str(getattr(decision, "mode", "") or "")
+    return bool(mode and (mode != "two_phase"
+                          or bool(getattr(decision, "override_applied", False))))
+
+
+def _dry_run_apply_hint() -> str:
+    return _localized(
+        "cli.dry_run.hint",
+        "Dry run \u2014 no files were modified. Re-run with --apply to write "
+        "these changes.",
+    )
+
+
+def _dry_run_apply_hint_needed(args, cfg, tr) -> bool:
+    """True when a dry-run `ask` proposed at least one editable change."""
+    if getattr(args, "apply", False) or _wants_review(args, cfg):
+        return False
+    if tr is None:
+        return False
+    return any(getattr(r, "ok", False)
+               for r in (getattr(tr, "results", None) or []))
+
+
 def _receipt_file_valid(path) -> bool:
     """True only for an existing, parseable receipt with the core fields."""
     try:
@@ -1800,6 +1901,10 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
             loop.emit_plan_updated(plan_path, root=root, cfg=cfg,
                                    reason="created")
         if not args.apply:
+            _auto_loop_line = _loop_summary_line(
+                _select_loop_decision(cfg, task=spec_text))
+            if _auto_loop_line:
+                print(_auto_loop_line, file=sys.stderr)
             print(plan_path.read_text(encoding="utf-8"), file=sys.stderr)
             print(f"Plan: {plan_path}", file=sys.stderr)
             print("Run with --apply to implement it. Edit the checklist to "
@@ -1818,6 +1923,21 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
         # still see the ORIGINAL goal, or every constraint that was never
         # repeated in a task title is silently lost on the resumed run.
         spec_text = loop.read_plan_goal(plan_path)
+
+    # Print one final effective Loop line for the auto run: prefer the first
+    # unchecked task (what the first worker will actually run), falling back
+    # to the goal text only when the checklist has no readable task title.
+    _auto_task_for_loop = spec_text
+    try:
+        _auto_next_task = loop.next_task(loop.read_plan(plan_path)) or ""
+        if _auto_next_task:
+            _auto_task_for_loop = _auto_next_task
+    except Exception:
+        pass
+    _auto_loop_line = _loop_summary_line(
+        _select_loop_decision(cfg, task=_auto_task_for_loop))
+    if _auto_loop_line:
+        print(_auto_loop_line, file=sys.stderr)
 
     verify = args.verify if getattr(args, "verify", None) is not None \
         else cfg.auto_verify
@@ -2024,6 +2144,10 @@ def _cmd_goal_body(args, cfg, client, idx, root: Path, *,
                      else float(cfg.goal_max_minutes or 30.0)),
         use_scout_verifier=not bool(getattr(args, "no_verifier", False)),
     )
+    goal_loop_decision = _select_loop_decision(cfg, task=condition)
+    goal_loop_line = _loop_summary_line(goal_loop_decision)
+    if goal_loop_line:
+        print(goal_loop_line, file=sys.stderr)
 
     try:
         result = goal_loop.run_goal_loop(
@@ -2091,6 +2215,7 @@ def _cmd_goal_body(args, cfg, client, idx, root: Path, *,
             "total_elapsed_s": result.total_elapsed_s,
             "final_checkpoint_id": result.final_checkpoint_id,
         }
+        payload = _attach_loop_json_fields(payload, goal_loop_decision)
         payload = _attach_budget_json_fields(
             payload, budget_scope, cfg, args)
         out = getattr(args, "_json_stdout", None) or sys.stdout
@@ -2535,6 +2660,6 @@ def _prepare_recipe_run(args):
 
 
 
-__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_grounding_warning_for_answer', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run', '_ask_signal_handler', '_install_ask_signal_handlers']
+__all__ = ['_switch_profile', '_chat_command', 'prompts_pack', 'prompts_fingerprint', '_confirm_plan', '_auto_mode_nudge', '_wants_review', '_strict_replay_error', '_ask_verify_command', '_ask_workspace_snapshot', '_ask_result_changes', '_ask_diff_since', '_schema_rejection_note', '_ask_task_ok', '_safe_mode_policy_refusal', '_ask_verify_outcome', '_grounding_warning_for_answer', '_tests_status', '_strict_task_error', '_refine_task_text', '_cmd_auto', '_cmd_goal', '_looks_like_plan_arg', '_plan_cli_targets', '_load_plan_index', '_init_plan', '_cmd_plan', '_cmd_explain', '_recipe_payload', '_recipe_variables', '_cmd_recipe', '_prepare_recipe_run', '_ask_signal_handler', '_install_ask_signal_handlers', '_localized', '_select_loop_decision', '_loop_summary_line', '_loop_decision_dict', '_attach_loop_json_fields', '_should_expose_loop_fields', '_dry_run_apply_hint', '_dry_run_apply_hint_needed']
 
 _common.forward_handlers(globals(), __all__)

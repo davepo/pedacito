@@ -37,7 +37,10 @@ Methods:
 * ``ask`` / ``explain`` - run one agent turn with the warm index; ``ask``
   params: ``task`` (required), ``apply`` (default off - the safe default for
   machine clients), ``refine`` (expand the brief into a sectioned spec before
-  planning), ``plan`` (true forces planning, false skips it), ``events``
+  planning), ``plan`` (true forces planning, false skips it),
+  ``execution_mode`` (or its ``loop`` alias: ``auto``, ``two_phase``,
+  ``interleaved``, ``direct``, ``micro_step`` or ``deep_refactor``; overrides
+  the session loop for this request only), ``events``
   (default true; false = terminal frames only). ``explain`` accepts the
   question as ``question`` (also ``task``/``symbol``/``message``/``query``).
 * ``steer`` - push a mid-run steering message into the active task's queue;
@@ -61,6 +64,7 @@ able to reach a busy task, exactly like the GUI's socket client.
 from __future__ import annotations
 
 import contextvars
+import inspect
 import json
 import queue
 import re
@@ -108,6 +112,93 @@ EOF_JOIN_GRACE = 120.0
 EOF_CANCEL_GRACE = 10.0
 
 _TASK_METHODS = ("ask", "explain")
+_RPC_LOOP_MODES = ("auto", "two_phase", "interleaved", "direct",
+                   "micro_step", "deep_refactor")
+
+
+def _resolve_loop_override(params: dict | None) -> tuple[str, str]:
+    """Validate a per-request ``execution_mode`` / ``loop`` override.
+
+    Uses the shared precedence rule: canonical ``execution_mode`` (also
+    accepting camelCase ``executionMode``) wins when explicitly supplied,
+    otherwise the ``loop`` alias applies. Unknown values are refused with
+    the valid-mode list instead of silently running another loop.
+    """
+    from .loop.modes import resolve_loop_override
+    data = params if isinstance(params, dict) else {}
+    canonical = data.get("execution_mode")
+    if canonical is None or (
+            isinstance(canonical, str) and not canonical.strip()):
+        canonical = data.get("executionMode")
+    return resolve_loop_override(
+        execution_mode=canonical, loop=data.get("loop"))
+
+
+def _call_rpc_run(run: Callable[..., Any], task: str, *, apply: bool,
+                  refine: Any, plan: Any,
+                  execution_mode: str = "") -> Any:
+    """Invoke an RPC run callback, passing ``execution_mode`` only when the
+    callback accepts it (legacy test/embed callbacks keep working)."""
+    base = {"apply": apply, "refine": refine, "plan": plan}
+    if not execution_mode:
+        return run(task, **base)
+    sig = None
+    for candidate in (run, getattr(run, "__call__", None)):
+        if candidate is None:
+            continue
+        try:
+            sig = inspect.signature(candidate)
+            break
+        except (TypeError, ValueError):
+            continue
+    if sig is None:
+        # Introspection unavailable: preserve legacy behaviour rather than
+        # retrying on a TypeError (which could mask a genuine internal bug).
+        return run(task, **base)
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in params.values())
+    key = None
+    for candidate in ("execution_mode", "loop", "executionMode"):
+        p = params.get(candidate)
+        if p is not None and p.kind is not inspect.Parameter.POSITIONAL_ONLY:
+            key = candidate
+            break
+    if key is None:
+        if has_var_kw:
+            key = "execution_mode"
+        else:
+            return run(task, **base)
+    return run(task, **base, **{key: execution_mode})
+
+
+def _loop_fields_from_decision(decision: Any) -> dict[str, Any]:
+    if decision is None:
+        return {}
+    if hasattr(decision, "to_dict"):
+        try:
+            data = dict(decision.to_dict() or {})
+        except Exception:
+            data = {}
+    elif isinstance(decision, dict):
+        data = dict(decision)
+    else:
+        data = {}
+    mode = str(data.get("mode") or data.get("selected_loop") or "")
+    if not mode:
+        return {}
+    data.setdefault("mode", mode)
+    data["selected_loop"] = str(data.get("selected_loop") or mode)
+    data.setdefault("rationale", "")
+    data.setdefault("signals", {})
+    data.setdefault("override_applied", False)
+    data.setdefault("fallback_from", "")
+    return {
+        "selected_loop": mode,
+        "loop_selected": mode,
+        "loop_rationale": str(data.get("rationale") or ""),
+        "execution_decision": data,
+    }
 
 # WP-9208: the CLI dispatch binds one context for its warm RPC process so each
 # request can open a durable BillingLedger + export its own receipt without
@@ -460,13 +551,17 @@ _METHOD_DOCS: dict[str, dict] = {
                    "apply": "bool (default false)",
                    "refine": "bool",
                    "plan": "bool (null = engine decides)",
+                   "execution_mode": "string (auto|two_phase|interleaved|"
+                                     "direct|micro_step|deep_refactor)",
+                   "loop": "string (alias for execution_mode; wins if both "
+                           "are sent)",
                    "events": "bool (default true; false = terminal frames only)",
                    "strict_cost": "bool (bind a strict reservation ceiling)",
                    "max_cost": "number (USD cap for this run)",
                    "receipt": "string (write this run's receipt JSON here)"},
         "result": "reply, applied, changed, edits, clauses, blockers, steps, "
                   "tests_ok, cost, budget_mode, receipt_path, cost_totals, "
-                  "session",
+                  "session, selected_loop, loop_rationale, execution_decision",
     },
     "explain": {
         "params": {"question": "string (required; aliases: task, symbol, "
@@ -2053,6 +2148,9 @@ class RpcServer:
             task = params.get("symbol") or task or params.get("question")
         if not str(task or "").strip():
             return self._frame(req_id, method, error="missing params.task")
+        execution_mode, mode_error = _resolve_loop_override(params)
+        if mode_error:
+            return self._frame(req_id, method, error=mode_error)
         apply_ = bool(params.get("apply", False))
         refine = params.get("refine")
         plan = params.get("plan")
@@ -2100,14 +2198,16 @@ class RpcServer:
         # and left `set_mode`/policy/taint scoping a no-op.
         worker = session_ctx.spawn_thread_with_context(
             self._task_worker,
-            args=(req_id, method, str(task), apply_, refine, plan, params),
+            args=(req_id, method, str(task), apply_, refine, plan, params,
+                  execution_mode),
             name="pedacito-rpc")
         self._worker = worker
         return None
 
     def _task_worker(self, req_id: Any, method: str, task: str,
                      apply_: bool, refine: Any, plan: Any,
-                     params: Any = None) -> None:
+                     params: Any = None,
+                     execution_mode: str = "") -> None:
         terminal_frames: list[dict] = []
         budget = _RpcRunBudget(
             _RPC_RUN_CONTEXT.get(),
@@ -2126,9 +2226,22 @@ class RpcServer:
                     self._frame(req_id, method, result=result_payload))
                 return
             before = self.out.results
-            res = self._run(task, apply=apply_, refine=refine, plan=plan)
+            res = _call_rpc_run(
+                self._run, task, apply=apply_, refine=refine, plan=plan,
+                execution_mode=execution_mode)
             cancelled = self._cancel.is_set()
             payload = self._summary(res)
+            decision = getattr(res, "_loop_decision", None)
+            if decision is None:
+                _ctx = _RPC_RUN_CONTEXT.get() or {}
+                decision = getattr(_ctx.get("cfg"), "_last_loop_decision",
+                                   None)
+            if decision is not None:
+                payload.update(_loop_fields_from_decision(decision))
+            elif execution_mode:
+                payload["execution_mode"] = execution_mode
+            if execution_mode:
+                payload["requested_execution_mode"] = execution_mode
             with self._mu:
                 timeouts = list(self._perm_timeouts)
             if timeouts:

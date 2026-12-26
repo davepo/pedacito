@@ -2783,6 +2783,30 @@ class _Feed:
             STATE.bus.publish("plan", path=str(f.get("path") or ""),
                               reason=str(f.get("reason") or kind))
             return
+        if kind == "loop_selected":
+            # WP-9801: forward the engine's canonical loop decision to the
+            # browser bus so the live run-header pill/tooltip and the open
+            # Trace Inspector update immediately. The JSONL sink still gets
+            # the full event; here only the fields the UI needs are published,
+            # scrubbed defensively just like the event log.
+            from .. import safety
+            mode = safety.scrub(
+                str(f.get("mode") or f.get("selected_loop") or ""))[:60]
+            selected = safety.scrub(
+                str(f.get("selected_loop") or mode))[:60]
+            rationale = safety.scrub(
+                str(f.get("rationale") or ""))[:500]
+            fallback_from = safety.scrub(
+                str(f.get("fallback_from") or ""))[:60]
+            STATE.bus.publish(
+                "loop_selected",
+                mode=mode or selected,
+                selected_loop=selected or mode,
+                rationale=rationale,
+                override_applied=bool(f.get("override_applied")),
+                fallback_from=fallback_from,
+            )
+            return
         if kind == "step":
             self.activity(f"{f.get('n', '?')}. {f.get('action', '')} "
                           f"{f.get('detail', '')}".rstrip())
@@ -5250,10 +5274,11 @@ def _apply_execution_mode(cfg, opts: dict) -> None:
     `sources`; an absent, empty, or invalid value is ignored so the run keeps
     the config's existing engine choice.
     """
-    value = opts.get("execution_mode")
-    if value is None or value == "":
+    from ..loop.modes import resolve_loop_override
+    mode, error = resolve_loop_override(
+        execution_mode=opts.get("execution_mode"), loop=opts.get("loop"))
+    if error or not mode:
         return
-    mode = str(value).strip().lower()
     if mode not in _EXECUTION_MODES:
         return
     cfg.execution_mode = mode

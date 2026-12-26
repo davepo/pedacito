@@ -216,7 +216,14 @@
     "two phase",
     "agentic loop",
     "agent loop",
-    "task engine"
+    "task engine",
+    "execution loop",
+    "direct",
+    "micro_step",
+    "deep_refactor",
+    "loop override",
+    "--loop",
+    "/loop"
   ],
   "prompt_profile": [
     "lean prompt",

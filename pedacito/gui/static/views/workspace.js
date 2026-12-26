@@ -579,7 +579,7 @@ function connect(seq) {
     S.msgs[i] = { ...prev, ...fields, rev: (prev.rev || 0) + 1 };
     S.msgTick++; emit();
   });
-  on('msgs_clear', () => { S.msgs = []; S.msgTick++; emit(); });
+  on('msgs_clear', () => { S.msgs = []; S.msgTick++; S.loop = null; emit(); });
   on('term', (e) => RT.termFeed(e.text));
   on('term_clear', () => { if (RT.term) RT.term.reset(''); });
   on('usage', () => refreshState());
@@ -663,6 +663,14 @@ function connect(seq) {
   ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
+  // WP-9801: the run's execution-loop decision (Part A `loop_selected` event).
+  // Keep the run-header pill's exact rationale fresh and extend the open
+  // Execution Trace Inspector in place.
+  on('loop_selected', (e) => {
+    if (e && (e.mode || e.selected_loop)) S.loop = e;
+    if (PDC.traceEvent) PDC.traceEvent('loop_selected', e);
+    emit();
+  });
   on('rate_limit', (e) => {
     rateLimitEventEpoch++;
     hydrateRateLimit(e);
