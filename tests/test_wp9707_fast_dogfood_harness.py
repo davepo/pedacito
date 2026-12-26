@@ -1919,6 +1919,11 @@ def test_gpu_lane_gp5_uses_gui_http_preview_binding():
     assert "kill_proc(proc5)" in gp5
     assert "wait_port(port5" in gp5 and "want_open=False" in gp5
     assert "_http_json_loopback" in gp5
+    assert ".git" in gp5 and "exclude" in gp5 and ".pedacito/" in gp5, (
+        "GP5 must preseed .git/info/exclude with .pedacito/ before stage_all")
+    assert "/api/state?lite=1" in gp5 and "time.sleep(0.5)" in gp5, (
+        "GP5 must wait for the project-open job to settle plus a short settle")
+    assert "c.txt" in gp5 and "d.txt" in gp5
     assert not re.search(r'run_cmd\(\s*\[pdc,\s*"commit"', gp5), (
         "GP5 must exercise the GUI/HTTP stale-commit 409 contract, not the "
         "unbound pdc commit CLI")
@@ -1951,6 +1956,51 @@ def test_gpu_lane_http_json_not_shadowed_and_unload_uses_original(monkeypatch):
     assert ok is True
     assert calls == [("http://127.0.0.1:1/v1/unload", "POST",
                       {"model_name": "Test-Model"}, 2.0)], calls
+
+
+def test_gpu_lane_seeds_gui_config_for_non_blind_surfaces(tmp_path):
+    gpu = require_script("lane_gpu_visual")
+    seed = getattr(gpu, "_seed_gui_config", None)
+    assert callable(seed), "lane_gpu_visual._seed_gui_config missing"
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('vram_gb = 16\ndefault_profile = "local4b"\n',
+                   encoding="utf-8")
+    env_root = tmp_path / "env-r3"
+    seed(env_root, cfg)
+    dest = env_root / "xdg-config" / "pedacito" / "config.toml"
+    assert dest.read_text(encoding="utf-8") == cfg.read_text(encoding="utf-8")
+    custom_xdg = tmp_path / "custom-xdg"
+    seed(tmp_path / "env-x", cfg, {"XDG_CONFIG_HOME": str(custom_xdg)})
+    assert (custom_xdg / "pedacito" / "config.toml").read_text(
+        encoding="utf-8") == cfg.read_text(encoding="utf-8")
+
+    src = script_source("lane_gpu_visual")
+    r3 = src[src.index("# R3 - real web GUI"):
+             src.index("# R4 - native PySide6")]
+    assert "_seed_gui_config" in r3
+    assert "R3_GUI_READY" in r3
+    assert "Reply with exactly: READY" not in r3
+    assert "settings-modal" in r3
+    r4 = src[src.index("# R4 - native PySide6"):
+             src.index("# R13-097-newuser - blind fresh-user pass")]
+    assert "_seed_gui_config" in r4
+    gp3 = src[src.index("# GP3 - persona exit"):src.index("# GP4 -")]
+    assert "_seed_gui_config" in gp3
+    assert "settings-modal" in gp3
+    blind = src[src.index("# R13-097-newuser - blind fresh-user pass"):
+                src.index("# Optional Stage C pause")]
+    assert "_seed_gui_config" not in blind, (
+        "the R13 blind fresh-user env must stay empty (no seeded config)")
+
+
+def test_gpu_synthetic_config_defaults_to_local4b(tmp_path):
+    gpu = require_script("lane_gpu_visual")
+    info = gpu.write_synthetic_config(tmp_path / "cfg.toml", text_model="m",
+                                      image_model="img")
+    text = (tmp_path / "cfg.toml").read_text(encoding="utf-8")
+    assert 'default_profile = "local4b"' in text
+    assert "[profiles.local4b]" in text
+    assert info["config"] == str(tmp_path / "cfg.toml")
 
 
 def test_gpu_lane_http_json_loopback_helper_returns_409_payload():

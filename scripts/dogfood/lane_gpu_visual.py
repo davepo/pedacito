@@ -445,6 +445,20 @@ def isolated_env(root: Path) -> dict:
     return env
 
 
+def _seed_gui_config(env_root: Path, config_path: Path,
+                     env: dict | None = None) -> None:
+    """Copy the synthetic config into a non-blind GUI env's XDG config dir.
+
+    A missing user config triggers the first-run onboarding wizard, so R3,
+    GP3 and R4 must start with the same config the CLI/TUI windows use.
+    """
+    xdg = (env or {}).get("XDG_CONFIG_HOME")
+    config_home = Path(xdg) if xdg else Path(env_root) / "xdg-config"
+    dest = config_home / "pedacito" / "config.toml"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(str(config_path), str(dest))
+
+
 def run_cmd(cmd: list[str], *, env: dict | None = None, timeout: float = 60.0,
             cwd: str | None = None) -> dict:
     started = time.time()
@@ -759,6 +773,7 @@ def write_synthetic_config(path: Path, *, text_model: str,
     lines = [
         "# synthetic Stage C config pointing at the real Lemonade server",
         "vram_gb = 16",
+        'default_profile = "local4b"',
         "[universal]",
         f'image_profile = "{image_model}"' if image_model else "",
         "",
@@ -979,31 +994,40 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         t0 = time.time()
         r3_status, r3_detail, r3_art = "FAIL", "", []
         try:
+            env3 = isolated_env(rund / "env-r3")
+            _seed_gui_config(rund / "env-r3", rund / "config.toml", env3)
             gui = GuiSession(pdc=pdc, project=proj, log_dir=out,
-                             env=isolated_env(rund / "env-r3"), name="r3")
+                             env=env3, name="r3")
             sessions.append(gui)
             info = gui.start(timeout=60.0)
             ready = gui.wait_dom(
                 "!!document.querySelector('#composer') && "
-                "document.readyState === 'complete'", timeout=30)
+                "document.readyState === 'complete' && "
+                "!document.querySelector('.settings-modal')", timeout=30)
             title = gui.eval("document.title") if ready else ""
             composer = gui.eval(
                 "!!document.querySelector('#composer')") if ready else False
+            wizard_absent = bool(gui.eval(
+                "!document.querySelector('.settings-modal')")) if ready else False
             shot = out / "r3-webgui.png"
             gui.screenshot(shot)
             r3_art = [str(shot)]
             if ready and composer:
-                typed = gui.type_into("#input", "Reply with exactly: READY",
+                typed = gui.type_into("#input",
+                                      "Reply with exactly: R3_GUI_READY",
                                       enter=True)
                 answered = gui.wait_dom(
-                    "(document.body.innerText || '').includes('READY')",
+                    "(document.body.innerText || '').includes('R3_GUI_READY')",
                     timeout=120) if typed else False
                 r3_status = "PASS" if (typed and answered) else "FAIL"
-                r3_detail = (f"gui up on {info['gui_port']}; composer typed="
-                             f"{typed}; model answered in GUI={answered}")
+                r3_detail = (f"gui up on {info['gui_port']}; config seeded; "
+                             f"wizard/settings modal absent={wizard_absent}; "
+                             f"composer typed={typed}; unique reply token "
+                             f"R3_GUI_READY answered in GUI={answered}")
             else:
                 r3_detail = (f"GUI not interactive: ready={ready} "
-                             f"composer={composer} title={title!r}")
+                             f"composer={composer} title={title!r} "
+                             f"wizard/settings modal absent={wizard_absent}")
         except Exception as exc:
             r3_detail = f"web GUI surface error: {exc}"
             r3_status = ("BLOCKED" if "no headless Chromium" in str(exc)
@@ -1018,6 +1042,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         try:
             cdp_mod = load_cdp_module()
             env4 = isolated_env(rund / "env-r4")
+            _seed_gui_config(rund / "env-r4", rund / "config.toml", env4)
             cdp_port = free_port()
             gui_port4 = free_port()
             env4["QTWEBENGINE_REMOTE_DEBUGGING"] = str(cdp_port)
@@ -1354,13 +1379,17 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     gp3_ok = False
     gp3_status, gp3_detail = "FAIL", ""
     try:
+        env_gp3 = isolated_env(rund / "env-gp3")
+        cfg_gp3 = Path(config_path) if config_path else rund / "config.toml"
+        _seed_gui_config(rund / "env-gp3", cfg_gp3, env_gp3)
         gui = GuiSession(pdc=pdc, project=proj, log_dir=out,
-                         env=isolated_env(rund / "env-gp3"), name="gp3",
+                         env=env_gp3, name="gp3",
                          persona="the_captain")
         sessions.append(gui)
         info = gui.start(timeout=60.0)
-        ready = gui.wait_dom("!!document.querySelector('#composer')",
-                             timeout=30)
+        ready = gui.wait_dom(
+            "!!document.querySelector('#composer') && "
+            "!document.querySelector('.settings-modal')", timeout=30)
         exit_clicked = False
         if ready:
             exit_clicked = gui.click_text("Exit") or gui.click_selector("#exitBtn")
@@ -1515,6 +1544,11 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
         _git5("init", "-q")
         _git5("config", "user.email", "dogfood@example.invalid")
         _git5("config", "user.name", "Pedacito Dogfood")
+        # Keep GUI runtime state out of stage_all in this disposable repo.
+        exclude5 = proj5 / ".git" / "info" / "exclude"
+        exclude5.parent.mkdir(parents=True, exist_ok=True)
+        exclude5.write_text(".pedacito/\n.pedacitoignore\n*.pedacito-tmp\n",
+                            encoding="utf-8")
         (proj5 / "one.txt").write_text("one\n", encoding="utf-8")
         _git5("add", "one.txt")
         _git5("commit", "-qm", "init")
@@ -1576,8 +1610,12 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                 if proc5.poll() is not None:
                     break
                 try:
-                    code, state = _req("/api/state?lite=1")
-                    if code == 200 and not state.get("job"):
+                    s_code, state = _req("/api/state?lite=1")
+                    g_code, git_body = _req("/api/git/status")
+                    if (s_code == 200 and not state.get("job")
+                            and str(state.get("root") or "") == root_str
+                            and g_code == 200 and git_body.get("ok") is True
+                            and git_body.get("is_git") is True):
                         idle = True
                         break
                 except Exception:
@@ -1585,6 +1623,15 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                 time.sleep(0.2)
             if not idle:
                 raise RuntimeError("GUI project-open job did not settle")
+            time.sleep(0.5)
+            s_code, state = _req("/api/state?lite=1")
+            g_code, git_body = _req("/api/git/status")
+            if (s_code != 200 or state.get("job")
+                    or str(state.get("root") or "") != root_str
+                    or g_code != 200 or git_body.get("ok") is not True
+                    or git_body.get("is_git") is not True):
+                raise RuntimeError(
+                    "GUI project-open job did not remain settled after 0.5s")
 
             # (a) non-stage_all: index drift after preview -> 409; fresh ok.
             (proj5 / "two.txt").write_text("two\n", encoding="utf-8")
