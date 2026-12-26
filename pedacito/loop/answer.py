@@ -1929,6 +1929,21 @@ def noop_edit_signature(reply: str, root=None) -> str:
         return ""
     return "|".join(sigs)
 
+def _micro_step_protocol_cap_active(agent) -> bool:
+    """True only when the constrained micro_step ratchet is active.
+
+    The legacy two_phase ladder keeps its historical shrinking retry ladder;
+    the tighter single-reminder protocol bound is a WP-9801 micro_step
+    reliability guard for 4B-9B / constrained loops.
+    """
+    cfg = getattr(agent, "cfg", None)
+    modes = {
+        str(getattr(cfg, "execution_mode", "") or "").strip().lower(),
+        str(getattr(cfg, "_execution_loop", "") or "").strip().lower(),
+    }
+    return "micro_step" in modes
+
+
 def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        backup_dir=None, verbose: bool = False,
                        _followup: bool = False):  # noqa: C901
@@ -2256,8 +2271,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 break
             protocol_shape, _protocol_detail = _incremental_reply_problem(
                 agent, reply, rel, symbol)
-            if protocol_shape in ("prose_only", "malformed", "empty",
-                                  "wrong_target"):
+            if (_micro_step_protocol_cap_active(agent)
+                    and protocol_shape in ("prose_only", "malformed", "empty",
+                                           "wrong_target")):
                 limiter = protocol_limiters.get(protocol_shape)
                 if limiter is None:
                     limiter = guards_mod.MicroStepRetryLimiter(
@@ -3793,7 +3809,8 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             any(marker in str(getattr(r, "message", "") or "").lower()
                 for marker in protocol_markers)
             for r in failures)
-        if is_protocol_failure and not protocol_limiter.allow_protocol_reminder():
+        if (is_protocol_failure and _micro_step_protocol_cap_active(agent)
+                and not protocol_limiter.allow_protocol_reminder()):
             print("  [edit protocol reminder already spent; stopping the "
                   "re-anchor loop with a concise failure instead of looping]",
                   file=sys.stderr)
