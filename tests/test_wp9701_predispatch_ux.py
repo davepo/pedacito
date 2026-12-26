@@ -54,6 +54,40 @@ def test_predispatch_does_not_classify_post_dispatch_failures():
     assert not predispatch.is_predispatch_text("No files were changed.")
 
 
+def test_predispatch_ignores_distant_credential_and_qualifier_words_in_prose():
+    # Regression for v0.9.7 owner-trial bug: a normal roadmap review reply
+    # containing "credential" in one section and "no "/"invalid" elsewhere must
+    # never be misclassified as a pre-dispatch credential refusal.
+    roadmap_excerpt = (
+        "## WP-9806 — Credentials & Pricing Hygiene\n\n"
+        "- Allow operators to change credential destinations cleanly without "
+        "breaking existing profiles.\n"
+        "- Tighten model-catalog matching so there are no fuzzy family "
+        "matches when exact IDs exist.\n"
+        "- Reject stale/invalid rates during offline catalog validation.\n"
+    )
+    assert not predispatch.is_predispatch_text(roadmap_excerpt)
+    # Even a long (>1200 char) prose reply that discusses strict cost cap or
+    # missing API key handling is normal assistant prose, not a refusal banner.
+    long_prose = (
+        "# v0.9.8 Roadmap Review\n\n"
+        + ("Paragraph discussing architecture and strict cost cap design "
+           "plus how missing API key errors should behave.\n\n" * 20)
+        + roadmap_excerpt
+    )
+    assert len(long_prose) > 1200
+    assert not predispatch.is_predispatch_text(long_prose)
+    # Genuine adjacent credential refusals still match.
+    for msg in (
+        "No API key configured for profile 'deepseek-flash'",
+        "Missing credentials for hosted provider",
+        "api_key not set for profile 'openai'",
+        "Access token expired",
+        "Invalid credentials",
+    ):
+        assert predispatch.is_predispatch_text(msg), msg
+
+
 def test_predispatch_telemetry_is_zeroed_and_localized():
     en = predispatch.telemetry_text(lang="en")
     assert "0" in en and "$0.00" in en, en
@@ -128,6 +162,69 @@ def test_post_task_result_zero_edit_without_refusal_stays_result(monkeypatch):
     role, _text, extra = rec.calls[0]
     assert role == "assistant"
     assert "predispatch" not in extra
+
+
+def test_post_task_result_long_roadmap_reply_stays_assistant_result(
+        monkeypatch):
+    """Owner-trial regression: a successful read-only roadmap review whose
+    prose mentions credentials, 'no ...', and 'invalid' must render as an
+    assistant result (mirrorable to SessionStore), never as a predispatch
+    error banner."""
+    from pedacito.gui import jobs
+    roadmap_reply = (
+        "# v0.9.8 Roadmap Review\n\n"
+        "## Summary\n"
+        "The plan is well-scoped across six work packages.\n\n"
+        + ("## Detailed Notes\n"
+           "Reviewed config loading, strict cost cap invariants, and model "
+           "catalog matching with no fuzzy family matches.\n\n" * 12)
+        + "## WP-9806\n"
+        "- Do not silently change credential destinations during migration.\n"
+        "- Flag stale/invalid rates explicitly instead of guessing.\n"
+    )
+    assert len(roadmap_reply) > 1200
+
+    # Case 1: completed run with real dispatch stats + ok=True (real GUI path).
+    rec = _RecordingState()
+    monkeypatch.setattr(jobs, "STATE", rec)
+    tr = SimpleNamespace(
+        results=[], reply=roadmap_reply, applied=False, ok=True,
+        stats={"calls": 9, "tokens_in": 12400, "tokens_out": 1850,
+               "cost": 0.004})
+    jobs._post_task_result(tr, None, False, {})
+    assert len(rec.calls) == 1
+    role, text, extra = rec.calls[0]
+    assert role == "assistant"
+    assert extra["kind"] == "result"
+    assert "predispatch" not in extra
+    assert "change credential destinations" in text
+
+    # Case 2: even without stats/ok fields, long multi-section prose is never
+    # hijacked as a pre-dispatch refusal.
+    rec2 = _RecordingState()
+    monkeypatch.setattr(jobs, "STATE", rec2)
+    jobs._post_task_result(_tr(reply=roadmap_reply), None, False, {})
+    assert len(rec2.calls) == 1
+    role2, text2, extra2 = rec2.calls[0]
+    assert role2 == "assistant"
+    assert extra2["kind"] == "result"
+    assert "predispatch" not in extra2
+    assert "WP-9806" in text2
+
+    # Control: genuine adapted credential refusal still renders as error banner.
+    rec3 = _RecordingState()
+    monkeypatch.setattr(jobs, "STATE", rec3)
+    tr_refusal = SimpleNamespace(
+        results=[], applied=False, ok=False, stats={"calls": 0, "cost": 0.0},
+        reply="No files were changed.\n\n"
+              "[No API key configured for profile 'deepseek-flash']")
+    jobs._post_task_result(tr_refusal, None, False, {})
+    assert len(rec3.calls) == 1
+    role3, text3, extra3 = rec3.calls[0]
+    assert role3 == "error"
+    assert extra3["predispatch"] is True
+    assert extra3["stats"]["calls"] == 0
+    assert "No API key configured" in text3
 
 
 # ----------------------------------------------------- static wiring ----

@@ -677,19 +677,17 @@ function MsgCopyButton({ text }) {
 function isPreDispatchFailureMsg(m) {
   if (!m) return false;
   if (m.predispatch) return true;
-  const t = String(m.text || '');
-  if (!t) return false;
+  const t = String(m.text || '').trim();
+  if (!t || t.length > 1200) return false;
   const low = t.toLowerCase();
   const markers = ['modelpolicyerror', 'model policy', 'does not match bound client endpoint',
     'unknown policy mode', 'strict cost cap', 'cost budget', 'token budget',
     'budget ceiling', 'budget refused', 'strict budget ceiling',
     'worst-case bound cannot be reserved', 'output token bound'];
   if (markers.some((k) => low.indexOf(k) !== -1)) return true;
-  const credNoun = ['api key', 'api_key', 'apikey', 'credential', 'auth token', 'access token']
-    .some((k) => low.indexOf(k) !== -1);
-  const credQual = ['missing', 'not set', 'not configured', 'required', 'invalid',
-    'not found', 'expired', 'revoked'].some((k) => low.indexOf(k) !== -1);
-  return credNoun && credQual;
+  const credBefore = /\b(?:missing|no|invalid|unknown|expired|revoked|unconfigured|empty)\s+(?:(?:valid|configured|active)\s+)?(?:api[_ ]?key|credentials?|auth[_ ]?token|access[_ ]?token)\b/i;
+  const credAfter = /\b(?:api[_ ]?key|credentials?|auth[_ ]?token|access[_ ]?token)\b(?:\s+(?:is|are|was|were|has|have|not|for\s+['"\w./:-]+)){0,4}\s+(?:missing|not\s+set|not\s+configured|required|invalid|unknown|not\s+found|expired|revoked)\b/i;
+  return credBefore.test(low) || credAfter.test(low);
 }
 
 function PreDispatchNote(props) {

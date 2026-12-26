@@ -3685,7 +3685,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # as an error banner with honest zeroed telemetry -- never as a
             # plain assistant "No files were changed." bubble.
             from .. import predispatch as predispatch_mod
-            if predispatch_mod.is_predispatch_text(reply):
+            if (not predispatch_mod.result_has_dispatch_activity(tr)
+                    and field(tr, "ok", None) is not True
+                    and predispatch_mod.is_predispatch_text(reply)):
                 self._append(reply.strip(), "error")
                 self._append(predispatch_mod.telemetry_text(lang=self.lang),
                              "error")

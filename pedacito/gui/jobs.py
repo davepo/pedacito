@@ -5668,23 +5668,42 @@ def _predispatch_result_error(tr) -> str:
     budget/credential refusals) into a normal TaskResult whose reply is the
     auto summary ("No files were changed.") plus a bracketed error tail. That
     must surface as an error -- never as an info result card -- so classify
-    the reply (and any typed budget reason) here, WP-9701 Slice 1B."""
+    the refusal fields here, WP-9701 Slice 1B.
+
+    A completed run that already dispatched LLM calls/tokens/turns (or
+    explicitly succeeded with ok=True and no error/budget refusal) is never
+    reclassified as blocked-before-dispatch, even if its prose discusses
+    credentials, budgets, or model policies."""
     from .. import predispatch as pd
-    texts = [
-        str(getattr(tr, "reply", "") or ""),
-        str(getattr(tr, "budget_reason", "") or ""),
-        str(getattr(tr, "error", "") or ""),
+    if pd.result_has_dispatch_activity(tr):
+        return ""
+    typed_errors = [
+        str(getattr(tr, "terminal_error", "") or "").strip(),
+        str(getattr(tr, "error", "") or "").strip(),
+        str(getattr(tr, "budget_reason", "") or "").strip(),
     ]
-    for text in texts:
-        if not pd.is_predispatch_text(text):
-            continue
-        # Prefer the bracketed refusal tail over the auto summary ("No files
-        # were changed.") the interleaved engine prepends to it.
-        for segment in reversed(str(text).split("\n\n")):
-            seg = segment.strip()
-            if seg and pd.is_predispatch_text(seg):
+    for text in typed_errors:
+        if text and pd.is_predispatch_text(text):
+            return text[:800]
+    if getattr(tr, "ok", None) is True and not getattr(tr, "budget_hit", False):
+        return ""
+    reply = str(getattr(tr, "reply", "") or "").strip()
+    if not reply:
+        return ""
+    # Interleaved engine adapted refusal: "No files were changed.\n\n[...]"
+    segments = [seg.strip() for seg in reply.split("\n\n") if seg.strip()]
+    if (len(segments) >= 2
+            and segments[0].lower() == "no files were changed."
+            and segments[-1].startswith("[")
+            and segments[-1].endswith("]")
+            and pd.is_predispatch_text(segments[-1])):
+        return segments[-1][:800]
+    # Short bare refusal reply (not multi-section assistant prose).
+    if len(reply) <= 600 and len(segments) <= 2 and pd.is_predispatch_text(reply):
+        for seg in reversed(segments):
+            if pd.is_predispatch_text(seg):
                 return seg[:800]
-        return text.strip()[:800]
+        return reply[:800]
     return ""
 
 

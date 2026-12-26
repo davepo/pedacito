@@ -16,6 +16,7 @@ dispatch and must keep their real telemetry.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # i18n keys (en/es + the five community catalogs) for the shared banner text.
@@ -47,45 +48,96 @@ _PREDISPATCH_TEXT_MARKERS = (
 )
 
 # A missing credential/API key refusal names the credential AND a
-# missing/invalid qualifier, so an HTTP 401 from a live endpoint (which has
-# its own post-dispatch telemetry) never matches on the noun alone.
-_CREDENTIAL_NOUNS = (
-    "api key",
-    "api_key",
-    "apikey",
-    "credential",
-    "credentials",
-    "auth token",
-    "access token",
+# missing/invalid qualifier in close proximity (same short phrase), so an
+# HTTP 401 from a live endpoint or a long normal reply that happens to mention
+# "credential" in one paragraph and "no "/"invalid" in another never matches.
+_CREDENTIAL_NOUN_RE = (
+    r"(?:api[_ ]?key|credentials?|auth[_ ]?token|access[_ ]?token)"
 )
-_CREDENTIAL_QUALIFIERS = (
-    "missing",
-    "not set",
-    "not configured",
-    "no ",
-    "required",
-    "invalid",
-    "unknown",
-    "not found",
-    "expired",
-    "revoked",
+_CREDENTIAL_QUAL_BEFORE_RE = (
+    r"(?:missing|no|invalid|unknown|expired|revoked|unconfigured|empty)"
 )
+_CREDENTIAL_QUAL_AFTER_RE = (
+    r"(?:missing|not\s+set|not\s+configured|required|invalid|unknown|"
+    r"not\s+found|expired|revoked)"
+)
+_CREDENTIAL_REFUSAL_BEFORE = re.compile(
+    rf"\b{_CREDENTIAL_QUAL_BEFORE_RE}\s+(?:(?:valid|configured|active)\s+)?"
+    rf"{_CREDENTIAL_NOUN_RE}\b",
+    re.IGNORECASE,
+)
+_CREDENTIAL_REFUSAL_AFTER = re.compile(
+    rf"\b{_CREDENTIAL_NOUN_RE}\b"
+    rf"(?:\s+(?:is|are|was|were|has|have|not|for\s+['\"\w./:-]+)){{0,4}}\s+"
+    rf"{_CREDENTIAL_QUAL_AFTER_RE}\b",
+    re.IGNORECASE,
+)
+
+# Pre-dispatch refusal messages are short error strings (or the interleaved
+# engine's "No files were changed.\n\n[...]" adapted tail), never multi-KB
+# normal assistant prose.
+_MAX_PREDISPATCH_TEXT_CHARS = 1200
 
 
 def _credential_refusal(text: str) -> bool:
     low = str(text or "").lower()
-    return (any(noun in low for noun in _CREDENTIAL_NOUNS)
-            and any(qual in low for qual in _CREDENTIAL_QUALIFIERS))
+    if not low:
+        return False
+    return bool(_CREDENTIAL_REFUSAL_BEFORE.search(low)
+                or _CREDENTIAL_REFUSAL_AFTER.search(low))
+
+
+def _matches_predispatch_phrase(low: str) -> bool:
+    if any(marker in low for marker in _PREDISPATCH_TEXT_MARKERS):
+        return True
+    return _credential_refusal(low)
 
 
 def is_predispatch_text(text: Any) -> bool:
     """True when `text` describes a refusal that blocked before dispatch."""
-    low = str(text or "").lower()
-    if not low:
+    raw = str(text or "").strip()
+    if not raw:
         return False
-    if any(marker in low for marker in _PREDISPATCH_TEXT_MARKERS):
-        return True
-    return _credential_refusal(low)
+    low = raw.lower()
+    if len(low) > _MAX_PREDISPATCH_TEXT_CHARS:
+        # Never classify a long multi-paragraph prose document as a
+        # pre-dispatch refusal unless it is the interleaved engine's adapted
+        # "No files were changed.\n\n[...]" refusal wrapper.
+        if not low.startswith("no files were changed."):
+            return False
+        tail = low.split("\n\n")[-1].strip()
+        if not (tail.startswith("[") and tail.endswith("]")):
+            return False
+        return _matches_predispatch_phrase(tail)
+    return _matches_predispatch_phrase(low)
+
+
+def result_has_dispatch_activity(tr: Any) -> bool:
+    """True when a TaskResult-like object already made at least one model call.
+
+    A run that already dispatched LLM calls/tokens/turns cannot have been
+    blocked BEFORE network dispatch."""
+    if tr is None:
+        return False
+    stats = (tr.get("stats") if isinstance(tr, dict)
+             else getattr(tr, "stats", None))
+    if isinstance(stats, dict):
+        for key in ("calls", "tokens_in", "tokens_out",
+                    "prompt_tokens", "completion_tokens"):
+            try:
+                if int(stats.get(key) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    for attr in ("turns", "tool_calls"):
+        val = (tr.get(attr) if isinstance(tr, dict)
+               else getattr(tr, attr, None))
+        try:
+            if int(val or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
 def is_predispatch_failure(exc: BaseException | None = None, *,
