@@ -1777,6 +1777,12 @@ def _worktrees_list(q, body=None):
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "Open a project to manage its worktrees."}
+    # A non-git project simply has no worktrees; return an empty list instead
+    # of a 400 so passive GUI refreshes on plain folders do not log errors.
+    try:
+        gitops._require_repo(root)
+    except gitops.GitOpsError:
+        return 200, {"ok": True, "worktrees": [], "count": 0}
     try:
         rows = _worktree_rows(root)
     except wt.WorktreeError as exc:

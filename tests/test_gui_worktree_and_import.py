@@ -65,6 +65,18 @@ def test_list_worktrees_needs_an_open_project(gui):  # noqa: F811
     assert status == 400 and body["ok"] is False
 
 
+def test_list_worktrees_non_git_project_is_empty_not_error(gui, tmp_path):  # noqa: F811
+    plain = tmp_path / "plain-folder"
+    plain.mkdir()
+    core.STATE.root = plain
+    try:
+        status, body = gui.get("/api/worktrees")
+        assert status == 200 and body["ok"] is True
+        assert body["worktrees"] == [] and body["count"] == 0
+    finally:
+        core.STATE.root = None
+
+
 def test_diff_returns_changed_files_and_patch(gui, project):  # noqa: F811
     dest = worktree.create(project, "beta")
     _commit(dest, "new.txt", "merged\n", "add")
