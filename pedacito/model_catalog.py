@@ -22,6 +22,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -335,7 +336,7 @@ def _read_cache_file_payload(now: float | None = None, *,
         cpath = cache_path()
         if cpath.stat().st_size > MAX_BUNDLE_BYTES:
             return None
-        raw = cpath.read_text(encoding="utf-8")
+        raw = _read_text_shared(cpath)
         data = json.loads(raw)
     except (OSError, ValueError):
         return None
@@ -379,7 +380,7 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
         if cpath.stat().st_size > MAX_BUNDLE_BYTES:
             raw = None
         else:
-            raw = cpath.read_text(encoding="utf-8")
+            raw = _read_text_shared(cpath)
     except OSError:
         raw = None
     data = None
@@ -1587,7 +1588,7 @@ def _unsigned_cache_block_reason(now=None) -> tuple[str, str] | None:
             return None
         if cpath.stat().st_size > MAX_BUNDLE_BYTES:
             return None
-        data = json.loads(cpath.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_shared(cpath))
     except (OSError, ValueError):
         return None
     if not _looks_like_v2_envelope(data):
@@ -1769,7 +1770,7 @@ def _read_signed_file(path: Path, *, now=None) -> dict | None:
             return None
         if path.stat().st_size > MAX_BUNDLE_BYTES:
             return None
-        raw = path.read_text(encoding="utf-8")
+        raw = _read_text_shared(path)
         data = json.loads(raw)
     except (OSError, ValueError):
         return None
@@ -1788,7 +1789,7 @@ def _read_bundled_verified(*, now=None) -> dict:
         if path.stat().st_size > MAX_BUNDLE_BYTES:
             return {"ok": False, "error": "bundled catalog snapshot oversized",
                     "catalog": {}, "index": {}}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_shared(path))
     except (OSError, ValueError) as exc:
         return {"ok": False,
                 "error": f"bundled catalog snapshot unreadable: {exc}",
@@ -1810,7 +1811,7 @@ def _choose_signed_active(*, now=None) -> dict:
     if cache_file.is_file():
         try:
             if cache_file.stat().st_size <= MAX_BUNDLE_BYTES:
-                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                data = json.loads(_read_text_shared(cache_file))
                 if _looks_like_v2_envelope(data):
                     res = _verify_bundle_obj(data, now=now)
                     if res.get("ok"):
@@ -1825,7 +1826,7 @@ def _choose_signed_active(*, now=None) -> dict:
     if lkg_file.is_file():
         try:
             if lkg_file.stat().st_size <= MAX_BUNDLE_BYTES:
-                data = json.loads(lkg_file.read_text(encoding="utf-8"))
+                data = json.loads(_read_text_shared(lkg_file))
                 if _looks_like_v2_envelope(data):
                     res = _verify_bundle_obj(data, now=now)
                     if res.get("ok"):
@@ -1845,6 +1846,19 @@ def _choose_signed_active(*, now=None) -> dict:
     errors.append(f"bundled: {res.get('error')}")
     return {"kind": "none", "verified": None, "path": "",
             "error": "; ".join(errors)}
+
+
+# Serialize in-process catalog readers and atomic writers so a concurrent
+# session read never holds the target file open across os.replace (Windows
+# refuses to replace an open target; cross-process readers are covered by the
+# bounded sharing-violation retry below).
+_CATALOG_IO_LOCK = threading.RLock()
+
+
+def _read_text_shared(path: Path) -> str:
+    """Read a catalog file under the in-process I/O lock (UTF-8)."""
+    with _CATALOG_IO_LOCK:
+        return Path(path).read_bytes().decode("utf-8")
 
 
 def _replace_with_windows_sharing_retry(
@@ -1872,6 +1886,12 @@ def _replace_with_windows_sharing_retry(
 
 def _atomic_write_bytes(path: Path, data: bytes, *,
                         mode: int = 0o600) -> None:
+    with _CATALOG_IO_LOCK:
+        _atomic_write_bytes_unlocked(path, data, mode=mode)
+
+
+def _atomic_write_bytes_unlocked(path: Path, data: bytes, *,
+                                 mode: int = 0o600) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=p.name + ".",
@@ -1910,7 +1930,7 @@ def _read_pin_state() -> tuple[int | None, str]:
     try:
         if not path.is_file():
             return None, ""
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(_read_text_shared(path))
     except (OSError, ValueError) as exc:
         return None, f"pin file unreadable: {exc}"
     rev = None
@@ -2581,7 +2601,7 @@ def catalog_status(cfg=None, now=None) -> dict:
     try:
         cache_file = cache_path()
         if cache_file.is_file() and cache_file.stat().st_size <= MAX_BUNDLE_BYTES:
-            raw_obj = json.loads(cache_file.read_text(encoding="utf-8"))
+            raw_obj = json.loads(_read_text_shared(cache_file))
             if isinstance(raw_obj, dict) and not _looks_like_v2_envelope(raw_obj):
                 legacy_cache = True
     except (OSError, ValueError):

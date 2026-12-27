@@ -1172,8 +1172,8 @@ def test_concurrent_readers_never_see_partial_json(iso_xdg):
                     rev = payload.get("revision")
                     assert payload.get("source") == "signed_catalog"
                 else:
-                    raw = model_catalog.cache_path().read_text(
-                        encoding="utf-8")
+                    raw = model_catalog._read_text_shared(
+                        model_catalog.cache_path())
                     data = json.loads(raw)  # partial reads would fail here
                     assert isinstance(data, dict)
                     rev = data.get("catalog", {}).get("revision")
