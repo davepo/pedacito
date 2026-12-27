@@ -1093,6 +1093,50 @@ def _tui_frame_text(frame_result: dict) -> str:
     return frame if isinstance(frame, str) else ""
 
 
+def _tui_screen_text(screen_result: dict) -> str:
+    """Readable screen text from a ``tui_driver screen`` result.
+
+    Prefers the rendered VT ``frame`` (the accumulated raw history keeps stale
+    RUNNING lines forever, which would make idle detection never fire); falls
+    back to the plain ``text`` excerpt when the frame is blank."""
+    raw = str((screen_result or {}).get("stdout") or "")
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    frame = data.get("frame")
+    if isinstance(frame, str) and frame.strip():
+        return frame
+    return str(data.get("text") or "")
+
+
+def _tui_wait_idle(tui: "TuiSession", timeout: float = 12.0,
+                   poll_s: float = 0.5) -> bool:
+    """Poll the TUI screen until it is genuinely back at an idle prompt.
+
+    The running state is signalled by the header ``[RUNNING]`` token and the
+    ``Esc/Ctrl+C: cancel`` hint bar; both disappear once the cancel path has
+    fully unwound. Lowercase transcript lines like ``running new on ...`` stay
+    in the scrollback forever, so idle must be judged by these precise
+    markers (a blanket RUNNING-substring search would never clear). Blank /
+    failed reads are never trusted as idle. Bounded by ``timeout`` so the
+    golden path stays time-boxed."""
+    deadline = time.monotonic() + float(timeout)
+    while time.monotonic() < deadline:
+        try:
+            txt = _tui_screen_text(tui.screen(tail=60))
+        except Exception:
+            txt = ""
+        low = txt.strip().lower()
+        if low and "[running]" not in low \
+                and "esc/ctrl+c: cancel" not in low:
+            return True
+        time.sleep(poll_s)
+    return False
+
+
 def _poll_nonblank_tui_frame(tui, timeout: float = R2_FRAME_WAIT_S,
                              poll_s: float = 0.5,
                              until: str = "") -> str:
@@ -1851,6 +1895,17 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                 cdp_port = free_port()
                 gui_port4 = free_port()
                 env4["QTWEBENGINE_REMOTE_DEBUGGING"] = str(cdp_port)
+                # Keep the native shell foregrounded for the compositor:
+                # QtWebEngine otherwise reports the page occluded/hidden and
+                # throttles requestAnimationFrame to a crawl, which made the
+                # first-paint guard fail spuriously even though readyState and
+                # the mounted root were ready (v0.9.8 Stage C R4 evidence).
+                # setdefault preserves any pre-existing flags verbatim.
+                env4.setdefault(
+                    "QTWEBENGINE_CHROMIUM_FLAGS",
+                    "--disable-backgrounding-occluded-windows "
+                    "--disable-renderer-backgrounding "
+                    "--disable-background-timer-throttling")
                 log4 = out / "r4-desktop.log"
                 cmd4 = [pdc, "gui", str(proj), "--port", str(gui_port4),
                         "--no-open", "--desktop"]
@@ -2583,12 +2638,31 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                 st_json = {}
             alive_before_stop = bool(st_json.get("alive", True))
             tui.key("ctrl-c")
-            time.sleep(1.0)
+            # v0.9.8 gp4-inline flaky lesson: sending /undo blindly 1.0s after
+            # ctrl-c raced the cancel path — the TUI was often still not at the
+            # prompt, so /undo never executed before /quit and the files were
+            # NOT restored. Wait until the screen is genuinely idle (no
+            # RUNNING) before sending /undo, then require byte-identical
+            # restoration; if the first /undo was swallowed, settle once more
+            # and send it a second time. PASS still demands byte-identical
+            # restoration — nothing is faked or skipped.
+            idle_seen = _tui_wait_idle(tui, timeout=12.0)
+            if idle_seen:
+                time.sleep(1.0)
             tui.send("/undo", enter=True)
             undo_deadline = time.monotonic() + 15.0
             while time.monotonic() < undo_deadline and not _restored():
                 time.sleep(0.2)
             intact = _restored()
+            undo_attempts = 1
+            if not intact:
+                _tui_wait_idle(tui, timeout=8.0)
+                tui.send("/undo", enter=True)
+                undo_attempts = 2
+                undo2_deadline = time.monotonic() + 10.0
+                while time.monotonic() < undo2_deadline and not _restored():
+                    time.sleep(0.2)
+                intact = _restored()
             tui.send("/quit", enter=True)
             time.sleep(2.0)
             try:
@@ -2614,6 +2688,8 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                           f"files modified before Stop="
                           f"{modified_before_stop}; files byte-identical after "
                           f"Stop+Undo={intact}; run.lock cleared={no_lock}; "
+                          f"idle_seen={idle_seen}; "
+                          f"undo_attempts={undo_attempts}; "
                           f"echo_restored={echo_restored}; "
                           f"returncode={returncode}")
         else:

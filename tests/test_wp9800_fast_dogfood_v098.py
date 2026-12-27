@@ -47,6 +47,7 @@ import sys
 import threading
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -974,3 +975,172 @@ def test_lane_and_sh_use_offline_guard_and_gp_checks():
     # sh_interactive fails closed on a non-empty VRAM before local phases
     assert "ensure_empty_vram(" in sh_src
     assert "gpu_block" in sh_src
+
+
+# =========================================================================
+# 7. v0.9.8 harness repair regressions (R4 rAF guard, gp4 Stop+Undo,
+#    fast_runner --prior-wheel forwarding)
+# =========================================================================
+class _FlakyRafCdp:
+    """Fake CDPClient: the first rAF probe reports a throttled 1-tick page."""
+
+    def __init__(self, steady_ticks=2):
+        self.steady_ticks = steady_ticks
+        self.calls = []
+        self.raf_calls = 0
+
+    def eval_js(self, expr):
+        if "requestAnimationFrame" in expr:
+            self.raf_calls += 1
+            if self.raf_calls == 1:
+                return {"raf_ticks": 1}
+            return {"raf_ticks": self.steady_ticks}
+        return {"readyState": "complete", "ready_state": "complete",
+                "root": {"sel": "#app", "width": 1024, "height": 768},
+                "body_children": 5}
+
+    def call(self, method, params=None):
+        self.calls.append(method)
+        return {}
+
+
+def test_wait_first_paint_focuses_page_and_retries_throttled_raf():
+    cdp = load_script("desktop_cdp")
+
+    # A single throttled instant must not fail the whole guard: bringToFront /
+    # focus emulation is attempted and the two-tick rAF probe is retried
+    # within a bounded budget (still requiring two REAL rAF ticks).
+    fake = _FlakyRafCdp(steady_ticks=2)
+    res = cdp.wait_first_paint(fake, timeout=6.0, poll_s=0.05)
+    assert res["ok"] is True and res["raf_ticks"] == 2
+    assert res["raf_attempts"] >= 2, res
+    assert "Page.bringToFront" in fake.calls, (
+        "wait_first_paint must attempt to foreground the page so rAF is "
+        "not background-throttled")
+
+    # rAF that never reaches two real ticks still fails (no bypass / fake).
+    stuck = _FlakyRafCdp(steady_ticks=1)
+    res2 = cdp.wait_first_paint(stuck, timeout=2.0, poll_s=0.05)
+    assert res2["ok"] is False
+    assert "requestAnimationFrame did not tick twice" in res2["reason"]
+    assert stuck.raf_calls >= 2, "the rAF probe must have been retried"
+
+
+def test_desktop_and_r4_launch_set_raf_friendly_chromium_flags():
+    dsrc = script_source("desktop_cdp")
+    assert "QTWEBENGINE_CHROMIUM_FLAGS" in dsrc
+    for flag in ("--disable-backgrounding-occluded-windows",
+                 "--disable-renderer-backgrounding",
+                 "--disable-background-timer-throttling"):
+        assert flag in dsrc, f"desktop launch missing {flag}"
+    lane_src = script_source("lane_gpu_visual")
+    # R4 launches --desktop directly in lane_gpu_visual too; the flags must be
+    # supplied there (setdefault preserves pre-existing env verbatim).
+    assert "QTWEBENGINE_CHROMIUM_FLAGS" in lane_src
+    assert "--disable-backgrounding-occluded-windows" in lane_src
+
+
+def _idle_clock_factory():
+    """Fake monotonic/sleep pair that advances on sleep (hermetic, no waits)."""
+    state = {"t": 0.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: state["t"],
+        sleep=lambda s: state.__setitem__("t", state["t"] + max(float(s), 0.01)))
+    return state, fake_time
+
+
+def test_tui_wait_idle_prefers_frame_and_never_trusts_blank():
+    lane = load_script("lane_gpu_visual")
+    reads = {"n": 0}
+
+    class _FakeTui:
+        def screen(self, tail=60, timeout=20.0):
+            reads["n"] += 1
+            if reads["n"] <= 3:
+                frame = "[RUNNING] pdc tui (local4b) > "
+                # stale lowercase transcript lines linger forever
+                text = ("running new on Qwen3.5-4B ...\n" + frame)
+            else:
+                frame = "pdc tui (local4b) > composer idle"
+                text = "running new on Qwen3.5-4B ...\n" + frame
+            return {"returncode": 0, "stdout": json.dumps(
+                {"ok": True, "frame": frame, "text": text})}
+
+    class _BlankTui:
+        def screen(self, tail=60, timeout=20.0):
+            return {"returncode": 0, "stdout": json.dumps(
+                {"ok": True, "frame": "", "text": ""})}
+
+    state, fake_time = _idle_clock_factory()
+    real_time = lane.time
+    try:
+        lane.time = fake_time
+        # idle detection prefers the rendered VT frame: stale RUNNING text in
+        # the accumulated history must not block it forever
+        tui = _FakeTui()
+        assert lane._tui_wait_idle(tui, timeout=5.0, poll_s=0.1) is True
+        assert reads["n"] >= 4
+
+        # blank / failed reads are NEVER trusted as idle
+        assert lane._tui_wait_idle(_BlankTui(), timeout=1.0,
+                                   poll_s=0.05) is False
+    finally:
+        lane.time = real_time
+
+
+def test_gp4_stop_undo_waits_for_idle_prompt_before_undo():
+    lane_src = script_source("lane_gpu_visual")
+    i_ctrlc = lane_src.index('tui.key("ctrl-c")')
+    i_idle = lane_src.index("_tui_wait_idle(tui", i_ctrlc)
+    i_undo = lane_src.index('tui.send("/undo"', i_idle)
+    assert i_ctrlc < i_idle < i_undo, (
+        "gp4-inline must wait for the TUI to be genuinely idle (no RUNNING) "
+        "between ctrl-c and the first /undo")
+    lane_mod = load_script("lane_gpu_visual")
+    assert callable(lane_mod._tui_wait_idle)
+    idle_helper = inspect.getsource(lane_mod._tui_wait_idle)
+    assert "[RUNNING]" in idle_helper and "esc/ctrl+c: cancel" in idle_helper
+    assert "monotonic" in idle_helper
+
+
+def test_fast_runner_accepts_and_forwards_prior_wheel(monkeypatch):
+    fr = load_script("fast_runner")
+    captured = {}
+
+    def fake_execute(args):
+        captured["prior_wheel"] = getattr(args, "prior_wheel", "MISSING")
+        return 0, {"ok": True}
+
+    monkeypatch.setattr(fr, "execute_stages", fake_execute)
+    rc = fr.main(["--wheel", "/tmp/candidate.whl", "--stage", "sh",
+                  "--scratch-root", "/tmp/scratch",
+                  "--prior-wheel", "/tmp/prior.whl"])
+    assert rc == 0
+    assert captured["prior_wheel"] == "/tmp/prior.whl"
+
+    # default (no --prior-wheel): empty string, never a crash
+    rc2 = fr.main(["--wheel", "/tmp/candidate.whl", "--stage", "gpu",
+                   "--scratch-root", "/tmp/scratch"])
+    assert rc2 == 0
+    assert captured["prior_wheel"] == ""
+
+
+def test_call_stage_fn_signature_filters_prior_wheel():
+    fr = load_script("fast_runner")
+
+    def stage_without_prior(wheel, scratch_root, *, pdc, python):
+        return {"prior": None}
+
+    def stage_with_prior(wheel, scratch_root, *, pdc, python, prior_wheel=""):
+        return {"prior": prior_wheel}
+
+    kwargs = {"wheel": "w", "scratch_root": "s", "pdc": "p", "python": "p",
+              "prior_wheel": "/tmp/prior.whl"}
+    # stages without a prior_wheel parameter ignore it (signature filtering)
+    assert fr._call_stage_fn(
+        SimpleNamespace(run=stage_without_prior), "run", (), kwargs
+    ) == {"prior": None}
+    # sh_interactive.run accepts and receives it
+    assert fr._call_stage_fn(
+        SimpleNamespace(run=stage_with_prior), "run", (), kwargs
+    ) == {"prior": "/tmp/prior.whl"}

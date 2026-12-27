@@ -1405,6 +1405,10 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
                     evidence_dir=pf_evidence,
                     expected_version=args.expected_version or pf_version,
                     expected_sha256=args.expected_sha256 or pf_sha,
+                    # sh_interactive I05 needs the prior release wheel; stages
+                    # without a prior_wheel parameter ignore it via signature
+                    # filtering in _call_stage_fn.
+                    prior_wheel=str(getattr(args, "prior_wheel", "") or ""),
                 ))
             if not isinstance(res, dict):
                 res = {"ok": bool(res), "cases": []}
@@ -1596,6 +1600,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-free-gb", type=float,
                     default=DEFAULT_MIN_FREE_GB)
     ap.add_argument("--shared-venv", default=None)
+    ap.add_argument("--prior-wheel", default="",
+                    help="previous release .whl for I05 upgrade path "
+                         "(forwarded to stages that accept prior_wheel)")
     ap.add_argument("--run-dir", default=None)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-evidence", action="store_true")

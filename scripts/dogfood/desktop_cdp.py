@@ -247,6 +247,25 @@ def _first_paint_state_js(root_selectors: Sequence[str]) -> str:
     }})()"""
 
 
+def _focus_page(cdp: CDPClient) -> str:
+    """Best-effort foreground/focus emulation so rAF is not throttled.
+
+    QtWebEngine may report the page hidden/occluded (backgrounded window) and
+    throttle ``requestAnimationFrame`` even when readyState/root are ready.
+    ``Page.bringToFront`` (plus focus emulation where supported) nudges the
+    compositor to actually render. Best-effort: failures never block capture,
+    but a message is recorded so callers can see what was attempted."""
+    notes: list[str] = []
+    for method, params in (("Page.bringToFront", {}),
+                           ("Emulation.setFocus", {"focus": True})):
+        try:
+            cdp.call(method, params)
+            notes.append(f"{method}=ok")
+        except Exception as exc:  # noqa: BLE001 - best effort only
+            notes.append(f"{method}={type(exc).__name__}")
+    return "; ".join(notes)
+
+
 def wait_first_paint(cdp: CDPClient, timeout: float = 15.0,
                      root_selectors: Sequence[str] = DEFAULT_FIRST_PAINT_ROOTS,
                      poll_s: float = 0.2) -> dict:
@@ -275,13 +294,30 @@ def wait_first_paint(cdp: CDPClient, timeout: float = 15.0,
                 f"root={state.get('root')!r})")
             return state
         time.sleep(poll_s)
-    try:
-        raf = cdp.eval_js(_RAF_TWO_TICKS_JS) or {}
-        ticks = int(raf.get("raf_ticks") or 0)
-    except Exception as exc:
-        ticks, raf = 0, {"error": str(exc)}
+    # The page may be reported hidden/occluded by the windowing system; try
+    # to bring it to the front so rAF ticks at display rate (v0.9.8 R4).
+    state["focus_attempt"] = _focus_page(cdp)
+    # One instant where the renderer still throttles rAF must not fail the
+    # whole guard: retry the two-tick probe within a bounded budget while
+    # still requiring two REAL rAF ticks (never bypassed / never faked).
+    raf_deadline = min(deadline, time.monotonic()
+                       + max(1.0, min(6.0, float(timeout))))
+    attempt = 0
+    ticks = 0
+    raf: dict = {}
+    while True:
+        attempt += 1
+        try:
+            raf = cdp.eval_js(_RAF_TWO_TICKS_JS) or {}
+            ticks = int(raf.get("raf_ticks") or 0)
+        except Exception as exc:
+            ticks, raf = 0, {"error": str(exc)}
+        if ticks >= 2 or time.monotonic() >= raf_deadline:
+            break
+        time.sleep(max(poll_s, 0.3))
     state["raf_ticks"] = ticks
     state["raf_detail"] = raf
+    state["raf_attempts"] = attempt
     state["ok"] = ticks >= 2
     state["reason"] = ("" if ticks >= 2 else
                        "requestAnimationFrame did not tick twice")
@@ -466,6 +502,14 @@ def _locate(cdp: CDPClient, selector: str = "", text: str = "") -> dict:
 def _cmd_launch(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     env["QTWEBENGINE_REMOTE_DEBUGGING"] = str(args.cdp_port)
+    # Keep the native shell foregrounded so requestAnimationFrame is not
+    # throttled by backgrounding/occlusion (v0.9.8 R4 first-paint lesson).
+    # Preserve any pre-existing flags verbatim; only fill in when absent.
+    env.setdefault(
+        "QTWEBENGINE_CHROMIUM_FLAGS",
+        "--disable-backgrounding-occluded-windows "
+        "--disable-renderer-backgrounding "
+        "--disable-background-timer-throttling")
     if args.xdg_config:
         env["XDG_CONFIG_HOME"] = args.xdg_config
     if args.xdg_state:
