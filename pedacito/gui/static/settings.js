@@ -12,6 +12,7 @@ import {
   profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
+  catalogSection,
 } from './views/settings_providers.js';
 import {
   MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
@@ -94,6 +95,9 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
                msg: '' };
   var UPD = { data: null, loaded: false, busy: false, err: '' };
   var DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
+  // WP-9806B: signed out-of-band model catalog panel state (Updates tab).
+  var CAT = { data: null, loaded: false, busy: '', err: '', note: '',
+              preview: null, pinRev: '' };
   var liveCalFingerprint = null, liveCalJob = '', liveSettingsBusy = false,
       liveSettingsAgain = false;
   var SETTINGS_LOAD_TIMEOUT_MS = 15000;
@@ -198,6 +202,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
     liveCalJob = '';
     UPD = { data: null, loaded: false, busy: false, err: '' };
     DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
+    CAT = { data: null, loaded: false, busy: '', err: '', note: '',
+            preview: null, pinRev: '' };
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
     if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
     X.body = X.modal.body;
@@ -1609,7 +1615,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
             h('div', { class: 'small-text', text: info.instructions }))
         : null,
       UPD.err ? h('div', { class: 'note-box err', text: UPD.err }) : null,
-      renderDepsSection(DEPS, render));
+      renderDepsSection(DEPS, render),
+      catalogSection(CAT, render));
   }
   function allTab() {
     var f = file();

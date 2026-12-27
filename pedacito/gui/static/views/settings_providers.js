@@ -1911,6 +1911,286 @@ function checkedAtText(sec) {
   catch (e) { return ''; }
 }
 
+// ----- signed out-of-band model catalog (WP-9806B) ----------------------------
+// Status + lifecycle controls for the signed model catalog feed. The only call
+// made on its own is the local status GET when the panel first renders; Check,
+// Preview, Apply, Pin, Import and Rollback always need an explicit click, and
+// the server refuses every network action while offline mode is on.
+function catalogDiffLine(j) {
+  const n = (k) => (j && typeof j[k] === 'number' ? j[k] : 0);
+  return [
+    t('settings.catalog.diff_added', { n: n('added') }, n('added') + ' added'),
+    t('settings.catalog.diff_changed', { n: n('changed') }, n('changed') + ' changed'),
+    t('settings.catalog.diff_removed', { n: n('removed') }, n('removed') + ' removed'),
+    t('settings.catalog.diff_aliases', { n: n('aliases_retired') },
+      n('aliases_retired') + ' aliases retired'),
+    t('settings.catalog.diff_pricing', { n: n('pricing_changes') },
+      n('pricing_changes') + ' pricing updates'),
+  ].join(' \u00b7 ');
+}
+
+function catalogResultNote(action, j) {
+  const rev = (j && (j.to_revision || j.revision
+    || (j.active && j.active.revision))) || '';
+  if (action === 'preview') {
+    return t('settings.catalog.ok_preview', null,
+      'Preview ready \u2014 review the diff below before applying.');
+  }
+  if (action === 'apply') {
+    return t('settings.catalog.ok_apply', { rev: rev || '?' },
+      'Catalog applied \u2014 now at revision ' + (rev || '?') + '.');
+  }
+  if (action === 'pin') {
+    return t('settings.catalog.ok_pin', { rev: rev || '?' },
+      'Pinned to revision ' + (rev || '?') + '.');
+  }
+  if (action === 'import') {
+    return t('settings.catalog.ok_import', { rev: rev || '?' },
+      'Signed bundle imported \u2014 now at revision ' + (rev || '?') + '.');
+  }
+  if (action === 'rollback') {
+    return t('settings.catalog.ok_rollback', { rev: rev || '?' },
+      'Rolled back to revision ' + (rev || '?') + '.');
+  }
+  if (action === 'check' && j && typeof j.detail === 'string' && j.detail) {
+    return j.detail;
+  }
+  return t('settings.catalog.ok_check', null, 'Check finished.');
+}
+
+function loadCatalogStatus(CAT, render) {
+  if (CAT.busy) return;
+  CAT.busy = 'status';
+  PDC.api('/api/models/catalog').then((j) => {
+    CAT.busy = '';
+    CAT.loaded = true;
+    if (j && j.ok !== false) { CAT.data = j; CAT.err = ''; }
+    else {
+      CAT.err = (j && (j.error || j.detail))
+        || t('settings.catalog.status_failed', null,
+          'Could not read the model catalog status.');
+    }
+    render();
+  }, () => {
+    CAT.busy = '';
+    CAT.loaded = true;
+    CAT.err = t('settings.catalog.server_silent', null,
+      'The GUI server did not answer.');
+    render();
+  });
+}
+
+function catalogAction(CAT, action, extra, render) {
+  if (CAT.busy) return;
+  CAT.busy = action;
+  CAT.err = '';
+  CAT.note = '';
+  const body = Object.assign({ action: action }, extra || {});
+  PDC.api('/api/models/catalog', body).then((j) => {
+    CAT.busy = '';
+    CAT.loaded = true;
+    if (!j || j.ok === false) {
+      CAT.err = (j && (j.error || j.detail))
+        || t('settings.catalog.action_failed', null,
+          'The catalog action failed.');
+    } else {
+      CAT.note = catalogResultNote(action, j);
+      CAT.preview = (action === 'preview') ? j : null;
+      // The active revision may have moved: re-read the local status.
+      CAT.loaded = false;
+    }
+    render();
+  }, () => {
+    CAT.busy = '';
+    CAT.loaded = false;
+    CAT.err = t('settings.catalog.server_silent', null,
+      'The GUI server did not answer.');
+    render();
+  });
+}
+
+function catalogActionBtn(CAT, action, render) {
+  const busyHere = CAT.busy === action;
+  const label = busyHere
+    ? t('settings.catalog.busy_' + action, null, 'Working\u2026')
+    : t('settings.catalog.btn_' + action, null, action);
+  const go = () => { catalogAction(CAT, action, null, render); };
+  if (action === 'apply') {
+    return h('button', {
+      class: 'small primary', text: label, disabled: !!CAT.busy,
+      title: t('settings.catalog.btn_apply_title', null,
+        'activate the checked catalog snapshot (preview first to see the diff)'),
+      onclick: () => {
+        const rev = (CAT.preview && CAT.preview.to_revision) || '';
+        const msg = t('settings.catalog.confirm_apply', { rev: rev || '' },
+          'Apply the checked catalog revision now? Preview first if you have not seen the diff.');
+        PDC.confirm(msg, label, true).then((ok) => { if (ok) go(); });
+      },
+    });
+  }
+  if (action === 'rollback') {
+    return h('button', {
+      class: 'small danger', text: label, disabled: !!CAT.busy,
+      title: t('settings.catalog.btn_rollback_title', null,
+        'restore the last-known-good snapshot'),
+      onclick: () => {
+        const msg = t('settings.catalog.confirm_rollback', null,
+          'Roll back to the last-known-good catalog snapshot?');
+        PDC.confirm(msg, label, true).then((ok) => { if (ok) go(); });
+      },
+    });
+  }
+  return h('button', {
+    class: 'small', text: label, disabled: !!CAT.busy,
+    title: t('settings.catalog.btn_' + action + '_title', null, ''),
+    onclick: go,
+  });
+}
+
+function catalogSection(CAT, render) {
+  if (!CAT.loaded && !CAT.busy) loadCatalogStatus(CAT, render);
+  const d = CAT.data || {};
+  const active = d.active || {};
+  const box = h('div', { style: 'margin-top:16px' });
+  box.appendChild(h('div', { class: 'note-box' },
+    h('b', { text: t('settings.catalog.title', null, 'Model catalog') }),
+    h('div', {
+      class: 'small-text',
+      text: t('settings.catalog.help', null,
+        'Signed, out-of-band catalog snapshots update model context and pricing metadata between releases. Nothing is fetched unless you click Check, and every network action is refused while offline mode is on. Use Import to install a signed .json bundle by hand.'),
+    })));
+  if (CAT.busy === 'status') {
+    box.appendChild(h('div', { class: 'tip',
+      text: t('settings.catalog.busy_status', null, 'Loading status\u2026') }));
+  } else if (CAT.loaded && d.ok !== false) {
+    const verified = String(active.verified_at || '').trim();
+    const pinned = !d.pinned
+      ? t('settings.catalog.not_pinned', null, 'not pinned')
+      : (typeof d.pinned === 'string'
+        ? d.pinned : String(d.pinned.revision || ''));
+    box.appendChild(h('div', { class: 'form', style: 'margin-top:10px' },
+      h('label', { text: t('settings.catalog.revision', null, 'Revision') }),
+      h('div', { class: 'mono', text: active.revision || '\u2014' }),
+      h('label', { text: t('settings.catalog.effective', null, 'Effective') }),
+      h('div', { class: 'mono', text: active.effective_date || '\u2014' }),
+      h('label', { text: t('settings.catalog.verified', null, 'Verified') }),
+      h('div', { class: 'mono small-text', text: verified ? verified.slice(0, 10) : '\u2014' }),
+      h('label', { text: t('settings.catalog.source', null, 'Source') }),
+      h('div', { class: 'small-text', text: active.source || '\u2014' }),
+      h('label', { text: t('settings.catalog.entries', null, 'Entries') }),
+      h('div', { class: 'mono',
+        text: active.entry_count == null ? '\u2014' : PDC.fmtInt(active.entry_count) }),
+      h('label', { text: t('settings.catalog.pinned', null, 'Pinned') }),
+      h('div', { class: 'mono', text: pinned })));
+    if (d.cache_path || d.lkg_path) {
+      box.appendChild(h('div', {
+        class: 'muted small-text mono',
+        style: 'margin-top:6px;overflow-wrap:anywhere',
+        text: (d.cache_path
+          ? t('settings.catalog.cache_path', null, 'Cache') + ': ' + d.cache_path : '')
+          + (d.lkg_path
+            ? (d.cache_path ? ' \u00b7 ' : '')
+              + t('settings.catalog.lkg_path', null, 'Last-known-good')
+              + ': ' + d.lkg_path : ''),
+      }));
+    }
+    if (d.last_error) {
+      box.appendChild(h('div', { class: 'note-box err', style: 'margin-top:10px' },
+        h('div', {
+          class: 'small-text',
+          text: t('settings.catalog.last_error', null, 'Last error') + ': '
+            + d.last_error,
+        })));
+    }
+  }
+  const pinInput = h('input', {
+    type: 'text', class: 'small mono', value: CAT.pinRev, disabled: !!CAT.busy,
+    placeholder: t('settings.catalog.pin_ph', null, 'revision to pin'),
+    title: t('settings.catalog.pin_title', null,
+      'revision id to keep, even when a newer snapshot arrives'),
+    autocomplete: 'off', spellcheck: false, style: 'min-width:14em',
+  });
+  pinInput.addEventListener('input', () => { CAT.pinRev = pinInput.value; });
+  const fileInput = h('input', {
+    type: 'file', accept: '.json,application/json', style: 'display:none',
+  });
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files && fileInput.files[0];
+    fileInput.value = '';
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const txt = String(reader.result || '');
+      if (!txt.trim()) {
+        CAT.err = t('settings.catalog.import_empty', null,
+          'The selected file is empty.');
+        render();
+        return;
+      }
+      catalogAction(CAT, 'import', { bundle_text: txt }, render);
+    };
+    reader.onerror = () => {
+      CAT.err = t('settings.catalog.import_read_failed', null,
+        'Could not read the selected file.');
+      render();
+    };
+    reader.readAsText(f);
+  });
+  const pinGo = () => {
+    const rev = String(CAT.pinRev || '').trim();
+    if (rev) catalogAction(CAT, 'pin', { revision: rev }, render);
+  };
+  pinInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); pinGo(); }
+  });
+  box.appendChild(h('div', { class: 'row', style: 'margin-top:12px;gap:6px;flex-wrap:wrap' },
+    catalogActionBtn(CAT, 'check', render),
+    catalogActionBtn(CAT, 'preview', render),
+    catalogActionBtn(CAT, 'apply', render),
+    catalogActionBtn(CAT, 'rollback', render),
+    fileInput,
+    h('button', {
+      class: 'small', disabled: !!CAT.busy,
+      text: t('settings.catalog.btn_import', null, 'Import file\u2026'),
+      title: t('settings.catalog.btn_import_title', null,
+        'read a signed .json bundle from disk (works offline)'),
+      onclick: () => { try { fileInput.click(); } catch (e) {} },
+    }),
+    pinInput,
+    h('button', {
+      class: 'small', disabled: !!CAT.busy || !String(CAT.pinRev || '').trim(),
+      text: t('settings.catalog.btn_pin', null, 'Pin'),
+      title: t('settings.catalog.btn_pin_title', null,
+        'keep this revision even when a newer snapshot arrives'),
+      onclick: pinGo,
+    })));
+  if (CAT.preview) {
+    const p = CAT.preview;
+    box.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
+      h('b', { text: t('settings.catalog.preview_title', null, 'Preview') }),
+      h('div', { class: 'small-text mono', style: 'margin-top:4px',
+        text: (p.from_revision || '?') + ' \u2192 ' + (p.to_revision || '?') }),
+      h('div', { class: 'small-text', style: 'margin-top:4px',
+        text: catalogDiffLine(p) }),
+      typeof p.summary === 'string' && p.summary
+        ? h('pre', { class: 'mono small-text',
+            style: 'margin:6px 0 0;max-height:160px;overflow:auto',
+            text: p.summary })
+        : null));
+  }
+  if (CAT.note) {
+    box.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px',
+      text: CAT.note }));
+  }
+  if (CAT.err) {
+    box.appendChild(h('div', {
+      class: 'note-box err', role: 'alert', style: 'margin-top:10px',
+      text: CAT.err,
+    }));
+  }
+  return box;
+}
+
 function loadDeps(DEPS, render) {
   if (DEPS.busy) return;
   DEPS.busy = true;
@@ -2158,4 +2438,5 @@ export {
   fmtRate, rateSourceLabel, rateProvenanceTitle,
   PRICE_KEYS, ratePillCtx, pricingRatesSection, hostedPriceCell,
   hcImportStamp, hcImportList,
+  loadCatalogStatus, catalogAction, catalogSection,
 };
