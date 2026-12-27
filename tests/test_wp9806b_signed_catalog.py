@@ -635,17 +635,30 @@ def test_billing_explicit_long_context_overrides_preserved(iso_xdg):
     assert rates.input_per_mtok == 0.45
     assert rates.output_per_mtok == 1.80
     assert rates.cached_per_mtok == 0.009
+    # explicit threshold + multiplier ALSO applies on explicit BASE prices:
+    # the multipliers scale the user's own rates (0.9 x 3 = 2.70,
+    # 3.0 x 3 = 9.00); neither the catalog tier nor the catalog base leaks in
+    cfg2 = _hosted_cfg_at(DS_URL, "deepseek-flash")
+    cfg2.price_input_per_mtok = 0.9
+    cfg2.price_output_per_mtok = 3.0
+    cfg2.sources["price_input_per_mtok"] = "profile 'p' (explicit)"
+    cfg2.sources["price_output_per_mtok"] = "profile 'p' (explicit)"
+    cfg2.price_long_context_threshold = 1000
+    cfg2.price_long_context_input_multiplier = 3.0
+    cfg2.price_long_context_output_multiplier = 3.0
+    rates2 = billing.resolve_rates(cfg2, wire_model="deepseek-flash",
+                                   endpoint=DS_URL, prompt_tokens=100000)
+    assert rates2.input_per_mtok == 2.70
+    assert rates2.output_per_mtok == 9.00
+    assert rates2.rate_source == "profile 'p' (explicit)"
 
 
-def test_billing_explicit_price_with_catalog_tier_current_behavior(iso_xdg):
-    # FINDING (Slice 5C follow-up review; billing.py owner): when a prompt
-    # crosses a signed catalog tier threshold, the tier's ABSOLUTE rates
-    # replace an explicit user price_* override even though rate_source still
-    # labels the quote "explicit" (0.9 -> 0.30 here). The catalog-apply
-    # lifecycle never touches config files (covered above), but resolve_rates
-    # precedence looks wrong: an explicit user price should not be silently
-    # replaced by a catalog tier. Reported; invert this test once billing
-    # restores explicit-overrides-win precedence.
+def test_billing_explicit_price_override_wins_over_catalog_tier(iso_xdg):
+    # WP-9806B 5A billing fix (497f12f6): catalog-sourced long-context tiers
+    # never replace an explicit base price override (price_input/output).
+    # The explicit 0.9/3.0 rates survive the 100k-token prompt that crosses
+    # the signed deepseek-flash tier (0.30/1.20/0.06); rate_source stays
+    # explicit and no catalog cache-read rate leaks in.
     cfg = _hosted_cfg_at(DS_URL, "deepseek-flash")
     cfg.price_input_per_mtok = 0.9
     cfg.price_output_per_mtok = 3.0
@@ -653,11 +666,20 @@ def test_billing_explicit_price_with_catalog_tier_current_behavior(iso_xdg):
     cfg.sources["price_output_per_mtok"] = "profile 'p' (explicit)"
     rates = billing.resolve_rates(cfg, wire_model="deepseek-flash",
                                   endpoint=DS_URL, prompt_tokens=100000)
+    assert rates.price_status == billing.PRICE_STATUS_KNOWN
     assert rates.rate_source == "profile 'p' (explicit)"
-    # CURRENT (questionable) behavior: the catalog tier replaces the override
-    assert rates.input_per_mtok == 0.30
-    assert rates.output_per_mtok == 1.20
-    assert rates.cached_per_mtok == 0.06
+    assert rates.input_per_mtok == 0.9
+    assert rates.output_per_mtok == 3.0
+    # the catalog tier's absolute rates are NOT applied over the override
+    assert rates.input_per_mtok != 0.30
+    assert rates.output_per_mtok != 1.20
+    assert rates.cached_per_mtok is None
+    # below the threshold the explicit base persists too
+    low = billing.resolve_rates(cfg, wire_model="deepseek-flash",
+                                endpoint=DS_URL, prompt_tokens=1000)
+    assert low.input_per_mtok == 0.9
+    assert low.output_per_mtok == 3.0
+    assert low.rate_source == "profile 'p' (explicit)"
 
 
 @pytest.mark.parametrize("url", [
