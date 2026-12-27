@@ -421,13 +421,20 @@ def _cmd_models_update_catalog(args) -> int:
               file=sys.stderr)
         return 1
     source = res.get("source") or "models.dev"
-    if res.get("fallback"):
+    if res.get("fallback") and (source == "signed_catalog"
+                                or res.get("signed_catalog")):
+        print(f"Using the bundled signed model catalog "
+              f"({res.get('count', 0)} models, revision="
+              f"{res.get('revision', '-')}, source={source}) -> "
+              f"{res.get('path', '')}")
+    elif res.get("fallback"):
         print(f"Wrote the bundled offline catalog fallback "
               f"({res.get('count', 0)} models, source={source}) -> "
               f"{res.get('path', '')}")
     elif res.get("cached"):
         print(f"Using the existing catalog cache "
-              f"({res.get('count', 0)} models, offline) -> {res.get('path', '')}")
+              f"({res.get('count', 0)} models, offline, source={source}) -> "
+              f"{res.get('path', '')}")
     else:
         print(f"Refreshed model catalog ({res.get('count', 0)} models, "
               f"source={source}) -> {res.get('path', '')}")

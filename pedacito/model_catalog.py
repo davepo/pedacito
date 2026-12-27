@@ -39,6 +39,7 @@ CACHE_NAME = "model_catalog.json"
 # WP-9806B: signed schema-v2 model catalog snapshots/bundles.
 SCHEMA_VERSION = 2
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+MAX_SIGNATURE_BYTES = 8 * 1024
 LKG_NAME = "model_catalog.lkg.json"
 PIN_NAME = "model_catalog.pin.json"
 BUNDLED_SNAPSHOT_NAME = "model_catalog.v2.json"
@@ -342,9 +343,22 @@ def _read_cache_file_payload(now: float | None = None, *,
         return None
     if _looks_like_v2_envelope(data):
         res = _verify_bundle_obj(data, now=now)
-        if not res.get("ok"):
-            return None
-        return _cache_payload_from_verified(res, now=now, active_kind="cache")
+        if res.get("ok"):
+            return _cache_payload_from_verified(res, now=now, active_kind="cache")
+        pinned, _err = _read_pin_state()
+        if pinned is not None:
+            known = _known_snapshot_for_revision(pinned, now=now)
+            if known is not None:
+                return _cache_payload_from_verified(
+                    known["verified"], now=now, active_kind="pinned")
+        return None
+    pinned, _err = _read_pin_state()
+    if pinned is not None:
+        known = _known_snapshot_for_revision(pinned, now=now)
+        if known is not None:
+            return _cache_payload_from_verified(
+                known["verified"], now=now, active_kind="pinned")
+        return None
     return _cache_from_v1(data, now, allow_stale)
 
 
@@ -359,6 +373,7 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
     fresh installs fall back to the bundled signed snapshot.
     """
     now = time.time() if now is None else now
+    pinned, _pin_err = _read_pin_state()
     try:
         cpath = cache_path()
         if cpath.stat().st_size > MAX_BUNDLE_BYTES:
@@ -367,25 +382,38 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
             raw = cpath.read_text(encoding="utf-8")
     except OSError:
         raw = None
+    data = None
     if raw is not None:
         try:
             data = json.loads(raw)
         except ValueError:
             data = None
-        if isinstance(data, dict):
-            if _looks_like_v2_envelope(data):
-                res = _verify_bundle_obj(data, now=now)
-                if res.get("ok"):
-                    return _cache_payload_from_verified(
-                        res, now=now, active_kind="cache")
-                # Tampered/expired active cache: try the verified LKG, then
-                # the shipped signed bundle; never trust the bad bytes.
-                lkg = _read_signed_file(lkg_path(), now=now)
-                if lkg is not None:
-                    return _cache_payload_from_verified(
-                        lkg, now=now, active_kind="last_known_good")
-                return _bundled_cache(now=now)
-            return _cache_from_v1(data, now, allow_stale)
+    if pinned is not None:
+        if (isinstance(data, dict) and _looks_like_v2_envelope(data)):
+            res = _verify_bundle_obj(data, now=now)
+            if res.get("ok") and (
+                    res.get("catalog") or {}).get("revision") == pinned:
+                return _cache_payload_from_verified(
+                    res, now=now, active_kind="cache")
+        known = _known_snapshot_for_revision(pinned, now=now)
+        if known is not None:
+            return _cache_payload_from_verified(
+                known["verified"], now=now, active_kind="pinned")
+        return None
+    if isinstance(data, dict):
+        if _looks_like_v2_envelope(data):
+            res = _verify_bundle_obj(data, now=now)
+            if res.get("ok"):
+                return _cache_payload_from_verified(
+                    res, now=now, active_kind="cache")
+            # Tampered/expired active cache: try the verified LKG, then
+            # the shipped signed bundle; never trust the bad bytes.
+            lkg = _read_signed_file(lkg_path(), now=now)
+            if lkg is not None:
+                return _cache_payload_from_verified(
+                    lkg, now=now, active_kind="last_known_good")
+            return _bundled_cache(now=now)
+        return _cache_from_v1(data, now, allow_stale)
     # No active cache file: use a verified LKG if present, else the shipped
     # bundled signed snapshot (so air-gapped installs see bundled models).
     lkg = _read_signed_file(lkg_path(), now=now)
@@ -396,9 +424,19 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
 
 
 def write_cache(index: dict, now: float | None = None, *,
-                source: str = "models.dev") -> None:
-    """Best-effort atomic write of the parsed index to ``model_catalog.json``."""
+                source: str = "models.dev") -> dict:
+    """Best-effort atomic write of the legacy v1 index to ``model_catalog.json``.
+
+    Refuses to overwrite a valid signed v2 snapshot or a pinned catalog so an
+    unsigned models.dev/fallback refresh can never downgrade signed pricing.
+    Returns a small result dict (``ok``/``written``/``detail``/``error``).
+    """
     now = time.time() if now is None else now
+    blocked = _unsigned_cache_block_reason(now=now)
+    if blocked:
+        detail, error = blocked
+        return {"ok": False, "written": False, "detail": detail,
+                "error": error, "path": str(cache_path())}
     payload = {
         "version": 1,
         "fetched_at": float(now),
@@ -410,8 +448,10 @@ def write_cache(index: dict, now: float | None = None, *,
             cache_path(),
             json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        return {"ok": False, "written": False, "path": str(cache_path()),
+                "error": f"cannot write catalog cache: {exc}"}
+    return {"ok": True, "written": True, "path": str(cache_path())}
 
 
 def _fetch_payload(url: str = CATALOG_URL, timeout: float = FETCH_TIMEOUT):
@@ -445,6 +485,17 @@ def refresh_catalog(
             "refreshed": False,
             "cached": False,
             "detail": "offline",
+            "path": str(cache_path()),
+        }
+    blocked = _unsigned_cache_block_reason(now=time.time())
+    if blocked:
+        detail, error = blocked
+        return {
+            "ok": False,
+            "refreshed": False,
+            "cached": False,
+            "detail": detail,
+            "error": error,
             "path": str(cache_path()),
         }
     if not force:
@@ -491,7 +542,16 @@ def refresh_catalog(
 
     index = parse_models_dev(payload)
     now = time.time()
-    write_cache(index, now=now)
+    written = write_cache(index, now=now)
+    if isinstance(written, dict) and not written.get("ok", True):
+        return {
+            "ok": False,
+            "refreshed": False,
+            "cached": False,
+            "detail": written.get("detail") or "write_refused",
+            "error": written.get("error") or "unsigned catalog write refused",
+            "path": str(cache_path()),
+        }
     return {
         "ok": True,
         "refreshed": True,
@@ -707,21 +767,49 @@ def update_catalog(cfg=None, *, force: bool = False,
 
     stale = _read_cache_file_payload(allow_stale=True)
     if stale is not None and stale.get("index"):
-        out = dict(res)
+        out = {k: v for k, v in res.items() if k != "error"}
         out.update({"ok": True, "cached": True, "offline": True,
                     "count": len(stale["index"]),
                     "fetched_at": stale["fetched_at"],
                     "source": stale.get("source") or "models.dev",
                     "path": str(cache_path())})
+        if stale.get("source") == "signed_catalog":
+            out["signed_catalog"] = True
+            out.setdefault("revision", stale.get("revision"))
+            if res.get("detail"):
+                out["detail"] = res.get("detail")
         return out
 
-    index = offline_fallback_index()
     now = time.time()
-    write_cache(index, now=now, source="offline-fallback")
+    bundled = _read_bundled_verified(now=now)
+    if bundled.get("ok"):
+        catalog = bundled.get("catalog") or {}
+        index = bundled.get("index") or {}
+        out = {k: v for k, v in res.items() if k != "error"}
+        out.update({
+            "ok": True,
+            "cached": False,
+            "offline": True,
+            "fallback": True,
+            "signed_catalog": True,
+            "count": len(index),
+            "fetched_at": now,
+            "source": "signed_catalog",
+            "revision": catalog.get("revision"),
+            "effective_date": catalog.get("effective_date") or "",
+            "path": str(cache_path()),
+        })
+        if res.get("detail"):
+            out["detail"] = res.get("detail")
+        return out
+    index = offline_fallback_index()
+    written = write_cache(index, now=now, source="offline-fallback")
     out = dict(res)
     out.update({"ok": True, "cached": False, "offline": True, "fallback": True,
                 "count": len(index), "fetched_at": now,
                 "source": "offline-fallback", "path": str(cache_path())})
+    if isinstance(written, dict) and not written.get("ok", True):
+        out["unsigned_write_refused"] = True
     return out
 
 
@@ -1059,6 +1147,10 @@ def _verify_signature(envelope: dict) -> tuple[bool, str, dict]:
         sig_bytes = base64.b64decode(value, validate=True)
     except Exception:
         return False, "invalid signature encoding", {}
+    if algorithm == "ed25519" and len(sig_bytes) != 64:
+        return False, "invalid signature length", {}
+    if algorithm == "hmac-sha256" and len(sig_bytes) != 32:
+        return False, "invalid signature length", {}
     if algorithm == "ed25519":
         keys = dict(_PINNED_PUBLIC_KEYS)
         keys.update(_TEST_ED25519_KEYS)
@@ -1129,6 +1221,11 @@ def _normalize_tiers(raw_tiers) -> tuple[list[dict], bool]:
     for raw in raw_tiers:
         if not isinstance(raw, dict):
             return [], False
+        unknown = set(raw) - _TIER_ALLOWED_KEYS
+        if unknown:
+            raise _CatalogError(
+                f"unknown long-context tier key: "
+                f"{sorted(str(k) for k in unknown)[0]}")
         threshold = None
         for key in ("threshold_tokens", "min_tokens", "from_tokens",
                     "context_threshold"):
@@ -1168,6 +1265,10 @@ def _normalize_pricing(raw_pricing, entry: dict) -> dict:
         return {"status": "invalid", "verified": False,
                 "currency": "USD", "unit": "per_mtok",
                 "long_context_tiers": []}
+    unknown = set(raw_pricing) - _PRICING_ALLOWED_KEYS
+    if unknown:
+        raise _CatalogError(
+            f"unknown pricing key: {sorted(str(k) for k in unknown)[0]}")
     status = str(raw_pricing.get("status") or status_hint or "absent")
     status = status.strip().lower()
     if status not in _PRICING_STATUSES:
@@ -1219,6 +1320,10 @@ def _normalize_entry(raw: dict, *, default_effective: str,
                      default_verified: str) -> dict:
     if not isinstance(raw, dict):
         raise _CatalogError("catalog entry must be an object")
+    unknown = set(raw) - _ENTRY_ALLOWED_KEYS
+    if unknown:
+        raise _CatalogError(
+            f"unknown entry key: {sorted(str(k) for k in unknown)[0]}")
     provider = str(raw.get("provider") or "").strip().lower()
     model_id = str(raw.get("model_id") or "").strip()
     if not provider:
@@ -1282,8 +1387,13 @@ def _normalize_entry(raw: dict, *, default_effective: str,
 def _normalize_catalog_or_raise(catalog: dict, *, now=None) -> dict:
     if not isinstance(catalog, dict):
         raise _CatalogError("catalog must be an object")
-    if catalog.get("schema_version") != SCHEMA_VERSION:
-        raise _CatalogError("catalog schema_version must be 2")
+    unknown = set(catalog) - _CATALOG_ALLOWED_KEYS
+    if unknown:
+        raise _CatalogError(
+            f"unknown catalog key: {sorted(str(k) for k in unknown)[0]}")
+    if type(catalog.get("schema_version")) is not int \
+            or catalog.get("schema_version") != SCHEMA_VERSION:
+        raise _CatalogError("catalog schema_version must be integer 2")
     revision = _as_int_positive(catalog.get("revision"), "catalog revision")
     effective_date = str(catalog.get("effective_date") or "").strip()
     verified_at = str(catalog.get("verified_at") or "").strip()
@@ -1369,37 +1479,81 @@ def _record_from_entry(entry: dict) -> dict:
 
 
 def _build_index_from_catalog(catalog: dict) -> dict[str, dict]:
-    index: dict[str, dict] = {}
-    alias_owners: dict[str, str] = {}
+    """Build the lookup index with strict canonical/alias collision checks.
+
+    Alias ownership is seeded from every canonical ``provider|model_id`` row
+    (including provider aliases such as google/google-vertex/gemini) before
+    any alias is inserted. Aliases colliding with a canonical key or another
+    alias are refused. Endpoint-host fallback rows use ``setdefault`` so
+    endpoint metadata can never hijack a canonical provider row.
+    """
+    prepared: list[dict] = []
+    canonical_keys: set[str] = set()
+    canonical_owners: dict[str, str] = {}
     for entry in catalog.get("entries") or []:
         rec = _record_from_entry(entry)
         provider = str(entry.get("provider") or "").lower()
         model_norm = normalize_model_id(entry.get("model_id") or "")
         if not provider or not model_norm:
             continue
-        key = f"{provider}|{model_norm}"
+        owner_key = f"{provider}|{model_norm}"
         providers_for_entry = [provider]
         for extra in _PROVIDER_INDEX_ALIASES.get(provider, ()):
             if extra not in providers_for_entry:
                 providers_for_entry.append(extra)
-        endpoint_host = _host(entry.get("endpoint") or "")
-        if endpoint_host and endpoint_host not in providers_for_entry:
-            providers_for_entry.append(endpoint_host)
         for prov in providers_for_entry:
-            index[f"{prov}|{model_norm}"] = dict(rec)
-        for alias in entry.get("aliases") or []:
+            canonical = f"{prov}|{model_norm}"
+            if canonical in canonical_owners and canonical_owners[canonical] != owner_key:
+                raise _CatalogError(f"conflicting catalog entry: {canonical}")
+            canonical_owners[canonical] = owner_key
+            canonical_keys.add(canonical)
+        endpoint_host = _host(entry.get("endpoint") or "")
+        prepared.append({
+            "entry": entry, "rec": rec, "provider": provider,
+            "model_norm": model_norm, "owner_key": owner_key,
+            "providers": providers_for_entry,
+            "endpoint_host": endpoint_host,
+        })
+
+    index: dict[str, dict] = {}
+    alias_owners: dict[str, str] = {}
+    for item in prepared:
+        rec = item["rec"]
+        for prov in item["providers"]:
+            key = f"{prov}|{item['model_norm']}"
+            index[key] = dict(rec)
+
+    for item in prepared:
+        rec = item["rec"]
+        provider = item["provider"]
+        owner_key = item["owner_key"]
+        providers_for_entry = item["providers"]
+        endpoint_host = item["endpoint_host"]
+        for alias in item["entry"].get("aliases") or []:
             alias_norm = normalize_model_id(alias)
             if not alias_norm:
                 continue
-            alias_key = f"{provider}|{alias_norm}"
-            owner = alias_owners.get(alias_key)
-            if owner is not None and owner != key:
-                raise _CatalogError(f"conflicting catalog alias: {alias_key}")
-            alias_owners[alias_key] = key
+            base_alias_key = f"{provider}|{alias_norm}"
             for prov in providers_for_entry:
-                index[f"{prov}|{alias_norm}"] = dict(rec)
+                alias_key = f"{prov}|{alias_norm}"
+                if alias_key in canonical_keys:
+                    raise _CatalogError(
+                        f"catalog alias collides with canonical key: {alias_key}")
+                prev_owner = alias_owners.get(alias_key)
+                if prev_owner is not None and prev_owner != owner_key:
+                    raise _CatalogError(
+                        f"conflicting catalog alias: {alias_key}")
+                alias_owners[alias_key] = owner_key
+                index[alias_key] = dict(rec)
+            if endpoint_host:
+                host_alias_key = f"{endpoint_host}|{alias_norm}"
+                if host_alias_key not in canonical_keys:
+                    index.setdefault(host_alias_key, dict(rec))
+        if endpoint_host:
+            host_key = f"{endpoint_host}|{item['model_norm']}"
+            if host_key not in canonical_keys:
+                index.setdefault(host_key, dict(rec))
     return index
-
 
 def _catalog_digest(catalog: dict) -> str:
     try:
@@ -1416,6 +1570,45 @@ def _looks_like_v2_envelope(data) -> bool:
                  or "catalog" in data or "signature" in data))
 
 
+def _unsigned_cache_block_reason(now=None) -> tuple[str, str] | None:
+    """Return ``(detail, error)`` when an unsigned v1 cache write must be
+    refused because the active catalog is signed/pinned, else ``None``."""
+    try:
+        if pin_path().is_file():
+            return (
+                "signed_catalog_protected",
+                f"refusing unsigned catalog overwrite: revision pin exists "
+                f"at {pin_path()}",
+            )
+    except OSError:
+        pass
+    cpath = cache_path()
+    try:
+        if not cpath.is_file():
+            return None
+        if cpath.stat().st_size > MAX_BUNDLE_BYTES:
+            return None
+        data = json.loads(cpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not _looks_like_v2_envelope(data):
+        return None
+    res = _verify_bundle_obj(data, now=now)
+    if res.get("ok"):
+        return (
+            "signed_catalog_protected",
+            "refusing unsigned catalog overwrite: active signed v2 "
+            "snapshot would be downgraded",
+        )
+    # Even a corrupt/tampered v2 envelope must not silently become unsigned:
+    # LKG/bundled recovery remains signed.
+    return (
+        "signed_catalog_protected",
+        "refusing unsigned catalog overwrite: signed v2 catalog envelope "
+        "is present",
+    )
+
+
 def _verify_bundle_obj(data, *, now=None) -> dict:
     try:
         if not isinstance(data, dict):
@@ -1425,8 +1618,9 @@ def _verify_bundle_obj(data, *, now=None) -> dict:
         if extra:
             raise _CatalogError(
                 f"unexpected bundle key: {sorted(extra)[0]}")
-        if data.get("schema_version") != SCHEMA_VERSION:
-            raise _CatalogError("bundle schema_version must be 2")
+        if type(data.get("schema_version")) is not int \
+                or data.get("schema_version") != SCHEMA_VERSION:
+            raise _CatalogError("bundle schema_version must be integer 2")
         catalog_raw = data.get("catalog")
         if not isinstance(catalog_raw, dict):
             raise _CatalogError("bundle catalog must be an object")
@@ -1528,6 +1722,8 @@ def _read_bundle_source(value, *, allow_file: bool):
                 if not cand.is_file():
                     continue
                 try:
+                    if cand.stat().st_size > MAX_SIGNATURE_BYTES:
+                        return b"", None, "detached signature exceeds maximum size"
                     sig_text = cand.read_text(encoding="utf-8").strip()
                     if sig_text.startswith("{"):
                         sig = json.loads(sig_text)
@@ -1992,7 +2188,38 @@ def apply_catalog_bundle(bundle_text_or_dict, cfg=None, *, now=None) -> dict:
                                  now=now)
 
 
+def _validate_catalog_url(url: str) -> str:
+    """Return an error string unless ``url`` is an allowed catalog URL.
+
+    Remote endpoints must be HTTPS; plain HTTP is accepted only for local /
+    loopback endpoints (using the existing local-endpoint predicate) so
+    offline dogfooding against a loopback server works. Non-http(s) schemes
+    such as file://, ftp:// and data:// are always refused before urlopen.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return "no catalog bundle URL configured"
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "invalid catalog URL"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return f"unsupported catalog URL scheme: {scheme or '(none)'}"
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return "catalog URL missing host"
+    if parsed.username is not None or parsed.password is not None:
+        return "catalog URL must not embed credentials"
+    if scheme == "http" and not is_local_base_url(raw):
+        return "insecure catalog URL: https required for remote endpoints"
+    return ""
+
+
 def _fetch_bundle_text(url: str, timeout: float) -> tuple[str | None, str]:
+    url_error = _validate_catalog_url(url)
+    if url_error:
+        return None, url_error
     try:
         with urlopen(url, timeout=timeout) as resp:
             status = getattr(resp, "status", None)
@@ -2033,14 +2260,15 @@ def check_catalog_update(cfg=None, *, url: str | None = None,
             "path": str(cache_path()),
         }
     target = str(url or "").strip()
-    if not target:
+    target_error = _validate_catalog_url(target)
+    if target_error:
         return {
             "ok": False,
             "offline": False,
             "checked": False,
             "network": False,
             "update_available": False,
-            "error": "no catalog bundle URL configured",
+            "error": target_error,
             "path": str(cache_path()),
         }
     text, err = _fetch_bundle_text(target, timeout)
@@ -2083,13 +2311,14 @@ def apply_catalog_update(cfg=None, *, url: str | None = None,
             "path": str(cache_path()),
         }
     target = str(url or "").strip()
-    if not target:
+    target_error = _validate_catalog_url(target)
+    if target_error:
         return {
             "ok": False,
             "applied": False,
             "offline": False,
             "network": False,
-            "error": "no catalog bundle URL configured",
+            "error": target_error,
             "path": str(cache_path()),
         }
     text, err = _fetch_bundle_text(target, timeout)
@@ -2149,11 +2378,25 @@ def rollback_catalog(cfg=None, *, now=None) -> dict:
     }
 
 
+def _restore_optional_file(path: Path, data: bytes | None) -> None:
+    try:
+        if data is None:
+            if path.is_file():
+                path.unlink()
+        else:
+            _atomic_write_bytes(path, data, mode=0o600)
+    except OSError:
+        pass
+
+
 def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
     """Pin the active signed catalog to a known revision (active/bundled/LKG).
 
     ``rev`` of None/""/"none"/"unpin" clears the pin. A pinned revision is
-    respected by apply/rollback (different revisions are refused).
+    respected by apply/rollback (different revisions are refused). When the
+    pin selects a different known revision, the pin file is written before
+    the active cache switches; the displaced valid active snapshot is saved
+    as LKG, and any write failure restores the previous pin/LKG/active state.
     """
     if rev is None or (isinstance(rev, str)
                        and rev.strip().lower() in ("", "none", "unpin", "clear")):
@@ -2174,12 +2417,14 @@ def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
     except (TypeError, ValueError):
         return {"ok": False, "error": f"invalid catalog revision: {rev!r}"}
     known = _known_snapshot_for_revision(rev_int, now=now)
+    active = _choose_signed_active(now=now)
+    active_res = active.get("verified")
+    active_rev = (active_res or {}).get("catalog", {}).get(
+        "revision")
     if known is None:
-        active = _choose_signed_active(now=now)
         known_revs = []
-        cur = (active.get("verified") or {}).get("catalog", {}).get("revision")
-        if cur:
-            known_revs.append(cur)
+        if active_rev:
+            known_revs.append(active_rev)
         lkg = _read_signed_file(lkg_path(), now=now)
         if lkg:
             lr = lkg.get("catalog", {}).get("revision")
@@ -2195,17 +2440,6 @@ def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
             "error": f"unknown catalog revision: {rev_int}",
             "known_revisions": sorted(known_revs),
         }
-    active = _choose_signed_active(now=now)
-    active_rev = (active.get("verified") or {}).get("catalog", {}).get(
-        "revision")
-    activated = False
-    if active_rev != rev_int:
-        try:
-            _atomic_write_bytes(cache_path(), known["bytes"], mode=0o600)
-            activated = True
-        except OSError as exc:
-            return {"ok": False,
-                    "error": f"cannot activate pinned revision: {exc}"}
     payload = {
         "schema_version": SCHEMA_VERSION,
         "pin": rev_int,
@@ -2214,15 +2448,54 @@ def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
         "pinned_at": datetime.now(timezone.utc).replace(
             microsecond=0).isoformat(),
     }
+    pin_bytes = json.dumps(payload, sort_keys=True,
+                           separators=(",", ":")).encode("utf-8")
     try:
-        _atomic_write_bytes(
-            pin_path(),
-            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-                "utf-8"),
-            mode=0o600,
-        )
+        prev_pin = pin_path().read_bytes() if pin_path().is_file() else None
+    except OSError:
+        prev_pin = None
+    # 1) Write and validate the pin file BEFORE switching the active cache.
+    try:
+        _atomic_write_bytes(pin_path(), pin_bytes, mode=0o600)
     except OSError as exc:
         return {"ok": False, "error": f"cannot write catalog pin: {exc}"}
+    activated = False
+    active_kind = active.get("kind")
+    if active_rev != rev_int or active_kind != "cache":
+        # 2) Preserve the displaced valid active snapshot as LKG.
+        try:
+            prev_lkg = lkg_path().read_bytes() if lkg_path().is_file() else None
+        except OSError:
+            prev_lkg = None
+        displaced: bytes | None = None
+        if active_res:
+            if active.get("kind") == "cache":
+                try:
+                    displaced = cache_path().read_bytes()
+                except OSError:
+                    displaced = _canonical_envelope_bytes(
+                        active_res["envelope"])
+            else:
+                displaced = _canonical_envelope_bytes(
+                    active_res["envelope"])
+        if displaced and displaced != known["bytes"]:
+            try:
+                _atomic_write_bytes(lkg_path(), displaced, mode=0o600)
+            except OSError as exc:
+                _restore_optional_file(pin_path(), prev_pin)
+                return {"ok": False,
+                        "error": f"cannot preserve last-known-good before "
+                                 f"pin switch: {exc}"}
+        # 3) Switch the active cache to the verified pinned snapshot; on any
+        # failure restore the previous pin, LKG and active cache state.
+        try:
+            _atomic_write_bytes(cache_path(), known["bytes"], mode=0o600)
+            activated = True
+        except OSError as exc:
+            _restore_optional_file(lkg_path(), prev_lkg)
+            _restore_optional_file(pin_path(), prev_pin)
+            return {"ok": False,
+                    "error": f"cannot activate pinned revision: {exc}"}
     return {
         "ok": True,
         "pinned": rev_int,
@@ -2231,8 +2504,8 @@ def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
         "activated": activated,
         "pin_path": str(pin_path()),
         "path": str(cache_path()),
+        "lkg_path": str(lkg_path()),
     }
-
 
 def catalog_status(cfg=None, now=None) -> dict:
     """Read-only signed catalog status: active revision/source/dates, pin,

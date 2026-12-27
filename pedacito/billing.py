@@ -496,10 +496,81 @@ def _extract_cfg_price(
     return None, False, "", False
 
 
+def _catalog_long_context_tiers(meta: dict | None) -> list[dict]:
+    """Normalized absolute long-context tiers from a signed/catalog meta row."""
+    if not isinstance(meta, dict):
+        return []
+    status = str(meta.get("pricing_status")
+                 or meta.get("rate_status") or "").strip().lower()
+    if status in ("absent", "stale", "invalid", "unverified"):
+        return []
+    tiers = meta.get("long_context_tiers")
+    if not isinstance(tiers, list):
+        pricing = meta.get("pricing")
+        if isinstance(pricing, dict):
+            tiers = (pricing.get("long_context_tiers")
+                     or pricing.get("long_context")
+                     or pricing.get("tiers"))
+    if not isinstance(tiers, list):
+        return []
+    out: list[dict] = []
+    for raw in tiers:
+        if not isinstance(raw, dict):
+            continue
+        threshold = 0
+        for key in ("threshold_tokens", "min_tokens", "from_tokens",
+                    "context_threshold"):
+            if raw.get(key) is None:
+                continue
+            try:
+                threshold = int(raw.get(key))
+            except (TypeError, ValueError):
+                threshold = 0
+            break
+        if threshold <= 0:
+            continue
+        tier: dict = {"threshold_tokens": threshold}
+        for key in ("input", "output", "cache_read", "cache_write",
+                    "reasoning"):
+            val = _finite_nonneg(raw.get(key))
+            if val is not None:
+                tier[key] = val
+        if any(k in tier for k in ("input", "output", "cache_read",
+                                   "cache_write", "reasoning")):
+            out.append(tier)
+    out.sort(key=lambda item: item["threshold_tokens"])
+    return out
+
+
+def _select_catalog_long_context_tier(
+    meta: dict | None, prompt_tokens: int
+) -> tuple[dict | None, int]:
+    """Return ``(matching_tier, lowest_threshold)``; highest tier with
+    ``prompt_tokens > threshold_tokens`` wins."""
+    tiers = _catalog_long_context_tiers(meta)
+    if not tiers:
+        return None, 0
+    tokens = int(prompt_tokens or 0)
+    matched = None
+    for tier in tiers:
+        if tokens > tier["threshold_tokens"]:
+            matched = tier
+    return matched, tiers[0]["threshold_tokens"]
+
+
 def _long_context_tier(
-    cfg, model: str, prompt_tokens: int
+    cfg, model: str, prompt_tokens: int, catalog_meta: dict | None = None,
+    *, base_input: float | None = None, base_output: float | None = None,
 ) -> tuple[str, int, float, float]:
-    """Return ``(context_tier, threshold_tokens, in_mult, out_mult)``."""
+    """Return ``(context_tier, threshold_tokens, in_mult, out_mult)``.
+
+    Explicit ``cfg.price_long_context_threshold``/multipliers win first.
+    Otherwise, when catalog meta carries signed absolute long-context tiers,
+    the highest matching tier is selected (multipliers are reported relative
+    to ``base_input``/``base_output`` for diagnostics); resolve_rates applies
+    the tier's absolute rates directly. The historical hardcoded multiplier
+    table remains the final fallback for models without catalog tiers.
+    """
     threshold = int(getattr(cfg, "price_long_context_threshold", 0) or 0)
     in_mult = float(getattr(cfg, "price_long_context_input_multiplier", 0.0) or 0.0)
     out_mult = float(getattr(cfg, "price_long_context_output_multiplier", 0.0) or 0.0)
@@ -509,6 +580,21 @@ def _long_context_tier(
             return "long_context", threshold, in_mult, out_m
         return "standard", threshold, 1.0, 1.0
 
+    catalog_tiers = _catalog_long_context_tiers(catalog_meta)
+    if catalog_tiers:
+        tier, lowest_thr = _select_catalog_long_context_tier(
+            catalog_meta, prompt_tokens)
+        if tier is None:
+            return "standard", lowest_thr, 1.0, 1.0
+        in_m = 1.0
+        out_m = 1.0
+        if base_input and base_input > 0 and tier.get("input") is not None:
+            in_m = float(tier["input"]) / float(base_input)
+        if base_output and base_output > 0 and tier.get("output") is not None:
+            out_m = float(tier["output"]) / float(base_output)
+        return ("long_context", int(tier["threshold_tokens"]),
+                in_m, out_m)
+
     low = str(model or "").strip().lower()
     for needle, thr, im, om in _LONG_CONTEXT_TIERS:
         if needle in low:
@@ -516,7 +602,6 @@ def _long_context_tier(
                 return "long_context", thr, im, om
             return "standard", thr, 1.0, 1.0
     return "standard", 0, 1.0, 1.0
-
 
 def resolve_billing_mode(cfg) -> str:
     """Resolve canonical billing mode: ``metered_api``, ``flat_rate_quota``, or ``local_gpu``."""
@@ -648,6 +733,7 @@ def resolve_rates(
 
     # Fallback to offline model catalog / provider price table ONLY when
     # explicit scoped prices are absent.
+    catalog_meta: dict = {}
     if p_in is None and p_out is None:
         cat_in = cat_out = cat_cached = cat_write = None
         cat_source = ""
@@ -660,9 +746,27 @@ def resolve_rates(
                 cfg=cfg,
             )
             if isinstance(meta, dict) and meta:
+                catalog_meta = meta
                 ci = _finite_nonneg(meta.get("price_input_per_mtok"))
                 co = _finite_nonneg(meta.get("price_output_per_mtok"))
-                if (ci is not None and ci > 0.0) or (co is not None and co > 0.0):
+                meta_status = str(
+                    meta.get("pricing_status") or meta.get("rate_status")
+                    or ""
+                ).strip().lower()
+                bad_status = meta_status in ("absent", "stale", "invalid",
+                                             "unverified")
+                verified_meta = (not bad_status) and (
+                    meta_status == "verified" or meta.get("verified") is True)
+                accept_catalog = False
+                if bad_status:
+                    ci = co = None
+                elif verified_meta and ci is not None and co is not None:
+                    # Verified explicit $0.00 is a real binding quote.
+                    accept_catalog = True
+                elif (ci is not None and ci > 0.0) or (
+                        co is not None and co > 0.0):
+                    accept_catalog = True
+                if accept_catalog:
                     cat_in = ci if ci is not None else 0.0
                     cat_out = co if co is not None else 0.0
                     cc = _finite_nonneg(meta.get("price_cached_per_mtok"))
@@ -758,15 +862,48 @@ def resolve_rates(
             storage_source=storage_source,
         )
 
-    # Apply long-context pricing tier multiplier when prompt crosses threshold.
-    ctx_tier, thr, in_mult, out_mult = _long_context_tier(cfg, model, prompt_tokens)
+    # Apply long-context pricing. Explicit cfg threshold/multipliers win;
+    # otherwise signed/catalog absolute long-context tiers are consulted, and
+    # the historical hardcoded multiplier table is only the final fallback.
+    explicit_thr = int(getattr(cfg, "price_long_context_threshold", 0) or 0)
+    explicit_in_mult = float(
+        getattr(cfg, "price_long_context_input_multiplier", 0.0) or 0.0)
+    if not catalog_meta and not (explicit_thr > 0 and explicit_in_mult > 0.0):
+        try:
+            from . import model_catalog
+            meta = model_catalog.lookup_model_meta(
+                str(getattr(cfg, "base_url", "") or ""),
+                model,
+                allow_fetch=False,
+                cfg=cfg,
+            )
+            if isinstance(meta, dict):
+                catalog_meta = meta
+        except Exception:
+            catalog_meta = {}
+    ctx_tier, thr, in_mult, out_mult = _long_context_tier(
+        cfg, model, prompt_tokens, catalog_meta,
+        base_input=p_in, base_output=p_out)
     if ctx_tier == "long_context":
-        p_in = round(p_in * in_mult, 9)
-        p_out = round(p_out * out_mult, 9)
-        if p_cached is not None:
-            p_cached = round(p_cached * in_mult, 9)
-        if p_write is not None:
-            p_write = round(p_write * in_mult, 9)
+        tier_abs, _lowest_thr = _select_catalog_long_context_tier(
+            catalog_meta, prompt_tokens)
+        if not (explicit_thr > 0 and explicit_in_mult > 0.0) \
+                and tier_abs is not None:
+            if tier_abs.get("input") is not None:
+                p_in = float(tier_abs["input"])
+            if tier_abs.get("output") is not None:
+                p_out = float(tier_abs["output"])
+            if tier_abs.get("cache_read") is not None:
+                p_cached = float(tier_abs["cache_read"])
+            if tier_abs.get("cache_write") is not None:
+                p_write = float(tier_abs["cache_write"])
+        else:
+            p_in = round(p_in * in_mult, 9)
+            p_out = round(p_out * out_mult, 9)
+            if p_cached is not None:
+                p_cached = round(p_cached * in_mult, 9)
+            if p_write is not None:
+                p_write = round(p_write * in_mult, 9)
 
     price_status = (
         PRICE_STATUS_EXPLICIT_ZERO

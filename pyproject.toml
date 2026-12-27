@@ -36,6 +36,9 @@ classifiers = [
 dependencies = [
     # HTTP client for every model server and hosted API.
     "requests>=2.31",
+    # Ed25519 signature verification for signed out-of-band model catalogs
+    # (WP-9806B). Pure-Python fallback is not acceptable for catalog trust.
+    "cryptography>=42",
     # Windows does not ship an IANA zoneinfo database.
     "tzdata; sys_platform == 'win32'",
     # AST chunking and the exact syntax gate for edits. 0.26.0 regressed Node

@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 EXPECTED_CORE_DEPS = {
     "requests",
+    "cryptography",
     "tree-sitter",
     "tree-sitter-language-pack",
     "pytest",
