@@ -46,14 +46,25 @@ SOURCE_REPO = Path(os.environ.get("PEDACITO_SOURCE_REPO",
 REFERENCE_PATH = "/mnt/hdd/projects/reference/"
 SECRET_CANARY = "sk-test-canary-99999"
 HOSTED_KEY = "sk-mock-local-only"
-HOSTED_PROVIDER = "mistral"
+HOSTED_PROVIDER = "deepseek"
 
 TEXT_MODEL_1 = "Qwen3.5-4B-Q8_0"
 TEXT_MODEL_2 = "DaisyRose-27B-GGUF-Q4_K_XL"
 IMAGE_MODEL_1 = "Qwen-Image-2512-GGUF"
 IMAGE_MODEL_2 = "Qwen-Image-2.1-Turbo-INT8"
-HOSTED_MODEL_1 = "mistral-one"
-HOSTED_MODEL_2 = "mistral-two"
+HOSTED_MODEL_1 = "deepseek-flash"
+HOSTED_MODEL_2 = "deepseek-v4-pro"
+HOSTED_MODEL_3 = "deepseek-future-xyz"
+DEEPSEEK_FLASH_RATES = {
+    "price_input_per_mtok": 0.15,
+    "price_output_per_mtok": 0.60,
+    "price_cached_per_mtok": 0.003,
+}
+DEEPSEEK_PRO_RATES = {
+    "price_input_per_mtok": 0.66,
+    "price_output_per_mtok": 1.98,
+    "price_cached_per_mtok": 0.022,
+}
 IMAGE_FAIL_MARKER = "FULL-BACKEND-DETAIL-MARKER-9876543210"
 
 LOCAL_MODELS = [
@@ -72,9 +83,15 @@ LOCAL_MODELS = [
 ]
 HOSTED_MODELS = [
     {"id": HOSTED_MODEL_1, "object": "model",
-     "context_length": 128000},
+     "context_length": 131072,
+     "pricing": {"prompt": 0.15e-6, "completion": 0.60e-6,
+                 "input_cache_read": 0.003e-6}},
     {"id": HOSTED_MODEL_2, "object": "model",
-     "context_length": 128000},
+     "context_length": 131072,
+     "pricing": {"prompt": 0.66e-6, "completion": 1.98e-6,
+                 "input_cache_read": 0.022e-6}},
+    {"id": HOSTED_MODEL_3, "object": "model",
+     "context_length": 131072},
 ]
 
 
@@ -97,6 +114,314 @@ def _make_png(width: int = 512, height: int = 512) -> bytes:
 
 PNG_BYTES = _make_png()
 PNG_B64 = base64.b64encode(PNG_BYTES).decode("ascii")
+
+
+# ---------------------------------------------- first-paint / PNG evidence
+FIRST_PAINT_ROOT_SELECTORS = ("#app", "#root", "#workspace", "#mainContent",
+                              "main", "body")
+
+
+def png_is_nonblank(source: Any, *, min_bytes: int = 64) -> bool:
+    """True when *source* (path or bytes) is a non-empty, non-solid PNG.
+
+    Decodes the PNG scanlines (8-bit non-interlaced RGB/RGBA/gray/palette)
+    and returns False for a single-colour frame or a fully transparent image.
+    """
+    try:
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            data = bytes(source)
+        else:
+            path = Path(source)
+            if not path.is_file():
+                return False
+            data = path.read_bytes()
+        if len(data) < min_bytes or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return False
+        pos = 8
+        width = height = bit_depth = color_type = interlace = 0
+        idat = bytearray()
+        palette = b""
+        while pos + 8 <= len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind = data[pos + 4:pos + 8]
+            body = data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR" and len(body) >= 13:
+                width = int.from_bytes(body[0:4], "big")
+                height = int.from_bytes(body[4:8], "big")
+                bit_depth = body[8]
+                color_type = body[9]
+                interlace = body[12]
+            elif kind == b"PLTE":
+                palette = body
+            elif kind == b"IDAT":
+                idat.extend(body)
+            elif kind == b"IEND":
+                break
+        if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+            return False
+        channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+        if not channels:
+            return False
+        raw = zlib.decompress(bytes(idat))
+        stride = width * channels
+        if len(raw) < (stride + 1) * height:
+            return False
+        prev = bytearray(stride)
+        first_pixel: tuple[int, ...] | None = None
+        alpha_index = None
+        if color_type == 4:
+            alpha_index = 1
+        elif color_type == 6:
+            alpha_index = 3
+        any_alpha = False
+        offset = 0
+        for _row in range(height):
+            ftype = raw[offset]
+            offset += 1
+            line = bytearray(raw[offset:offset + stride])
+            offset += stride
+            if ftype == 1:
+                for i in range(channels, stride):
+                    line[i] = (line[i] + line[i - channels]) & 0xFF
+            elif ftype == 2:
+                for i in range(stride):
+                    line[i] = (line[i] + prev[i]) & 0xFF
+            elif ftype == 3:
+                for i in range(stride):
+                    left = line[i - channels] if i >= channels else 0
+                    line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+            elif ftype == 4:
+                for i in range(stride):
+                    a = line[i - channels] if i >= channels else 0
+                    b = prev[i]
+                    c = prev[i - channels] if i >= channels else 0
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    pred = a if (pa <= pb and pa <= pc) else (
+                        b if pb <= pc else c)
+                    line[i] = (line[i] + pred) & 0xFF
+            elif ftype != 0:
+                return False
+            if alpha_index is not None:
+                alpha_bytes = line[alpha_index::channels]
+                if any(a != 0 for a in alpha_bytes):
+                    any_alpha = True
+            for x in range(width):
+                start = x * channels
+                pix = tuple(line[start:start + channels])
+                if color_type == 3:
+                    # Compare palette colour where available.
+                    idx = pix[0]
+                    if palette and (idx * 3 + 3) <= len(palette):
+                        pix = tuple(palette[idx * 3:idx * 3 + 3])
+                if first_pixel is None:
+                    first_pixel = pix
+                elif pix != first_pixel:
+                    return True
+            prev = line
+        if alpha_index is not None and not any_alpha:
+            return False
+        return False
+    except Exception:
+        return False
+
+
+def _eval_in_target(target: Any, js: str) -> Any:
+    if callable(target):
+        return target(js)
+    if hasattr(target, "eval"):
+        return target.eval(js)
+    if hasattr(target, "eval_js"):
+        return target.eval_js(js)
+    if hasattr(target, "call"):
+        res = target.call("Runtime.evaluate", {
+            "expression": js, "returnByValue": True, "awaitPromise": True})
+        if isinstance(res, dict) and res.get("exceptionDetails"):
+            raise RuntimeError("first-paint JS exception")
+        return ((res or {}).get("result") or {}).get("value")
+    raise TypeError("first-paint target must be callable or expose eval/call")
+
+
+def wait_first_paint(target: Any, *, timeout: float = 15.0,
+                     poll: float = 0.1,
+                     root_selectors: tuple[str, ...] = FIRST_PAINT_ROOT_SELECTORS
+                     ) -> dict:
+    """Wait for readyState complete + mounted root bbox + two rAF ticks.
+
+    Raises GateFailure if the DOM never reaches a mounted, painted state.
+    """
+    js = """(async () => {
+      if (document.readyState !== 'complete') {
+        return {ok: false, reason: 'readyState=' + document.readyState};
+      }
+      const sels = %s;
+      let root = null, box = null;
+      for (const s of sels) {
+        const el = document.querySelector(s);
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) { root = s; box = r; break; }
+      }
+      if (!root) return {ok: false, reason: 'no mounted root with bbox'};
+      await new Promise((resolve) => requestAnimationFrame(
+        () => requestAnimationFrame(() => resolve(true))));
+      return {ok: true, root: root, readyState: document.readyState,
+              width: box.width, height: box.height};
+    })()""" % json.dumps(list(root_selectors))
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    last: Any = None
+    while time.monotonic() < deadline:
+        try:
+            val = _eval_in_target(target, js)
+            last = val
+            if isinstance(val, dict):
+                if val.get("ok") is True:
+                    return val
+            elif val is True:
+                return {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            last = f"{type(exc).__name__}: {exc}"
+        time.sleep(poll)
+    raise GateFailure(
+        f"first-paint DOM readiness timed out after {timeout:.1f}s "
+        f"(last={str(last)[:240]!r})")
+
+
+def capture_screenshot_verified(target: Any, path: Path | str, *,
+                                timeout: float = 15.0) -> Path:
+    """Wait for first paint, capture a PNG, and verify non-empty/non-blank."""
+    out = Path(path)
+    wait_first_paint(target, timeout=timeout)
+    capture = getattr(target, "call", None)
+    if callable(capture):
+        res = capture("Page.captureScreenshot", {"format": "png"})
+        raw_b64 = (res or {}).get("data") or ""
+    elif hasattr(target, "cdp") and hasattr(target.cdp, "call"):
+        res = target.cdp.call("Page.captureScreenshot", {"format": "png"})
+        raw_b64 = (res or {}).get("data") or ""
+    else:
+        raise GateFailure("screenshot target lacks CDP call()")
+    try:
+        data = base64.b64decode(raw_b64)
+    except Exception as exc:  # noqa: BLE001
+        raise GateFailure(f"screenshot base64 decode failed: {exc}")
+    if len(data) < 64:
+        raise GateFailure(
+            f"screenshot is empty/truncated ({len(data)} bytes) for {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+    if not png_is_nonblank(data):
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        raise GateFailure(f"screenshot {out} is solid-blank after first paint")
+    return out
+
+
+# ------------------------------------------- DeepSeek rates / visible checks
+def _rate_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _extract_rate_triplet(obj: Any) -> tuple[float | None, float | None,
+                                             float | None]:
+    if not isinstance(obj, dict):
+        return None, None, None
+
+    def pick(names: tuple[str, ...]) -> float | None:
+        for name in names:
+            if name in obj:
+                val = _rate_number(obj.get(name))
+                if val is not None:
+                    return val
+        return None
+
+    inp = pick(("price_input_per_mtok", "input_per_mtok", "input"))
+    out = pick(("price_output_per_mtok", "output_per_mtok", "output"))
+    cached = pick(("price_cached_per_mtok", "cached_per_mtok",
+                   "cache_read_per_mtok", "cached"))
+    return inp, out, cached
+
+
+def _fmt_rate_number(value: float) -> str:
+    if value == 0:
+        return "$0"
+    if abs(value) >= 0.1:
+        return f"${value:.2f}"
+    return "$" + f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def check_deepseek_pricing(flash: Any, pro: Any) -> tuple[bool, str]:
+    """Fail fast unless Flash and Pro carry distinct, complete per-token rates."""
+    fi, fo, fc = _extract_rate_triplet(flash)
+    pi, po, pc = _extract_rate_triplet(pro)
+    if fi is None or fo is None:
+        return False, ("deepseek-flash pricing missing input/output rates: "
+                       f"{flash!r}")
+    if pi is None or po is None:
+        return False, ("deepseek-v4-pro pricing missing input/output rates: "
+                       f"{pro!r}")
+    if fi <= 0 or fo <= 0:
+        return False, ("deepseek-flash rates must be positive verified "
+                       f"per-token prices: input={fi} output={fo}")
+    if pi <= 0 or po <= 0:
+        return False, ("deepseek-v4-pro rates must be positive verified "
+                       f"per-token prices: input={pi} output={po}")
+    if fi == pi or fo == po:
+        return False, (
+            "deepseek-flash and deepseek-v4-pro rates are not distinct: "
+            f"flash=({fi}, {fo}, cached={fc}) pro=({pi}, {po}, cached={pc})")
+    if fc is not None and pc is not None and fc == pc:
+        return False, (
+            "deepseek-flash and deepseek-v4-pro cache-read rates are "
+            f"identical ({fc}); expected distinct per-token rates")
+    return True, (f"deepseek rates distinct: flash={fi}/{fo} "
+                  f"pro={pi}/{po}")
+
+
+def check_card_rates_text(text: Any, rates: Any) -> tuple[bool, str]:
+    """Fail fast unless *text* visibly contains *rates* (or Unknown wording)."""
+    blob = str(text or "")
+    if not isinstance(rates, dict):
+        return False, f"rates payload must be a dict, got {type(rates).__name__}"
+    inp, out, cached = _extract_rate_triplet(rates)
+    source = str(rates.get("rate_source") or "").lower()
+    unknown = bool(
+        rates.get("unknown") is True
+        or source in ("unknown", "unverified_host_estimate")
+        or (inp is None and out is None)
+    )
+    if unknown:
+        if re.search(r"unknown|unverified|desconoc|sin verificar|no verificado",
+                     blob, re.IGNORECASE):
+            return True, "explicit Unknown/Unverified rate visible"
+        return False, (
+            "card/profile surface omits explicit Unknown/Unverified rate: "
+            f"{blob[:200]!r}")
+    if inp is None or out is None:
+        return False, (
+            "rates payload missing input/output per-token values: "
+            f"{rates!r}")
+    want = [_fmt_rate_number(inp), _fmt_rate_number(out)]
+    if cached is not None:
+        want.append(_fmt_rate_number(cached))
+    missing = [tok for tok in want if tok.lower() not in blob.lower()]
+    if missing:
+        return False, (
+            f"card/profile surface omits rates {missing} "
+            f"(expected {want}); text={blob[:240]!r}")
+    return True, "rates visible: " + " ".join(want)
+
 
 
 def _sha256_file(path: Path) -> str:
@@ -351,10 +676,25 @@ class LoopbackMock:
         if not user_text:
             user_text = joined
         tool_results = sum(1 for m in messages if m.get("role") == "tool")
+        # Interleaved JSON protocol returns tool output as a user message
+        # framed "RESULT (<tool>):\n..." (no role=tool entries).
+        json_results = sum(
+            1 for m in messages
+            if m.get("role") == "user"
+            and str(m.get("content") or "").startswith("RESULT ("))
+        tool_results += json_results
         tools = body.get("tools")
         rf = body.get("response_format") or {}
         is_schema = isinstance(rf, dict) and rf.get("type") in (
             "json_schema", "json_object")
+        # v0.9.8 adaptive loops (micro_step/direct/deep_refactor) route some
+        # local tasks through the interleaved JSON tool protocol even when the
+        # request carries no native `tools` array: the system prompt declares
+        # TOOL PROTOCOL / "Reply with exactly ONE JSON object". Answer with a
+        # JSON tool call in that mode instead of a prose edit block.
+        json_protocol = bool(
+            "TOOL PROTOCOL" in joined
+            or "Reply with exactly ONE JSON object" in joined)
         if not is_schema:
             with self.lock:
                 self.schema_seen.clear()
@@ -381,9 +721,9 @@ class LoopbackMock:
             return json.dumps({
                 "action": "done", "file": "", "pattern": "", "symbol": "",
                 "start": 0, "end": 0, "content": "", "reasoning": "done"})
-        if tools:
-            # Interleaved native tool channel.  Return a text JSON tool call
-            # (parsed by the shipped loop) so both hosted/local work here.
+        if tools or json_protocol:
+            # Interleaved native/JSON tool channel.  Return a text JSON tool
+            # call (parsed by the shipped loop) so both hosted/local work here.
             if "GATE0_CLONE_STEP2" in user_text:
                 if tool_results == 0:
                     call = {"tool": "edit_file", "arguments": {
@@ -1068,13 +1408,9 @@ class HeadlessBrowser:
         return str(want_val)
 
     def screenshot(self, path: Path) -> bool:
-        try:
-            res = self.call("Page.captureScreenshot", {"format": "png"})
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(base64.b64decode(res["data"]))
-            return True
-        except Exception:
-            return False
+        capture_screenshot_verified(
+            self, path, timeout=min(15.0, max(1.0, float(self.timeout))))
+        return True
 
 
 # ---------------------------------------------------------- gate0 runner
@@ -1207,6 +1543,7 @@ class Gate0Runner:
         self.profile_image = ""
         self.profile_hosted_1 = ""
         self.profile_hosted_2 = ""
+        self.profile_hosted_3 = ""
         self._task_opts_set = False
         self.config_path = dirs["xdg_config"] / "pedacito" / "config.toml"
 
@@ -1295,8 +1632,13 @@ class Gate0Runner:
                                         "\n".join(parts)))
         if screenshot and self.browser is not None:
             shot = self.artifacts_dir / f"{case_id}-failure.png"
-            if self.browser.screenshot(shot):
-                art_paths.append(str(shot))
+            try:
+                if self.browser.screenshot(shot):
+                    art_paths.append(str(shot))
+            except Exception as exc:  # noqa: BLE001 - never mask original failure
+                art_paths.append(self._artifact(
+                    f"{case_id}-failure-screenshot-error.txt",
+                    f"verified screenshot failed: {type(exc).__name__}: {exc}\n"))
         raise GateFailure(detail, artifacts=art_paths,
                           stdout_excerpt=out_excerpt,
                           stderr_excerpt=err_excerpt)
@@ -2761,10 +3103,11 @@ class Gate0Runner:
             raise GateFailure(f"Mistral preset absent in Add Hosted Provider: {opts}")
         if "anthropic" in labels:
             raise GateFailure(f"Anthropic preset still present: {opts}")
-        # Select Mistral preset explicitly.
-        b.select_option("select", value="mistral", scope="__topmodal__")
-        # Fill Base URL and API key in the hosted dialog.
-        # Base URL is the first text input (after preset select), API key is password input.
+        if "deepseek" not in labels:
+            raise GateFailure(f"DeepSeek preset absent in Add Hosted Provider: {opts}")
+        # Select the DeepSeek preset explicitly and point it at our loopback mock.
+        b.select_option("select", value="deepseek", scope="__topmodal__")
+
         def fill_input_js(cond: str, text: str) -> None:
             pos = b.eval(f"""(() => {{
               const box = PDC.topModal().box;
@@ -2790,6 +3133,38 @@ class Gate0Runner:
                timeout=15, desc="hosted provider connected")
         b.wait("PDC.topModal() && !!PDC.topModal().box.querySelector('table.scan-table')",
                timeout=10, desc="hosted model table")
+
+        def _modal_row_surface(model_id: str) -> str:
+            data = b.eval(f"""(() => {{
+              const box = PDC.topModal() && PDC.topModal().box;
+              if (!box) return null;
+              const rows = Array.from(box.querySelectorAll('table.scan-table tbody tr'));
+              const row = rows.find(r => (r.innerText||'').includes({json.dumps(model_id)}));
+              if (!row) return null;
+              const titles = Array.from(row.querySelectorAll('[title]'))
+                .map(e => e.getAttribute('title') || '').join(' | ');
+              return (row.innerText || '') + ' ' + titles;
+            }})()""")
+            if not data:
+                raise GateFailure(
+                    f"hosted import table row missing for {model_id!r}")
+            return str(data)
+
+        # Distinct DeepSeek Flash vs Pro rates at import + unknown future model.
+        flash_import_text = _modal_row_surface(HOSTED_MODEL_1)
+        ok, msg = check_card_rates_text(flash_import_text,
+                                        DEEPSEEK_FLASH_RATES)
+        if not ok:
+            raise GateFailure(f"G0.3 import {HOSTED_MODEL_1}: {msg}")
+        pro_import_text = _modal_row_surface(HOSTED_MODEL_2)
+        ok, msg = check_card_rates_text(pro_import_text, DEEPSEEK_PRO_RATES)
+        if not ok:
+            raise GateFailure(f"G0.3 import {HOSTED_MODEL_2}: {msg}")
+        future_import_text = _modal_row_surface(HOSTED_MODEL_3)
+        ok, msg = check_card_rates_text(future_import_text, {"unknown": True})
+        if not ok:
+            raise GateFailure(f"G0.3 import {HOSTED_MODEL_3}: {msg}")
+
         # Ensure keep-default radio is checked.
         keep = b.eval("""(() => {
           const box = PDC.topModal().box;
@@ -2801,9 +3176,11 @@ class Gate0Runner:
         })()""")
         if not keep.get("hasKeep"):
             raise GateFailure("hosted import keep-default label missing")
-        # Unselect model 2 so first import has exactly one model.
-        self._click_row_checkbox(HOSTED_MODEL_2, want=False,
-                                 rows_selector=".overlay:last-child table.scan-table tbody tr")
+        # Unselect Pro/Future so the first import adds exactly Flash.
+        for mid in (HOSTED_MODEL_2, HOSTED_MODEL_3):
+            self._click_row_checkbox(
+                mid, want=False,
+                rows_selector=".overlay:last-child table.scan-table tbody tr")
         before_default = (self._read_config()[1].get("default_profile") or "")
         b.click(text="Import Selected", scope="__topmodal__",
                 tags="button")
@@ -2847,24 +3224,42 @@ class Gate0Runner:
             raise GateFailure("rescan modal asked for API key again")
         if not self.mock.hosted_models_hits or not self.mock.hosted_models_hits[-1].get("ok"):
             raise GateFailure("rescan did not authenticate with saved credential")
+        for mid in (HOSTED_MODEL_2, HOSTED_MODEL_3):
+            self._click_row_checkbox(
+                mid, want=True,
+                rows_selector=".overlay:last-child table.scan-table tbody tr")
         b.click(text="Import Selected", scope="__topmodal__",
                 tags="button")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             _txt, data = self._read_config()
-            if self._config_profile_for_model(HOSTED_MODEL_2):
+            if (self._config_profile_for_model(HOSTED_MODEL_2)
+                    and self._config_profile_for_model(HOSTED_MODEL_3)):
                 break
             time.sleep(0.15)
         else:
-            raise GateFailure("rescan import did not add second hosted profile")
+            raise GateFailure(
+                "rescan import did not add Pro and future hosted profiles")
         self.profile_hosted_2 = self._config_profile_for_model(HOSTED_MODEL_2)
+        self.profile_hosted_3 = self._config_profile_for_model(HOSTED_MODEL_3)
         _txt, data = self._read_config()
-        h2 = (data.get("profiles") or {}).get(self.profile_hosted_2) or {}
-        if str(h2.get("provider") or "").lower() != HOSTED_PROVIDER or \
-                str(h2.get("tier") or "").lower() != "hosted":
-            raise GateFailure(f"rescanned profile tier/provider wrong: {h2}")
+        profiles = data.get("profiles") or {}
+        h1 = profiles.get(self.profile_hosted_1) or {}
+        h2 = profiles.get(self.profile_hosted_2) or {}
+        h3 = profiles.get(self.profile_hosted_3) or {}
+        for label, body in (("pro", h2), ("future", h3)):
+            if str(body.get("provider") or "").lower() != HOSTED_PROVIDER or \
+                    str(body.get("tier") or "").lower() != "hosted":
+                raise GateFailure(f"rescanned {label} profile tier/provider wrong: {body}")
         if data.get("default_profile") != before_default:
             raise GateFailure("rescan import changed default_profile")
+        ok, msg = check_deepseek_pricing(h1, h2)
+        if not ok:
+            raise GateFailure(f"G0.3 persisted profile DeepSeek pricing: {msg}")
+        if any(str(k).startswith("price_") for k in h3):
+            # Unverified host estimates must never be frozen onto the profile.
+            raise GateFailure(
+                f"unrecognized {HOSTED_MODEL_3} persisted price overrides: {h3}")
         b.click(text="Close", scope="__topmodal__",
                 tags=".modal-foot button")
         self._close_settings()
@@ -2884,7 +3279,99 @@ class Gate0Runner:
                 stderr="INJECTED_S1 hosted switch observation",
             )
 
-        results = []
+        # Post-import visible rates + provenance on Discovery model cards AND
+        # Profiles list / model-profile editor (both must fail fast if absent).
+        def _surface_for(selector: str, needle: str) -> str:
+            data = b.eval(f"""(() => {{
+              const rows = Array.from(document.querySelectorAll(
+                {json.dumps(selector)}));
+              const row = rows.find(r => (r.innerText||'').includes(
+                {json.dumps(needle)}));
+              if (!row) return null;
+              const titles = Array.from(row.querySelectorAll('[title]'))
+                .map(e => e.getAttribute('title') || '').join(' | ');
+              return (row.innerText || '') + ' ' + titles;
+            }})()""")
+            if not data:
+                raise GateFailure(
+                    f"GUI surface missing row for {needle!r} ({selector})")
+            return str(data)
+
+        def _check_surface(surface: str, rates: dict, where: str) -> None:
+            ok2, msg2 = check_card_rates_text(surface, rates)
+            if not ok2:
+                raise GateFailure(f"G0.3 {where}: {msg2}")
+            low = surface.lower()
+            unknown = bool(rates.get("unknown"))
+            if not unknown and not re.search(
+                    r"effective|source|explicit|provider|builtin|catalog|"
+                    r"models|verified|signed", low):
+                raise GateFailure(
+                    f"G0.3 {where}: provenance/effective date missing from "
+                    f"visible surface: {surface[:260]!r}")
+
+        self._open_settings("discovery")
+        b.wait("Array.from(document.querySelectorAll("
+               "'.settings-modal .prow')).some(r => (r.innerText||'').includes("
+               f"{json.dumps(HOSTED_MODEL_1)}))",
+               timeout=12, desc="discovery hosted model cards")
+        for label, model_id, rates in (
+                ("flash", HOSTED_MODEL_1, DEEPSEEK_FLASH_RATES),
+                ("pro", HOSTED_MODEL_2, DEEPSEEK_PRO_RATES),
+                ("future", HOSTED_MODEL_3, {"unknown": True})):
+            surf = _surface_for(".settings-modal .prow", model_id)
+            _check_surface(surf, rates, f"Discovery model card {label}")
+        # Profiles tab: list row pill + dedicated model-profile editor panel.
+        b.click('[data-stab="profiles"]')
+        b.wait("!!document.querySelector('.settings-modal .plist .pitem')",
+               timeout=10, desc="profiles list")
+        for label, profile, model_id, rates in (
+                ("flash", self.profile_hosted_1, HOSTED_MODEL_1,
+                 DEEPSEEK_FLASH_RATES),
+                ("pro", self.profile_hosted_2, HOSTED_MODEL_2,
+                 DEEPSEEK_PRO_RATES),
+                ("future", self.profile_hosted_3, HOSTED_MODEL_3,
+                 {"unknown": True})):
+            item_surface = b.eval(f"""(() => {{
+              const item = document.querySelector(
+                '.settings-modal .pitem[data-profile=' +
+                {json.dumps(json.dumps(profile))} + ']');
+              if (!item) return null;
+              const titles = Array.from(item.querySelectorAll('[title]'))
+                .map(e => e.getAttribute('title') || '').join(' | ');
+              return (item.innerText || '') + ' ' + titles;
+            }})()""")
+            if not item_surface:
+                raise GateFailure(
+                    f"Profiles list item missing for {profile!r}")
+            _check_surface(str(item_surface), rates,
+                           f"Profiles list row {label}")
+            b.click(f'.settings-modal .pitem[data-profile="{profile}"]')
+            b.wait("(() => { const gs = Array.from(document.querySelectorAll("
+                   "'.settings-modal .ovr-group')); return gs.some(g => "
+                   "/Pricing & Rates|Precios y tarifas/.test(g.innerText||'')); })()",
+                   timeout=10, desc=f"pricing panel for {profile}")
+            group = b.eval("""(() => {
+              const gs = Array.from(document.querySelectorAll(
+                '.settings-modal .ovr-group'));
+              const g = gs.find(x => /Pricing & Rates|Precios y tarifas/
+                .test(x.innerText || ''));
+              if (!g) return null;
+              const titles = Array.from(g.querySelectorAll('[title]'))
+                .map(e => e.getAttribute('title') || '').join(' | ');
+              return (g.innerText || '') + ' ' + titles;
+            })()""")
+            if not group:
+                raise GateFailure(
+                    f"model profile editor pricing panel missing for {label}")
+            _check_surface(str(group), rates,
+                           f"Profiles model editor {label}")
+        self._close_settings()
+
+        results = [
+            "deepseek-rates: flash!=pro distinct at import+persisted",
+            "cards+profiles: flash/pro rates+provenance, future Unknown visible",
+        ]
         for mode in ("", "balanced"):
             if mode != "":
                 self._set_policy_mode("balanced")
@@ -3264,8 +3751,231 @@ class Gate0Runner:
             f"run_pairs={len(starts)} turns={len(rows)} "
             "path_preserved=true secret_redacted=true debug_report_redacted=true")
 
+    # ---- G0.5 helpers
+    def _patch_profile_runtime_options(self, profile: str, *,
+                                       context_tokens: int = 8192,
+                                       execution_mode: str = "auto") -> None:
+        text = self.config_path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        start = next((i for i, ln in enumerate(lines)
+                      if ln.strip() == f"[profiles.{profile}]"), None)
+        if start is None:
+            raise GateFailure(
+                f"config profile table missing for G0.5 patch: {profile}")
+        end = len(lines)
+        for i in range(start + 1, len(lines)):
+            if lines[i].lstrip().startswith("["):
+                end = i
+                break
+        section = lines[start + 1:end]
+        for key, val in (("context_tokens", str(int(context_tokens))),
+                         ("execution_mode", json.dumps(execution_mode))):
+            pat = re.compile(rf"^\s*{re.escape(key)}\s*=")
+            replaced = False
+            new_section: list[str] = []
+            for ln in section:
+                if pat.match(ln):
+                    if not replaced:
+                        new_section.append(f"{key} = {val}")
+                        replaced = True
+                    continue
+                new_section.append(ln)
+            if not replaced:
+                new_section.append(f"{key} = {val}")
+            section = new_section
+        lines[start + 1:end] = section
+        self.config_path.write_text("\n".join(lines) + "\n",
+                                    encoding="utf-8")
+
+    def _fresh_cli_onboarding(self) -> str:
+        """G0.5 fresh empty-XDG doctor / config --init / ask dry-run checks."""
+        fresh = self.work_dir / "g05-fresh-cli"
+        if fresh.exists():
+            shutil.rmtree(fresh, ignore_errors=True)
+        dirs = {
+            "home": fresh / "home",
+            "xdg_config": fresh / "xdg-config",
+            "xdg_state": fresh / "xdg-state",
+            "xdg_data": fresh / "xdg-data",
+            "xdg_cache": fresh / "xdg-cache",
+            "tmp": fresh / "tmp",
+            "round": fresh / "round",
+        }
+        for path in dirs.values():
+            path.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        fresh_env = _clean_env(dirs, self.pdc, self.python)
+        try:
+            # 1) pdc doctor: fast crisp FAIL + Lemonade :11434 discovery.
+            t0 = time.monotonic()
+            doc = _run_cmd([self.pdc, "doctor"], env=fresh_env, cwd=fresh,
+                           timeout=min(20.0, self._remaining()))
+            elapsed = time.monotonic() - t0
+            blob = (doc.get("stdout") or "") + "\n" + (doc.get("stderr") or "")
+            if doc.get("timed_out"):
+                raise GateFailure(
+                    f"fresh pdc doctor hung/timed out after {elapsed:.1f}s")
+            if elapsed > 20.0:
+                raise GateFailure(
+                    f"fresh pdc doctor was not fast: {elapsed:.1f}s")
+            if doc.get("rc") == 0:
+                raise GateFailure(
+                    "fresh empty-XDG pdc doctor exited 0 without crisp FAIL")
+            if "FAIL" not in blob:
+                raise GateFailure(
+                    f"fresh pdc doctor lacked crisp FAIL verdict: "
+                    f"{blob[-600:]}")
+            if "11434" not in blob or not re.search(
+                    r"lemonade|11434", blob, re.IGNORECASE):
+                raise GateFailure(
+                    "fresh pdc doctor did not discover Lemonade :11434: "
+                    f"{blob[-700:]}")
+            if "1234" not in blob:
+                raise GateFailure(
+                    f"fresh pdc doctor did not name dead :1234 endpoint: "
+                    f"{blob[-700:]}")
+            # 2) pdc config --init clean starter (no dead 27B / comment leak).
+            init = _run_cmd([self.pdc, "config", "--init"], env=fresh_env,
+                            cwd=fresh, timeout=min(15.0, self._remaining()))
+            init_blob = ((init.get("stdout") or "") + "\n"
+                         + (init.get("stderr") or ""))
+            if init.get("timed_out") or init.get("rc") != 0:
+                raise GateFailure(
+                    f"fresh pdc config --init failed rc={init.get('rc')}: "
+                    f"{init_blob[-600:]}")
+            cfg_path = dirs["xdg_config"] / "pedacito" / "config.toml"
+            if not cfg_path.is_file():
+                raise GateFailure(
+                    f"pdc config --init did not write {cfg_path}")
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            if "google/gemma-3-27b" in cfg_text or "gemma-3-27b" in cfg_text:
+                raise GateFailure(
+                    "pdc config --init still ships dead google/gemma-3-27b sample")
+            if ("REPLACE_WITH_MODEL_ID" not in cfg_text
+                    and "config --setup" not in cfg_text):
+                raise GateFailure(
+                    "pdc config --init starter lacks explicit placeholder/setup hint")
+            if "vram_gb" not in init_blob:
+                raise GateFailure(
+                    "pdc config --init did not explain vram_gb guidance")
+            if "Traceback" in init_blob or "Traceback" in cfg_text:
+                raise GateFailure("pdc config --init emitted a traceback")
+            commented_profiles = [
+                ln for ln in cfg_text.splitlines()
+                if re.match(r"^\s*#\s*\[profiles\.[^\]]+\]\s*$", ln)]
+            if commented_profiles:
+                raise GateFailure(
+                    "pdc config --init leaked commented [profiles.*] example "
+                    f"block: {commented_profiles[:3]}")
+            # 3) pdc ask dry-run prints explicit --apply hint, writes nothing.
+            ask_proj = fresh / "askproj"
+            ask_proj.mkdir(parents=True, exist_ok=True)
+            (ask_proj / "hello.py").write_text(
+                'def greet(name):\n    return "Hello, world!"\n',
+                encoding="utf-8")
+            cfg_path.write_text(
+                "vram_gb = 24\n"
+                'default_profile = "qwen-4b"\n'
+                "auto_refresh_model_catalog = false\n"
+                "[profiles.qwen-4b]\n"
+                f'base_url = "{self.mock.local_v1}"\n'
+                f'model = "{TEXT_MODEL_1}"\n'
+                "context_tokens = 8192\n"
+                'execution_mode = "auto"\n',
+                encoding="utf-8")
+            try:
+                os.chmod(cfg_path, 0o600)
+            except OSError:
+                pass
+            before_hello = (ask_proj / "hello.py").read_bytes()
+            ask = _run_cmd(
+                [self.pdc, "ask", str(ask_proj), "-t",
+                 "Update hello.py greeting for GATE0_EDIT_HELLO.",
+                 "--config", str(cfg_path), "--profile", "qwen-4b",
+                 "--no-plan"],
+                env=fresh_env, cwd=fresh,
+                timeout=min(60.0, self._remaining()))
+            ask_blob = ((ask.get("stdout") or "") + "\n"
+                        + (ask.get("stderr") or ""))
+            if ask.get("timed_out"):
+                raise GateFailure("fresh pdc ask dry-run timed out")
+            if ask.get("rc") != 0:
+                raise GateFailure(
+                    f"fresh pdc ask dry-run rc={ask.get('rc')}: "
+                    f"{ask_blob[-700:]}")
+            if "--apply" not in ask_blob or not re.search(
+                    r"dry run|no files were modified", ask_blob,
+                    re.IGNORECASE):
+                raise GateFailure(
+                    "pdc ask dry-run omitted explicit --apply hint: "
+                    f"{ask_blob[-700:]}")
+            if (ask_proj / "hello.py").read_bytes() != before_hello:
+                raise GateFailure("pdc ask dry-run modified files without --apply")
+            return (f"doctor_fast_fail_discovery={elapsed:.2f}s "
+                    "config_init_clean=True ask_dry_run_apply_hint=True")
+        finally:
+            shutil.rmtree(fresh, ignore_errors=True)
+
+    def _latest_loop_selected_events(self, root: Path) -> list[dict]:
+        events_dir = root / ".pedacito" / "events"
+        found: list[dict] = []
+        if not events_dir.is_dir():
+            return found
+        for path in sorted(events_dir.glob("*.jsonl"),
+                           key=lambda x: x.stat().st_mtime):
+            try:
+                lines = path.read_text(
+                    encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(ev, dict) and str(ev.get("kind") or "") == "loop_selected":
+                    found.append(ev)
+        return found
+
     # ---- G0.5
     def case_g05(self) -> str:
+        fresh_detail = self._fresh_cli_onboarding()
+        # Adaptive auto loop + Tier-1 skill gating on the 4B/8K local profile.
+        self._patch_profile_runtime_options(
+            self.profile_first, context_tokens=8192, execution_mode="auto")
+        skills_res = self._cli(
+            ["skills", "list", str(self.small_project), "--json",
+             "--profile", self.profile_first,
+             "--config", str(self.config_path)],
+            timeout=min(20.0, self._remaining()))
+        if skills_res["rc"] != 0:
+            raise GateFailure(
+                f"Tier-1 pdc skills list failed: "
+                f"{skills_res['stderr'][-600:]}")
+        try:
+            skill_rows = json.loads(skills_res["stdout"])
+        except Exception as exc:
+            raise GateFailure(f"pdc skills list JSON invalid: {exc}")
+        if not isinstance(skill_rows, list) or not skill_rows:
+            raise GateFailure(f"pdc skills list returned no rows: {skill_rows!r}")
+        gated = [r for r in skill_rows if r.get("state") == "gated"]
+        compact = [r for r in skill_rows if r.get("state") == "compact"]
+        if not gated or not compact:
+            raise GateFailure(
+                "Tier-1 skill gating missing compact/gated states: "
+                f"compact={len(compact)} gated={len(gated)}")
+        for row in gated:
+            if int(row.get("tokens") or 0) != 0 or row.get("active") is not False:
+                raise GateFailure(
+                    f"gated skill counts prompt tokens: {row}")
+            if not str(row.get("reason") or "").strip():
+                raise GateFailure(f"gated skill lacks visible reason: {row}")
+        for row in compact:
+            if row.get("variant") != "compact" or int(row.get("tokens") or 0) <= 0:
+                raise GateFailure(f"Tier-1 compact variant invalid: {row}")
         b = self.browser
         clone = self.work_dir / "pedacito_clone"
         if clone.exists():
@@ -3300,8 +4010,9 @@ class Gate0Runner:
                 f"{ask_other['stderr'][-500:]}")
         # Open clone in GUI.
         self._open_project(clone)
-        # Ensure local profile selected.
-        local_profile = self.profile_second or self.profile_first
+        # Use the 4B/8K "auto" profile so the loop rationale and Tier-1 skill
+        # gating are exercised on the real clone edit.
+        local_profile = self.profile_first or self.profile_second
         if self._state().get("profile") != local_profile:
             self._select_topbar_profile(local_profile)
         # Create 3 sessions (default tab + 2 new tabs) with distinct tokens.
@@ -3466,10 +4177,28 @@ class Gate0Runner:
         todo_text = todo_path.read_text(encoding="utf-8")
         if "MAX_CHARS = 5000" not in todo_text:
             raise GateFailure("clone step1 edit did not land")
-        # Step 2 (multi-file)
+        loop_events = self._latest_loop_selected_events(clone)
+        if not loop_events:
+            raise GateFailure(
+                "adaptive auto edit emitted no visible loop_selected rationale")
+        latest_loop = loop_events[-1]
+        if str(latest_loop.get("mode") or latest_loop.get("selected_loop")) != "micro_step":
+            raise GateFailure(
+                f"4B/8K auto loop did not select micro_step: {latest_loop}")
+        if not str(latest_loop.get("rationale") or "").strip():
+            raise GateFailure(f"loop_selected event lacks rationale: {latest_loop}")
+        if latest_loop.get("override_applied") is not False:
+            raise GateFailure(
+                f"auto loop reported spurious override: {latest_loop}")
+        loop_detail = (f"loop=micro_step rationale="
+                       f"{str(latest_loop.get('rationale'))[:120]!r}")
+        # Step 2 (multi-file). Name both paths explicitly so the v0.9.8
+        # micro_step single-file ratchet permits the requested fixture file
+        # instead of treating it as an unrelated test-tampering edit.
         self._send_task_to_review(
-            "Add GATE0_FIXTURE marker and its test for "
-            "GATE0_CLONE_STEP2.", accept=True)
+            "Add GATE0_FIXTURE marker to pedacito/todo.py and create "
+            "tests/test_gate0_fixture.py for GATE0_CLONE_STEP2.",
+            accept=True)
         todo_text = todo_path.read_text(encoding="utf-8")
         if 'GATE0_FIXTURE = "edited"' not in todo_text:
             raise GateFailure("clone step2 todo.py edit did not land")
@@ -3505,8 +4234,12 @@ class Gate0Runner:
         except Exception:
             pass
         return (
+            f"{fresh_detail}; "
             "sessions=3 folders=2 pinned/archived/search/clone-sidebar=True "
-            "cross_project_bleed=0 multi_step_edit+diff+pytest+undo=True")
+            "cross_project_bleed=0 multi_step_edit+diff+pytest+undo=True "
+            f"execution_mode=auto {loop_detail} "
+            f"tier1_skills(compact={len(compact)},gated={len(gated)},"
+            "gated_tokens=0)=True")
 
     # ---- orchestration
     def run(self) -> dict:

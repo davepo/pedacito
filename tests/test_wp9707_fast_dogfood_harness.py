@@ -1690,10 +1690,15 @@ def test_gpu_dry_run_plan_structure(disk_scratch, mini_wheel, stub_pdc):
         f"a Golden Path step appears in multiple windows (duplicate pass): {windows}")
     assert plan.get("no_duplicate_pass") is True
     cases = plan.get("cases") or []
-    assert "R13-097-newuser" in cases, (
-        f"dry-run plan cases missing the blind R13-097-newuser pass: {cases}")
+    # v0.9.8 (Plan 10): the blind fresh-user pass is R13-098-newuser and must
+    # embed the hard 4B-only safety boundary.
+    assert "R13-098-newuser" in cases, (
+        f"dry-run plan cases missing the blind R13-098-newuser pass: {cases}")
     assert plan.get("blind_prompt_hint_free") is True, (
         "dry-run plan reports the blind prompt is NOT hint-free")
+    assert plan.get("blind_prompt_safety_4b_only") is True, (
+        "dry-run plan reports the blind prompt is missing the hard 4B-only "
+        "safety boundary")
     assert plan.get("blocked_without_gpu") is True
     assert dry.proc.rc == 0, (
         f"lane_gpu_visual --dry-run exited {dry.proc.rc} although the plan printed "
@@ -1894,7 +1899,8 @@ def test_gpu_lane_gp4_uses_alpha_beta_prompt_and_checks_lock_after_stop():
     assert '"/undo"' in gp4 and '"/quit"' in gp4
     assert "tui.stop()" in gp4
     assert "modified_before_stop" in gp4
-    assert "40.0" in gp4, "GP4 must poll up to ~40s for the first real edit"
+    assert re.search(r"\+\s*(40|60|75|90)\.0", gp4), (
+        "GP4 must poll up to ~40-90s for the first real edit")
     stop_pos = gp4.index("tui.stop()")
     lock_pos = gp4.index('"run.lock"')
     assert lock_pos > stop_pos, (
@@ -2273,12 +2279,21 @@ def test_t02_uses_config_path_not_dict_repr(tmp_path, monkeypatch):
 
     def fake_run_cmd(cmd, **kwargs):
         commands.append(list(cmd))
+        if "skills" in cmd:
+            # v0.9.8: T02 queries the Tier-1 skills surface as JSON.
+            return {"returncode": 0, "stdout": json.dumps(
+                {"ok": True, "skills": [
+                    {"name": "tier1-bugfix", "tier": "tier-1"}]}),
+                "stderr": "", "elapsed_s": 0.01, "timed_out": False}
         if "ask" in cmd:
             root = Path(cmd[cmd.index("--root") + 1])
             (root / "calc.py").write_text(
                 "def add(a, b):\n    return a + b\n", encoding="utf-8")
-            return {"returncode": 0, "stdout": "applied", "stderr": "",
-                    "elapsed_s": 0.01, "timed_out": False}
+            # v0.9.8: the auto run must print its loop choice with rationale.
+            return {"returncode": 0,
+                    "stdout": "applied\nLoop: micro_step (auto: single-file "
+                              "deterministic fix on local 4B)\n",
+                    "stderr": "", "elapsed_s": 0.01, "timed_out": False}
         return {"returncode": 0, "stdout": "SEEDED-OK\n", "stderr": "",
                 "elapsed_s": 0.01, "timed_out": False}
 
@@ -2301,6 +2316,9 @@ def test_t02_uses_config_path_not_dict_repr(tmp_path, monkeypatch):
         f"T02 passed {cfg_arg!r} to --config instead of the config path "
         f"{expected!r} (write_synthetic_config returns a dict)")
     assert Path(cfg_arg).is_file()
+    # v0.9.8: T02 must now surface the auto-loop rationale + Tier-1 skills.
+    assert "loop rationale visible=True" in result["detail"], result["detail"]
+    assert "Tier-1 skills list ok=True" in result["detail"], result["detail"]
     assert result["status"] == "PASS", result["detail"]
 
 
@@ -2445,6 +2463,13 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
             "t", clock["t"] + max(float(s), 0.01)))
 
     def fake_run_cmd(cmd, **kwargs):
+        if "ask" in cmd and "--loop" in cmd:
+            # v0.9.8: T03 verifies the explicit `--loop direct` override is
+            # echoed back with a `Loop: direct (...)` rationale line.
+            return {"returncode": 0,
+                    "stdout": "LOOP-OVERRIDE-OK\nLoop: direct (explicit "
+                              "--loop override requested)\n",
+                    "stderr": "", "elapsed_s": 0.01, "timed_out": False}
         return {"returncode": 0, "stdout": "[]", "stderr": "",
                 "elapsed_s": 0.01, "timed_out": False}
 
@@ -2466,6 +2491,9 @@ def test_t03_tui_waits_for_completion_and_undo_reverts(tmp_path, monkeypatch):
     assert "task_done=True" in result["detail"], result["detail"]
     assert "idle_seen=True" in result["detail"], result["detail"]
     assert "/undo reverted refactor=True" in result["detail"], result["detail"]
+    # v0.9.8: the --loop direct override must be honored and echoed.
+    assert "--loop direct override honored=True" in result["detail"], (
+        result["detail"])
     assert result["status"] == "PASS", result["detail"]
 
 

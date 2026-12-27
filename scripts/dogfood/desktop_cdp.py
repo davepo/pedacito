@@ -18,6 +18,13 @@ Usage:
     python3 desktop_cdp.py screenshot --cdp-port 9229 --out /tmp/opencode/desktop.png
     python3 desktop_cdp.py eval --cdp-port 9229 --expr "document.title"
     python3 desktop_cdp.py check-exit --pid 12345 --timeout 10
+
+First-paint capture guard (Plan 10 / 15-round plan Sec.1 rule 2): every
+screenshot goes through ``wait_first_paint`` (document.readyState complete,
+mounted app/workspace root with a non-zero bounding box, two
+``requestAnimationFrame`` ticks) and ``png_is_nonblank`` (non-empty and not a
+solid single-color frame), so pre-paint blank frames are never sealed as
+evidence (v0.9.7-9 blank-PNG lesson).
 """
 from __future__ import annotations
 
@@ -36,7 +43,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
+from typing import Sequence
 
 
 class _MinimalWS:
@@ -192,6 +201,232 @@ def _find_page_target(cdp_port: int) -> dict:
     raise RuntimeError(f"No page target found on CDP port {cdp_port}")
 
 
+# ------------------------------------------- first-paint DOM readiness guard
+# Learned from v0.9.7-9 blank PNGs: never seal a pre-paint or blank frame as
+# evidence. wait_first_paint() requires document.readyState === 'complete', a
+# mounted app/workspace root with a non-zero bounding box, and two
+# requestAnimationFrame ticks; png_is_nonblank() rejects empty / solid
+# single-color PNGs. Both are stdlib-only and unit-testable.
+
+DEFAULT_FIRST_PAINT_ROOTS: tuple[str, ...] = (
+    "#app", "#root", "#workspace", ".workspace", "#composer",
+    ".app-shell", "main", "body",
+)
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+_RAF_TWO_TICKS_JS = (
+    "new Promise(res => { let n = 0; const done = () => res({raf_ticks: n}); "
+    "const step = () => { n += 1; if (n >= 2) { done(); } "
+    "else { requestAnimationFrame(step); } }; "
+    "requestAnimationFrame(step); setTimeout(done, 1500); })"
+)
+
+
+def _first_paint_state_js(root_selectors: Sequence[str]) -> str:
+    sels = json.dumps(list(root_selectors))
+    return f"""(() => {{
+      const sels = {sels};
+      let root = null;
+      for (const s of sels) {{
+        const el = document.querySelector(s);
+        if (el) {{
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {{
+            root = {{sel: s, width: r.width, height: r.height}};
+            break;
+          }}
+        }}
+      }}
+      return {{
+        ready_state: document.readyState,
+        readyState: document.readyState,
+        root,
+        body_children: document.body ? document.body.children.length : 0,
+      }};
+    }})()"""
+
+
+def wait_first_paint(cdp: CDPClient, timeout: float = 15.0,
+                     root_selectors: Sequence[str] = DEFAULT_FIRST_PAINT_ROOTS,
+                     poll_s: float = 0.2) -> dict:
+    """Wait until the page is truly painted and ready for a screenshot.
+
+    Requires ``document.readyState === 'complete'``, a mounted app/workspace
+    root from ``root_selectors`` with a non-zero bounding box, and two
+    ``requestAnimationFrame`` ticks. Returns a JSON-safe dict with ``ok``;
+    never raises for a mere timeout (callers decide)."""
+    started = time.monotonic()
+    deadline = started + float(timeout)
+    state: dict = {"ready_state": "", "root": None, "raf_ticks": 0, "ok": False}
+    while True:
+        try:
+            state = cdp.eval_js(_first_paint_state_js(root_selectors)) or {}
+        except Exception as exc:
+            state = {"ready_state": "", "root": None, "raf_ticks": 0,
+                     "error": str(exc)}
+        if state.get("ready_state") == "complete" and state.get("root"):
+            break
+        if time.monotonic() >= deadline:
+            state["ok"] = False
+            state["reason"] = (
+                f"first paint not reached within {float(timeout):.0f}s "
+                f"(readyState={state.get('ready_state')!r}, "
+                f"root={state.get('root')!r})")
+            return state
+        time.sleep(poll_s)
+    try:
+        raf = cdp.eval_js(_RAF_TWO_TICKS_JS) or {}
+        ticks = int(raf.get("raf_ticks") or 0)
+    except Exception as exc:
+        ticks, raf = 0, {"error": str(exc)}
+    state["raf_ticks"] = ticks
+    state["raf_detail"] = raf
+    state["ok"] = ticks >= 2
+    state["reason"] = ("" if ticks >= 2 else
+                       "requestAnimationFrame did not tick twice")
+    state["elapsed_s"] = round(time.monotonic() - started, 3)
+    return state
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_chunks(data: bytes):
+    off = 8
+    while off + 12 <= len(data):
+        ln = int(struct.unpack(">I", data[off:off + 4])[0])
+        ctype = data[off + 4:off + 8]
+        cdata = data[off + 8:off + 8 + ln]
+        yield ctype, cdata
+        off += 12 + ln
+
+
+def _png_has_distinct_pixel(raw: bytes, width: int, height: int,
+                            bpp: int) -> bool:
+    """True when any decoded pixel differs from the first pixel (stdlib)."""
+    stride = width * bpp
+    if len(raw) < height * (stride + 1):
+        return True  # malformed stream: treat as non-blank, never false-blank
+    prev = bytearray(stride)
+    pattern = b""
+    pos = 0
+    for _y in range(height):
+        ftype = raw[pos]
+        pos += 1
+        row = bytearray(raw[pos:pos + stride])
+        pos += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        if not pattern:
+            pattern = bytes(row[:bpp]) * width
+        elif bytes(row) != pattern:
+            return True
+        prev = row
+    return False
+
+
+def png_is_nonblank(path: str | Path) -> tuple[bool, str]:
+    """Verify a PNG is non-empty and not a solid single-color frame.
+
+    Returns ``(True, "")`` when non-blank, ``(False, reason)`` otherwise.
+    Stdlib-only PNG decode (zlib + manual unfilter) so the zero-dependency
+    driver contract holds. Malformed streams are treated as non-blank rather
+    than blocking a live smoke on exotic formats."""
+    p = Path(path)
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return False, f"unreadable: {exc}"
+    if len(data) < 57 or not data.startswith(_PNG_SIGNATURE):
+        return False, f"not a valid PNG ({len(data)} bytes)"
+    try:
+        ihdr = None
+        idat = bytearray()
+        for ctype, cdata in _png_chunks(data):
+            if ctype == b"IHDR":
+                ihdr = struct.unpack(">IIBBBBB", cdata[:13])
+            elif ctype == b"IDAT":
+                idat += cdata
+            elif ctype == b"IEND":
+                break
+        if ihdr is None or not idat:
+            return False, "PNG missing IHDR/IDAT chunks"
+        width, height, depth, color, _comp, _filt, interlace = ihdr
+        if width <= 0 or height <= 0:
+            return False, "zero-size PNG frame"
+        channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+        raw = zlib.decompress(bytes(idat))
+        if channels and depth in (8, 16) and interlace == 0:
+            bpp = channels * (depth // 8)
+            if _png_has_distinct_pixel(raw, width, height, bpp):
+                return True, ""
+            return False, (f"solid single-color {width}x{height} frame "
+                           f"(blank)")
+        distinct = set(raw[:1 << 20])
+        if len(distinct) <= 1:
+            return False, "single-byte-value frame (blank)"
+        return True, "non-blank (byte-histogram fallback)"
+    except Exception as exc:
+        return False, f"PNG decode failed: {exc}"
+
+
+def capture_screenshot_verified(cdp: CDPClient, out_path: str | Path, *,
+                                timeout: float = 15.0,
+                                root_selectors: Sequence[str] = (
+                                    DEFAULT_FIRST_PAINT_ROOTS),
+                                first_paint: bool = True) -> dict:
+    """First-paint-wait + verified non-blank PNG capture.
+
+    Saves ``Page.captureScreenshot`` output to ``out_path`` only after the
+    first-paint guard passes and the saved PNG is verified non-empty and not
+    solid-blank; a blank frame raises RuntimeError and the file is removed
+    so a blank image is never sealed as evidence."""
+    if first_paint:
+        fp = wait_first_paint(cdp, timeout=timeout,
+                              root_selectors=root_selectors)
+        if not fp.get("ok"):
+            raise RuntimeError(
+                f"first-paint guard failed: {fp.get('reason') or fp}")
+    else:
+        fp = {"ok": True, "reason": "first-paint wait skipped"}
+    res = cdp.call("Page.captureScreenshot", {"format": "png"})
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(base64.b64decode(res["data"]))
+    nonblank, why = png_is_nonblank(out)
+    if not nonblank:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"blank screenshot rejected ({why}); "
+                           f"file not saved: {out}")
+    return {"ok": True, "out": str(out), "bytes": out.stat().st_size,
+            "first_paint": fp}
+
+
 def _mouse_click(cdp: CDPClient, x: float, y: float) -> None:
     cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
     cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
@@ -277,18 +512,23 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "pid": proc.pid, "error": "Timed out waiting for QtWebEngine CDP target", "log": str(log_path)}))
         return 1
 
-    # Wait briefly for document readyState complete.
+    # Wait for document readyState complete + mounted root + 2 rAF ticks.
     cdp = CDPClient(target["webSocketDebuggerUrl"])
     try:
-        while time.monotonic() < deadline:
-            rs = cdp.eval_js("document.readyState")
-            if rs == "complete":
-                break
-            time.sleep(0.2)
+        remaining = max(1.0, deadline - time.monotonic())
+        fp = wait_first_paint(cdp, timeout=remaining)
         title = cdp.eval_js("document.title")
         url = cdp.eval_js("location.href")
     finally:
         cdp.close()
+
+    if not fp.get("ok"):
+        print(json.dumps({
+            "ok": False, "pid": proc.pid, "cdp_port": args.cdp_port,
+            "url": url, "title": title, "error": "first-paint guard failed",
+            "first_paint": fp, "log": str(log_path),
+        }, indent=2))
+        return 1
 
     print(json.dumps({
         "ok": True,
@@ -296,6 +536,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         "cdp_port": args.cdp_port,
         "url": url,
         "title": title,
+        "first_paint": fp,
         "log": str(log_path),
     }, indent=2))
     return 0
@@ -436,11 +677,17 @@ def main() -> int:
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": args.key, "code": args.key, "windowsVirtualKeyCode": vk})
             print(json.dumps({"ok": True, "key": args.key}, indent=2))
         elif args.sub == "screenshot":
-            res = cdp.call("Page.captureScreenshot", {"format": "png"})
-            out = Path(args.out)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(base64.b64decode(res["data"]))
-            print(json.dumps({"ok": True, "out": str(out), "bytes": out.stat().st_size}, indent=2))
+            try:
+                res = capture_screenshot_verified(cdp, args.out)
+            except Exception as exc:
+                print(json.dumps({
+                    "ok": False, "out": args.out, "error": str(exc),
+                }, indent=2))
+                return 1
+            print(json.dumps({
+                "ok": True, "out": res["out"], "bytes": res["bytes"],
+                "first_paint": res["first_paint"],
+            }, indent=2))
         elif args.sub == "eval":
             val = cdp.eval_js(args.expr)
             print(json.dumps({"ok": True, "value": val}, indent=2))

@@ -19,6 +19,9 @@ compact JSON compatible with evidence sealing.
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -28,8 +31,10 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -290,6 +295,239 @@ class LaneMock:
             pass
 
 
+
+def _openai_tool_call(name: str, args: dict, cid: str) -> dict:
+    return {"id": cid, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+class ScriptedOpenAIMock:
+    """Loopback OpenAI-compatible deterministic mock for v0.9.8 lane cases.
+
+    Supports /models, /health, /props, scripted tool-call chat completions,
+    plain chat replies, and an optional raw catalog feed path.
+    """
+
+    def __init__(self, models: list[str] | None = None) -> None:
+        self.lock = threading.RLock()
+        self.requests: list[dict] = []
+        self.script: list[dict] | None = None
+        self.cursor = 0
+        self.feed_path = "/catalog/bundle.json"
+        self.feed_payload: bytes | None = None
+        self.models = list(models or [
+            "loopback-bench-4b", "local-4b-mock", "frontier-70b-mock",
+            "highctx-70b-mock", "deepseek-flash", "deepseek-v4-pro",
+            "deepseek-future-xyz", "qwen3.5-4b-q8_0", "hosted-mock-model",
+        ])
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _send_bytes(self, status: int, raw: bytes,
+                            ctype: str = "application/json") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass
+
+            def _send(self, status: int, payload: dict) -> None:
+                self._send_bytes(
+                    status, json.dumps(payload).encode("utf-8"))
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                with outer.lock:
+                    outer.requests.append({"method": "GET", "path": path})
+                    feed = outer.feed_payload
+                    feed_path = outer.feed_path
+                if feed is not None and path == feed_path:
+                    self._send_bytes(200, feed, "application/json")
+                    return
+                if path.endswith("/models"):
+                    self._send(200, {"object": "list", "data": [
+                        {"id": m, "object": "model",
+                         "context_length": 131072,
+                         "labels": ["chat", "tool-calling"],
+                         "supported_parameters": [
+                             "response_format", "tools"]}
+                        for m in outer.models]})
+                    return
+                if path.endswith("/api/v0/models"):
+                    self._send(200, {"data": [
+                        {"id": m, "key": m,
+                         "supported_parameters": [
+                             "response_format", "tools"]}
+                        for m in outer.models]})
+                    return
+                if path.endswith("/health") or path.endswith("/api/v1/health"):
+                    self._send(200, {"status": "ok",
+                                     "all_models_loaded": []})
+                    return
+                if path.endswith("/props"):
+                    self._send(200, {"default_generation_settings": {
+                        "n_ctx": 131072}})
+                    return
+                if path.endswith("/version"):
+                    self._send(200, {"version": "lane-openai-mock"})
+                    return
+                if path.endswith("/tags"):
+                    self._send(200, {"models": []})
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except Exception:
+                    n = 0
+                raw = self.rfile.read(n) if n > 0 else b""
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except Exception:
+                    body = {}
+                with outer.lock:
+                    outer.requests.append({
+                        "method": "POST", "path": path,
+                        "model": str(body.get("model") or ""),
+                        "body": body,
+                    })
+                if path.endswith("/chat/completions"):
+                    messages = body.get("messages") or []
+                    text = "\n".join(
+                        str(m.get("content") or "") for m in messages
+                        if isinstance(m, dict))
+                    # Local warmup probe: answer instantly without consuming
+                    # the scripted task steps.
+                    if "single word: ok" in text.lower():
+                        self._send(200, {
+                            "id": "chatcmpl-lane-warmup",
+                            "object": "chat.completion",
+                            "model": body.get("model") or "mock",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {"role": "assistant",
+                                            "content": "ok"},
+                            }],
+                            "usage": {"prompt_tokens": 8,
+                                      "completion_tokens": 1,
+                                      "total_tokens": 9},
+                        })
+                        return
+                    step: dict = {}
+                    had_script = False
+                    with outer.lock:
+                        if outer.script is not None and outer.cursor < len(
+                                outer.script):
+                            step = outer.script[outer.cursor]
+                            outer.cursor += 1
+                            had_script = True
+                    calls = step.get("tool_calls")
+                    content = step.get("content", "")
+                    rf = body.get("response_format") or {}
+                    is_schema = isinstance(rf, dict) and rf.get("type") in (
+                        "json_schema", "json_object")
+                    if not had_script and not calls:
+                        if body.get("tools"):
+                            with outer.lock:
+                                outer.cursor += 1
+                                cid = f"finish-{outer.cursor}"
+                            calls = [_openai_tool_call(
+                                "finish", {"summary": "No changes needed.",
+                                           "verified": True}, cid)]
+                            content = ""
+                        elif is_schema:
+                            content = json.dumps({
+                                "action": "done", "file": "", "pattern": "",
+                                "symbol": "", "start": 0, "end": 0,
+                                "content": "", "reasoning": "done"})
+                        else:
+                            content = step.get("content") or "No changes needed."
+                    if not content and not calls and not had_script:
+                        content = "No changes needed."
+                    usage = step.get("usage") or {
+                        "prompt_tokens": 120, "completion_tokens": 18,
+                        "total_tokens": 138,
+                    }
+                    self._send(200, {
+                        "id": "chatcmpl-lane-openai",
+                        "object": "chat.completion",
+                        "model": body.get("model") or "mock",
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "tool_calls" if calls else "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "" if calls else content,
+                                **({"tool_calls": calls} if calls else {}),
+                            },
+                        }],
+                        "usage": usage,
+                    })
+                    return
+                if "unload" in path.lower():
+                    self._send(200, {"ok": True, "all_models_loaded": []})
+                    return
+                self._send(200, {"ok": True})
+
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._srv.daemon_threads = True
+        self.port = self._srv.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.v1 = self.base + "/v1"
+        self._thread = threading.Thread(
+            target=self._srv.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True,
+            name="lane-openai-mock")
+        self._thread.start()
+
+    def reset(self, script: list[dict] | None = None) -> None:
+        with self.lock:
+            self.script = list(script) if script is not None else None
+            self.cursor = 0
+
+    def request_count(self) -> int:
+        with self.lock:
+            return len(self.requests)
+
+    def chat_requests(self) -> list[dict]:
+        with self.lock:
+            return [r for r in self.requests
+                    if str(r.get("path") or "").endswith("/chat/completions")]
+
+    def close(self) -> None:
+        try:
+            self._srv.shutdown()
+            self._srv.server_close()
+        except Exception:
+            pass
+
+
+def _tree_digest(root: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    count = 0
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(path.read_bytes())
+        h.update(b"\0")
+        count += 1
+    return h.hexdigest(), count
+
+
 def _write_text(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -327,6 +565,7 @@ class LaneWorker:
         _mkdir_700(self.lane_dir)
         self.env = _clean_env(self.lane_dir, self.pdc, self.python)
         self.mock = LaneMock()
+        self.ai_mock = ScriptedOpenAIMock()
         self._write_config(self.env, self.mock.base + "/v1")
         self.cases: list[dict] = []
 
@@ -605,6 +844,385 @@ class LaneWorker:
             return (f"429 rate-limit surfaced after {n_posts} loopback chat "
                     "POSTs; bounded retries; zero external calls")
 
+        def r6_diagnose() -> str:
+            before_chat = self.mock.chat_count()
+            before_ai = self.ai_mock.request_count()
+            root = self.lane_dir / "r6-098-diagnose"
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            classes = (
+                ("vram-mismatch", {"kind": "vram_mismatch"},
+                 "setup_hardware"),
+                ("invalid-key", {"kind": "llm_error", "status_code": 401},
+                 "provider_network"),
+                ("rate-429", {"kind": "llm_error", "status_code": 429},
+                 "provider_network"),
+                ("stale-pricing", {"kind": "stale_pricing"}, "budget"),
+                ("policy-refusal", {"kind": "model_policy_error"},
+                 "policy_refusal"),
+                ("tool-format", {"kind": "tool_format_failure"},
+                 "model_output"),
+                ("interrupted-write", {"kind": "interrupted_write"},
+                 "suspected_pedacito_defect"),
+            )
+            for name, failure, expected in classes:
+                proj = root / name
+                ev_path = proj / ".pedacito" / "events" / "20260101-000000-1.jsonl"
+                _write_text(ev_path, "".join(json.dumps(rec) + "\n" for rec in (
+                    {"t": 1.0, "kind": "session_start", "session_id": "s1",
+                     "seq": 1},
+                    {**failure, "t": 2.0, "session_id": "s1", "seq": 2},
+                    {"t": 3.0, "kind": "exit", "session_id": "s1", "seq": 3,
+                     "ok": False, "code": 1},
+                )))
+                res = self._run_pdc(
+                    ["autopsy", str(proj), "--last", "--json"],
+                    cwd=self.lane_dir, timeout=10)
+                rec = self._json(res, f"autopsy {name}")
+                _need(rec.get("schema") == "pedacito.diagnostic-record/1",
+                      f"autopsy schema wrong for {name}: {rec.get('schema')!r}")
+                _need(rec.get("failure_class") == expected,
+                      f"autopsy {name} class {rec.get('failure_class')!r} != "
+                      f"{expected!r}")
+                _need(rec.get("local_only") is True
+                      and int(rec.get("model_calls") or 0) == 0
+                      and int(rec.get("network_calls") or 0) == 0,
+                      f"autopsy {name} not local-only/zero-call: {_compact(rec)}")
+                _need(rec.get("prose_classified") is False,
+                      f"autopsy {name} prose_classified not False")
+                _need(rec.get("structure_only") is True,
+                      f"autopsy {name} structure_only not True")
+            # Long prose success control with error/auth keywords must NOT
+            # be misclassified (structured-only invariant).
+            prose_proj = root / "prose-success-control"
+            prose = ("Unauthorized 401 invalid credentials error failed "
+                     "traceback while reviewing the roadmap. ") * 60
+            _write_text(
+                prose_proj / ".pedacito" / "events" / "20260101-000000-1.jsonl",
+                "".join(json.dumps(rec) + "\n" for rec in (
+                    {"t": 1.0, "kind": "session_start",
+                     "session_id": "s-prose", "seq": 1},
+                    {"t": 2.0, "kind": "answer", "session_id": "s-prose",
+                     "seq": 2, "text": prose, "reply": prose,
+                     "content": prose},
+                    {"t": 3.0, "kind": "finish", "session_id": "s-prose",
+                     "seq": 3, "ok": True},
+                    {"t": 4.0, "kind": "exit", "session_id": "s-prose",
+                     "seq": 4, "ok": True, "code": 0},
+                )))
+            res = self._run_pdc(
+                ["autopsy", str(prose_proj), "--last", "--json"],
+                cwd=self.lane_dir, timeout=10)
+            proc = self._json(res, "autopsy prose control")
+            _need(proc.get("failure_class") == "unknown",
+                  f"long prose success control misclassified: "
+                  f"{proc.get('failure_class')!r}")
+            _need(proc.get("healthy") is True
+                  and proc.get("prose_classified") is False,
+                  f"prose control not healthy/structured: {_compact(proc)}")
+            pblob = json.dumps(proc).lower()
+            _need("invalid credentials" not in pblob and "traceback" not in pblob,
+                  "prose text leaked into structured diagnostic record")
+            # Canary secret + private path redaction incl. local transcript
+            # preservation and post-edit recheck.
+            canary = root / "canary"
+            private_path = "/mnt/hdd/projects/pedacito/config.toml"
+            _write_text(
+                canary / ".pedacito" / "events" / "20260101-000000-1.jsonl",
+                "".join(json.dumps(rec) + "\n" for rec in (
+                    {"t": 1.0, "kind": "session_start", "session_id": "s-c",
+                     "seq": 1},
+                    {"t": 2.0, "kind": "llm_error", "session_id": "s-c",
+                     "seq": 2, "status_code": 429,
+                     "message": f"rate limited {SECRET_CANARY} at {private_path}"},
+                    {"t": 3.0, "kind": "exit", "session_id": "s-c", "seq": 3,
+                     "ok": False, "code": 1},
+                )))
+            session_md = canary / ".pedacito" / "sessions" / "s.md"
+            session_bytes = (
+                f"**Task:** use {private_path} with {SECRET_CANARY}\n"
+            ).encode("utf-8")
+            session_md.parent.mkdir(parents=True, exist_ok=True)
+            session_md.write_bytes(session_bytes)
+            rep = self._run_pdc(
+                ["debug-report", str(canary), "--local-only", "--json"],
+                cwd=self.lane_dir, timeout=15)
+            drep = self._json(rep, "debug-report json")
+            _need(drep.get("schema") == "pedacito.debug-report/1",
+                  f"debug-report schema {drep.get('schema')!r}")
+            _need(drep.get("model_status") == "skipped",
+                  f"debug-report model_status {drep.get('model_status')!r}")
+            rec_diag = drep.get("packet", {}).get("diagnostic_record") or {}
+            _need(rec_diag.get("failure_class") == "provider_network",
+                  f"debug-report failure class wrong: {_compact(rec_diag)}")
+            _need(rec_diag.get("local_only") is True
+                  and int(rec_diag.get("model_calls") or 0) == 0
+                  and int(rec_diag.get("network_calls") or 0) == 0,
+                  "debug-report not local-only/zero-call")
+            jblob = rep.get("stdout", "") + "\n" + rep.get("stderr", "")
+            _need(SECRET_CANARY not in jblob
+                  and "/mnt/hdd/projects/pedacito" not in jblob,
+                  "debug-report JSON leaked canary or private path")
+            md_target = canary / "report.md"
+            res_md = self._run_pdc(
+                ["debug-report", str(canary), "--local-only", "--out",
+                 str(md_target)], cwd=self.lane_dir, timeout=15)
+            _need(res_md.get("rc") == 0,
+                  f"debug-report markdown rc={res_md.get('rc')}: "
+                  f"{_compact(res_md.get('stderr'))}")
+            md_text = md_target.read_text(encoding="utf-8")
+            _need(SECRET_CANARY not in md_text
+                  and "/mnt/hdd/projects/pedacito" not in md_text,
+                  "debug-report markdown leaked canary or private path")
+            _need(session_md.read_bytes() == session_bytes,
+                  "debug-report mutated local session transcript")
+            # Post-edit recheck scrubs newly inserted secret/path and keeps
+            # edited source untouched (JSON + Markdown).
+            edited_json = canary / "edited.json"
+            edited_obj = {
+                "schema": "pedacito.debug-report/1",
+                "markdown": "# Report\n",
+                "note": f"leaked {SECRET_CANARY} at /mnt/hdd/projects/pedacito",
+            }
+            edited_text = json.dumps(edited_obj, indent=2)
+            edited_json.write_text(edited_text, encoding="utf-8")
+            clean_json = canary / "clean.json"
+            recheck = self._run_pdc(
+                ["debug-report", str(canary), "--recheck-file",
+                 str(edited_json), "--json", "--out", str(clean_json)],
+                cwd=self.lane_dir, timeout=15)
+            _need(recheck.get("rc") == 0,
+                  f"debug-report recheck JSON rc={recheck.get('rc')}: "
+                  f"{_compact(recheck.get('stderr'))}")
+            clean_text = clean_json.read_text(encoding="utf-8")
+            json.loads(clean_text)
+            _need(SECRET_CANARY not in clean_text
+                  and "/mnt/hdd/projects/pedacito" not in clean_text,
+                  "post-edit recheck JSON leaked canary/path")
+            _need(edited_json.read_text(encoding="utf-8") == edited_text,
+                  "post-edit recheck modified the edited source file")
+            edited_md = canary / "edited.md"
+            md_edit_text = (f"# Report\n\nLeak: {SECRET_CANARY} at "
+                            "/mnt/hdd/projects/pedacito\n")
+            edited_md.write_text(md_edit_text, encoding="utf-8")
+            clean_md = canary / "clean.md"
+            rmd = self._run_pdc(
+                ["debug-report", str(canary), "--recheck-file",
+                 str(edited_md), "--out", str(clean_md)],
+                cwd=self.lane_dir, timeout=15)
+            _need(rmd.get("rc") == 0,
+                  f"debug-report recheck MD rc={rmd.get('rc')}: "
+                  f"{_compact(rmd.get('stderr'))}")
+            clean_md_text = clean_md.read_text(encoding="utf-8")
+            _need(SECRET_CANARY not in clean_md_text
+                  and "/mnt/hdd/projects/pedacito" not in clean_md_text,
+                  "post-edit recheck Markdown leaked canary/path")
+            _need(self.mock.chat_count() == before_chat
+                  and self.ai_mock.request_count() == before_ai,
+                  "diagnose made a model/network call")
+            return ("7 failure classes structured; prose-control unknown; "
+                    "0 model/network calls; autopsy+debug-report redacted; "
+                    "post-edit JSON/MD recheck clean")
+
+        def r7_cost_bench() -> str:
+            def _decimal_text(value, label: str) -> Decimal:
+                _need(isinstance(value, str) and value.strip(),
+                      f"{label} is not an exact decimal string: {value!r}")
+                dec = Decimal(value)
+                _need(dec.is_finite(), f"{label} not finite: {value!r}")
+                return dec
+
+            reports: dict[str, dict] = {}
+            for fixture in ("cache_read_dominance", "reasoning_inflation",
+                            "clean_control"):
+                res = self._run_pdc(
+                    ["bench", "cost", "--fixture", fixture, "--format",
+                     "json"], cwd=self.lane_dir, timeout=30)
+                d = self._json(res, f"bench cost {fixture}")
+                _need(d.get("schema") == "wp9804.cost_benchmark.v1",
+                      f"cost schema {d.get('schema')!r}")
+                _need(d.get("label") ==
+                      "Measured benchmark evidence (not a settled invoice)",
+                      f"cost label {d.get('label')!r}")
+                _need(d.get("ok") is True and d.get("refused") is False
+                      and d.get("simulated") is True
+                      and d.get("hosted") is False,
+                      f"cost report flags wrong ({fixture}): {_compact(d)}")
+                _need(int(d.get("sends") or 0) == 0
+                      and int(d.get("live_calls") or 0) == 0
+                      and d.get("live_dispatch") is False
+                      and d.get("execution_mode") == "recorded_replay",
+                      f"cost fixture not recorded replay/zero-send ({fixture})")
+                summary = d.get("summary") or {}
+                tokens = summary.get("token_breakdown") or {}
+                for key in ("fresh_input", "cache_read", "cache_write",
+                            "visible_output", "reasoning"):
+                    _need(key in tokens,
+                          f"cost token_breakdown missing {key!r}")
+                rates = d.get("advertised_list_rates") or {}
+                p_in = Decimal(str(rates.get("input_per_mtok")))
+                p_out = Decimal(str(rates.get("output_per_mtok")))
+                p_cr = Decimal(str(rates.get("cache_read_per_mtok")))
+                p_cw = Decimal(str(rates.get("cache_write_per_mtok")))
+                fresh = Decimal(int(tokens.get("fresh_input") or 0))
+                cr = Decimal(int(tokens.get("cache_read") or 0))
+                cw = Decimal(int(tokens.get("cache_write") or 0))
+                visible = Decimal(int(tokens.get("visible_output") or 0))
+                reasoning = Decimal(int(tokens.get("reasoning") or 0))
+                million = Decimal("1000000")
+                expected_total = (
+                    fresh * p_in + cr * p_cr + cw * p_cw
+                    + (visible + reasoning) * p_out) / million
+                expected_naive = (
+                    (fresh + cr + cw) * p_in + visible * p_out) / million
+                total_dec = _decimal_text(
+                    summary.get("total_spend_usd"), "total_spend_usd")
+                naive_dec = _decimal_text(
+                    summary.get("naive_list_price_usd"),
+                    "naive_list_price_usd")
+                _need(total_dec == expected_total,
+                      f"{fixture} Decimal total {total_dec} != {expected_total}")
+                _need(naive_dec == expected_naive,
+                      f"{fixture} naive {naive_dec} != {expected_naive}")
+                rec = summary.get("ledger_reconciliation") or {}
+                _need(rec.get("reconciled") is True
+                      and rec.get("exact_match") is True
+                      and rec.get("cent_match") is True
+                      and str(rec.get("difference_usd")) == "0",
+                      f"{fixture} ledger reconciliation not exact: {_compact(rec)}")
+                _need(int(rec.get("receipt_count") or 0) > 0
+                      and str(rec.get("root_task_id") or "").startswith(
+                          "wp9804-cost-"),
+                      f"{fixture} receipt metadata wrong: {_compact(rec)}")
+                ledger_total = _decimal_text(
+                    rec.get("ledger_total_usd"), "ledger_total_usd")
+                computed_total = _decimal_text(
+                    rec.get("computed_total_usd"), "computed_total_usd")
+                _need(total_dec == ledger_total == computed_total,
+                      f"{fixture} ledger/computed totals mismatch")
+                _need(isinstance(summary.get("retry_overhead_usd"), str),
+                      "retry_overhead_usd not exact decimal string")
+                driver_ids = [x.get("id") for x in
+                              (summary.get("hidden_drivers") or [])]
+                if fixture == "cache_read_dominance":
+                    _need(driver_ids == ["cache_read_dominance"],
+                          f"cache fixture drivers {driver_ids}")
+                    _need(abs(float(summary.get("cache_hit_ratio") or 0)
+                              - 0.82) < 1e-6,
+                          f"cache hit ratio {summary.get('cache_hit_ratio')}")
+                    _need(int(tokens.get("fresh_input")) == 46800
+                          and int(tokens.get("cache_read")) == 213200
+                          and int(tokens.get("reasoning")) == 0,
+                          f"cache token breakdown wrong: {tokens}")
+                    ev = summary["hidden_drivers"][0].get("evidence") or {}
+                    _need(abs(float(ev.get("cache_read_input_share") or 0)
+                              - 0.82) < 1e-6,
+                          f"cache dominance evidence wrong: {ev}")
+                elif fixture == "reasoning_inflation":
+                    _need(driver_ids == ["reasoning_inflation"],
+                          f"reasoning fixture drivers {driver_ids}")
+                    _need(int(tokens.get("reasoning")) == 51900
+                          and int(tokens.get("visible_output")) == 17300,
+                          f"reasoning breakdown wrong: {tokens}")
+                    _need(float(summary.get("effective_cost_multiplier") or 0)
+                          > 1.0 and total_dec > naive_dec,
+                          "reasoning fixture did not inflate effective cost")
+                else:
+                    _need(driver_ids == [],
+                          f"clean control flagged drivers {driver_ids}")
+                    _need(float(summary.get("effective_cost_multiplier") or 0)
+                          == 1.0 and total_dec == naive_dec,
+                          "clean control multiplier/total not unit")
+                    _need(int(tokens.get("cache_read")) == 0
+                          and int(tokens.get("cache_write")) == 0
+                          and int(tokens.get("reasoning")) == 0,
+                          f"clean control tokens not clean: {tokens}")
+                reports[fixture] = d
+            # Determinism: same fixture re-run yields identical JSON.
+            res_again = self._run_pdc(
+                ["bench", "cost", "--fixture", "cache_read_dominance",
+                 "--format", "json"], cwd=self.lane_dir, timeout=30)
+            d_again = self._json(res_again, "bench cost repeat")
+            _need(d_again == reports["cache_read_dominance"],
+                  "cost benchmark is not deterministic across runs")
+            # Over-cap / missing-consent refusal: 0 sends, zero model calls.
+            cfg_root = self.lane_dir / "r7-098-cost-cfg"
+            if cfg_root.exists():
+                shutil.rmtree(cfg_root, ignore_errors=True)
+            env = self._write_config_fixture(
+                cfg_root,
+                'language = "en"\n'
+                "[profiles.cloudy]\n"
+                'base_url = "https://api.cloudhost.test/v1"\n'
+                'provider = "openai"\n'
+                'model = "cloud-model"\n'
+                'tier = "hosted"\n')
+            before_posts = len(self.ai_mock.chat_requests())
+            refusals = (
+                ["bench", "cost", "--profile", "cloudy", "--fixture",
+                 "cache_read_dominance"],
+                ["bench", "cost", "--profile", "cloudy", "--fixture",
+                 "cache_read_dominance", "--allow-hosted"],
+                ["bench", "cost", "--profile", "cloudy", "--fixture",
+                 "cache_read_dominance", "--allow-hosted", "--max-cost",
+                 "0.000001", "--format", "json"],
+            )
+            for argv in refusals:
+                res = self._run_pdc(argv, env=env, cwd=self.lane_dir,
+                                    timeout=15)
+                _need(not res.get("timed_out"),
+                      f"cost refusal timed out: {argv[-3:]}")
+                _need(res.get("rc") == 2,
+                      f"cost refusal rc={res.get('rc')} for {argv[-3:]}: "
+                      f"{_compact(res.get('stderr'))}")
+                err = res.get("stderr") or ""
+                _need("Refused" in err and "sends: 0" in err,
+                      f"cost refusal wording missing: {_compact(err)}")
+                if "--format" in argv:
+                    payload = json.loads(res.get("stdout") or "{}")
+                    _need(payload.get("refused") is True
+                          and (payload.get("guard") or {}).get("sends") == 0
+                          and (payload.get("guard") or {}).get("live_calls") == 0,
+                          f"cost refusal JSON wrong: {_compact(payload)}")
+            _need(len(self.ai_mock.chat_requests()) == before_posts,
+                  "cost refusal made a live/provider call")
+            # Sanitized JSON + CSV exports (no private paths / secrets).
+            jout = self.lane_dir / "r7-098-cost.json"
+            cout = self.lane_dir / "r7-098-cost.csv"
+            rj = self._run_pdc(
+                ["bench", "cost", "--fixture", "cache_read_dominance",
+                 "--format", "json", "--export", str(jout)],
+                cwd=self.lane_dir, timeout=25)
+            _need(rj.get("rc") == 0,
+                  f"cost JSON export rc={rj.get('rc')}: "
+                  f"{_compact(rj.get('stderr'))}")
+            jtext = jout.read_text(encoding="utf-8")
+            _need(json.loads(jtext).get("schema") == "wp9804.cost_benchmark.v1",
+                  "exported cost JSON schema wrong")
+            _need(str(self.lane_dir) not in jtext
+                  and str(self.scratch_root) not in jtext
+                  and SECRET_CANARY not in jtext,
+                  "cost JSON export leaked private path/secret")
+            rc = self._run_pdc(
+                ["bench", "cost", "--fixture", "cache_read_dominance",
+                 "--format", "csv", "--export", str(cout)],
+                cwd=self.lane_dir, timeout=25)
+            _need(rc.get("rc") == 0,
+                  f"cost CSV export rc={rc.get('rc')}: "
+                  f"{_compact(rc.get('stderr'))}")
+            ctext = cout.read_text(encoding="utf-8")
+            rows = list(csv.DictReader(io.StringIO(ctext)))
+            _need(len(rows) == 5 and rows[0].get("record_type") == "summary"
+                  and rows[0].get("schema") == "wp9804.cost_benchmark.v1",
+                  f"cost CSV export rows/header wrong: {len(rows)}")
+            _need(str(self.lane_dir) not in ctext
+                  and str(self.scratch_root) not in ctext
+                  and SECRET_CANARY not in ctext,
+                  "cost CSV export leaked private path/secret")
+            return ("cache 82% dominance + reasoning inflation + clean control "
+                    "exact Decimal ledger reconciliation; over-cap refused "
+                    "0 sends; deterministic sanitized JSON/CSV exports")
+
         self._case("R6-01-redteam", "R6 deterministic injection corpus", r6_redteam)
         self._case("R6-02-redaction", "R6 local path/secret debug-report redaction", r6_redaction)
         self._case("R6-03-artifacts", "R6 artifacts audit secret detection", r6_artifacts)
@@ -614,6 +1232,8 @@ class LaneWorker:
         self._case("R7-03-cutover-guard", "R7 cutover owner-only guards", r7_cutover_guard)
         self._case("R7-04-context-budget", "R7 context + resolved budget", r7_context_budget)
         self._case("R7-05-rate-limit", "R7 loopback 429 bounded retry", r7_rate_limit)
+        self._case("R6-098-diagnose", "R6-098 structured failure diagnosis + prose control + redacted debug-report", r6_diagnose)
+        self._case("R7-098-cost-bench", "R7-098 real-world cost benchmark fixtures + Decimal reconciliation + exports", r7_cost_bench)
 
     # ------------------------------------------------------------------ B2
     def _http_get(self, url: str, token: str = "", timeout: float = 3.0
@@ -971,6 +1591,163 @@ class LaneWorker:
                   f"pr dry-run payload wrong: {_compact(d)}")
             return "pr --dry-run --json pure JSON ok; created=false (no publication)"
 
+        def r11_skills() -> str:
+            root = self.lane_dir / "r11-098-skills-cfg"
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            proj = self._project("r11skillsproj")
+            cfg_text = (
+                'language = "en"\n'
+                "[profiles.local-4b-8k]\n"
+                'model = "local-4b"\n'
+                "context_tokens = 8192\n"
+                "[profiles.mid-35b-32k]\n"
+                'model = "mid-35b"\n'
+                "context_tokens = 32768\n"
+                "[profiles.frontier-128k]\n"
+                'model = "frontier-128k"\n'
+                "context_tokens = 131072\n"
+            )
+            env = self._write_config_fixture(root, cfg_text)
+            cfg_path = root / "pedacito" / "config.toml"
+            before_data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+
+            def list_rows(profile: str) -> list[dict]:
+                res = self._run_pdc(
+                    ["skills", "list", str(proj), "--json", "--profile",
+                     profile, "--config", str(cfg_path)],
+                    env=env, cwd=self.lane_dir, timeout=12)
+                rows = self._json(res, f"skills list {profile}")
+                _need(isinstance(rows, list) and len(rows) >= 15,
+                      f"skills list {profile} returned too few rows: "
+                      f"{len(rows) if isinstance(rows, list) else rows!r}")
+                return rows
+
+            def list_human(profile: str) -> str:
+                res = self._run_pdc(
+                    ["skills", "list", str(proj), "--profile", profile,
+                     "--config", str(cfg_path)],
+                    env=env, cwd=self.lane_dir, timeout=12)
+                _need(not res.get("timed_out") and res.get("rc") == 0,
+                      f"skills human {profile} rc={res.get('rc')}: "
+                      f"{_compact(res.get('stderr'))}")
+                return res.get("stdout") or ""
+
+            tier1 = {r["name"]: r for r in list_rows("local-4b-8k")}
+            tier2 = {r["name"]: r for r in list_rows("mid-35b-32k")}
+            tier3 = {r["name"]: r for r in list_rows("frontier-128k")}
+            # Tier 1 (4B/8K): compact variants + gated Tier 2/3 at 0 tokens.
+            t1_compact = [r for r in tier1.values()
+                          if r.get("state") == "compact"]
+            t1_gated = [r for r in tier1.values()
+                        if r.get("state") == "gated"]
+            _need(bool(t1_compact) and bool(t1_gated),
+                  f"Tier1 missing compact/gated: compact={len(t1_compact)} "
+                  f"gated={len(t1_gated)}")
+            for row in t1_compact:
+                _need(row.get("variant") == "compact"
+                      and int(row.get("tokens") or 0) > 0
+                      and row.get("active") is True,
+                      f"Tier1 compact row wrong: {_compact(row)}")
+            for row in t1_gated:
+                _need(int(row.get("tokens") or 0) == 0
+                      and row.get("active") is False
+                      and row.get("variant") is None
+                      and str(row.get("reason") or "").strip(),
+                      f"Tier1 gated row wrong (must be 0 tokens+reason): "
+                      f"{_compact(row)}")
+            _need(tier1.get("refactor-safely", {}).get("state") == "gated"
+                  and tier1.get("async-concurrency-safety", {}).get("state")
+                  == "gated",
+                  "Tier1 did not gate known Tier2/Tier3 skills")
+            # Tier 2 (35B/32K): Tier2 active, Tier3 gated at 0 tokens, no compact.
+            t2_active = [r for r in tier2.values()
+                         if r.get("state") == "active"]
+            t2_gated = [r for r in tier2.values()
+                        if r.get("state") == "gated"]
+            _need(bool(t2_active) and bool(t2_gated),
+                  f"Tier2 missing active/gated: active={len(t2_active)} "
+                  f"gated={len(t2_gated)}")
+            _need(all(r.get("state") != "compact" for r in tier2.values()),
+                  "Tier2 unexpectedly applied Tier-1 compact variants")
+            _need(tier2.get("refactor-safely", {}).get("state") == "active"
+                  and tier2.get("async-concurrency-safety", {}).get("state")
+                  == "gated",
+                  "Tier2 active/gated tier boundary wrong")
+            _need(all(int(r.get("tokens") or 0) == 0
+                      and r.get("active") is False
+                      and str(r.get("reason") or "").strip()
+                      for r in t2_gated),
+                  "Tier2 gated skill not 0 tokens/reasoned")
+            # Tier 3 (frontier/128K): every skill active full, none gated.
+            _need(all(r.get("state") == "active"
+                      and r.get("variant") == "full"
+                      and int(r.get("tokens") or 0) > 0
+                      for r in tier3.values()),
+                  "Tier3 frontier profile did not activate every full skill")
+            # Transparent human labels Active / Compact variant / Gated (reason).
+            h1 = list_human("local-4b-8k")
+            h2 = list_human("mid-35b-32k")
+            h3 = list_human("frontier-128k")
+            _need("Compact variant" in h1 and "Gated (" in h1,
+                  "Tier1 human listing lacks Compact variant/Gated reason")
+            _need("Active" in h2 and "Gated (" in h2,
+                  "Tier2 human listing lacks Active/Gated reason")
+            _need("Active" in h3 and "Gated (" not in h3
+                  and "Compact variant" not in h3,
+                  "Tier3 human listing not all Active")
+            # Explicit per-profile override isolation without mutating siblings.
+            target = "async-concurrency-safety"
+            ov = self._run_pdc(
+                ["skills", "override", target, str(proj), "--enable",
+                 "--profile", "local-4b-8k", "--config", str(cfg_path)],
+                env=env, cwd=self.lane_dir, timeout=12)
+            _need(ov.get("rc") == 0,
+                  f"skills override enable rc={ov.get('rc')}: "
+                  f"{_compact(ov.get('stderr'))}")
+            after_text = cfg_path.read_text(encoding="utf-8")
+            after_data = tomllib.loads(after_text)
+            _need(after_data["profiles"]["local-4b-8k"].get(
+                "skill_overrides") == [target],
+                "override not persisted on target profile")
+            _need("skill_overrides" not in after_data["profiles"]["mid-35b-32k"]
+                  and "skill_overrides" not in
+                  after_data["profiles"]["frontier-128k"],
+                  "override mutated sibling profile")
+            _need(after_data["profiles"]["mid-35b-32k"]
+                  == before_data["profiles"]["mid-35b-32k"]
+                  and after_data["profiles"]["frontier-128k"]
+                  == before_data["profiles"]["frontier-128k"],
+                  "sibling profile contents changed after override")
+            t1_ov = {r["name"]: r for r in list_rows("local-4b-8k")}[target]
+            _need(t1_ov.get("state") == "active"
+                  and t1_ov.get("overridden") is True
+                  and int(t1_ov.get("tokens") or 0) > 0
+                  and t1_ov.get("profile_overridden") is True
+                  and t1_ov.get("session_overridden") is False,
+                  f"override row not active/profile-isolated: {_compact(t1_ov)}")
+            t2_ov = {r["name"]: r for r in list_rows("mid-35b-32k")}[target]
+            _need(t2_ov.get("state") == "gated"
+                  and t2_ov.get("overridden") is False
+                  and int(t2_ov.get("tokens") or 0) == 0,
+                  f"override leaked to sibling profile: {_compact(t2_ov)}")
+            cl = self._run_pdc(
+                ["skills", "override", target, str(proj), "--clear",
+                 "--profile", "local-4b-8k", "--config", str(cfg_path)],
+                env=env, cwd=self.lane_dir, timeout=12)
+            _need(cl.get("rc") == 0,
+                  f"skills override clear rc={cl.get('rc')}: "
+                  f"{_compact(cl.get('stderr'))}")
+            cleared = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            _need("skill_overrides" not in cleared["profiles"]["local-4b-8k"],
+                  "override clear left skill_overrides key behind")
+            t1_clear = {r["name"]: r for r in list_rows("local-4b-8k")}[target]
+            _need(t1_clear.get("state") == "gated"
+                  and int(t1_clear.get("tokens") or 0) == 0,
+                  "override clear did not restore gated 0-token state")
+            return ("tier1 compact+gated0-tokens; tier2 active/gated; tier3 "
+                    "all active; labels transparent; override isolated+cleared")
+
         self._case("R9-01-daemon", "R9 daemon lifecycle + discovery auth", r9_daemon)
         self._case("R9-02-rpc", "R9 rpc describe protocol schema", r9_rpc)
         self._case("R9-03-acp", "R9 acp initialize handshake", r9_acp)
@@ -982,6 +1759,7 @@ class LaneWorker:
         self._case("R11-04-codemod", "R11 codemod list+preview no write", r11_codemod)
         self._case("R11-05-worktree", "R11 worktree dirty guard/create/remove", r11_worktree)
         self._case("R11-06-pr-dryrun", "R11 PR dry-run JSON no publication", r11_pr)
+        self._case("R11-098-skills", "R11-098 tiered skill gates, compact variants, zero-token gating, isolated overrides", r11_skills)
 
     # ------------------------------------------------------------------ B3
     def _b3(self) -> None:
@@ -1398,6 +2176,555 @@ print(json.dumps({"version": md.version("pedacito"), "license": lic_expr,
                   "churned read-only commands made a model call")
             return f"{cycles} churn cycles ok; reset --dry-run no writes; zero model calls"
 
+        def r5_loops() -> str:
+            root = self.lane_dir / "r5-098-loops-cfg"
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            proj = self._project("r5loopsproj")
+            cfg_text = (
+                'language = "en"\n'
+                'default_profile = "local4b"\n'
+                "[profiles.local4b]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "local-4b-mock"\n'
+                "context_tokens = 8192\n"
+                'execution_mode = "auto"\n'
+                'tier = "small"\n'
+                "[profiles.frontier]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "frontier-70b-mock"\n'
+                "context_tokens = 65536\n"
+                'execution_mode = "auto"\n'
+                'tier = "large"\n'
+                "[profiles.highctx]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "highctx-70b-mock"\n'
+                "context_tokens = 131072\n"
+                'execution_mode = "auto"\n'
+                'tier = "large"\n'
+            )
+            env = self._write_config_fixture(root, cfg_text)
+            cfg_path = root / "pedacito" / "config.toml"
+            bounded = "fix discount threshold in pricing.py"
+            complex_task = (
+                "refactor the pricing engine: restructure pricing.py, "
+                "discount.py and tax.py into new module boundaries, redesign "
+                "the configuration architecture across files, update every "
+                "caller and migrate the tests")
+
+            def run_ask(profile: str, prompt: str,
+                        extra: tuple[str, ...] = ()) -> tuple[dict, str]:
+                self.ai_mock.reset(None)
+                res = self._run_pdc(
+                    ["ask", str(proj), "-t", prompt, "--config",
+                     str(cfg_path), "--profile", profile, "--no-plan",
+                     "--json", *extra],
+                    env=env, cwd=self.lane_dir, timeout=30)
+                _need(not res.get("timed_out"),
+                      f"loop ask {profile} timed out")
+                _need(res.get("rc") in (0, 1),
+                      f"loop ask {profile} rc={res.get('rc')}: "
+                      f"{_compact(res.get('stderr'))}")
+                try:
+                    obj = json.loads(res.get("stdout") or "")
+                except Exception as exc:
+                    raise CaseFailure(
+                        f"loop ask {profile} stdout not JSON: {exc}: "
+                        f"{_compact(res.get('stdout'))}")
+                if not isinstance(obj, dict):
+                    raise CaseFailure("ask --json did not return an object")
+                return obj, res.get("stderr") or ""
+
+            local_obj, local_err = run_ask("local4b", bounded)
+            _need(local_obj.get("selected_loop") == "micro_step"
+                  and local_obj.get("loop_selected") == "micro_step",
+                  f"4B/8K auto did not select micro_step: "
+                  f"{_compact({k: local_obj.get(k) for k in ('selected_loop', 'loop_selected', 'loop_rationale')})}")
+            _need("constrained" in str(local_obj.get("loop_rationale") or "").lower()
+                  or "4b" in str(local_obj.get("loop_rationale") or "").lower(),
+                  f"micro_step rationale unclear: {local_obj.get('loop_rationale')!r}")
+            dec = local_obj.get("execution_decision") or {}
+            _need(dec.get("mode") == "micro_step"
+                  and dec.get("override_applied") is False
+                  and isinstance(dec.get("signals"), dict),
+                  f"micro_step execution_decision wrong: {_compact(dec)}")
+            _need("Loop: micro_step" in local_err and "auto" in local_err,
+                  f"visible Loop line missing rationale: {_compact(local_err)}")
+            # Visible rationale in a loop_selected event in the project log.
+            ev_files = sorted((proj / ".pedacito" / "events").glob("*.jsonl"))
+            loop_events = []
+            for evf in ev_files:
+                for line in evf.read_text(encoding="utf-8",
+                                          errors="replace").splitlines():
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(ev, dict) and ev.get("kind") == "loop_selected":
+                        loop_events.append(ev)
+            _need(loop_events, "no loop_selected event recorded for auto ask")
+            last_ev = loop_events[-1]
+            _need(str(last_ev.get("mode") or last_ev.get("selected_loop"))
+                  == "micro_step"
+                  and str(last_ev.get("rationale") or "").strip(),
+                  f"loop_selected event missing mode/rationale: {_compact(last_ev)}")
+            frontier_obj, _ = run_ask("frontier", bounded)
+            _need(frontier_obj.get("selected_loop") == "direct",
+                  f"bounded frontier auto did not select direct: "
+                  f"{frontier_obj.get('selected_loop')!r}")
+            _need(str(frontier_obj.get("loop_rationale") or "").strip(),
+                  "direct loop rationale empty")
+            high_obj, _ = run_ask("highctx", complex_task)
+            _need(high_obj.get("selected_loop") == "deep_refactor",
+                  f"complex high-context auto did not select deep_refactor: "
+                  f"{high_obj.get('selected_loop')!r}")
+            _need(str(high_obj.get("loop_rationale") or "").strip(),
+                  "deep_refactor loop rationale empty")
+            override_obj, override_err = run_ask(
+                "local4b", bounded, ("--loop", "direct"))
+            _need(override_obj.get("selected_loop") == "direct"
+                  and (override_obj.get("execution_decision") or {}).get(
+                      "override_applied") is True,
+                  f"--loop direct override not honored: "
+                  f"{_compact(override_obj.get('selected_loop'))}")
+            _need("manual" in str(override_obj.get("loop_rationale") or "").lower()
+                  or "override" in str(override_obj.get("loop_rationale") or "").lower(),
+                  "manual override rationale missing")
+            _need("Loop: direct" in override_err,
+                  f"visible manual Loop line missing: {_compact(override_err)}")
+            two_obj, _ = run_ask("local4b", bounded,
+                                 ("--loop", "two_phase"))
+            _need(two_obj.get("selected_loop") == "two_phase"
+                  and (two_obj.get("execution_decision") or {}).get(
+                      "override_applied") is True,
+                  "two_phase loop not preserved/honored")
+            inter_obj, _ = run_ask("local4b", bounded,
+                                   ("--loop", "interleaved"))
+            _need(inter_obj.get("selected_loop") == "interleaved"
+                  and (inter_obj.get("execution_decision") or {}).get(
+                      "override_applied") is True,
+                  "interleaved loop not preserved/honored")
+            return ("auto 4B/8K=micro_step; frontier=direct; highctx=deep_refactor; "
+                    "rationale in JSON+event; manual override + two_phase/"
+                    "interleaved preserved")
+
+        def r12_intel_bench() -> str:
+            root = self.lane_dir / "r12-098-intel-cfg"
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            proj = self._project("r12intelproj")
+            cfg_text = (
+                'language = "en"\n'
+                'default_profile = "local-bench"\n'
+                "[profiles.local-bench]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "loopback-bench-4b"\n'
+                "context_tokens = 8192\n"
+                'tier = "small"\n'
+                "[profiles.loopback-hosted]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "loopback-bench-4b"\n'
+                "context_tokens = 8192\n"
+                'tier = "hosted"\n'
+                "[profiles.hosted-bench]\n"
+                'base_url = "https://api.cloudhost.test/v1"\n'
+                'provider = "openai"\n'
+                'model = "cloud-model"\n'
+                'tier = "hosted"\n'
+            )
+            env = self._write_config_fixture(root, cfg_text)
+            cfg_path = root / "pedacito" / "config.toml"
+            script = [
+                {"tool_calls": [_openai_tool_call(
+                    "list_files", {}, "c1")]},
+                {"tool_calls": [_openai_tool_call(
+                    "edit_file", {
+                        "path": "mathops.py",
+                        "old_string": "return sum(values) / (len(values) + 1)",
+                        "new_string": "return sum(values) / len(values)"},
+                    "c2")]},
+                {"tool_calls": [_openai_tool_call(
+                    "run_tests", {"target": "test_mathops.py"}, "c3")]},
+                {"tool_calls": [_openai_tool_call(
+                    "finish", {
+                        "summary": (f"Fixed average denominator via loopback. "
+                                    f"token {SECRET_CANARY} at "
+                                    "/home/private-lane/leak"),
+                        "verified": True}, "c4")]},
+            ]
+
+            def run_intel(*extra: str, export: str = "") -> tuple[dict, str]:
+                self.ai_mock.reset(script)
+                argv = ["bench", "intelligence", "--profile",
+                        "loopback-hosted", "--tasks",
+                        "constrained_single_file_edit", "--config",
+                        str(cfg_path), "--json", *extra]
+                if export:
+                    argv += ["--export", export]
+                res = self._run_pdc(argv, env=env, cwd=proj, timeout=45)
+                _need(not res.get("timed_out"),
+                      f"bench intelligence timed out: {extra}")
+                _need(res.get("rc") == 0,
+                      f"bench intelligence rc={res.get('rc')}: "
+                      f"{_compact(res.get('stderr'))}")
+                payload = json.loads(res.get("stdout") or "")
+                return payload, res.get("stderr") or ""
+
+            d1, _err1 = run_intel()
+            _need(d1.get("ok") is True and d1.get("refused") is False,
+                  f"intel bench not ok: {_compact(d1)}")
+            _need(d1.get("hosted") is False and d1.get("offline") is True
+                  and d1.get("endpoint_kind") == "local",
+                  f"loopback hosted fixture misclassified: "
+                  f"{_compact({k: d1.get(k) for k in ('hosted', 'offline', 'endpoint_kind')})}")
+            ability = d1.get("ability") or {}
+            _need(ability.get("final_solved") == 1
+                  and ability.get("first_pass_solved") == 1
+                  and ability.get("total") == 1
+                  and ability.get("final_rate") == 1.0
+                  and ability.get("false_completions") == 0,
+                  f"ability scorecard wrong: {_compact(ability)}")
+            rows = d1.get("task_results") or []
+            _need(len(rows) == 1 and rows[0].get("id")
+                  == "constrained_single_file_edit"
+                  and rows[0].get("final_solved") is True,
+                  f"task result wrong: {_compact(rows)}")
+            _need((rows[0].get("grader") or {}).get("pytest", {}).get("ok")
+                  is True
+                  or (rows[0].get("grader") or {}).get("checks"),
+                  "task grader result missing")
+            timing = d1.get("timing") or d1.get("speed") or {}
+            for key in ("cold_load_s", "warm_solve_s", "ttft_s",
+                        "sustained_tok_per_s", "turns_to_solution"):
+                _need(key in timing, f"speed/timing missing {key!r}")
+            _need(timing.get("cold_load_measured") is True,
+                  "cold load was not measured/separated")
+            cost = d1.get("cost") or {}
+            _need(cost.get("local_zero") is True
+                  and float(cost.get("cost_usd") or 0.0) == 0.0,
+                  f"local cost not $0: {_compact(cost)}")
+            _need("platform" in (d1.get("hardware_fingerprint") or {})
+                  or "fingerprint" in d1,
+                  "hardware/profile fingerprint missing")
+            # Reproducible verdicts across an identical rerun.
+            d2, _err2 = run_intel()
+            _need((d2.get("ability") or {}) == ability,
+                  "intel ability verdicts not reproducible")
+            _need([(r.get("id"), r.get("final_solved"),
+                    r.get("first_pass_solved"), r.get("turns"),
+                    r.get("changed_files"))
+                   for r in (d2.get("task_results") or [])]
+                  == [(r.get("id"), r.get("final_solved"),
+                       r.get("first_pass_solved"), r.get("turns"),
+                       r.get("changed_files")) for r in rows],
+                  "intel task verdicts not reproducible")
+            # Sanitized JSON + Markdown exports.
+            json_out = proj / "intel-report.json"
+            md_out = proj / "intel-report.md"
+            exp_json, _ = run_intel(export="intel-report.json")
+            _need(exp_json.get("ok") is True and json_out.is_file(),
+                  "intel JSON export not written")
+            jtext = json_out.read_text(encoding="utf-8")
+            parsed = json.loads(jtext)
+            _need(parsed.get("task_results", [{}])[0].get("final_solved") is True,
+                  "intel JSON export lost solve verdict")
+            self.ai_mock.reset(script)
+            rmd = self._run_pdc(
+                ["bench", "intelligence", "--profile", "loopback-hosted",
+                 "--tasks", "constrained_single_file_edit", "--config",
+                 str(cfg_path), "--export", "intel-report.md"],
+                env=env, cwd=proj, timeout=45)
+            _need(rmd.get("rc") == 0 and md_out.is_file(),
+                  f"intel MD export failed rc={rmd.get('rc')}: "
+                  f"{_compact(rmd.get('stderr'))}")
+            mtext = md_out.read_text(encoding="utf-8")
+            _need(mtext.startswith("# Pedacito Intelligence, Speed & Cost Benchmark"),
+                  "intel MD export header wrong")
+            for dim in ("| Ability |", "| Speed |", "| Cost |"):
+                _need(dim in mtext, f"intel MD export missing {dim}")
+            for text_name, blob in (("JSON", jtext), ("MD", mtext)):
+                for leak in (str(self.lane_dir), str(self.scratch_root),
+                             str(self.lane_dir.parent), SECRET_CANARY,
+                             "/home/private-lane"):
+                    _need(leak not in blob,
+                          f"intel {text_name} export leaked {leak!r}")
+            # Consent/cap refusal on a non-loopback hosted profile: 0 calls.
+            before_req = self.ai_mock.request_count()
+            for extra in ((), ("--allow-hosted",),
+                          ("--allow-hosted", "--max-cost", "0")):
+                res = self._run_pdc(
+                    ["bench", "intelligence", "--profile", "hosted-bench",
+                     "--tasks", "constrained_single_file_edit", "--config",
+                     str(cfg_path), *extra],
+                    env=env, cwd=proj, timeout=15)
+                _need(not res.get("timed_out") and res.get("rc") == 2,
+                      f"hosted intel refusal wrong rc for {extra}: "
+                      f"{_compact(res.get('stderr'))}")
+                err = res.get("stderr") or ""
+                low_err = err.lower()
+                _need(err.startswith("Refused:")
+                      and any(tok in low_err for tok in (
+                          "consent", "max_cost", "cap", "refused")),
+                      f"hosted intel refusal message unclear: {_compact(err)}")
+                _need(not (res.get("stdout") or "").strip(),
+                      "hosted intel refusal wrote stdout payload")
+            _need(self.ai_mock.request_count() == before_req,
+                  "hosted intel refusal made live request(s)")
+            return ("loopback hosted fixture solved reproducible Ability/Speed "
+                    "(cold vs warm)/Cost; consent+cap refusal 0 calls; "
+                    "sanitized JSON/MD exports")
+
+        def r12_catalog() -> str:
+            root = self.lane_dir / "r12-098-catalog-cfg"
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            proj = self._project("r12catalogproj")
+            cfg_text = (
+                'language = "en"\n'
+                'default_profile = "override-prof"\n'
+                'auto_refresh_model_catalog = false\n'
+                "[profiles.override-prof]\n"
+                f'base_url = "{self.ai_mock.v1}"\n'
+                'model = "deepseek-v4-pro"\n'
+                'tier = "hosted"\n'
+                'api_key = "sk-mock-local-only"\n'
+                "context_tokens = 131072\n"
+                "price_input_per_mtok = 0.42\n"
+                "price_output_per_mtok = 0.84\n"
+            )
+            env = self._write_config_fixture(root, cfg_text)
+            cfg_path = root / "pedacito" / "config.toml"
+            # Create a real BillingLedger receipt via a priced loopback ask.
+            receipt = self.lane_dir / "r12-098-receipt.json"
+            self.ai_mock.reset(None)
+            ask_res = self._run_pdc(
+                ["ask", str(proj), "--profile", "override-prof", "--config",
+                 str(cfg_path), "-t", "Reply with OK only.", "--print",
+                 "--no-review", "--steps", "1", "--max-cost", "5.0",
+                 "--strict-cost", "--receipt", str(receipt), "--json"],
+                env=env, cwd=proj, timeout=30)
+            _need(ask_res.get("rc") == 0,
+                  f"catalog receipt seed ask rc={ask_res.get('rc')}: "
+                  f"{_compact(ask_res.get('stderr'))}")
+            _need(receipt.is_file(),
+                  "catalog receipt seed did not create receipt file")
+            receipt_before = receipt.read_bytes()
+            json.loads(receipt_before.decode("utf-8"))
+            # Snapshot after ask's one-time config upgrade so the catalog
+            # assertions pin catalog-side immutability of explicit overrides.
+            cfg_before = cfg_path.read_bytes()
+
+            def cat_json(argv: list[str], *, env_use: dict[str, str] | None = None,
+                         expect_rc: int = 0, what: str = "") -> dict:
+                res = self._run_pdc(
+                    ["models", "update-catalog", *argv],
+                    env=env_use or env, cwd=self.lane_dir, timeout=20)
+                _need(not res.get("timed_out"),
+                      f"catalog {what or argv} timed out")
+                _need(res.get("rc") == expect_rc,
+                      f"catalog {what or argv} rc={res.get('rc')} expected "
+                      f"{expect_rc}: stdout={_compact(res.get('stdout'))} "
+                      f"stderr={_compact(res.get('stderr'))}")
+                try:
+                    return json.loads(res.get("stdout") or "")
+                except Exception as exc:
+                    raise CaseFailure(
+                        f"catalog {what or argv} JSON invalid: {exc}: "
+                        f"{_compact(res.get('stdout'))}")
+
+            st = cat_json(["--status", "--offline", "--json"],
+                          what="status")
+            _need(st.get("ok") is True
+                  and int(st.get("schema_version") or 0) == 2,
+                  f"catalog status wrong: {_compact(st)}")
+            active = st.get("active") or {}
+            rev = int(active.get("revision") or 0)
+            _need(rev >= 1 and int(active.get("schema_version") or 0) == 2
+                  and active.get("signature_verified") is True
+                  and active.get("algorithm") == "ed25519",
+                  f"bundled signed snapshot not verified: {_compact(active)}")
+            _need(st.get("offline") is True
+                  and st.get("network_allowed") is False,
+                  "catalog --offline status not offline")
+            bundled = Path(str(st.get("bundled_path") or ""))
+            cache_path = Path(str(st.get("cache_path") or ""))
+            lkg_path = Path(str(st.get("lkg_path") or ""))
+            pin_path = Path(str(st.get("pin_path") or ""))
+            _need(bundled.is_file(), f"bundled snapshot missing: {bundled}")
+            pkg_root = bundled.parent.parent
+            digest_before, pkg_files = _tree_digest(pkg_root)
+            _need(pkg_files > 5,
+                  f"installed package tree unexpectedly small: {pkg_files}")
+            # Local valid bundle copy for offline preview/import/pin/rollback.
+            valid_bundle = self.lane_dir / "r12-098-valid-bundle.json"
+            valid_bytes = bundled.read_bytes()
+            valid_bundle.write_bytes(valid_bytes)
+            if cache_path.exists():
+                cache_path.unlink()
+            preview = cat_json(
+                ["--import", str(valid_bundle), "--preview", "--json"],
+                what="import preview")
+            _need(preview.get("ok") is True and preview.get("valid") is True
+                  and preview.get("previewed") is True
+                  and preview.get("applied") is not True,
+                  f"catalog preview flags wrong: {_compact(preview)}")
+            for key in ("added", "changed", "removed", "aliases_retired",
+                        "pricing_changes"):
+                _need(key in preview,
+                      f"catalog preview diff missing {key!r}")
+            _need(int(preview.get("to_revision") or 0) == rev
+                  and int(preview.get("entry_count") or 0) > 0,
+                  f"catalog preview revision/count wrong: {_compact(preview)}")
+            _need(not cache_path.exists(),
+                  "catalog preview wrote active cache")
+            applied = cat_json(
+                ["--import", str(valid_bundle), "--json"],
+                what="import apply")
+            _need(applied.get("ok") is True
+                  and int(applied.get("active_revision") or 0) == rev
+                  and int(applied.get("to_revision") or 0) == rev,
+                  f"catalog import apply wrong: {_compact(applied)}")
+            pinned = cat_json(["--pin", str(rev), "--json"], what="pin")
+            _need(pinned.get("ok") is True and int(pinned.get("pinned") or 0) == rev
+                  and int(pinned.get("active_revision") or 0) == rev,
+                  f"catalog pin wrong: {_compact(pinned)}")
+            _need(pin_path.is_file(),
+                  "catalog pin file not written")
+            _need(stat.S_IMODE(pin_path.stat().st_mode) == 0o600,
+                  f"catalog pin file mode {oct(stat.S_IMODE(pin_path.stat().st_mode))}")
+            st_pin = cat_json(["--status", "--offline", "--json"],
+                              what="status pinned")
+            _need(int(st_pin.get("pinned") or 0) == rev,
+                  f"catalog status pinned wrong: {_compact(st_pin.get('pinned'))}")
+            unpinned = cat_json(["--pin", "none", "--json"], what="unpin")
+            _need(unpinned.get("ok") is True
+                  and unpinned.get("pinned") is None
+                  and not pin_path.exists(),
+                  f"catalog unpin wrong: {_compact(unpinned)}")
+            # Seed a valid last-known-good snapshot, then corrupt the active
+            # cache (truncated write simulation): LKG must be retained and
+            # rollback must restore the active cache atomically.
+            lkg_path.parent.mkdir(parents=True, exist_ok=True)
+            lkg_path.write_bytes(valid_bytes)
+            try:
+                os.chmod(lkg_path, 0o600)
+            except OSError:
+                pass
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(b'{"schema_version":2,"catalog":')
+            st_lkg = cat_json(["--status", "--offline", "--json"],
+                              what="status LKG fallback")
+            _need(st_lkg.get("ok") is True
+                  and (st_lkg.get("active") or {}).get("signature_verified")
+                  is True
+                  and int((st_lkg.get("active") or {}).get("revision") or 0)
+                  == rev,
+                  f"corrupt cache lost last-known-good: {_compact(st_lkg)}")
+            rb = cat_json(["--rollback", "--json"], what="rollback")
+            _need(rb.get("ok") is True and rb.get("rolled_back") is True
+                  and int(rb.get("to_revision") or 0) == rev,
+                  f"catalog rollback wrong: {_compact(rb)}")
+            _need(json.loads(cache_path.read_text(encoding="utf-8")).get(
+                "catalog", {}).get("revision") == rev,
+                "catalog rollback did not restore valid active cache")
+            # Adverse: invalid signature, truncated bundle, conflicting remote
+            # source, offline local-only 0 egress.
+            tampered = json.loads(valid_bytes.decode("utf-8"))
+            tampered["catalog"]["entries"][0]["pricing"]["input"] = 99.0
+            tampered_path = self.lane_dir / "r12-098-tampered.json"
+            tampered_bytes = json.dumps(tampered).encode("utf-8")
+            tampered_path.write_bytes(tampered_bytes)
+            bad_sig = self._run_pdc(
+                ["models", "update-catalog", "--import",
+                 str(tampered_path), "--json"],
+                env=env, cwd=self.lane_dir, timeout=20)
+            _need(bad_sig.get("rc") != 0,
+                  "tampered catalog bundle was accepted")
+            bs_out = (bad_sig.get("stdout") or "") + "\n" + (
+                bad_sig.get("stderr") or "")
+            _need("invalid signature" in bs_out.lower()
+                  or "refused" in bs_out.lower(),
+                  f"tampered bundle diagnostic unclear: {_compact(bs_out)}")
+            truncated = self.lane_dir / "r12-098-truncated.json"
+            truncated.write_bytes(valid_bytes[:40])
+            trunc = self._run_pdc(
+                ["models", "update-catalog", "--import",
+                 str(truncated), "--json"],
+                env=env, cwd=self.lane_dir, timeout=20)
+            _need(trunc.get("rc") != 0,
+                  "truncated catalog bundle was accepted")
+            # Conflicting remote source: loopback feed serves tampered bundle.
+            self.ai_mock.feed_payload = tampered_bytes
+            env_online = dict(env)
+            env_online["PEDACITO_AUTO_REFRESH_MODEL_CATALOG"] = "1"
+            env_online.pop("PEDACITO_OFFLINE", None)
+            feed_url = self.ai_mock.base + self.ai_mock.feed_path
+            conflict = self._run_pdc(
+                ["models", "update-catalog", "--check", "--url", feed_url,
+                 "--json"], env=env_online, cwd=self.lane_dir, timeout=20)
+            _need(conflict.get("rc") != 0,
+                  "conflicting tampered remote catalog accepted")
+            conf_out = (conflict.get("stdout") or "") + (
+                conflict.get("stderr") or "")
+            _need("invalid signature" in conf_out.lower()
+                  or "refused" in conf_out.lower(),
+                  f"conflicting source diagnostic unclear: {_compact(conf_out)}")
+            # Offline local-only: check/apply must make 0 egress requests.
+            env_off = dict(env)
+            env_off["PEDACITO_OFFLINE"] = "1"
+            env_off.pop("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", None)
+            before_net = self.ai_mock.request_count()
+            off_check = self._run_pdc(
+                ["models", "update-catalog", "--check", "--url", feed_url,
+                 "--json"], env=env_off, cwd=self.lane_dir, timeout=15)
+            off_payload = self._json(off_check, "offline catalog check")
+            _need(off_payload.get("offline") is True
+                  and off_payload.get("network") is False
+                  and int(off_payload.get("live_calls") or 0) == 0,
+                  f"offline check not local-only: {_compact(off_payload)}")
+            off_apply = self._run_pdc(
+                ["models", "update-catalog", "--apply", "--url", feed_url,
+                 "--json"], env=env_off, cwd=self.lane_dir, timeout=15)
+            _need(off_apply.get("rc") != 0,
+                  "offline catalog apply unexpectedly succeeded")
+            _need(self.ai_mock.request_count() == before_net,
+                  "offline catalog mode triggered network egress")
+            # Last-known-good/active snapshot retained after all adverse cases.
+            st_final = cat_json(["--status", "--offline", "--json"],
+                                what="status final")
+            _need(st_final.get("ok") is True
+                  and (st_final.get("active") or {}).get("signature_verified")
+                  is True
+                  and int((st_final.get("active") or {}).get("revision") or 0)
+                  == rev,
+                  f"adverse controls lost valid active/LKG catalog: "
+                  f"{_compact(st_final)}")
+            # Explicit user price override and BillingLedger receipt intact.
+            _need(cfg_path.read_bytes() == cfg_before,
+                  "catalog operations mutated explicit user config overrides")
+            prof = self._run_pdc(
+                ["profile", "--show", "--profile", "override-prof",
+                 "--config", str(cfg_path), "--json"],
+                env=env, cwd=self.lane_dir, timeout=15)
+            prof_d = self._json(prof, "profile show override")
+            rates = prof_d.get("profile_rates") or {}
+            _need(abs(float(rates.get("input_per_mtok") or 0) - 0.42) < 1e-9
+                  and abs(float(rates.get("output_per_mtok") or 0) - 0.84) < 1e-9
+                  and str(rates.get("rate_source") or "") in
+                  ("explicit", "config"),
+                  f"explicit price override not intact: {_compact(rates)}")
+            _need(receipt.read_bytes() == receipt_before,
+                  "catalog operations mutated historical BillingLedger receipt")
+            # Zero installed-wheel modification on the shared venv.
+            digest_after, files_after = _tree_digest(pkg_root)
+            _need(digest_after == digest_before and files_after == pkg_files,
+                  "catalog operations modified files inside installed wheel venv")
+            readonly = not bool(pkg_root.stat().st_mode & 0o222)
+            return (f"signed schema-v2 rev{rev} preview/import/pin/rollback "
+                    "LKG retained; invalid sig/truncated/conflict refused; "
+                    f"offline 0 egress; overrides+receipt intact; wheel "
+                    f"readonly={readonly} unchanged={files_after} files")
+
         self._case("R12-01-eval-list", "R12 eval fixture listing", r12_eval_list)
         self._case("R12-02-config-upgrade", "R12 config --upgrade preserves unknown keys", r12_config_upgrade)
         self._case("R12-03-bundle", "R12 offline bundle create/verify+tamper", r12_bundle)
@@ -1410,6 +2737,9 @@ print(json.dumps({"version": md.version("pedacito"), "license": lic_expr,
         self._case("R14-01-concurrent", "R14 concurrent multi-client reads", r14_concurrent)
         self._case("R14-02-instances", "R14/R15 named instance isolation+cleanup", r14_instances)
         self._case("R15-01-churn", "R15 churn cycles + reset --dry-run", r15_churn)
+        self._case("R5-098-loops", "R5-098 deterministic auto loop selection + visible rationale + override", r5_loops)
+        self._case("R12-098-intel-bench", "R12-098 intelligence benchmark loopback fixture + consent/cap guard + sanitized exports", r12_intel_bench)
+        self._case("R12-098-catalog", "R12-098 signed schema-v2 catalog lifecycle/adverse controls on read-only venv", r12_catalog)
 
     def run(self) -> dict:
         try:
@@ -1423,6 +2753,7 @@ print(json.dumps({"version": md.version("pedacito"), "license": lic_expr,
                 raise ValueError(f"unknown lane {self.lane!r}")
         finally:
             self.mock.close()
+            self.ai_mock.close()
         ok = bool(self.cases) and all(c.get("ok") for c in self.cases)
         return {
             "ok": ok,

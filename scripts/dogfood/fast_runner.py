@@ -18,12 +18,17 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +36,8 @@ STAGES = ("preflight", "gate0", "lanes", "gpu", "sh", "all")
 DEFAULT_MIN_FREE_GB = 15.0
 MAX_LANES_TIMEOUT_S = 1080.0
 EVIDENCE_STORE = Path(
-    "/mnt/hdd/projects/reference/dogfood-regression-evidence/evidence.py"
+    "/mnt/hdd/projects/reference/cross-version/dogfooding_reference/"
+    "dogfood-regression-evidence/evidence.py"
 )
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -253,6 +259,346 @@ def _run(cmd: list[str], *, env: dict[str, str] | None = None,
         "rc": rc, "stdout": out or "", "stderr": err or "",
         "timed_out": timed_out, "cmd": list(cmd),
     }
+
+
+
+# ------------------------------------------------------- single-GPU OOM guard
+class GpuLockError(RuntimeError):
+    """Base error for the single-GPU scratch lockfile guard."""
+
+
+class GpuLockContention(GpuLockError):
+    """Raised when another owner already holds the scratch GPU lockfile."""
+
+
+class LemonadeNotReadyError(RuntimeError):
+    """Raised when the local Lemonade server is unreachable or has models loaded."""
+
+
+def gpu_lock_path(scratch_root: Path | str) -> Path:
+    """Return the scratch GPU lockfile path honoring PEDACITO_GPU_LOCK_FILE."""
+    override = os.environ.get("PEDACITO_GPU_LOCK_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path(scratch_root).expanduser() / ".pedacito-gpu.lock"
+
+
+def _read_gpu_lock(path: Path | str) -> dict | None:
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def gpu_lock_held(path: Path | str) -> bool:
+    """Existence of the lockfile means held (even if malformed)."""
+    return Path(path).exists()
+
+
+def acquire_gpu_lock(path: Path | str, owner: str) -> dict:
+    """Atomically acquire the scratch GPU lockfile.
+
+    JSON shape: {"owner", "pid", "acquired_at"}. Same-owner re-entry is
+    allowed so a parent runner holding the lock can hand it to a child driver.
+    Contention raises GpuLockContention without modifying the existing file.
+    """
+    lock = Path(path).expanduser()
+    owner = str(owner or "").strip()
+    if not owner:
+        raise GpuLockError("GPU lock owner must be a non-empty string")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "owner": owner,
+        "pid": os.getpid(),
+        "acquired_at": datetime.now(timezone.utc).isoformat(),
+    }
+    encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        existing = _read_gpu_lock(lock)
+        if existing is not None and str(existing.get("owner") or "") == owner:
+            out = dict(existing)
+            out["reentered"] = True
+            return out
+        existing_owner = (existing or {}).get("owner") if existing else None
+        if existing_owner:
+            detail = (f"GPU lock {lock} held by owner {existing_owner!r} "
+                      f"(pid {existing.get('pid')}, acquired "
+                      f"{existing.get('acquired_at')})")
+        elif existing is not None:
+            detail = f"GPU lock {lock} held by an unknown owner"
+        else:
+            detail = f"GPU lock {lock} exists and is unreadable (fail closed)"
+        raise GpuLockContention(
+            f"{detail}; refusing concurrent GPU work for owner {owner!r}")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+    except Exception:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+        raise
+    out = dict(payload)
+    out["reentered"] = False
+    return out
+
+
+def release_gpu_lock(path: Path | str, owner: str) -> bool:
+    """Release the lockfile only when *owner* matches. Returns True if removed."""
+    lock = Path(path).expanduser()
+    owner = str(owner or "").strip()
+    if not lock.exists():
+        return False
+    existing = _read_gpu_lock(lock)
+    if existing is None:
+        return False
+    if str(existing.get("owner") or "") != owner:
+        return False
+    try:
+        lock.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def check_lemonade_empty(
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: float = 3.0,
+) -> dict:
+    """GET /api/v1/health and report whether all_models_loaded is empty.
+
+    Returns {ok, loaded, error, reachable}. Fail closed: malformed payloads or
+    unreachable health yield ok=False with an explanatory error.
+    """
+    result: dict[str, Any] = {
+        "ok": False, "loaded": [], "error": "", "reachable": False,
+    }
+    root = str(base_url or "http://127.0.0.1:11434").rstrip("/")
+    last_error = ""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for suffix in ("/api/v1/health", "/health"):
+        url = root + suffix
+        try:
+            req = urllib.request.Request(
+                url, headers={"Accept": "application/json"})
+            with opener.open(req, timeout=float(timeout)) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP {exc.code} from {url}"
+            continue
+        except Exception as exc:  # noqa: BLE001 - network failure is reported
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+        if int(status) != 200:
+            last_error = f"HTTP {status} from {url}"
+            continue
+        try:
+            data = json.loads(raw) if raw.strip() else None
+        except Exception as exc:  # noqa: BLE001
+            result["reachable"] = True
+            result["error"] = f"invalid health JSON from {url}: {exc}"
+            return result
+        if not isinstance(data, dict):
+            result["reachable"] = True
+            result["error"] = f"unexpected health payload from {url}"
+            return result
+        if "all_models_loaded" not in data and "loaded_models" not in data:
+            result["reachable"] = True
+            result["error"] = (
+                f"health payload from {url} lacks all_models_loaded "
+                f"(fail closed)")
+            return result
+        raw_loaded = data.get("all_models_loaded")
+        if raw_loaded is None:
+            raw_loaded = data.get("loaded_models")
+        if not isinstance(raw_loaded, list):
+            result["reachable"] = True
+            result["error"] = (
+                f"all_models_loaded from {url} is not a list (fail closed)")
+            return result
+        loaded: list[str] = []
+        for it in raw_loaded:
+            if isinstance(it, dict):
+                mid = str(it.get("model") or it.get("id")
+                          or it.get("model_name") or "").strip()
+            else:
+                mid = str(it).strip()
+            if mid:
+                loaded.append(mid)
+        result["reachable"] = True
+        result["loaded"] = loaded
+        result["ok"] = len(loaded) == 0
+        if loaded:
+            result["error"] = (
+                f"Lemonade still has models loaded: {', '.join(loaded)}")
+        return result
+    result["error"] = last_error or f"Lemonade unreachable at {root}"
+    return result
+
+
+def assert_lemonade_empty(
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: float = 3.0,
+) -> dict:
+    """Fail closed unless Lemonade health is reachable AND reports no models."""
+    info = check_lemonade_empty(base_url=base_url, timeout=timeout)
+    if not info.get("ok"):
+        loaded = info.get("loaded") or []
+        if loaded:
+            detail = ("Lemonade must have all_models_loaded == [] before GPU "
+                      f"work, but has: {', '.join(map(str, loaded))}")
+        else:
+            detail = ("Lemonade health check failed (fail closed): "
+                      f"{info.get('error') or 'unreachable'}")
+        info["error"] = detail
+        raise LemonadeNotReadyError(detail)
+    return info
+
+
+def parse_lemonade_offline(text: str) -> bool | None:
+    """Parse ``offline true|false`` from `lemonade config` output."""
+    for line in str(text or "").splitlines():
+        m = re.match(r"^\s*offline\s+(true|false)\s*$", line, re.IGNORECASE)
+        if m:
+            return m.group(1).lower() == "true"
+    return None
+
+
+def lemonade_offline_state(*, timeout: float = 10.0) -> dict:
+    """Read the current Lemonade offline flag; tolerate a missing CLI."""
+    exe = shutil.which("lemonade")
+    info: dict[str, Any] = {
+        "available": bool(exe), "offline": None, "error": "",
+        "executable": exe or "",
+    }
+    if not exe:
+        return info
+    try:
+        res = _run([exe, "config"], timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+    if res.get("rc") != 0:
+        info["error"] = ((res.get("stderr") or res.get("stdout")
+                          or "lemonade config failed").strip()[-300:])
+        return info
+    value = parse_lemonade_offline(res.get("stdout") or "")
+    if value is None:
+        info["error"] = "could not parse offline value from lemonade config"
+        return info
+    info["offline"] = value
+    return info
+
+
+def set_lemonade_offline(value: bool, *, timeout: float = 10.0) -> dict:
+    """Run ``lemonade config set offline=true|false``; tolerant of absence."""
+    exe = shutil.which("lemonade")
+    out: dict[str, Any] = {
+        "available": bool(exe), "ok": False, "value": bool(value),
+        "error": "", "skipped": False,
+    }
+    if not exe:
+        out["skipped"] = True
+        out["error"] = "lemonade CLI not found"
+        return out
+    try:
+        res = _run([exe, "config", "set",
+                    f"offline={'true' if value else 'false'}"],
+                   timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        return out
+    out["ok"] = res.get("rc") == 0
+    if not out["ok"]:
+        out["error"] = ((res.get("stderr") or res.get("stdout")
+                         or "lemonade config set failed").strip()[-300:])
+    return out
+
+
+class LemonadeOfflineGuard:
+    """Temporarily force ``lemonade config set offline=true`` and restore it."""
+
+    def __init__(self, enabled: bool = True, *, timeout: float = 10.0
+                 ) -> None:
+        self.enabled = bool(enabled)
+        self.timeout = float(timeout)
+        self.available = True
+        self.previous: bool | None = None
+        self.changed = False
+        self.skipped = False
+        self.error = ""
+        self.reason = ""
+
+    def __enter__(self) -> "LemonadeOfflineGuard":
+        if not self.enabled:
+            self.skipped = True
+            self.reason = "disabled"
+            return self
+        state = lemonade_offline_state(timeout=self.timeout)
+        self.available = bool(state.get("available"))
+        if not self.available:
+            self.skipped = True
+            self.reason = "lemonade CLI not found"
+            return self
+        if state.get("error") or state.get("offline") is None:
+            self.skipped = True
+            self.reason = "lemonade config unreadable"
+            self.error = str(state.get("error") or "")
+            return self
+        self.previous = bool(state.get("offline"))
+        if self.previous is True:
+            self.reason = "already offline"
+            return self
+        res = set_lemonade_offline(True, timeout=self.timeout)
+        if not res.get("ok"):
+            self.skipped = True
+            self.reason = "set offline=true failed"
+            self.error = str(res.get("error") or "")
+            return self
+        self.changed = True
+        self.reason = "engaged offline=true"
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self.changed and self.previous is not None:
+            res = set_lemonade_offline(self.previous, timeout=self.timeout)
+            if res.get("ok"):
+                self.changed = False
+            else:
+                self.error = (self.error + "; " if self.error else "") + (
+                    "restore failed: " + str(res.get("error") or ""))
+        return False
+
+    def as_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "available": self.available,
+            "previous": self.previous,
+            "changed": self.changed,
+            "skipped": self.skipped,
+            "reason": self.reason,
+            "error": self.error,
+        }
+
+
+def lemonade_offline_guard(enabled: bool = True, *,
+                           timeout: float = 10.0) -> LemonadeOfflineGuard:
+    """Return a context manager for the Lemonade offline qualification lock."""
+    return LemonadeOfflineGuard(enabled=enabled, timeout=timeout)
+
 
 
 def _candidate_interpreters() -> list[str]:
@@ -778,12 +1124,27 @@ def preflight(wheel: Path | str, scratch_root: Path | str, *,
     return info
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Atomic replace with bounded retries for Windows WinError 5/32."""
+    delays = (0.01, 0.02, 0.04, 0.08, 0.08)
+    for delay in delays:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            winerror = getattr(exc, "winerror", 0) or 0
+            if winerror not in (5, 32) and os.name != "nt":
+                raise
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp-{os.getpid()}")
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True,
                               default=str) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 def _summary_table(result: dict) -> str:
@@ -929,31 +1290,163 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         _write_json(run_dir / "results-lanes.json", res)
         return res
 
-    def _run_helper(module_name: str, fn_name: str, out_name: str) -> dict:
+    offline_flag = getattr(args, "lemonade_offline", None)
+    if stage in ("gpu", "sh", "all"):
+        offline_default_enabled = offline_flag is not False
+    else:
+        offline_default_enabled = offline_flag is True
+
+    def _gpu_failure(stage_key: str, out_name: str, detail: str) -> dict:
+        stage_name = out_name.replace("results-", "").replace(".json", "")
+        res = {
+            "ok": False, "stage": stage_name,
+            "cases": [],
+            "first_failure": {"id": stage_name, "detail": detail},
+            "error": detail,
+            "gpu_guard": {"ok": False, "error": detail},
+        }
+        if stage_key:
+            res["stage_key"] = stage_key
+        return res
+
+    def _run_helper(module_name: str, fn_name: str, out_name: str, *,
+                    stage_key: str = "") -> dict:
+        guard_meta: dict[str, Any] = {}
+        is_gpu_stage = stage_key in ("gpu", "sh")
         try:
             mod = _import_sibling(module_name)
         except Exception as exc:  # noqa: BLE001
-            return {
+            res = {
                 "ok": False, "stage": out_name.replace("results-", "").replace(
                     ".json", ""),
                 "cases": [], "first_failure": {
                     "detail": f"{module_name} unavailable: {exc}"},
                 "error": f"{module_name} unavailable: {exc}",
             }
-        res = _call_stage_fn(
-            mod, fn_name, (),
-            dict(
-                wheel=str(args.wheel),
-                scratch_root=str(Path(args.scratch_root).expanduser().resolve()),
-                pdc=pf_pdc, python=pf_python,
-                shared_venv=shared_venv,
-                out_dir=str(run_dir), run_dir=str(run_dir),
-                evidence_dir=pf_evidence,
-                expected_version=args.expected_version or pf_version,
-                expected_sha256=args.expected_sha256 or pf_sha,
-            ))
-        if not isinstance(res, dict):
-            res = {"ok": bool(res), "cases": []}
+            _write_json(run_dir / out_name, res)
+            return res
+
+        # In-process test doubles (no __file__) must never mutate the real host
+        # Lemonade config or require a live local server on CI.
+        real_stage = bool(getattr(mod, "__file__", ""))
+        lock = gpu_lock_path(Path(args.scratch_root).expanduser().resolve())
+        owner = f"fast_runner:{os.getpid()}"
+        saved_env: dict[str, str | None] = {}
+        lock_acquired = False
+        health_required = bool(is_gpu_stage and real_stage)
+        offline_guard: LemonadeOfflineGuard | None = None
+
+        if is_gpu_stage:
+            try:
+                lock_info = acquire_gpu_lock(lock, owner)
+                lock_acquired = True
+            except GpuLockError as exc:
+                res = _gpu_failure(stage_key, out_name, str(exc))
+                res.setdefault("gpu_guard", {})["lock_path"] = str(lock)
+                _write_json(run_dir / out_name, res)
+                return res
+            guard_meta["gpu_lock"] = {
+                "path": str(lock), "owner": owner,
+                "reentered": bool(lock_info.get("reentered")),
+                "acquired": True, "released": False,
+            }
+            for key, value in (("PEDACITO_GPU_LOCK_FILE", str(lock)),
+                               ("PEDACITO_GPU_LOCK_OWNER", owner)):
+                saved_env[key] = os.environ.get(key)
+                os.environ[key] = value
+            if health_required:
+                try:
+                    assert_lemonade_empty()
+                    guard_meta["health_before"] = {
+                        "ok": True, "loaded": [], "reachable": True}
+                except Exception as exc:  # noqa: BLE001
+                    detail = f"pre-{stage_key} empty-VRAM guard failed: {exc}"
+                    if lock_acquired:
+                        release_gpu_lock(lock, owner)
+                        lock_acquired = False
+                        guard_meta["gpu_lock"]["released"] = True
+                    for key, prev in saved_env.items():
+                        if prev is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = prev
+                    res = _gpu_failure(stage_key, out_name, detail)
+                    res["gpu_guard"] = guard_meta
+                    _write_json(run_dir / out_name, res)
+                    return res
+            if offline_default_enabled and real_stage:
+                offline_guard = LemonadeOfflineGuard(enabled=True)
+                try:
+                    offline_guard.__enter__()
+                except Exception as exc:  # noqa: BLE001 - never leak lock/env
+                    offline_guard.skipped = True
+                    offline_guard.error = f"{type(exc).__name__}: {exc}"
+                guard_meta["lemonade_offline"] = offline_guard.as_dict()
+
+        res: dict = {}
+        try:
+            res = _call_stage_fn(
+                mod, fn_name, (),
+                dict(
+                    wheel=str(args.wheel),
+                    scratch_root=str(Path(args.scratch_root).expanduser().resolve()),
+                    pdc=pf_pdc, python=pf_python,
+                    shared_venv=shared_venv,
+                    out_dir=str(run_dir), run_dir=str(run_dir),
+                    evidence_dir=pf_evidence,
+                    expected_version=args.expected_version or pf_version,
+                    expected_sha256=args.expected_sha256 or pf_sha,
+                ))
+            if not isinstance(res, dict):
+                res = {"ok": bool(res), "cases": []}
+        finally:
+            post_error = ""
+            if health_required:
+                try:
+                    assert_lemonade_empty()
+                    guard_meta["health_after"] = {
+                        "ok": True, "loaded": [], "reachable": True}
+                except Exception as exc:  # noqa: BLE001
+                    post_error = f"post-{stage_key} empty-VRAM verification failed: {exc}"
+                    guard_meta["health_after"] = {
+                        "ok": False, "error": str(exc)}
+            if offline_guard is not None:
+                offline_guard.__exit__(None, None, None)
+                if "lemonade_offline" in guard_meta:
+                    guard_meta["lemonade_offline"] = offline_guard.as_dict()
+                if offline_guard.changed:
+                    restore_err = (
+                        "Lemonade offline state restore failed: "
+                        f"{offline_guard.error or 'still modified'}")
+                    post_error = ((post_error + "; ") if post_error
+                                  else "") + restore_err
+            if lock_acquired:
+                released = release_gpu_lock(lock, owner)
+                if not released and gpu_lock_held(lock):
+                    post_error = ((post_error + "; ") if post_error else "") + (
+                        f"could not release GPU lock {lock} for owner {owner}")
+                else:
+                    lock_acquired = False
+                if "gpu_lock" in guard_meta:
+                    guard_meta["gpu_lock"]["released"] = bool(
+                        not gpu_lock_held(lock))
+            for key, prev in saved_env.items():
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
+            if is_gpu_stage and isinstance(res, dict) and res:
+                existing_guard = res.get("gpu_guard")
+                merged = dict(existing_guard) if isinstance(
+                    existing_guard, dict) else {}
+                merged.update(guard_meta)
+                res["gpu_guard"] = merged
+                if post_error:
+                    res["ok"] = False
+                    if not res.get("first_failure"):
+                        res["first_failure"] = {
+                            "id": stage_key, "detail": post_error}
+                    res["error"] = res.get("error") or post_error
         _write_json(run_dir / out_name, res)
         return res
 
@@ -978,7 +1471,8 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         return (0 if res.get("ok") else 1), res
 
     if stage == "gpu":
-        res = _run_helper("lane_gpu_visual", "run", "results-gpu.json")
+        res = _run_helper("lane_gpu_visual", "run", "results-gpu.json",
+                          stage_key="gpu")
         _write_json(run_dir / "results.json", res)
         if args.json:
             print(json.dumps(res, sort_keys=True, indent=2))
@@ -987,7 +1481,8 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         return (0 if res.get("ok") else 1), res
 
     if stage == "sh":
-        res = _run_helper("sh_interactive", "run", "results-sh.json")
+        res = _run_helper("sh_interactive", "run", "results-sh.json",
+                          stage_key="sh")
         _write_json(run_dir / "results.json", res)
         if args.json:
             print(json.dumps(res, sort_keys=True, indent=2))
@@ -1036,9 +1531,23 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
     lanes_res = _run_lanes()
     all_result["stages"].append(lanes_res)
     all_result["cases"].extend(lanes_res.get("cases") or [])
-    gpu_res = _run_helper("lane_gpu_visual", "run", "results-gpu.json")
+    gpu_res = _run_helper("lane_gpu_visual", "run", "results-gpu.json",
+                          stage_key="gpu")
     all_result["stages"].append(gpu_res)
-    sh_res = _run_helper("sh_interactive", "run", "results-sh.json")
+    # Verify the GPU lock was released between the two GPU-using stages.
+    _gpu_between_lock = gpu_lock_path(
+        Path(args.scratch_root).expanduser().resolve())
+    if gpu_lock_held(_gpu_between_lock):
+        detail = ("GPU lock still held between gpu and sh stages: "
+                  f"{_gpu_between_lock}")
+        if isinstance(gpu_res, dict) and gpu_res.get("ok"):
+            gpu_res["ok"] = False
+            gpu_res["first_failure"] = {"id": "gpu", "detail": detail}
+            gpu_res["error"] = detail
+        sh_res = _gpu_failure("sh", "results-sh.json", detail)
+    else:
+        sh_res = _run_helper("sh_interactive", "run", "results-sh.json",
+                             stage_key="sh")
     all_result["stages"].append(sh_res)
     all_cases = list(all_result["cases"])
     for c in gpu_res.get("cases") or []:
@@ -1086,6 +1595,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lanes-timeout", type=float,
                     default=MAX_LANES_TIMEOUT_S)
     ap.add_argument("--gate0-timeout", type=float, default=600.0)
+    offline = ap.add_mutually_exclusive_group()
+    offline.add_argument(
+        "--lemonade-offline", dest="lemonade_offline", action="store_true",
+        default=None,
+        help="force Lemonade offline=true during gpu/sh/all (restored on exit)")
+    offline.add_argument(
+        "--no-lemonade-offline", dest="lemonade_offline",
+        action="store_false",
+        help="do not toggle the Lemonade offline setting")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args([str(a) for a in raw_argv])
     try:

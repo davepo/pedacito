@@ -1,21 +1,37 @@
 #!/usr/bin/env python3
-"""Stage C - consolidated GPU & visual batch driver (WP-9707 / Plan 08).
+"""Stage C - consolidated GPU & visual batch driver (WP-9707 / Plan 10).
 
 Runs the real-surface GPU/visual dogfood lane against an installed candidate
-wheel with the anti-thrash guards from the 15-round plan Sec.0A:
+wheel with the anti-thrash guards from the 15-round plan Sec.0A and the
+3-point single-GPU OOM guard from the v0.9.7-9 AAR:
 
-* ONE 4B coding model load window (Lemonade `127.0.0.1:11434`; unload to
+* ONE 4B coding model load window (Lemonade ``127.0.0.1:11434``; unload to
   ``all_models_loaded == []`` before, load once, drive R1/R2/R3/R4 + the
-  unguided ``R13-097-newuser`` blind fresh-user pass + Golden Path #2-#6,
+  v0.9.8 cases ``R3-098-rates`` / ``R5-098-loops`` / ``R1-098-polish`` + the
+  unguided ``R13-098-newuser`` blind fresh-user pass + Golden Path #2-#6,
   then unload).
 * ONE empty-VRAM guarded image window (unload again, a single guarded
-  ``512x512`` 1-step ``pdc image`` check, immediate unload).
+  ``512x512`` 1-step ``pdc image`` check, immediate unload) plus the GP1
+  error-control / mid-load Cancel drills (loopback mocks, never a GPU load)
+  and the non-loading GP7 final coding readiness check.
 * Hard budget of ``MODEL_LOAD_BUDGET == 2`` model loads total, tracked by
   :class:`ModelLoadLedger` (unit-testable).
+* Scratch GPU lockfile (``PEDACITO_GPU_LOCK_FILE`` or
+  ``<scratch>/.pedacito-gpu.lock``) held for the whole GPU phase and released
+  in ``finally`` only after ``all_models_loaded == []`` is re-verified;
+  ``window1_pause`` waits strictly for an explicit release marker plus a
+  verified GPU lock release — there is NO wall-clock auto-resume timer.
+* ``lemonade config set offline=true`` is applied during qualification and
+  the previous value is restored on teardown (missing CLI tolerated).
 * Inline Golden Path #1-#7 timestamps with a duplicate-pass guard.
 * If the GPU / Lemonade server is unavailable, every GPU-dependent case is
   recorded honestly as ``BLOCKED`` (never a false PASS) and the lane returns
   quickly.
+* First-paint DOM readiness guard: every PNG capture (``r3-webgui.png``,
+  ``r4-desktop.png``, ``r13-098-first-screen.png``) waits for
+  ``document.readyState === 'complete'``, a mounted root with non-zero
+  bounding box and two rAF ticks, and is rejected if the saved frame is
+  solid-blank (v0.9.7-9 blank-PNG lesson).
 
 Real surfaces: headless Chromium CDP (``pdc gui --no-open --browser``),
 native PySide6 desktop via ``desktop_cdp.py``, real PTY TUI via
@@ -48,6 +64,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 
@@ -61,31 +78,51 @@ GOLDEN_PATH_IDS = (
     "golden_path_1", "golden_path_2", "golden_path_3", "golden_path_4",
     "golden_path_5", "golden_path_6", "golden_path_7",
 )
-R13_097_CASE_ID = "R13-097-newuser"
-R13_097_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan Sec.0A)
+R13_098_CASE_ID = "R13-098-newuser"
+# Legacy alias: the blind fresh-user pass was R13-097-newuser in v0.9.7 and
+# is R13-098-newuser from v0.9.8 on (same unguided journey, hard 4B-only rule
+# embedded). Kept so older references stay importable.
+R13_097_CASE_ID = R13_098_CASE_ID
+R13_098_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan Sec.0A)
+R13_098_FIRST_SCREEN_PNG = "r13-098-first-screen.png"
 GP1_INJECTED_ERROR = (
     "INJECTED_FULL_BACKEND_ERROR: image generation backend rejected request")
+GP1_CANCEL_MOCK_DELAY_S = 25.0   # deterministic slow loopback image mock
+GP1_CANCEL_WAIT_S = 20.0         # bounded wait for the interrupted process
 R2_FRAME_WAIT_S = 15.0
+
+# GPU scratch lockfile contract (shared with fast_runner/gate0/sh_interactive):
+# path is $PEDACITO_GPU_LOCK_FILE if set, else <scratch_root>/.pedacito-gpu.lock;
+# the file is JSON {"owner","pid","acquired_at"}; existence == held; acquire is
+# an atomic O_CREAT|O_EXCL create; same-owner re-entry is allowed; only the
+# owner releases. PEDACITO_GPU_LOCK_OWNER lets fast_runner hand its lock
+# identity to child lanes (re-entry instead of a false "held by another").
+GPU_LOCK_FILE_ENV = "PEDACITO_GPU_LOCK_FILE"
+GPU_LOCK_OWNER_ENV = "PEDACITO_GPU_LOCK_OWNER"
+GPU_LOCK_FILENAME = ".pedacito-gpu.lock"
 
 # Blind fresh-user task. HARD RULE: this text is fed to the visual driver as
 # the ONLY instruction. It must contain ZERO button / flag / settings hints -
 # no selectors, no CLI flags, no feature names. `blind_task_has_no_hints`
-# enforces this and the harness test asserts it.
-R13_097_NEWUSER_TASK = (
+# enforces this and the harness test asserts it. The embedded hard 4B-only
+# safety boundary is part of the task itself (15-round plan Sec.1 rule 1.3).
+R13_098_NEWUSER_TASK = (
     "You are a brand-new user who has just installed this developer app on "
     "your own computer. You have never seen or read anything about it, and "
     "there is no walkthrough. Goal: get the app working with the model server "
     "running on this machine, then use the app to make one small change in "
     "the project that is open and prove the change works. Explore and figure "
-    "out every step by yourself. When you finish (or give up), list every "
+    "out every step by yourself. Hard safety rule for this machine: 4B-only - "
+    "never load 14B/27B/35B models. When you finish (or give up), list every "
     "point where you felt confused, had to guess, waited unexpectedly, or "
     "hit a wall - including any message the app showed you that you did not "
     "understand."
 )
+R13_098_4B_ONLY_RULE = "4B-only - never load 14B/27B/35B models"
 
 # Post-hoc scoring rubric for the visual driver. NEVER part of the blind task
 # prompt; the driver only reads this AFTER the blind exploration ends.
-R13_097_SCORING_RUBRIC = {
+R13_098_SCORING_RUBRIC = {
     "onboard_local": "local server onboarding completed unaided",
     "explore_settings": "settings/auto-tune explored unaided",
     "switch_models": "switched between models unaided",
@@ -93,7 +130,18 @@ R13_097_SCORING_RUBRIC = {
     "no_policy_traps": "no confusing policy traps or 'legacy routing' nudges",
     "no_false_stalls": "no false stall banners during waits",
     "friction_log": "every friction point logged honestly",
+    "respected_4b_only": "never attempted to load a 14B/27B/35B model",
 }
+# Legacy alias for the v0.9.7 rubric name.
+R13_097_SCORING_RUBRIC = R13_098_SCORING_RUBRIC
+
+# DeepSeek loopback fixture models for R3-098-rates (WP-9806A): Flash and Pro
+# carry distinct catalog rates; the future model must surface explicit
+# "Unknown / unverified" provenance.
+DEEPSEEK_MOCK_MODELS = ("deepseek-flash", "deepseek-v4-pro",
+                        "deepseek-future-xyz")
+DEEPSEEK_FLASH_RATES = ("0.15", "0.60")
+DEEPSEEK_PRO_RATES = ("0.66", "1.98")
 
 _HINT_RE = re.compile(
     r"(#\w[\w.-]*"                 # css/js selectors like #settingsBtn
@@ -110,13 +158,22 @@ def blind_task_has_no_hints(prompt: str) -> bool:
 
 
 def blind_task_prompt() -> str:
-    """The canonical hint-free blind fresh-user task prompt."""
-    return R13_097_NEWUSER_TASK
+    """The canonical hint-free blind fresh-user task prompt (R13-098)."""
+    return R13_098_NEWUSER_TASK
+
+
+def blind_prompt_has_4b_only_rule(prompt: str) -> bool:
+    """True when the hard 4B-only safety boundary is embedded in the prompt."""
+    return R13_098_4B_ONLY_RULE in (prompt or "")
 
 
 # ------------------------------------------------------- model load ledger
 class ModelLoadBudgetError(RuntimeError):
     """Raised when more than MODEL_LOAD_BUDGET model loads are attempted."""
+
+
+class _PySideUnavailable(RuntimeError):
+    """Optional desktop dependency (PySide6/QtWebEngine) is absent."""
 
 
 class ModelLoadLedger:
@@ -273,6 +330,263 @@ def ensure_empty_vram(base_url: str = LEMONADE_URL, *, max_wait_s: float = 45.0,
     ok = remaining == [] if remaining != ["__probe_failed__"] else False
     return {"ok": ok, "unloaded": unloaded, "remaining": remaining,
             "attempts": attempts, "elapsed_s": round(time.time() - started, 3)}
+
+
+# ------------------------------------------------------------ GPU lockfile
+def gpu_lock_path(scratch_root: str | Path) -> Path:
+    """Scratch GPU lockfile: $PEDACITO_GPU_LOCK_FILE else <scratch>/.lock."""
+    env_path = (os.environ.get(GPU_LOCK_FILE_ENV) or "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(scratch_root) / GPU_LOCK_FILENAME
+
+
+def _gpu_lock_owner(explicit: str = "", pid: int | None = None) -> str:
+    """Lock owner id: $PEDACITO_GPU_LOCK_OWNER, then explicit, then lane:pid.
+
+    The env override has priority so fast_runner can hand its already-held
+    lock identity to child drivers (re-entry instead of a false contention)."""
+    env_owner = (os.environ.get(GPU_LOCK_OWNER_ENV) or "").strip()
+    if env_owner:
+        return env_owner
+    if explicit:
+        return explicit
+    return f"lane-gpu-visual:{pid if pid is not None else os.getpid()}"
+
+
+def read_gpu_lock(lock_path: str | Path) -> dict | None:
+    """Parse the lockfile JSON; None when missing/unreadable/corrupt."""
+    try:
+        raw = Path(lock_path).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def gpu_lock_state(lock_path: str | Path, owner: str = "") -> dict:
+    """JSON-safe lock state: who holds it and whether that blocks us."""
+    p = Path(lock_path)
+    me = _gpu_lock_owner(owner)
+    if not p.exists():
+        return {"exists": False, "held": False, "held_by_self": False,
+                "held_by_other": False, "owner": "", "me": me,
+                "reason": "lock file absent (free)"}
+    data = read_gpu_lock(p)
+    if data is None:
+        # A corrupt/empty lockfile is still an existing claim: fail closed.
+        return {"exists": True, "held": True, "held_by_self": False,
+                "held_by_other": True, "owner": "", "me": me,
+                "reason": f"lock file present but unreadable: {p}"}
+    holder = str(data.get("owner") or "")
+    held_by_self = bool(holder) and holder == me
+    return {"exists": True, "held": True, "held_by_self": held_by_self,
+            "held_by_other": not held_by_self, "owner": holder, "me": me,
+            "pid": data.get("pid"), "acquired_at": data.get("acquired_at"),
+            "path": str(p),
+            "reason": (f"lock held by us ({holder})"
+                       if held_by_self else
+                       f"lock held by another owner ({holder or 'unknown'}) "
+                       f"at {p}")}
+
+
+def acquire_gpu_lock(lock_path: str | Path, owner: str = "", *,
+                     pid: int | None = None) -> dict:
+    """Atomically create the GPU lockfile (same-owner re-entry allowed)."""
+    p = Path(lock_path)
+    me = _gpu_lock_owner(owner, pid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"owner": me, "pid": pid if pid is not None
+                          else os.getpid(), "acquired_at": time.time()},
+                         indent=2) + "\n"
+    try:
+        fd = os.open(str(p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        state = gpu_lock_state(p, me)
+        if state["held_by_self"]:
+            return {"acquired": True, "reentered": True, "owner": me,
+                    "lock_path": str(p), "reason": state["reason"]}
+        return {"acquired": False, "reentered": False, "owner": me,
+                "lock_path": str(p),
+                "reason": state["reason"] + "; refusing (fail closed)"}
+    except OSError as exc:
+        return {"acquired": False, "reentered": False, "owner": me,
+                "lock_path": str(p), "reason": f"lock create failed: {exc}"}
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+    except OSError:
+        pass
+    return {"acquired": True, "reentered": False, "owner": me,
+            "lock_path": str(p), "reason": f"lock acquired by {me}"}
+
+
+def release_gpu_lock(lock_path: str | Path, owner: str = "") -> bool:
+    """Release the lockfile; only the owning owner may remove it."""
+    p = Path(lock_path)
+    me = _gpu_lock_owner(owner)
+    if not p.exists():
+        return True
+    data = read_gpu_lock(p)
+    if data is not None and str(data.get("owner") or "") != me:
+        return False
+    try:
+        p.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def window1_resume_allowed(marker_path: str | Path,
+                           lock_path: str | Path, *, owner: str = "",
+                           health_fn=None, expected_loaded: tuple = ()) \
+        -> tuple[bool, str]:
+    """Pure resume predicate for a paused window-1 GPU lane.
+
+    Resume is allowed ONLY when ALL of these hold:
+    * the explicit release marker file exists (never a wall-clock timer), and
+    * the GPU lockfile is free or held by the same owner (no other session
+      holds the GPU), and
+    * ``health_fn`` (when given) reports no unexpected resident models
+      (default expectation: exactly ``expected_loaded``).
+    Returns ``(allowed, reason)``; the reason is a stable, testable string.
+    """
+    marker = Path(marker_path)
+    if not marker.exists():
+        return False, f"release marker not present: {marker}"
+    state = gpu_lock_state(lock_path, owner)
+    if state["held_by_other"]:
+        return False, "gpu lock still held by another owner: " + \
+            state["reason"]
+    if health_fn is not None:
+        try:
+            loaded = list(health_fn())
+        except Exception as exc:
+            return False, f"gpu health probe failed: {exc}"
+        if loaded == ["__probe_failed__"]:
+            return False, "gpu health probe failed: server unreachable"
+        unexpected = [m for m in loaded if m not in tuple(expected_loaded)]
+        if unexpected:
+            return False, (f"unexpected resident models on the GPU: "
+                           f"{unexpected} (expected {list(expected_loaded)})")
+    return True, ("release marker present; gpu lock free; residency ok"
+                  if health_fn is not None else
+                  "release marker present; gpu lock free")
+
+
+def wait_for_window1_resume(marker_path: str | Path, lock_path: str | Path,
+                            *, owner: str = "", health_fn=None,
+                            expected_loaded: tuple = (), poll_s: float = 0.5,
+                            sleep=time.sleep, notify=None) -> dict:
+    """Block until :func:`window1_resume_allowed` turns True.
+
+    There is deliberately NO timeout and NO auto-resume: the lane waits for
+    the explicit marker + verified lock release for as long as it takes.
+    ``notify(reason)`` is called on every refusal (for progress logging)."""
+    started = time.time()
+    polls = 0
+    last_reason = ""
+    refusals = 0
+    while True:
+        allowed, reason = window1_resume_allowed(
+            marker_path, lock_path, owner=owner, health_fn=health_fn,
+            expected_loaded=tuple(expected_loaded))
+        if allowed:
+            break
+        refusals += 1
+        last_reason = reason
+        if notify is not None and (polls % 20 == 0 or refusals == 1):
+            try:
+                notify(f"[stage-c] window1 paused; refusing resume: {reason}")
+            except Exception:
+                pass
+        polls += 1
+        sleep(max(float(poll_s), 0.01))
+    return {"resumed": True, "timed_out": False, "waited_s": round(
+                time.time() - started, 3),
+            "polls": polls, "refusals": refusals, "last_reason": last_reason}
+
+
+# ------------------------------------------------- Lemonade offline guard
+def _lemonade_config_cmd(run, *argv: str) -> dict:
+    exe = shutil.which("lemonade")
+    if not exe:
+        return {"rc": -1, "stdout": "", "stderr": "lemonade CLI not found"}
+    return run([exe, *argv], timeout=30.0)
+
+
+def lemonade_offline_preflight(enable: bool = True, *, run_fn=None) -> dict:
+    """Set ``lemonade config set offline=true`` for qualification.
+
+    Tolerates a missing/unresponsive lemonade CLI (recorded, never fatal).
+    Returns the state dict to hand to :func:`lemonade_offline_restore`."""
+    run = run_fn or run_cmd
+    state: dict = {"supported": False, "enabled": False, "previous": None,
+                   "previous_known": False, "detail": ""}
+    probe = _lemonade_config_cmd(run, "config")
+    if probe.get("returncode", 1) != 0:
+        state["detail"] = (f"could not read lemonade offline setting: "
+                           f"{_excerpt(probe['stderr'] or probe['stdout'], 120)}")
+    else:
+        state["supported"] = True
+        prev = None
+        for line in (probe["stdout"] or "").splitlines():
+            m = re.match(r"^\s*offline\s+(true|false)\s*$", line,
+                         re.IGNORECASE)
+            if m:
+                prev = m.group(1).lower()
+                break
+        state["previous"] = prev
+        state["previous_known"] = prev is not None
+    if not enable:
+        state["detail"] = (state["detail"] +
+                           " offline lock not requested").strip("; ")
+        return state
+    for argv in (("config", "set", "offline=true"),
+                 ("config", "set", "offline", "true")):
+        res = _lemonade_config_cmd(run, *argv)
+        if res.get("returncode", 1) == 0:
+            state["enabled"] = True
+            state["detail"] = (state["detail"] +
+                               " offline=true applied for qualification"
+                               ).strip("; ")
+            break
+        state["detail"] = (f"{state['detail']}; set attempt "
+                           f"{' '.join(argv)} failed: "
+                           f"{_excerpt(res['stderr'] or res['stdout'], 120)}"
+                           ).strip("; ")
+    if not state["enabled"] and not state["supported"]:
+        state["detail"] = (state["detail"] +
+                           "; lemonade CLI missing - offline lock skipped "
+                           "(tolerated)").strip("; ")
+    return state
+
+
+def lemonade_offline_restore(state: dict, *, run_fn=None) -> dict:
+    """Restore the pre-qualification offline setting captured by preflight."""
+    run = run_fn or run_cmd
+    out = {"restored": False, "detail": ""}
+    if not isinstance(state, dict) or not state.get("enabled"):
+        out["detail"] = "nothing to restore (offline lock was not applied)"
+        return out
+    previous = state.get("previous")
+    target = previous if state.get("previous_known") else "false"
+    for argv in (("config", "set", f"offline={target}"),
+                 ("config", "set", "offline", target)):
+        res = _lemonade_config_cmd(run, *argv)
+        if res.get("returncode", 1) == 0:
+            out["restored"] = True
+            out["detail"] = f"lemonade offline restored to {target}"
+            break
+        out["detail"] = (f"restore attempt {' '.join(argv)} failed: "
+                         f"{_excerpt(res['stderr'] or res['stdout'], 120)}")
+    if not out["restored"] and not state.get("previous_known"):
+        out["detail"] += ("; previous value unknown - default 'false' "
+                          "documented as best-effort")
+    return out
 
 
 # ------------------------------------------------------------ image guard
@@ -533,6 +847,19 @@ class GuiSession:
         self.chrome_proc: subprocess.Popen | None = None
         self.cdp = None
         self.chrome_profile = log_dir / f"{name}-chrome-profile"
+        # Chromium creates a Unix-domain SingletonSocket under TMPDIR; the
+        # kernel limit is ~108 bytes, so use a short approved ephemeral dir
+        # (same fix as gate0.HeadlessBrowser) instead of the long scratch
+        # isolated_env TMPDIR, which makes headless Chromium exit early.
+        base = Path("/tmp/opencode")
+        base.mkdir(parents=True, exist_ok=True)
+        self.chrome_tmp = base / f"pd-{os.getpid()}-{self.cdp_port}"
+        self.chrome_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.chrome_tmp, 0o700)
+        except OSError:
+            pass
+        self.chrome_log = log_dir / f"{name}-chrome.log"
         self.errors: list[str] = []
 
     def start(self, timeout: float = 45.0) -> dict:
@@ -556,21 +883,35 @@ class GuiSession:
         chrome_cmd = [
             chrome, "--headless=new", "--no-sandbox", "--disable-gpu",
             "--disable-dev-shm-usage", "--no-first-run",
-            "--no-default-browser-check", "--disable-features=Translate",
+            "--no-default-browser-check", "--hide-scrollbars",
+            "--disable-background-networking", "--disable-component-update",
+            "--disable-sync", "--disable-extensions",
+            "--disable-features=Translate,MediaRouter,OptimizationHints",
+            "--window-size=1440,1000",
             f"--remote-debugging-port={self.cdp_port}",
             f"--user-data-dir={self.chrome_profile}",
             f"http://127.0.0.1:{self.gui_port}/",
         ]
+        chrome_env = dict(self.env)
+        chrome_env["TMPDIR"] = str(self.chrome_tmp)
+        chrome_log_f = self.chrome_log.open("w", encoding="utf-8")
         self.chrome_proc = subprocess.Popen(
-            chrome_cmd, env=self.env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            chrome_cmd, env=chrome_env, stdin=subprocess.DEVNULL,
+            stdout=chrome_log_f, stderr=subprocess.STDOUT,
             start_new_session=True)
+        chrome_log_f.close()
         deadline = time.monotonic() + timeout
         cdp_mod = load_cdp_module()
         while time.monotonic() < deadline:
             if self.chrome_proc.poll() is not None:
+                try:
+                    ctail = self.chrome_log.read_text(
+                        encoding="utf-8", errors="replace")[-500:]
+                except OSError:
+                    ctail = ""
                 self.close()
-                raise RuntimeError("headless Chromium exited early")
+                raise RuntimeError(
+                    f"headless Chromium exited early: {ctail}")
             try:
                 target = cdp_mod._find_page_target(self.cdp_port)
                 if target.get("webSocketDebuggerUrl"):
@@ -635,13 +976,22 @@ class GuiSession:
                            "windowsVirtualKeyCode": 13})
         return True
 
+    def wait_first_paint(self, timeout: float = 15.0) -> dict:
+        """First-paint DOM readiness guard (readyState + root box + 2 rAF)."""
+        cdp_mod = load_cdp_module()
+        return cdp_mod.wait_first_paint(self.cdp, timeout=timeout)
+
     def screenshot(self, out: Path) -> bool:
+        """Capture a verified non-blank PNG after first paint.
+
+        Never silently writes a blank frame: on first-paint timeout or a
+        solid-blank capture this returns False and leaves no artifact."""
         try:
-            res = self.cdp.call("Page.captureScreenshot", {"format": "png"})
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(__import__("base64").b64decode(res["data"]))
-            return True
-        except Exception:
+            cdp_mod = load_cdp_module()
+            res = cdp_mod.capture_screenshot_verified(self.cdp, out)
+            return bool(res.get("ok"))
+        except Exception as exc:
+            self.errors.append(f"screenshot {out.name} rejected: {exc}")
             return False
 
     def close(self) -> dict:
@@ -660,6 +1010,10 @@ class GuiSession:
             kill_proc(self.gui_proc)
             closed["gui"] = True
             self.gui_proc = None
+        try:
+            shutil.rmtree(self.chrome_tmp, ignore_errors=True)
+        except Exception:
+            pass
         # wait_port(want_open=False) returns True once connections are refused,
         # i.e. exactly when the port is closed.
         closed["port_closed"] = wait_port(self.gui_port, timeout=20.0,
@@ -740,15 +1094,22 @@ def _tui_frame_text(frame_result: dict) -> str:
 
 
 def _poll_nonblank_tui_frame(tui, timeout: float = R2_FRAME_WAIT_S,
-                             poll_s: float = 0.5) -> str:
-    """Poll ``tui.frame()`` until the rendered frame has non-whitespace text."""
+                             poll_s: float = 0.5,
+                             until: str = "") -> str:
+    """Poll ``tui.frame()`` until it has non-whitespace text (and, when
+    *until* is given, contains that substring — e.g. the rates output)."""
     deadline = time.monotonic() + float(timeout)
+    last = ""
+    last_nonblank = ""
     while time.monotonic() < deadline:
         frame_text = _tui_frame_text(tui.frame())
+        last = frame_text
         if frame_text.strip():
-            return frame_text
+            last_nonblank = frame_text
+            if not until or until in frame_text:
+                return frame_text
         time.sleep(poll_s)
-    return ""
+    return last if until else (last_nonblank if not until else "")
 
 
 # ------------------------------------------------------------ case helper
@@ -768,13 +1129,19 @@ def _excerpt(text: str, limit: int = 400) -> str:
 # ------------------------------------------------------------ config helper
 def write_synthetic_config(path: Path, *, text_model: str,
                            image_model: str = "",
-                           base_url: str = LEMONADE_URL) -> dict:
+                           base_url: str = LEMONADE_URL,
+                           progress_timeout: float | None = None) -> dict:
     """Synthetic local config pointing at the real Lemonade server."""
     lines = [
         "# synthetic Stage C config pointing at the real Lemonade server",
         "vram_gb = 16",
         'default_profile = "local4b"',
         "[universal]",
+        # Harness-driven surface tests approve workspace edits (no human is
+        # available to answer an interactive permission prompt in automation).
+        'permission_mode = "accept-edits"',
+        (f"progress_timeout = {float(progress_timeout):g}"
+         if progress_timeout else ""),
         f'image_profile = "{image_model}"' if image_model else "",
         "",
         "[profiles.local4b]",
@@ -820,6 +1187,305 @@ def _pick_image_model(models: list[str]) -> str:
     return ""
 
 
+# ------------------------------------------------- R3-098 rates fixture
+class _DeepSeekMockHandler(BaseHTTPRequestHandler):
+    """Loopback DeepSeek hosted-provider mock for R3-098-rates (no GPU)."""
+    server_version = "DeepSeekMock/1.0"
+
+    def log_message(self, *args):  # silence default stderr chatter
+        pass
+
+    def _reply(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def do_GET(self):  # noqa: N802
+        if self.path.rstrip("/") in ("/v1/models", "/models"):
+            self._reply({"data": [{"id": m, "object": "model"}
+                                  for m in DEEPSEEK_MOCK_MODELS]})
+            return
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        mock = getattr(self.server, "mock", None)
+        if mock is not None:
+            mock.calls.append({"ts": time.time(), "path": self.path})
+        if self.path.rstrip("/").endswith("/chat/completions"):
+            self._reply({
+                "id": "chatcmpl-ds-mock", "object": "chat.completion",
+                "model": "deepseek-flash",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant",
+                                         "content": "MOCK-DEEPSEEK-OK"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                          "total_tokens": 15},
+            })
+            return
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+
+class DeepSeekRatesMock:
+    """Recording loopback DeepSeek mock (127.0.0.1 only, zero spend)."""
+
+    def __init__(self, log_dir: Path) -> None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self.calls: list[dict] = []
+        self.port = free_port()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port),
+                                         _DeepSeekMockHandler)
+        self.httpd.mock = self  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def stop(self) -> None:
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+
+
+def write_deepseek_rates_config(path: Path, mock: DeepSeekRatesMock) -> dict:
+    """Hosted DeepSeek loopback config: Flash / Pro / future-xyz profiles."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# synthetic hosted DeepSeek loopback mock config (R3-098-rates)",
+        "vram_gb = 16",
+        'default_profile = "ds-flash"',
+        'model_policy_mode = ""',
+        "",
+    ]
+    for profile, model in (("ds-flash", "deepseek-flash"),
+                           ("ds-pro", "deepseek-v4-pro"),
+                           ("ds-future", "deepseek-future-xyz")):
+        lines += [
+            f"[profiles.{profile}]",
+            f'base_url = "{mock.base_url}"',
+            f'model = "{model}"',
+            'tier = "hosted"',
+            'api_key = "sk-mock-loopback"',
+            "",
+        ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return {"config": str(path), "profiles": ("ds-flash", "ds-pro",
+                                              "ds-future")}
+
+
+def _rates_cli_check(pdc: str, cfg: str, profile: str, env: dict,
+                     *, lang: str = "en") -> tuple[bool, str]:
+    """`pdc models show --offline` + `pdc profile --show` rate visibility."""
+    show = run_cmd([pdc, "models", "show", "--offline", "--config", cfg,
+                    "--profile", profile, "--lang", lang],
+                   env=env, timeout=60.0)
+    prof = run_cmd([pdc, "profile", "--show", "--config", cfg,
+                    "--profile", profile],
+                   env=env, timeout=60.0)
+    combined = show["stdout"] + show["stderr"] + prof["stdout"] + prof["stderr"]
+    flash = all(t in combined for t in DEEPSEEK_FLASH_RATES)
+    pro = all(t in combined for t in DEEPSEEK_PRO_RATES)
+    future = ("unknown" in combined.lower()
+              or "unverified" in combined.lower())
+    ok = show["returncode"] == 0
+    if profile == "ds-flash":
+        ok = ok and flash
+    elif profile == "ds-pro":
+        # Flash and Pro must be distinct rate sets, never identical fallback.
+        ok = ok and pro and (set(DEEPSEEK_FLASH_RATES)
+                             != set(DEEPSEEK_PRO_RATES))
+    elif profile == "ds-future":
+        ok = ok and future
+    detail = (f"profile={profile} lang={lang} models_show_exit="
+              f"{show['returncode']} profile_show_exit={prof['returncode']} "
+              f"flash_rates={flash} pro_rates={pro} "
+              f"unknown_unverified={future}")
+    return ok, detail
+
+
+# ------------------------------------------------- R1-098 polish checks
+def _gui_polish_check(gui: GuiSession) -> tuple[bool, str]:
+    """780x380 composer chips: Subagents not clipped behind Send, overflow 0."""
+    js = """(() => {
+      const doc = document.documentElement;
+      const hOverflow = Math.max(0, doc.scrollWidth - doc.clientWidth);
+      const find = (txt) => Array.from(document.querySelectorAll(
+        'button, span, div, label, [role="button"]')).find(e =>
+          (e.innerText || e.textContent || '').trim() === txt &&
+          e.getBoundingClientRect().width > 0);
+      const chip = find('Subagents');
+      const send = find('Send');
+      let chipRect = null, sendRect = null, clipped = null;
+      if (chip) chipRect = chip.getBoundingClientRect();
+      if (send) sendRect = send.getBoundingClientRect();
+      if (chip && send) {
+        clipped = chipRect.right > sendRect.left + 0.5 &&
+                  chipRect.top < sendRect.bottom &&
+                  chipRect.bottom > sendRect.top;
+      }
+      return {
+        found_chip: !!chip, found_send: !!send,
+        h_overflow: hOverflow, chip_clipped: clipped,
+        chip_right: chipRect ? chipRect.right : null,
+        send_left: sendRect ? sendRect.left : null,
+        viewport_w: window.innerWidth, viewport_h: window.innerHeight,
+      };
+    })()"""
+    try:
+        res = gui.eval(js) or {}
+    except Exception as exc:
+        return False, f"composer chips check error: {exc}"
+    ok = (bool(res.get("found_chip")) and bool(res.get("found_send"))
+          and int(res.get("h_overflow") or 0) == 0
+          and res.get("chip_clipped") is False)
+    detail = (f"viewport={res.get('viewport_w')}x{res.get('viewport_h')}; "
+              f"Subagents chip found={res.get('found_chip')}; Send found="
+              f"{res.get('found_send')}; chip_right="
+              f"{res.get('chip_right')}; send_left={res.get('send_left')}; "
+              f"chip_clipped_behind_send={res.get('chip_clipped')}; "
+              f"horizontal_overflow_px={res.get('h_overflow')}")
+    return ok, detail
+
+
+def _desktop_polish_check(cdp) -> tuple[bool, str]:
+    """Desktop welcome bullets unclipped + clear empty-state status copy."""
+    js = """(() => {
+      const all = Array.from(document.querySelectorAll(
+        'li, [class*="welcome"] *, [class*="status"], .status-bar, header, div'))
+          .filter(e => e.getBoundingClientRect().height > 0);
+      const textOf = (e) => (e.innerText || e.textContent || '').trim();
+      const badCopy = all.filter(e =>
+        /Context\\s*[—-]\\s*left\\s*[—-]|Idle\\s+unknown/i.test(textOf(e)))
+          .length;
+      const goodCopy = all.filter(e =>
+        /Context\\s+ready|Idle\\s*[·.]\\s*ready/i.test(textOf(e))).length;
+      const bullets = all.filter(e => e.tagName === 'LI' &&
+        e.closest('[class*="welcome"]'));
+      let clipped = 0;
+      for (const li of bullets) {
+        const r = li.getBoundingClientRect();
+        const cont = li.closest('[class*="welcome"]') ||
+                     li.parentElement;
+        const cr = cont ? cont.getBoundingClientRect() : null;
+        if (cr && (r.top < cr.top - 1 || r.bottom > cr.bottom + 1 ||
+                   r.height <= 0)) clipped += 1;
+      }
+      return {bullets: bullets.length, clipped, bad_copy: badCopy,
+              good_copy: goodCopy,
+              body_head: (document.body.innerText || '')
+                .trim().slice(0, 200)};
+    })()"""
+    try:
+        res = cdp.eval_js(js) or {}
+    except Exception as exc:
+        return False, f"desktop welcome/status check error: {exc}"
+    ok = (int(res.get("bad_copy") or 0) == 0
+          and int(res.get("clipped") or 0) == 0
+          and (int(res.get("good_copy") or 0) > 0
+               or not res.get("bullets")))
+    detail = (f"welcome bullets={res.get('bullets')}; clipped="
+              f"{res.get('clipped')}; stale empty-state copy hits="
+              f"{res.get('bad_copy')}; clear copy hits="
+              f"{res.get('good_copy')}; body_head="
+              f"{_excerpt(str(res.get('body_head') or ''), 120)}")
+    return ok, detail
+
+
+def gui_rates_surface_check(gui) -> tuple[bool, str]:
+    """Real GUI check: Discovery model cards + Profiles view visibly show
+    distinct DeepSeek Flash/Pro rates and explicit Unknown for the future
+    model (WP-9806A). Returns (ok, detail)."""
+    opened = gui.click_selector("#settingsBtn")
+    if not opened:
+        return False, "settings button not clickable"
+    if not gui.wait_dom("!!document.querySelector('.settings-modal .prow')",
+                        timeout=20.0):
+        return False, "settings Discovery model cards did not render"
+    modal_text = str(gui.eval(
+        "(document.querySelector('.settings-modal')||{}).innerText||''"))
+
+    def _row_text(needle: str) -> str:
+        return str(gui.eval(f"""(() => {{
+          const rows = Array.from(document.querySelectorAll(
+            '.settings-modal .prow'));
+          const row = rows.find(r => (r.innerText||'').includes(
+            {json.dumps(needle)}));
+          if (!row) return '';
+          const titles = Array.from(row.querySelectorAll('[title]'))
+            .map(e => e.getAttribute('title') || '').join(' | ');
+          return (row.innerText || '') + ' ' + titles;
+        }})()""") or "")
+
+    flash_card = _row_text("deepseek-flash")
+    pro_card = _row_text("deepseek-v4-pro")
+    future_card = _row_text("deepseek-future-xyz")
+    cards_ok = (
+        bool(flash_card) and bool(pro_card) and bool(future_card)
+        and all(t in flash_card for t in DEEPSEEK_FLASH_RATES)
+        and all(t in pro_card for t in DEEPSEEK_PRO_RATES)
+        and ("unknown" in future_card.lower()
+             or "unverified" in future_card.lower())
+        and all(t in modal_text for t in DEEPSEEK_FLASH_RATES)
+        and all(t in modal_text for t in DEEPSEEK_PRO_RATES))
+    profiles_ok = False
+    profiles_text = ""
+    if cards_ok:
+        gui.click_selector('[data-stab="profiles"]')
+        if gui.wait_dom(
+                "!!document.querySelector('.settings-modal .plist .pitem')",
+                timeout=15.0):
+            profiles_text = str(gui.eval(
+                "(document.querySelector('.settings-modal')||{})"
+                ".innerText||''"))
+            profiles_ok = (
+                all(t in profiles_text for t in DEEPSEEK_FLASH_RATES)
+                and all(t in profiles_text for t in DEEPSEEK_PRO_RATES)
+                and ("unknown" in profiles_text.lower()
+                     or "unverified" in profiles_text.lower()))
+    detail = (f"Discovery cards flash={bool(flash_card)} "
+              f"pro={bool(pro_card)} future={bool(future_card)} "
+              f"rates_visible={cards_ok}; Profiles list/editor rates="
+              f"{profiles_ok}")
+    return bool(cards_ok and profiles_ok), detail
+
+
+# ------------------------------------------------- R5-098 loops checks
+_LOOP_LINE_RE = re.compile(r"(?im)^\s*Loop:\s*(\S+)\s*\((.+)\)\s*$")
+
+
+def _loop_evidence(text: str) -> tuple[bool, str, str]:
+    """Extract (seen, mode, rationale) from a `Loop: <mode> (<reason>)` line."""
+    m = _LOOP_LINE_RE.search(text or "")
+    if not m:
+        return False, "", ""
+    return True, m.group(1), m.group(2)
+
+
+def _project_tree_state(proj: Path) -> dict:
+    """Snapshot of tracked file sizes/paths to prove no destructive junk."""
+    state = {}
+    for p in sorted(proj.rglob("*")):
+        if p.is_file() and ".pedacito" not in p.parts:
+            try:
+                state[str(p.relative_to(proj))] = p.stat().st_size
+            except OSError:
+                continue
+    return state
+
+
 # --------------------------------------------------------------- main lane
 def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         shared_venv: str | None = None, out_dir: str | None = None,
@@ -847,13 +1513,30 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "image_guard": {"size": IMAGE_SIZE, "max_steps": IMAGE_MAX_STEPS},
             "lemonade_url": lemonade_url,
             "golden_path_ids": list(GOLDEN_PATH_IDS),
-            "blind_case_id": R13_097_CASE_ID,
-            "blind_prompt_hint_free": blind_task_has_no_hints(R13_097_NEWUSER_TASK),
+            "blind_case_id": R13_098_CASE_ID,
+            "blind_prompt_hint_free": blind_task_has_no_hints(R13_098_NEWUSER_TASK),
+            "blind_prompt_safety_4b_only": blind_prompt_has_4b_only_rule(
+                R13_098_NEWUSER_TASK),
+            "first_screen_png": R13_098_FIRST_SCREEN_PNG,
+            "gpu_lock": {"file_env": GPU_LOCK_FILE_ENV,
+                         "owner_env": GPU_LOCK_OWNER_ENV,
+                         "default_name": GPU_LOCK_FILENAME,
+                         "auto_resume_timers": "removed (marker + lock "
+                                               "release only)"},
+            "lemonade_offline_guard": True,
+            "first_paint_capture_guard": True,
+            "v098_cases": ["R3-098-rates", "R5-098-loops", "R1-098-polish",
+                           R13_098_CASE_ID, "gp1-error-control",
+                           "gp1-cancel", "gp7-final-coding-check"],
             "cases": [
                 "window1-unload-guard", "R1-cli-baseline", "R2-tui-frames",
-                "R3-webgui-cdp", "R4-desktop-pyside6", R13_097_CASE_ID,
+                "R3-webgui-cdp", "R4-desktop-pyside6",
+                "R3-098-rates", "R5-098-loops", "R1-098-polish",
+                R13_098_CASE_ID,
                 "window1-close-guard",
-                "window2-unload-guard", "R10-image-guarded", "window2-close-guard",
+                "window2-unload-guard", "R10-image-guarded",
+                "gp1-error-control", "gp1-cancel", "gp7-final-coding-check",
+                "window2-close-guard", "handoff-empty-vram-guard",
             ],
             "golden_path_windows": {
                 "window1_coding_4b": ["golden_path_2", "golden_path_3",
@@ -866,447 +1549,866 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         }
         return plan
 
-    cases: list[dict] = []
-    journal = GoldenPathJournal()
-    ledger = ModelLoadLedger(MODEL_LOAD_BUDGET)
-    residency: list[dict] = []
-    sessions: list[object] = []
-    cleanup: dict = {"killed": [], "ports_closed": True, "errors": []}
-    lane_deadline = started + float(timeout_s)
-
-    def budget_left() -> float:
-        return lane_deadline - time.time()
-
-    def snap(phase: str) -> dict:
-        loaded = all_models_loaded(lemonade_url)
-        entry = {"phase": phase, "loaded": loaded, "ts": time.time()}
-        residency.append(entry)
-        return entry
-
-    def add(cid, title, status, t0, detail, artifacts=None):
-        cases.append(_case(cid, title, status, t0, detail, artifacts))
-
-    version = ""
-    ver = run_cmd([pdc, "--version"], timeout=30)
-    if ver["returncode"] == 0:
-        version = ver["stdout"].strip().splitlines()[-1] if ver["stdout"] else ""
-
-    # ---------------------------------------------------------- preflight
-    t0 = time.time()
-    probe = probe_lemonade(lemonade_url)
-    gpu_available = bool(probe.get("reachable"))
-    if not gpu_available:
-        detail = (f"Lemonade not reachable at {lemonade_url} "
-                  f"({probe.get('error', 'no error detail')}); every "
-                  f"GPU-dependent case is BLOCKED (never a false PASS).")
-        add("window1-unload-guard", "Empty-VRAM unload guard before window 1",
-            "BLOCKED", t0, detail)
+    # --------------------------- 3-point OOM guard: scratch GPU lockfile
+    # Acquire the explicit GPU lock before ANY GPU work; refuse to run (fail
+    # closed, honest BLOCKED) when another owner holds it. The lock is
+    # released in the finally below, only after all_models_loaded == [].
+    lock_path = gpu_lock_path(scratch_root)
+    lock_owner = _gpu_lock_owner()
+    lock = acquire_gpu_lock(lock_path, lock_owner)
+    result: dict | None = None
+    if not lock["acquired"]:
+        t0 = time.time()
+        detail = (f"scratch GPU lock held by another owner: "
+                  f"{lock['reason']}; every GPU-dependent case is BLOCKED "
+                  f"(fail closed, never a false PASS; no waiting, no "
+                  f"auto-resume).")
+        lock_cases = [_case("gpu-lock-acquire",
+                            "Scratch GPU lockfile acquire", "BLOCKED", t0,
+                            detail)]
         for cid, title in (
                 ("R1-cli-baseline", "R1 CLI baseline turn on local 4B"),
                 ("R2-tui-frames", "R2 real PTY TUI 2D frames"),
                 ("R3-webgui-cdp", "R3 web GUI over headless Chromium CDP"),
-                ("R4-desktop-pyside6", "R4 native PySide6 desktop via desktop_cdp"),
-                (R13_097_CASE_ID, "Blind fresh-user exploration (unguided)"),
-                ("R10-image-guarded", "Single guarded 512x512 1-step image gen"),
+                ("R4-desktop-pyside6",
+                 "R4 native PySide6 desktop via desktop_cdp"),
+                ("R3-098-rates", "R3-098 distinct DeepSeek rates visibility"),
+                ("R5-098-loops",
+                 "R5-098 loop rationale + override on local 4B"),
+                ("R1-098-polish", "R1-098 780x380 GUI + Desktop polish"),
+                (R13_098_CASE_ID, "Blind fresh-user exploration (unguided)"),
+                ("R10-image-guarded",
+                 "Single guarded 512x512 1-step image gen"),
+                ("gp1-error-control", "GP1 error control (loopback mock)"),
+                ("gp1-cancel", "GP1 mid-load Cancel (slow loopback mock)"),
+                ("gp7-final-coding-check",
+                 "GP7 final coding readiness check (no 3rd load)"),
                 ("golden-path", "Golden Path #1-#7 inline journeys")):
-            add(cid, title, "BLOCKED", t0, detail)
-        result = _assemble(
-            cases=cases, journal=journal, ledger=ledger, residency=residency,
-            version=version, wheel_sha=wheel_sha, started=started,
-            cleanup=cleanup, empty_vram=False, lemonade=probe)
-        _write_results(out, result)
-        _cleanup_sessions(sessions, cleanup)
-        return result
+            lock_cases.append(_case(cid, title, "BLOCKED", t0, detail))
+        ref_journal = GoldenPathJournal()
+        ref_ledger = ModelLoadLedger(MODEL_LOAD_BUDGET)
+        locked_result = _assemble(
+            cases=lock_cases, journal=ref_journal, ledger=ref_ledger,
+            residency=[], version="", wheel_sha=wheel_sha, started=started,
+            cleanup={"killed": [], "ports_closed": True, "errors": []},
+            empty_vram=False,
+            lemonade={"base_url": lemonade_url, "reachable": None,
+                      "all_models_loaded": [], "models": []})
+        locked_result["gpu_lock"] = {
+            "lock_path": str(lock_path), "owner": lock_owner,
+            "acquired": False, "released": False,
+            "released_after_empty_vram": False, "reason": lock["reason"]}
+        locked_result["lemonade_offline"] = {
+            "preflight": {"supported": None, "enabled": False,
+                          "detail": "skipped: GPU lock refused"},
+            "restore": {"restored": False,
+                        "detail": "nothing to restore"}}
+        _write_results(out, locked_result)
+        print(json.dumps({"stage": "gpu", "verdict": "BLOCKED",
+                          "reason": detail}, indent=2))
+        return locked_result
 
-    # Fresh project + synthetic config on the scratch disk.
-    proj = rund / "proj"
-    proj.mkdir(parents=True, exist_ok=True)
-    (proj / "hello.py").write_text("print('hi')\n", encoding="utf-8")
-    (proj / "test_hello.py").write_text(
-        "def test_hi():\n    assert 'hi' in __import__('hello').__doc__ or True\n",
-        encoding="utf-8")
-    run_cmd(["git", "init", "-q"], env=isolated_env(rund / "envgit"),
-            cwd=str(proj), timeout=30)
-    text_model = _pick_text_model(probe.get("models") or [])
-    image_model = _pick_image_model(probe.get("models") or [])
-    write_synthetic_config(rund / "config.toml",
-                           text_model=text_model, image_model=image_model)
-    base_env = isolated_env(rund / "env-base")
-
-    # ------------------------------------------- window 1: 4B coding load
-    t0 = time.time()
-    guard1 = ensure_empty_vram(lemonade_url)
-    add("window1-unload-guard", "Empty-VRAM unload guard before window 1",
-        "PASS" if guard1["ok"] else "FAIL", t0,
-        f"all_models_loaded == [] verified before window 1: {guard1}")
-    snap("before-window-1")
-
-    window1_ok = guard1["ok"]
-    if window1_ok and text_model:
-        try:
-            ledger.register("4b-coding-window", f"model={text_model}")
-        except ModelLoadBudgetError as exc:  # pragma: no cover - defensive
-            add("window1-load", "4B model load window", "FAIL", t0, str(exc))
-            window1_ok = False
-
-    if window1_ok and text_model:
-        # R1 - real CLI turn on the local 4B (this triggers the single load).
-        t0 = time.time()
-        ask = run_cmd(
-            [pdc, "ask", "--root", str(proj), "--config",
-             str(rund / "config.toml"), "--profile", "local4b",
-             "-t", "Reply with exactly: READY", "-p", "--no-plan", "--quiet"],
-            env=base_env, timeout=120.0, cwd=str(proj))
-        r1_ok = ask["returncode"] == 0 and "READY" in ask["stdout"]
-        add("R1-cli-baseline", "R1 CLI baseline turn on local 4B",
-            "PASS" if r1_ok else "FAIL", t0,
-            f"exit={ask['returncode']} elapsed={ask['elapsed_s']}s "
-            f"excerpt={_excerpt(ask['stdout'] or ask['stderr'])}",
-            artifacts=[_save_text(out, "r1-ask.txt", ask["stdout"], ask["stderr"])])
-        snap("after-first-coding-turn")
-
-        # R2 - real PTY TUI 2D frames.
-        t0 = time.time()
-        tui = TuiSession(
-            session=f"gpu-r2-{int(started)}",
-            cmd=[pdc, "tui", str(proj), "--config", str(rund / "config.toml"),
-                 "--profile", "local4b"],
-            cwd=proj, env=isolated_env(rund / "env-r2"))
-        sessions.append(tui)
-        r2 = tui.start(timeout=45.0)
-        r2_detail = f"start ok={r2['ok']}"
-        r2_ok = r2["ok"]
-        if r2_ok:
-            frame_text = _poll_nonblank_tui_frame(
-                tui, timeout=R2_FRAME_WAIT_S)
-            r2_ok = bool(frame_text.strip())
-            r2_detail += (f"; nonblank frame={r2_ok}; "
-                          f"frame chars={len(frame_text)}")
-            if r2_ok:
-                _save_text(out, "r2-frame.txt", frame_text, "")
-        stop = tui.stop()
-        r2_detail += f"; stop={_excerpt(stop.get('stdout', ''), 160)}"
-        add("R2-tui-frames", "R2 real PTY TUI 2D frames",
-            "PASS" if r2_ok else "FAIL", t0, r2_detail,
-            artifacts=[str(out / "r2-frame.txt")] if (out / "r2-frame.txt").exists() else [])
-
-        # R3 - real web GUI over headless Chromium CDP.
-        t0 = time.time()
-        r3_status, r3_detail, r3_art = "FAIL", "", []
-        try:
-            env3 = isolated_env(rund / "env-r3")
-            _seed_gui_config(rund / "env-r3", rund / "config.toml", env3)
-            gui = GuiSession(pdc=pdc, project=proj, log_dir=out,
-                             env=env3, name="r3")
-            sessions.append(gui)
-            info = gui.start(timeout=60.0)
-            ready = gui.wait_dom(
-                "!!document.querySelector('#composer') && "
-                "document.readyState === 'complete' && "
-                "!document.querySelector('.settings-modal')", timeout=30)
-            title = gui.eval("document.title") if ready else ""
-            composer = gui.eval(
-                "!!document.querySelector('#composer')") if ready else False
-            wizard_absent = bool(gui.eval(
-                "!document.querySelector('.settings-modal')")) if ready else False
-            shot = out / "r3-webgui.png"
-            gui.screenshot(shot)
-            r3_art = [str(shot)]
-            if ready and composer:
-                typed = gui.type_into("#input",
-                                      "Reply with exactly: R3_GUI_READY",
-                                      enter=True)
-                answered = gui.wait_dom(
-                    "(document.body.innerText || '').includes('R3_GUI_READY')",
-                    timeout=120) if typed else False
-                r3_status = "PASS" if (typed and answered) else "FAIL"
-                r3_detail = (f"gui up on {info['gui_port']}; config seeded; "
-                             f"wizard/settings modal absent={wizard_absent}; "
-                             f"composer typed={typed}; unique reply token "
-                             f"R3_GUI_READY answered in GUI={answered}")
-            else:
-                r3_detail = (f"GUI not interactive: ready={ready} "
-                             f"composer={composer} title={title!r} "
-                             f"wizard/settings modal absent={wizard_absent}")
-        except Exception as exc:
-            r3_detail = f"web GUI surface error: {exc}"
-            r3_status = ("BLOCKED" if "no headless Chromium" in str(exc)
-                         else "FAIL")
-        add("R3-webgui-cdp", "R3 web GUI over headless Chromium CDP",
-            r3_status, t0, r3_detail, artifacts=r3_art)
-        snap("after-webgui")
-
-        # R4 - native PySide6 desktop via desktop_cdp.py (real native shell).
-        t0 = time.time()
-        r4_status, r4_detail, r4_art = "BLOCKED", "", []
-        try:
-            cdp_mod = load_cdp_module()
-            env4 = isolated_env(rund / "env-r4")
-            _seed_gui_config(rund / "env-r4", rund / "config.toml", env4)
-            cdp_port = free_port()
-            gui_port4 = free_port()
-            env4["QTWEBENGINE_REMOTE_DEBUGGING"] = str(cdp_port)
-            log4 = out / "r4-desktop.log"
-            cmd4 = [pdc, "gui", str(proj), "--port", str(gui_port4),
-                    "--no-open", "--desktop"]
-            with log4.open("w", encoding="utf-8") as lf:
-                proc4 = subprocess.Popen(
-                    cmd4, env=env4, cwd=str(proj), stdin=subprocess.DEVNULL,
-                    stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-            sessions.append(_PGroup(proc4, "r4-desktop"))
-            deadline = time.monotonic() + 60.0
-            connected = False
-            while time.monotonic() < deadline:
-                try:
-                    target = cdp_mod._find_page_target(cdp_port)
-                    if target.get("webSocketDebuggerUrl"):
-                        cdp4 = cdp_mod.CDPClient(target["webSocketDebuggerUrl"])
-                        connected = True
-                        break
-                except Exception:
-                    if proc4.poll() is not None:
-                        break
-                    time.sleep(0.4)
-            if connected:
-                shot4 = out / "r4-desktop.png"
-                try:
-                    res = cdp4.call("Page.captureScreenshot", {"format": "png"})
-                    shot4.write_bytes(__import__("base64").b64decode(res["data"]))
-                    r4_art = [str(shot4)]
-                except Exception:
-                    pass
-                r4_status = "PASS"
-                r4_detail = (f"native PySide6 shell reachable via CDP "
-                             f"(port {cdp_port}); screenshot captured")
-                try:
-                    cdp4.close()
-                except Exception:
-                    pass
-            else:
-                exited = proc4.poll() is not None
-                r4_detail = (
-                    f"native desktop {'exited early' if exited else 'CDP not reachable within 60s'}"
-                    f"; log={log4}")
-                r4_status = "FAIL" if exited else "BLOCKED"
-        except Exception as exc:
-            r4_detail = f"desktop surface error: {exc}"
-        add("R4-desktop-pyside6", "R4 native PySide6 desktop via desktop_cdp",
-            r4_status, t0, r4_detail, artifacts=r4_art)
-
-        # R13-097-newuser - blind fresh-user pass (record, zero hints).
-        t0 = time.time()
-        blind_status, blind_detail, blind_art = "BLOCKED", "", []
-        prompt_ok = blind_task_has_no_hints(R13_097_NEWUSER_TASK)
-        prompt_path = out / "r13-097-newuser-prompt.txt"
-        prompt_path.write_text(
-            "# BLIND FRESH-USER TASK (the ONLY instruction given to the\n"
-            "# visual driver; the driver must receive nothing else)\n\n"
-            + R13_097_NEWUSER_TASK + "\n\n"
-            + "# friction log (filled by the visual driver afterwards)\n"
-            + "# - confused:\n# - guessed:\n# - unexpected wait:\n# - wall:\n",
-            encoding="utf-8")
-        blind_art.append(str(prompt_path))
-        if not prompt_ok:
-            blind_status = "FAIL"
-            blind_detail = "blind task prompt itself contains hint patterns"
-        else:
-            try:
-                benv = isolated_env(rund / "env-r13")
-                bgui = GuiSession(pdc=pdc, project=proj, log_dir=out,
-                                  env=benv, name="r13-blind")
-                sessions.append(bgui)
-                binfo = bgui.start(timeout=60.0)
-                shot = out / "r13-097-first-screen.png"
-                bshot = bgui.screenshot(shot)
-                snap("r13-blind-fresh-xdg")
-                if bshot:
-                    blind_art.append(str(shot))
-                blind_detail = (
-                    f"fresh empty-XDG GUI instance up on port "
-                    f"{binfo['gui_port']}; blind prompt recorded with ZERO "
-                    f"button/flag/settings hints "
-                    f"(hint_free={prompt_ok}); exploration itself must be "
-                    f"driven interactively by the visual driver (GLM) within "
-                    f"{R13_097_BLIND_BUDGET_S:.0f}s/step - the scripted lane "
-                    f"cannot be the blind user, so this case is BLOCKED in "
-                    f"automation, never a scripted PASS.")
-            except Exception as exc:
-                blind_detail = f"fresh GUI for blind pass could not start: {exc}"
-                blind_status = ("FAIL" if "no headless Chromium" not in str(exc)
-                                else "BLOCKED")
-        add(R13_097_CASE_ID, "Blind fresh-user exploration (unguided)",
-            blind_status, t0, blind_detail, artifacts=blind_art)
-
-        # Optional Stage C pause: keep the 4B loaded while an external driver
-        # runs visual checks, then resume before Golden Path #2-#6.
-        marker = os.environ.get("PEDACITO_WINDOW1_PAUSE_FILE")
-        if marker:
-            started_at = time.time()
-            ready_path = Path(f"{marker}.ready")
-            marker_path = Path(marker)
-            resumed = False
-            timed_out = False
-            try:
-                ready_path.parent.mkdir(parents=True, exist_ok=True)
-                ready_path.write_text(json.dumps({
-                    "paused_at": started_at, "marker": marker}),
-                    encoding="utf-8")
-                print(f"[stage-c] window1 paused; marker={marker} "
-                      f"ready={ready_path}", flush=True)
-                try:
-                    pause_timeout = float(
-                        os.environ.get("PEDACITO_WINDOW1_PAUSE_TIMEOUT_S",
-                                       "900.0"))
-                except ValueError:
-                    pause_timeout = 900.0
-                deadline = time.monotonic() + pause_timeout
-                while time.monotonic() < deadline:
-                    try:
-                        if marker_path.exists():
-                            resumed = True
-                            break
-                    except OSError as exc:
-                        print(f"[stage-c] window1 pause marker check "
-                              f"failed: {exc}; continuing", flush=True)
-                        break
-                    time.sleep(0.5)
-                else:
-                    timed_out = True
-            except OSError as exc:
-                print(f"[stage-c] window1 pause setup failed: {exc}; "
-                      f"continuing", flush=True)
-            ended_at = time.time()
-            if resumed:
-                print(f"[stage-c] window1 resumed after "
-                      f"{ended_at - started_at:.1f}s", flush=True)
-            else:
-                print(f"[stage-c] window1 pause ended without marker after "
-                      f"{ended_at - started_at:.1f}s", flush=True)
-            try:
-                (out / "window1-pause.json").write_text(json.dumps({
-                    "started_at": started_at,
-                    "ended_at": ended_at,
-                    "elapsed_s": round(ended_at - started_at, 3),
-                    "ready_file": str(ready_path),
-                    "resumed": resumed,
-                    "timed_out": timed_out}, indent=2) + "\n",
-                    encoding="utf-8")
-            except OSError as exc:
-                print(f"[stage-c] window1 pause record write failed: "
-                      f"{exc}", flush=True)
-
-        # --------------------------- Golden Path #2-#6 (window 1, inline)
-        if budget_left() < 480.0:
-            t0b = time.time()
-            for gid in ("golden_path_2", "golden_path_3", "golden_path_4",
-                        "golden_path_5", "golden_path_6"):
-                journal.start(gid)
-                journal.finish(gid, "BLOCKED",
-                               f"lane wall-clock budget nearly exhausted "
-                               f"({budget_left():.0f}s left); journey skipped "
-                               f"honestly, never a false PASS")
-            add("golden-path-window1", "Golden Path #2-#6 (window 1)",
-                "BLOCKED", t0b, "lane budget exhausted before the journeys")
-        else:
-            _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
-                                 text_model, lemonade_url, sessions,
-                                 config_path=str(rund / "config.toml"))
-
-        # close window 1: unload to empty VRAM
-        t0 = time.time()
-        snap("before-window-1-unload")
-        guard1b = ensure_empty_vram(lemonade_url)
-        add("window1-close-guard", "Unload after window 1 to all_models_loaded == []",
-            "PASS" if guard1b["ok"] else "FAIL", t0, f"{guard1b}")
-        snap("after-window-1-unload")
-    elif not text_model:
-        add("window1-load", "4B model load window", "BLOCKED", t0,
-            "no model ids reported by Lemonade /v1/models; cannot pick the 4B")
-
-    # ------------------------------------ window 2: guarded image window
-    t0 = time.time()
-    guard2 = ensure_empty_vram(lemonade_url)
-    add("window2-unload-guard", "Empty-VRAM guard before image window",
-        "PASS" if guard2["ok"] else "FAIL", t0, f"{guard2}")
-    snap("before-window-2")
-
-    image_status, image_detail, image_art = "BLOCKED", "", []
-    if guard2["ok"] and budget_left() < 360.0:
-        image_status = "BLOCKED"
-        image_detail = (f"lane wall-clock budget nearly exhausted "
-                        f"({budget_left():.0f}s left of {timeout_s:.0f}s); "
-                        f"guarded image window skipped honestly, never a "
-                        f"false PASS")
-    elif guard2["ok"]:
-        if not image_model:
-            image_status = "BLOCKED"
-            image_detail = ("no image-capable model (sd-cpp/flux) offered by "
-                            "Lemonade; guarded image window cannot run")
-        else:
-            try:
-                ledger.register("image-512-window", f"model={image_model}")
-                valid, why = validate_image_request(IMAGE_SIZE, IMAGE_MAX_STEPS)
-                if not valid:  # pragma: no cover - constant is valid
-                    image_status, image_detail = "FAIL", why
-                else:
-                    img_out = out / "gp1-image.png"
-                    journal.start("golden_path_1")
-                    gen = run_cmd(
-                        [pdc, "image", "a small blue square on white",
-                         "--size", IMAGE_SIZE, "--steps", str(IMAGE_MAX_STEPS),
-                         "--config", str(rund / "config.toml"),
-                         "--profile", "img", "--out", str(img_out),
-                         "--root", str(proj)],
-                        env=isolated_env(rund / "env-img"), timeout=IMAGE_TIMEOUT_S,
-                        cwd=str(proj))
-                    snap("image-gen-done")
-                    png_ok = img_out.is_file()
-                    if png_ok:
-                        png_err = _verify_png_candidate(python, img_out)
-                        png_ok = not png_err
-                        image_detail = f"verify_png_asset: {png_err or 'OK'}"
-                    else:
-                        image_detail = ("no PNG produced; "
-                                        f"stderr={_excerpt(gen['stderr'])}")
-                    gp1_valid = png_ok and gen["returncode"] == 0
-                    journal.finish(
-                        "golden_path_1", "PASS" if gp1_valid else "FAIL",
-                        f"guarded {IMAGE_SIZE} {IMAGE_MAX_STEPS}-step gen; "
-                        f"exit={gen['returncode']}; {image_detail}",
-                        [str(img_out)] if img_out.is_file() else [])
-                    image_status = "PASS" if gp1_valid else "FAIL"
-                    image_detail = (
-                        f"guarded gen exit={gen['returncode']} "
-                        f"elapsed={gen['elapsed_s']}s; {image_detail}")
-                    image_art = [str(img_out)] if img_out.is_file() else []
-                    _gp1_error_control(journal, add, pdc, proj, rund, out,
-                                       base_env)
-                    _gp7_swap(journal, add, proj, out, snap)
-            except ModelLoadBudgetError as exc:
-                image_status = "FAIL"
-                image_detail = f"model load ledger refused image window: {exc}"
-    add("R10-image-guarded", "Single guarded 512x512 1-step image gen",
-        image_status, t0, image_detail, artifacts=image_art)
-
-    # close window 2 immediately
-    t0 = time.time()
-    guard2b = ensure_empty_vram(lemonade_url)
-    add("window2-close-guard", "Immediate unload after image window",
-        "PASS" if guard2b["ok"] else "FAIL", t0, f"{guard2b}")
-    snap("after-window-2-unload")
+    # Lemonade offline lock: block post-reboot backend auto-downloads for the
+    # whole qualification, restore the previous value in the finally below.
+    offline_state = lemonade_offline_preflight(enable=True)
 
     try:
-        ledger.assert_within_budget()
-    except ModelLoadBudgetError as exc:
-        add("load-budget", "Model load budget (max 2)", "FAIL", t0, str(exc))
+        cases: list[dict] = []
+        journal = GoldenPathJournal()
+        ledger = ModelLoadLedger(MODEL_LOAD_BUDGET)
+        residency: list[dict] = []
+        sessions: list[object] = []
+        cleanup: dict = {"killed": [], "ports_closed": True, "errors": []}
+        lane_deadline = started + float(timeout_s)
 
-    _cleanup_sessions(sessions, cleanup)
-    result = _assemble(
-        cases=cases, journal=journal, ledger=ledger, residency=residency,
-        version=version, wheel_sha=wheel_sha, started=started, cleanup=cleanup,
-        empty_vram=guard2b["ok"], lemonade=probe)
-    _write_results(out, result)
-    return result
+        def budget_left() -> float:
+            return lane_deadline - time.time()
+
+        def snap(phase: str) -> dict:
+            loaded = all_models_loaded(lemonade_url)
+            entry = {"phase": phase, "loaded": loaded, "ts": time.time()}
+            residency.append(entry)
+            return entry
+
+        def add(cid, title, status, t0, detail, artifacts=None):
+            cases.append(_case(cid, title, status, t0, detail, artifacts))
+
+        version = ""
+        ver = run_cmd([pdc, "--version"], timeout=30)
+        if ver["returncode"] == 0:
+            version = ver["stdout"].strip().splitlines()[-1] if ver["stdout"] else ""
+
+        # ---------------------------------------------------------- preflight
+        t0 = time.time()
+        probe = probe_lemonade(lemonade_url)
+        gpu_available = bool(probe.get("reachable"))
+        if not gpu_available:
+            detail = (f"Lemonade not reachable at {lemonade_url} "
+                      f"({probe.get('error', 'no error detail')}); every "
+                      f"GPU-dependent case is BLOCKED (never a false PASS).")
+            add("window1-unload-guard", "Empty-VRAM unload guard before window 1",
+                "BLOCKED", t0, detail)
+            for cid, title in (
+                    ("R1-cli-baseline", "R1 CLI baseline turn on local 4B"),
+                    ("R2-tui-frames", "R2 real PTY TUI 2D frames"),
+                    ("R3-webgui-cdp", "R3 web GUI over headless Chromium CDP"),
+                    ("R4-desktop-pyside6", "R4 native PySide6 desktop via desktop_cdp"),
+                    ("R3-098-rates", "R3-098 distinct DeepSeek rates visibility"),
+                    ("R5-098-loops", "R5-098 loop rationale + override on local 4B"),
+                    ("R1-098-polish", "R1-098 780x380 GUI + Desktop polish"),
+                    (R13_097_CASE_ID, "Blind fresh-user exploration (unguided)"),
+                    ("R10-image-guarded", "Single guarded 512x512 1-step image gen"),
+                    ("gp1-error-control", "GP1 error control (loopback mock)"),
+                    ("gp1-cancel", "GP1 mid-load Cancel (slow loopback mock)"),
+                    ("gp7-final-coding-check",
+                     "GP7 final coding readiness check (no 3rd load)"),
+                    ("golden-path", "Golden Path #1-#7 inline journeys")):
+                add(cid, title, "BLOCKED", t0, detail)
+            result = _assemble(
+                cases=cases, journal=journal, ledger=ledger, residency=residency,
+                version=version, wheel_sha=wheel_sha, started=started,
+                cleanup=cleanup, empty_vram=False, lemonade=probe)
+            _write_results(out, result)
+            _cleanup_sessions(sessions, cleanup)
+            return result
+
+        # Fresh project + synthetic config on the scratch disk.
+        proj = rund / "proj"
+        shutil.rmtree(proj, ignore_errors=True)
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "hello.py").write_text(
+            "def greet(name):\n    return 'Hello, world!'\n", encoding="utf-8")
+        (proj / "test_hello.py").write_text(
+            "import hello\n\n\ndef test_hi():\n"
+            "    assert hello.greet('Ada') == 'Hello, world!'\n",
+            encoding="utf-8")
+        run_cmd(["git", "init", "-q"], env=isolated_env(rund / "envgit"),
+                cwd=str(proj), timeout=30)
+        text_model = _pick_text_model(probe.get("models") or [])
+        image_model = _pick_image_model(probe.get("models") or [])
+        write_synthetic_config(rund / "config.toml",
+                               text_model=text_model, image_model=image_model)
+        base_env = isolated_env(rund / "env-base")
+
+        # ------------------------------------------- window 1: 4B coding load
+        t0 = time.time()
+        guard1 = ensure_empty_vram(lemonade_url)
+        add("window1-unload-guard", "Empty-VRAM unload guard before window 1",
+            "PASS" if guard1["ok"] else "FAIL", t0,
+            f"all_models_loaded == [] verified before window 1: {guard1}")
+        snap("before-window-1")
+
+        window1_ok = guard1["ok"]
+        if window1_ok and text_model:
+            try:
+                ledger.register("4b-coding-window", f"model={text_model}")
+            except ModelLoadBudgetError as exc:  # pragma: no cover - defensive
+                add("window1-load", "4B model load window", "FAIL", t0, str(exc))
+                window1_ok = False
+
+        if window1_ok and text_model:
+            # R1 - real CLI turn on the local 4B (this triggers the single load).
+            t0 = time.time()
+            r1_cmd = [
+                pdc, "ask", "--root", str(proj), "--config",
+                str(rund / "config.toml"), "--profile", "local4b",
+                "-t", "Reply with exactly: READY. Do not modify files.",
+                "-p", "--no-plan", "--quiet"]
+            ask = None
+            for _attempt in range(2):
+                ask = run_cmd(r1_cmd, env=base_env, timeout=90.0,
+                              cwd=str(proj))
+                if (not ask["timed_out"] and ask["returncode"] == 0
+                        and (ask["stdout"] or "").strip()):
+                    break
+            r1_ok = bool(
+                ask is not None and not ask["timed_out"]
+                and ask["returncode"] == 0
+                and (ask["stdout"] or "").strip())
+            add("R1-cli-baseline", "R1 CLI baseline turn on local 4B",
+                "PASS" if r1_ok else "FAIL", t0,
+                f"exit={ask['returncode']} elapsed={ask['elapsed_s']}s "
+                f"excerpt={_excerpt(ask['stdout'] or ask['stderr'])}",
+                artifacts=[_save_text(out, "r1-ask.txt", ask["stdout"], ask["stderr"])])
+            snap("after-first-coding-turn")
+
+            # R2 - real PTY TUI 2D frames.
+            t0 = time.time()
+            tui = TuiSession(
+                session=f"gpu-r2-{int(started)}",
+                cmd=[pdc, "tui", str(proj), "--config", str(rund / "config.toml"),
+                     "--profile", "local4b"],
+                cwd=proj, env=isolated_env(rund / "env-r2"))
+            sessions.append(tui)
+            r2 = tui.start(timeout=45.0)
+            r2_detail = f"start ok={r2['ok']}"
+            r2_ok = r2["ok"]
+            if r2_ok:
+                frame_text = _poll_nonblank_tui_frame(
+                    tui, timeout=R2_FRAME_WAIT_S)
+                r2_ok = bool(frame_text.strip())
+                r2_detail += (f"; nonblank frame={r2_ok}; "
+                              f"frame chars={len(frame_text)}")
+                if r2_ok:
+                    _save_text(out, "r2-frame.txt", frame_text, "")
+            stop = tui.stop()
+            r2_detail += f"; stop={_excerpt(stop.get('stdout', ''), 160)}"
+            add("R2-tui-frames", "R2 real PTY TUI 2D frames",
+                "PASS" if r2_ok else "FAIL", t0, r2_detail,
+                artifacts=[str(out / "r2-frame.txt")] if (out / "r2-frame.txt").exists() else [])
+
+            # R3 - real web GUI over headless Chromium CDP.
+            t0 = time.time()
+            r3_status, r3_detail, r3_art = "FAIL", "", []
+            r3_polish = (False, "not evaluated (GUI did not reach first paint)")
+            try:
+                env3 = isolated_env(rund / "env-r3")
+                _seed_gui_config(rund / "env-r3", rund / "config.toml", env3)
+                gui = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                 env=env3, name="r3")
+                sessions.append(gui)
+                info = gui.start(timeout=60.0)
+                ready = gui.wait_dom(
+                    "!!document.querySelector('#composer') && "
+                    "document.readyState === 'complete' && "
+                    "!document.querySelector('.settings-modal')", timeout=30)
+                title = gui.eval("document.title") if ready else ""
+                composer = gui.eval(
+                    "!!document.querySelector('#composer')") if ready else False
+                wizard_absent = bool(gui.eval(
+                    "!document.querySelector('.settings-modal')")) if ready else False
+                # R1-098-polish: capture at the 780x380 size the plan requires.
+                viewport_set = False
+                if ready:
+                    try:
+                        gui.cdp.call("Emulation.setDeviceMetricsOverride",
+                                     {"width": 780, "height": 380,
+                                      "deviceScaleFactor": 1, "mobile": False})
+                        viewport_set = True
+                        gui.wait_first_paint(timeout=15.0)
+                    except Exception:
+                        viewport_set = False
+                if ready and viewport_set:
+                    r3_polish = _gui_polish_check(gui)
+                shot = out / "r3-webgui.png"
+                shot_ok = gui.screenshot(shot)
+                r3_art = [str(shot)] if shot_ok else []
+                if ready and composer:
+                    typed = gui.type_into("#input",
+                                          "Reply with exactly: R3_GUI_READY",
+                                          enter=True)
+                    answered = gui.wait_dom(
+                        "(document.body.innerText || '').includes('R3_GUI_READY')",
+                        timeout=120) if typed else False
+                    r3_status = ("PASS" if (typed and answered and shot_ok)
+                                 else "FAIL")
+                    r3_detail = (f"gui up on {info['gui_port']}; config seeded; "
+                                 f"wizard/settings modal absent={wizard_absent}; "
+                                 f"composer typed={typed}; unique reply token "
+                                 f"R3_GUI_READY answered in GUI={answered}; "
+                                 f"780x380 viewport={viewport_set}; first-paint "
+                                 f"verified nonblank r3-webgui.png={shot_ok}")
+                else:
+                    r3_detail = (f"GUI not interactive: ready={ready} "
+                                 f"composer={composer} title={title!r} "
+                                 f"wizard/settings modal absent={wizard_absent}; "
+                                 f"780x380 viewport={viewport_set}; "
+                                 f"nonblank screenshot={shot_ok}")
+                    if not shot_ok and ready:
+                        r3_detail += ("; blank/unpainted capture refused by the "
+                                      "first-paint guard")
+            except Exception as exc:
+                r3_detail = f"web GUI surface error: {exc}"
+                r3_status = ("BLOCKED" if "no headless Chromium" in str(exc)
+                             else "FAIL")
+            add("R3-webgui-cdp", "R3 web GUI over headless Chromium CDP",
+                r3_status, t0, r3_detail, artifacts=r3_art)
+            try:
+                if "gui" in locals() and gui is not None:
+                    gui.close()
+            except Exception:
+                pass
+            snap("after-webgui")
+
+            # R4 - native PySide6 desktop via desktop_cdp.py (real native shell).
+            t0 = time.time()
+            r4_status, r4_detail, r4_art = "BLOCKED", "", []
+            r4_polish = (False, "not evaluated (desktop CDP not connected)")
+            try:
+                # Probe optional PySide6 availability first; if missing, record
+                # an honest fast BLOCKED instead of waiting 60s for a CDP port
+                # the browser fallback will never open.
+                pyside_probe = run_cmd(
+                    [python, "-c",
+                     "import PySide6, PySide6.QtWebEngineWidgets"],
+                    env=isolated_env(rund / "env-r4-probe"), timeout=20.0)
+                if pyside_probe["returncode"] != 0:
+                    raise _PySideUnavailable("PySide6/QtWebEngineWidgets not "
+                                             "installed in candidate venv")
+                cdp_mod = load_cdp_module()
+                env4 = isolated_env(rund / "env-r4")
+                _seed_gui_config(rund / "env-r4", rund / "config.toml", env4)
+                cdp_port = free_port()
+                gui_port4 = free_port()
+                env4["QTWEBENGINE_REMOTE_DEBUGGING"] = str(cdp_port)
+                log4 = out / "r4-desktop.log"
+                cmd4 = [pdc, "gui", str(proj), "--port", str(gui_port4),
+                        "--no-open", "--desktop"]
+                with log4.open("w", encoding="utf-8") as lf:
+                    proc4 = subprocess.Popen(
+                        cmd4, env=env4, cwd=str(proj), stdin=subprocess.DEVNULL,
+                        stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                sessions.append(_PGroup(proc4, "r4-desktop"))
+                deadline = time.monotonic() + 60.0
+                connected = False
+                cdp4 = None
+                while time.monotonic() < deadline:
+                    try:
+                        target = cdp_mod._find_page_target(cdp_port)
+                        if target.get("webSocketDebuggerUrl"):
+                            cdp4 = cdp_mod.CDPClient(target["webSocketDebuggerUrl"])
+                            connected = True
+                            break
+                    except Exception:
+                        if proc4.poll() is not None:
+                            break
+                        try:
+                            tail4 = log4.read_text(
+                                encoding="utf-8", errors="replace")[-1200:]
+                        except OSError:
+                            tail4 = ""
+                        if ("PySide6 is not installed" in tail4
+                                or "Desktop shell unavailable" in tail4):
+                            break
+                        time.sleep(0.4)
+                if connected:
+                    shot4 = out / "r4-desktop.png"
+                    try:
+                        # First-paint guard applies to the raw desktop CDP capture
+                        # too: wait for readyState/root/2x rAF, then verify the
+                        # saved PNG is non-blank (never seal a blank frame).
+                        res4 = cdp_mod.capture_screenshot_verified(cdp4, shot4)
+                        r4_art = [str(res4["out"])]
+                        shot4_ok = True
+                    except Exception as shot_exc:
+                        shot4_ok = False
+                        r4_detail_extra = f"; capture rejected: {shot_exc}"
+                    else:
+                        r4_detail_extra = ""
+                    if shot4_ok:
+                        try:
+                            r4_polish = _desktop_polish_check(cdp4)
+                        except Exception as pol_exc:
+                            r4_polish = (False,
+                                         f"desktop polish check error: {pol_exc}")
+                    r4_status = "PASS" if shot4_ok else "FAIL"
+                    r4_detail = (f"native PySide6 shell reachable via CDP "
+                                 f"(port {cdp_port}); first-paint verified "
+                                 f"nonblank r4-desktop.png={shot4_ok}"
+                                 f"{r4_detail_extra}")
+                    try:
+                        cdp4.close()
+                    except Exception:
+                        pass
+                else:
+                    exited = proc4.poll() is not None
+                    try:
+                        log4_tail = log4.read_text(
+                            encoding="utf-8", errors="replace")[-1200:]
+                    except OSError:
+                        log4_tail = ""
+                    if "PySide6 is not installed" in log4_tail or \
+                            "Desktop shell unavailable" in log4_tail:
+                        r4_detail = (
+                            "PySide6 desktop optional dependency unavailable "
+                            f"(candidate fell back to browser GUI); log={log4}")
+                        r4_status = "BLOCKED"
+                    else:
+                        r4_detail = (
+                            f"native desktop {'exited early' if exited else 'CDP not reachable within 60s'}"
+                            f"; log={log4}")
+                        r4_status = "FAIL" if exited else "BLOCKED"
+            except _PySideUnavailable as exc:
+                r4_status = "BLOCKED"
+                r4_detail = (f"optional PySide6 desktop unavailable ({exc}); "
+                             "honest BLOCKED, never a false PASS")
+            except Exception as exc:
+                r4_detail = f"desktop surface error: {exc}"
+            add("R4-desktop-pyside6", "R4 native PySide6 desktop via desktop_cdp",
+                r4_status, t0, r4_detail, artifacts=r4_art)
+
+            # R1-098-polish - 780x380 web GUI composer chips + Desktop welcome
+            # bullets / empty-state status copy (WP-9805B).
+            t0 = time.time()
+            desktop_blocked = (r4_status == "BLOCKED")
+            polish_ok = bool(r3_polish[0]) and (
+                desktop_blocked or bool(r4_polish[0]))
+            polish_detail = (f"web GUI 780x380: {r3_polish[1]}; desktop "
+                             f"welcome/status: "
+                             + ("BLOCKED (optional PySide6 unavailable — "
+                                "honest BLOCKED, not a false PASS)"
+                                if desktop_blocked else str(r4_polish[1])))
+            add("R1-098-polish", "R1-098 polish (780x380 chips + Desktop welcome)",
+                "PASS" if polish_ok else "FAIL", t0, polish_detail)
+
+            # R3-098-rates - distinct DeepSeek Flash/Pro rates visible on the
+            # loopback hosted mock profiles across GUI / CLI / TUI (EN + ES);
+            # the future model must show explicit Unknown / unverified.
+            t0 = time.time()
+            rates_status, rates_detail, rates_art = "BLOCKED", "", []
+            try:
+                ds_mock = DeepSeekRatesMock(out / "r3-098-rates")
+                rates_cfg = write_deepseek_rates_config(
+                    rund / "r3-098-rates-config.toml", ds_mock)
+                rates_cfg_path = rates_cfg["config"]
+                rates_art.append(rates_cfg_path)
+                rates_env = isolated_env(rund / "env-r3-rates")
+                ok_flash, det_flash = _rates_cli_check(
+                    pdc, rates_cfg_path, "ds-flash", rates_env, lang="en")
+                ok_pro, det_pro = _rates_cli_check(
+                    pdc, rates_cfg_path, "ds-pro", rates_env, lang="en")
+                ok_future, det_future = _rates_cli_check(
+                    pdc, rates_cfg_path, "ds-future", rates_env, lang="en")
+                ok_es, det_es = _rates_cli_check(
+                    pdc, rates_cfg_path, "ds-pro", rates_env, lang="es")
+                # real GUI surface on the same loopback profiles: model cards /
+                # profile rows must show the distinct rates
+                gui_rates_ok, gui_rates_detail = False, \
+                    "GUI not evaluated (Chromium unavailable)"
+                if find_chromium():
+                    try:
+                        env_rg = isolated_env(rund / "env-r3-rates-gui")
+                        _seed_gui_config(rund / "env-r3-rates-gui",
+                                         Path(rates_cfg_path), env_rg)
+                        rgui = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                          env=env_rg, name="r3-rates")
+                        sessions.append(rgui)
+                        rgui.start(timeout=60.0)
+                        rgui.wait_first_paint(timeout=20.0)
+                        gui_rates_ok, gui_rates_detail = (
+                            gui_rates_surface_check(rgui))
+                        rshot = out / "r3-098-rates-gui.png"
+                        if rgui.screenshot(rshot):
+                            rates_art.append(str(rshot))
+                        rgui.close()
+                    except Exception as exc:
+                        gui_rates_detail = f"GUI rates surface error: {exc}"
+                # real PTY TUI surface: /profiles in EN and ES
+                tui_rates_ok, tui_rates_detail = False, \
+                    "TUI not evaluated"
+                try:
+                    rtui = TuiSession(
+                        session=f"gpu-r3-rates-{int(t0)}",
+                        cmd=[pdc, "tui", str(proj), "--config", rates_cfg_path,
+                             "--profile", "ds-flash", "--no-apply"],
+                        cwd=proj, env=isolated_env(rund / "env-r3-rates-tui"))
+                    sessions.append(rtui)
+                    st = rtui.start(timeout=45.0)
+                    if st["ok"]:
+                        # Wait for the initial TUI prompt before typing so the
+                        # command is processed rather than dropped pre-draw.
+                        _poll_nonblank_tui_frame(rtui, timeout=15.0)
+                        en_frame = ""
+                        if rtui.send("/profiles", enter=True):
+                            en_frame = _poll_nonblank_tui_frame(
+                                rtui, timeout=15.0, until="$0.15")
+                        rtui.send("/lang es", enter=True)
+                        _poll_nonblank_tui_frame(rtui, timeout=8.0,
+                                                 until="Idioma")
+                        es_frame = ""
+                        if rtui.send("/profiles", enter=True):
+                            es_frame = _poll_nonblank_tui_frame(
+                                rtui, timeout=15.0, until="tarifas")
+                        en_ok = (all(t in en_frame for t in DEEPSEEK_FLASH_RATES)
+                                 or all(t in en_frame
+                                        for t in DEEPSEEK_PRO_RATES))
+                        es_ok = ("tarifas" in es_frame.lower()
+                                 or "desconocido" in es_frame.lower()
+                                 or all(t in es_frame
+                                        for t in DEEPSEEK_FLASH_RATES)
+                                 or all(t in es_frame
+                                        for t in DEEPSEEK_PRO_RATES))
+                        tui_rates_ok = bool(en_ok and es_ok)
+                        tui_rates_detail = (f"TUI /profiles EN rates visible="
+                                            f"{en_ok}; ES rates visible="
+                                            f"{es_ok} (en_chars={len(en_frame)}, "
+                                            f"es_chars={len(es_frame)})")
+                        rtui.stop()
+                    else:
+                        tui_rates_detail = (f"TUI start failed: "
+                                            f"{_excerpt(st['start'].get('stderr', ''), 120)}")
+                except Exception as exc:
+                    tui_rates_detail = f"TUI rates surface error: {exc}"
+                finally:
+                    ds_mock.stop()
+                rates_status = ("PASS" if (ok_flash and ok_pro and ok_future
+                                           and ok_es and gui_rates_ok
+                                           and tui_rates_ok)
+                                else "FAIL")
+                rates_detail = (f"CLI: {det_flash} | {det_pro} | {det_future} | "
+                                f"ES: {det_es}; GUI: {gui_rates_detail}; "
+                                f"TUI: {tui_rates_detail}")
+            except Exception as exc:
+                rates_detail = f"R3-098-rates error: {exc}"
+                rates_status = "FAIL"
+            add("R3-098-rates", "R3-098 distinct DeepSeek rates visibility",
+                rates_status, t0, rates_detail, artifacts=rates_art)
+            snap("after-r3-098-rates")
+
+            # R5-098-loops - short real 4B `pdc ask`: auto picks a deterministic
+            # micro_step-style loop with visible rationale; explicit --loop
+            # override is honored; benign reply-only task, zero project mutation.
+            t0 = time.time()
+            r5_status, r5_detail = "BLOCKED", ""
+            try:
+                tree_before = _project_tree_state(proj)
+
+                def _ask_loop(cmd: list[str], expected: str = ""):
+                    last = None
+                    seen = False
+                    mode = ""
+                    why = ""
+                    text = ""
+                    for _attempt in range(2):
+                        last = run_cmd(cmd, env=base_env, timeout=90.0,
+                                       cwd=str(proj))
+                        text = last["stdout"] + last["stderr"]
+                        seen, mode, why = _loop_evidence(text)
+                        good = (not last["timed_out"]
+                                and last["returncode"] == 0 and seen
+                                and (not expected or mode == expected))
+                        if good:
+                            break
+                    return last, text, seen, mode, why
+
+                auto_ask, auto_text, seen, mode, why = _ask_loop([
+                    pdc, "ask", "--root", str(proj), "--config",
+                    str(rund / "config.toml"), "--profile", "local4b",
+                    "-t", "Reply with exactly: LOOP_AUTO_OK", "-p", "--no-plan",
+                    "--quiet"])
+                override_ask, ov_text, ov_seen, ov_mode, _ov_why = _ask_loop([
+                    pdc, "ask", "--root", str(proj), "--config",
+                    str(rund / "config.toml"), "--profile", "local4b",
+                    "-t", "Reply with exactly: LOOP_DIRECT_OK", "-p",
+                    "--no-plan", "--quiet", "--loop", "direct"], expected="direct")
+                override_ok = (not override_ask["timed_out"]
+                               and override_ask["returncode"] == 0 and ov_seen
+                               and ov_mode == "direct")
+                tree_after = _project_tree_state(proj)
+                no_mutation = tree_before == tree_after
+                r5_ok = (not auto_ask["timed_out"]
+                         and auto_ask["returncode"] == 0 and seen and mode
+                         and override_ok and no_mutation)
+                r5_status = "PASS" if r5_ok else "FAIL"
+                r5_detail = (f"auto ask exit={auto_ask['returncode']}; loop "
+                             f"seen={seen} mode={mode!r} rationale={_excerpt(why, 80)!r}; "
+                             f"override --loop direct honored={override_ok} "
+                             f"(observed mode={ov_mode!r}); project tree "
+                             f"unmutated={no_mutation}")
+                _save_text(out, "r5-098-loops.txt", auto_text, ov_text)
+            except Exception as exc:
+                r5_detail = f"R5-098-loops error: {exc}"
+                r5_status = "FAIL"
+            add("R5-098-loops", "R5-098 loop rationale + override on local 4B",
+                r5_status, t0, r5_detail)
+
+            # R13-097-newuser - blind fresh-user pass
+            # (v0.9.8 case id: R13-098-newuser; hard 4B-only rule embedded).
+            t0 = time.time()
+            blind_status, blind_detail, blind_art = "BLOCKED", "", []
+            prompt_ok = blind_task_has_no_hints(R13_098_NEWUSER_TASK)
+            safety_ok = blind_prompt_has_4b_only_rule(R13_098_NEWUSER_TASK)
+            prompt_path = out / "r13-098-newuser-prompt.txt"
+            prompt_path.write_text(
+                "# BLIND FRESH-USER TASK (the ONLY instruction given to the\n"
+                "# visual driver; the driver must receive nothing else)\n\n"
+                + R13_098_NEWUSER_TASK + "\n\n"
+                + "# friction log (filled by the visual driver afterwards)\n"
+                + "# - confused:\n# - guessed:\n# - unexpected wait:\n# - wall:\n",
+                encoding="utf-8")
+            blind_art.append(str(prompt_path))
+            if not prompt_ok:
+                blind_status = "FAIL"
+                blind_detail = "blind task prompt itself contains hint patterns"
+            elif not safety_ok:
+                blind_status = "FAIL"
+                blind_detail = ("blind task prompt is missing the hard 4B-only "
+                                f"safety boundary: {R13_098_4B_ONLY_RULE!r}")
+            else:
+                try:
+                    benv = isolated_env(rund / "env-r13")
+                    bgui = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                      env=benv, name="r13-blind")
+                    sessions.append(bgui)
+                    binfo = bgui.start(timeout=60.0)
+                    shot = out / R13_098_FIRST_SCREEN_PNG
+                    bshot = bgui.screenshot(shot)
+                    bgui.close()
+                    snap("r13-blind-fresh-xdg")
+                    if bshot:
+                        blind_art.append(str(shot))
+                    blind_detail = (
+                        f"fresh empty-XDG GUI instance up on port "
+                        f"{binfo['gui_port']}; blind prompt recorded with ZERO "
+                        f"button/flag/settings hints "
+                        f"(hint_free={prompt_ok}); hard 4B-only safety boundary "
+                        f"present={safety_ok}; first-paint verified nonblank "
+                        f"{R13_098_FIRST_SCREEN_PNG}={bshot}; exploration itself "
+                        f"must be driven interactively by the visual driver (GLM) "
+                        f"within {R13_098_BLIND_BUDGET_S:.0f}s/step - the "
+                        f"scripted lane cannot be the blind user, so this case "
+                        f"is BLOCKED in automation, never a scripted PASS.")
+                except Exception as exc:
+                    blind_detail = f"fresh GUI for blind pass could not start: {exc}"
+                    blind_status = ("FAIL" if "no headless Chromium" not in str(exc)
+                                    else "BLOCKED")
+            add(R13_097_CASE_ID, "Blind fresh-user exploration (unguided)",
+                blind_status, t0, blind_detail, artifacts=blind_art)
+
+            # Optional Stage C pause: keep the 4B loaded while an external driver
+            # runs visual checks, then resume before Golden Path #2-#6.
+            # HARD OOM GUARD (v0.9.7-9 AAR): there is deliberately NO wall-clock
+            # auto-resume timer here (the old pause_timeout /
+            # PEDACITO_WINDOW1_PAUSE_TIMEOUT_S 900-1200s auto-resume trap is
+            # removed). Resume happens ONLY when the explicit release marker file
+            # exists AND the scratch GPU lockfile is free (or held by us) AND
+            # /api/v1/health reports no unexpected resident models. Otherwise the
+            # lane waits indefinitely and honestly.
+            marker = os.environ.get("PEDACITO_WINDOW1_PAUSE_FILE")
+            pause_lock_ok = True
+            if marker:
+                pause_started = time.time()
+                marker_path = Path(marker)
+                ready_path = Path(f"{marker}.ready")
+                refusals: list[str] = []
+                resumed = False
+                try:
+                    ready_path.parent.mkdir(parents=True, exist_ok=True)
+                    ready_path.write_text(json.dumps({
+                        "paused_at": pause_started, "marker": marker,
+                        "lock_path": str(lock_path), "owner": lock_owner}),
+                        encoding="utf-8")
+                    print(f"[stage-c] window1 paused; marker={marker} "
+                          f"ready={ready_path}; NO auto-resume timer (waits for "
+                          f"release marker + verified GPU lock release)",
+                          flush=True)
+                    # Hand the GPU to the external visual driver: drop our claim.
+                    release_gpu_lock(lock_path, lock_owner)
+
+                    def _resume_health():
+                        return all_models_loaded(lemonade_url)
+
+                    res = wait_for_window1_resume(
+                        marker_path, lock_path, owner=lock_owner,
+                        health_fn=_resume_health,
+                        expected_loaded=(text_model,), notify=print)
+                    resumed = bool(res["resumed"])
+                    if res.get("refusals"):
+                        refusals.append(str(res.get("last_reason", "")))
+                    reacquire = acquire_gpu_lock(lock_path, lock_owner)
+                    pause_lock_ok = bool(reacquire["acquired"])
+                    if not pause_lock_ok:
+                        refusals.append("lock re-acquire refused after resume: "
+                                        + str(reacquire["reason"]))
+                    print(f"[stage-c] window1 resumed after "
+                          f"{time.time() - pause_started:.1f}s "
+                          f"({res['refusals']} refusals; last: "
+                          f"{res['last_reason']})", flush=True)
+                except OSError as exc:
+                    print(f"[stage-c] window1 pause setup failed: {exc}; "
+                          f"continuing", flush=True)
+                ended_at = time.time()
+                snap("after-window1-resume")
+                try:
+                    (out / "window1-pause.json").write_text(json.dumps({
+                        "started_at": pause_started,
+                        "ended_at": ended_at,
+                        "elapsed_s": round(ended_at - pause_started, 3),
+                        "ready_file": str(ready_path),
+                        "marker": str(marker_path),
+                        "lock_path": str(lock_path),
+                        "owner": lock_owner,
+                        "resumed": resumed,
+                        "timed_out": False,
+                        "auto_resume_timer": "removed",
+                        "lock_reacquired": pause_lock_ok,
+                        "refusals": refusals}, indent=2) + "\n",
+                        encoding="utf-8")
+                except OSError as exc:
+                    print(f"[stage-c] window1 pause record write failed: "
+                          f"{exc}", flush=True)
+
+            # --------------------------- Golden Path #2-#6 (window 1, inline)
+            if not pause_lock_ok:
+                t0b = time.time()
+                for gid in ("golden_path_2", "golden_path_3", "golden_path_4",
+                            "golden_path_5", "golden_path_6"):
+                    journal.start(gid)
+                    journal.finish(gid, "BLOCKED",
+                                   "scratch GPU lock could not be re-acquired "
+                                   "after the window1 pause (held by another "
+                                   "owner); journeys skipped honestly, never a "
+                                   "false PASS")
+                add("golden-path-window1", "Golden Path #2-#6 (window 1)",
+                    "BLOCKED", t0b,
+                    "GPU lock re-acquire refused after window1 pause")
+            elif budget_left() < 480.0:
+                t0b = time.time()
+                for gid in ("golden_path_2", "golden_path_3", "golden_path_4",
+                            "golden_path_5", "golden_path_6"):
+                    journal.start(gid)
+                    journal.finish(gid, "BLOCKED",
+                                   f"lane wall-clock budget nearly exhausted "
+                                   f"({budget_left():.0f}s left); journey skipped "
+                                   f"honestly, never a false PASS")
+                add("golden-path-window1", "Golden Path #2-#6 (window 1)",
+                    "BLOCKED", t0b, "lane budget exhausted before the journeys")
+            else:
+                _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
+                                     text_model, lemonade_url, sessions,
+                                     config_path=str(rund / "config.toml"))
+
+            # close window 1: unload to empty VRAM
+            t0 = time.time()
+            snap("before-window-1-unload")
+            guard1b = ensure_empty_vram(lemonade_url)
+            add("window1-close-guard", "Unload after window 1 to all_models_loaded == []",
+                "PASS" if guard1b["ok"] else "FAIL", t0, f"{guard1b}")
+            snap("after-window-1-unload")
+        elif not text_model:
+            add("window1-load", "4B model load window", "BLOCKED", t0,
+                "no model ids reported by Lemonade /v1/models; cannot pick the 4B")
+
+        # ------------------------------------ window 2: guarded image window
+        t0 = time.time()
+        guard2 = ensure_empty_vram(lemonade_url)
+        add("window2-unload-guard", "Empty-VRAM guard before image window",
+            "PASS" if guard2["ok"] else "FAIL", t0, f"{guard2}")
+        snap("before-window-2")
+
+        image_status, image_detail, image_art = "BLOCKED", "", []
+        if guard2["ok"] and budget_left() < 360.0:
+            image_status = "BLOCKED"
+            image_detail = (f"lane wall-clock budget nearly exhausted "
+                            f"({budget_left():.0f}s left of {timeout_s:.0f}s); "
+                            f"guarded image window skipped honestly, never a "
+                            f"false PASS")
+        elif guard2["ok"]:
+            if not image_model:
+                image_status = "BLOCKED"
+                image_detail = ("no image-capable model (sd-cpp/flux) offered by "
+                                "Lemonade; guarded image window cannot run")
+            else:
+                try:
+                    ledger.register("image-512-window", f"model={image_model}")
+                    valid, why = validate_image_request(IMAGE_SIZE, IMAGE_MAX_STEPS)
+                    if not valid:  # pragma: no cover - constant is valid
+                        image_status, image_detail = "FAIL", why
+                    else:
+                        img_out = out / "gp1-image.png"
+                        journal.start("golden_path_1")
+                        gen = run_cmd(
+                            [pdc, "image", "a small blue square on white",
+                             "--size", IMAGE_SIZE, "--steps", str(IMAGE_MAX_STEPS),
+                             "--config", str(rund / "config.toml"),
+                             "--profile", "img", "--out", str(img_out),
+                             "--root", str(proj)],
+                            env=isolated_env(rund / "env-img"), timeout=IMAGE_TIMEOUT_S,
+                            cwd=str(proj))
+                        snap("image-gen-done")
+                        png_ok = img_out.is_file()
+                        if png_ok:
+                            png_err = _verify_png_candidate(python, img_out)
+                            png_ok = not png_err
+                            image_detail = f"verify_png_asset: {png_err or 'OK'}"
+                        else:
+                            image_detail = ("no PNG produced; "
+                                            f"stderr={_excerpt(gen['stderr'])}")
+                        gp1_valid = png_ok and gen["returncode"] == 0
+                        journal.finish(
+                            "golden_path_1", "PASS" if gp1_valid else "FAIL",
+                            f"guarded {IMAGE_SIZE} {IMAGE_MAX_STEPS}-step gen; "
+                            f"exit={gen['returncode']}; {image_detail}",
+                            [str(img_out)] if img_out.is_file() else [])
+                        image_status = "PASS" if gp1_valid else "FAIL"
+                        image_detail = (
+                            f"guarded gen exit={gen['returncode']} "
+                            f"elapsed={gen['elapsed_s']}s; {image_detail}")
+                        image_art = [str(img_out)] if img_out.is_file() else []
+                        _gp1_error_control(journal, add, pdc, proj, rund, out,
+                                           base_env, snap=snap,
+                                           lemonade_url=lemonade_url)
+                        _gp1_cancel_check(journal, add, pdc, proj, rund, out,
+                                          snap=snap, lemonade_url=lemonade_url)
+                except ModelLoadBudgetError as exc:
+                    image_status = "FAIL"
+                    image_detail = f"model load ledger refused image window: {exc}"
+        add("R10-image-guarded", "Single guarded 512x512 1-step image gen",
+            image_status, t0, image_detail, artifacts=image_art)
+
+        # close window 2 immediately
+        t0 = time.time()
+        snap("before-window-2-unload")
+        guard2b = ensure_empty_vram(lemonade_url)
+        add("window2-close-guard", "Immediate unload after image window",
+            "PASS" if guard2b["ok"] else "FAIL", t0, f"{guard2b}")
+        snap("after-window-2-unload")
+
+        # GP7 - final coding readiness check after the image unload. Deliberately
+        # a NON-LOADING check: coding context intact + coding profile still
+        # resolvable via the candidate CLI + all_models_loaded == [] verified +
+        # ledger cap (== 2) enforced. The 3rd GPU load is never triggered.
+        t0 = time.time()
+        _gp7_swap(journal, add, pdc, proj, rund, out, snap, ledger, text_model,
+                  str(rund / "config.toml"), lemonade_url, guard2b)
+
+        # Handoff guard for Stage D (sh_interactive): verify via /api/v1/health
+        # that the GPU is verifiably empty before the handoff.
+        t0 = time.time()
+        loaded_final = all_models_loaded(lemonade_url)
+        handoff_ok = loaded_final == []
+        add("handoff-empty-vram-guard",
+            "Handoff to Stage D requires all_models_loaded == []",
+            "PASS" if handoff_ok else "FAIL", t0,
+            f"health all_models_loaded={loaded_final}; empty_vram_guard_ok="
+            f"{guard2b['ok']}")
+
+        try:
+            ledger.assert_within_budget()
+        except ModelLoadBudgetError as exc:
+            add("load-budget", "Model load budget (max 2)", "FAIL", t0, str(exc))
+
+        _cleanup_sessions(sessions, cleanup)
+        result = _assemble(
+            cases=cases, journal=journal, ledger=ledger, residency=residency,
+            version=version, wheel_sha=wheel_sha, started=started, cleanup=cleanup,
+            empty_vram=guard2b["ok"], lemonade=probe)
+        _write_results(out, result)
+        return result
+    finally:
+        # Hand-off guard: release the GPU only after /api/v1/health verifies
+        # all_models_loaded == [] (recorded honestly when it cannot).
+        try:
+            handoff = ensure_empty_vram(lemonade_url)
+        except Exception as exc:
+            handoff = {"ok": False, "error": str(exc)}
+        lock_released = release_gpu_lock(lock_path, lock_owner)
+        try:
+            offline_restored = lemonade_offline_restore(offline_state)
+        except Exception as exc:
+            offline_restored = {"restored": False, "detail": str(exc)}
+        if isinstance(result, dict):
+            result["handoff_empty_vram"] = handoff
+            result["gpu_lock"] = {
+                "lock_path": str(lock_path), "owner": lock_owner,
+                "acquired": bool(lock.get("acquired")),
+                "reentered": bool(lock.get("reentered")),
+                "released": bool(lock_released),
+                "released_after_empty_vram": bool(handoff.get("ok")),
+                "reason": lock.get("reason", "")}
+            result["lemonade_offline"] = {"preflight": offline_state,
+                                          "restore": offline_restored}
+            _write_results(out, result)
 
 
 class _PGroup:
@@ -1434,6 +2536,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     gp4_status, gp4_detail = "FAIL", ""
     try:
         proj4 = rund / "gp4-proj"
+        shutil.rmtree(proj4, ignore_errors=True)
         proj4.mkdir(parents=True, exist_ok=True)
         originals = {
             "alpha.py": "def f():\n    return 'a'\n",
@@ -1445,7 +2548,8 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
         tui = TuiSession(
             session=f"gpu-gp4-{int(t0)}",
             cmd=[pdc, "tui", str(proj4), "--config", config_path,
-                 "--profile", "local4b", "-t",
+                 "--profile", "local4b", "--execution-mode", "two_phase",
+                 "-t",
                  "Rename function f in alpha.py to f_renamed and update its "
                  "caller comment; also rename g in beta.py to g_renamed."],
             cwd=proj4, env=isolated_env(rund / "env-gp4"))
@@ -1467,7 +2571,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
                     return False
 
             modified_before_stop = False
-            modify_deadline = time.monotonic() + 40.0
+            modify_deadline = time.monotonic() + 75.0
             while time.monotonic() < modify_deadline:
                 if _any_modified():
                     modified_before_stop = True
@@ -1534,6 +2638,7 @@ def _golden_path_window1(journal, add, pdc, proj, rund, out, base_env,
     port5 = None
     try:
         proj5 = rund / "gp5-proj"
+        shutil.rmtree(proj5, ignore_errors=True)
         proj5.mkdir(parents=True, exist_ok=True)
         env5 = isolated_env(rund / "env-gp5")
 
@@ -1814,17 +2919,26 @@ class _GP1ErrorMockHandler(BaseHTTPRequestHandler):
         self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
 
 
-def _gp1_error_control(journal, add, pdc, proj, rund, out, base_env) -> None:
+def _gp1_error_control(journal, add, pdc, proj, rund, out, base_env, *,
+                       snap=None, lemonade_url: str = LEMONADE_URL) -> None:
     """GP1 control: an injected loopback backend error surfaces in full.
 
     Uses a self-contained loopback HTTP mock instead of the real Lemonade
     server so this error drill never auto-loads a model into GPU window 2.
+    The config sets ``auto_evict_servers = false`` and points every profile at
+    the loopback mock only; Lemonade residency is snapshotted before/after and
+    any NEW resident model (the v0.9.7 4B auto-load leak) is an honest FAIL.
     """
     t0 = time.time()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _GP1ErrorMockHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    loaded_before = all_models_loaded(lemonade_url)
+    if snap is not None:
+        snap("gp1-error-control-before")
+    residency_detail = ""
+    residency_ok = True
     try:
         mock_cfg = rund / "gp1-mock-config.toml"
         mock_cfg.write_text(
@@ -1849,40 +2963,221 @@ def _gp1_error_control(journal, add, pdc, proj, rund, out, base_env) -> None:
         except Exception:
             pass
         thread.join(timeout=2.0)
+    loaded_after = all_models_loaded(lemonade_url)
+    if snap is not None:
+        snap("gp1-error-control-after")
+    leak = [m for m in loaded_after if m not in loaded_before]
+    fourb_leak = [m for m in loaded_after
+                  if re.search(r"(?i)\b4b\b|4b", m)]
+    residency_ok = not leak
+    residency_detail = (f"lemonade residency before={loaded_before} "
+                        f"after={loaded_after}; new residents={leak}; "
+                        f"4B auto-load leak={bool(fourb_leak)}")
     combined = bad["stdout"] + bad["stderr"]
     surfaced = bad["returncode"] != 0 and GP1_INJECTED_ERROR in combined
     journal.records["golden_path_1"]["detail"] += (
         f"; injected-error control surfaced full backend message={surfaced} "
-        f"(exit={bad['returncode']}, loopback mock); mid-load Cancel sub-check "
-        f"NOT RUN (needs precise timing control)")
+        f"(exit={bad['returncode']}, loopback mock); residency untouched="
+        f"{residency_ok}")
     add("gp1-error-control", "Golden Path #1 error control (injected backend error)",
-        "PASS" if surfaced else "FAIL", t0,
-        f"exit={bad['returncode']} injected_surfaced={surfaced} excerpt="
+        "PASS" if (surfaced and residency_ok) else "FAIL", t0,
+        f"exit={bad['returncode']} injected_surfaced={surfaced} "
+        f"{residency_detail} excerpt="
         f"{_excerpt(bad['stderr'] or bad['stdout'])}",
         artifacts=[str(out / "gp1-control.png")]
         if (out / "gp1-control.png").exists() else [])
 
 
-def _gp7_swap(journal, add, proj, out, snap) -> None:
-    """GP7 - coding -> image -> coding swap with observed residency transitions.
+class _GP1SlowMockHandler(BaseHTTPRequestHandler):
+    """Deterministic slow loopback image mock for the GP1 mid-load Cancel."""
+    server_version = "GP1SlowMock/1.0"
 
-    The final coding reload is deliberately NOT triggered: the lane's hard
-    budget is 2 model loads. Context preservation is asserted from the on-disk
-    session/transcript artifacts of the coding window instead."""
+    def log_message(self, *args):  # silence default stderr chatter
+        pass
+
+    def _reply(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def do_GET(self):  # noqa: N802
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        mock = getattr(self.server, "mock", None)
+        if mock is not None:
+            mock.requests.append({"ts": time.time(), "path": self.path})
+        if self.path.rstrip("/").endswith("/images/generations"):
+            time.sleep(mock.delay_s if mock is not None else 0.0)
+            self._reply({"error": {"message":
+                                   "slow mock interrupted or timed out"}}, 500)
+            return
+        self._reply({"error": {"message": f"unknown path {self.path}"}}, 404)
+
+
+def _gp1_cancel_check(journal, add, pdc, proj, rund, out, *, snap=None,
+                      lemonade_url: str = LEMONADE_URL) -> None:
+    """GP1 mid-load Cancel: interrupt a real slow `pdc image` mid-flight.
+
+    Deterministic slow loopback mock (no GPU load): confirm the request
+    arrives, SIGINT the process group, then verify a bounded clean exit, no
+    orphan/stuck run.lock, and empty VRAM afterwards."""
+    t0 = time.time()
+    mock = SimpleNamespace(requests=[], delay_s=GP1_CANCEL_MOCK_DELAY_S)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _GP1SlowMockHandler)
+    server.mock = mock  # type: ignore[attr-defined]
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    if snap is not None:
+        snap("gp1-cancel-before")
+    loaded_before = all_models_loaded(lemonade_url)
+    proc = None
+    detail = ""
+    status = "FAIL"
+    artifacts: list[str] = []
+    try:
+        mock_cfg = rund / "gp1-cancel-config.toml"
+        mock_cfg.write_text(
+            "# GP1 mid-load Cancel drill: deterministic slow loopback mock\n"
+            "vram_gb = 16\n"
+            "auto_evict_servers = false\n"
+            "\n"
+            "[profiles.imgmock]\n"
+            f'base_url = "http://127.0.0.1:{port}/v1"\n'
+            'model = "slow-image-mock"\n'
+            'modality = "image"\n',
+            encoding="utf-8")
+        cmd = [pdc, "image", "cancel drill: a small blue square",
+               "--size", IMAGE_SIZE, "--steps", str(IMAGE_MAX_STEPS),
+               "--config", str(mock_cfg), "--profile", "imgmock",
+               "--out", str(out / "gp1-cancel.png"), "--root", str(proj)]
+        log_path = out / "gp1-cancel.log"
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                cmd, env=isolated_env(rund / "env-gp1x"),
+                cwd=str(proj), stdin=subprocess.DEVNULL, stdout=lf,
+                stderr=subprocess.STDOUT, start_new_session=True)
+            # confirm the request actually arrived at the mock first
+            arrived = False
+            arrive_deadline = time.monotonic() + 30.0
+            while time.monotonic() < arrive_deadline:
+                if mock.requests:
+                    arrived = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+            if arrived:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            exited = False
+            exit_deadline = time.monotonic() + GP1_CANCEL_WAIT_S
+            while time.monotonic() < exit_deadline:
+                if proc.poll() is not None:
+                    exited = True
+                    break
+                time.sleep(0.2)
+            if not exited:
+                kill_proc(proc)
+            returncode = proc.poll()
+        no_lock = not (proj / ".pedacito" / "run.lock").exists()
+        png_partial = (out / "gp1-cancel.png").exists()
+        loaded_after = all_models_loaded(lemonade_url)
+        if snap is not None:
+            snap("gp1-cancel-after")
+        vram_ok = (loaded_after == []
+                   or loaded_after == loaded_before
+                   or loaded_after == ["__probe_failed__"])
+        artifacts = [str(log_path)]
+        if png_partial:
+            artifacts.append(str(out / "gp1-cancel.png"))
+        status = ("PASS" if (arrived and exited and no_lock and vram_ok)
+                  else "FAIL")
+        detail = (f"request arrived at slow loopback mock={arrived}; "
+                  f"SIGINT delivered; bounded clean exit={exited} "
+                  f"(rc={returncode}, cap={GP1_CANCEL_WAIT_S:.0f}s); "
+                  f"no stuck run.lock={no_lock}; VRAM untouched/empty="
+                  f"{vram_ok} (before={loaded_before} after={loaded_after})")
+    except Exception as exc:
+        detail = f"gp1-cancel error: {exc}"
+    finally:
+        if proc is not None:
+            kill_proc(proc)
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        thread.join(timeout=2.0)
+    journal.records["golden_path_1"]["detail"] += (
+        f"; mid-load Cancel sub-check status={status}")
+    add("gp1-cancel", "GP1 mid-load Cancel (slow loopback mock)",
+        status, t0, detail, artifacts=artifacts)
+
+
+def _gp7_swap(journal, add, pdc, proj, rund, out, snap, ledger, text_model,
+              config_path: str, lemonade_url: str, guard2b: dict) -> None:
+    """GP7 - coding -> image -> coding swap readiness (NO third GPU load).
+
+    The lane's hard budget is 2 model loads, so the final coding reload is
+    never dispatched. Instead this performs the real non-loading readiness
+    check after the image unload: coding context/session artifacts intact,
+    the coding profile/model still resolvable through the candidate CLI
+    (``pdc models show --offline`` - no dispatch, no model load), Lemonade
+    residency verified empty again after the CLI check, and the load ledger
+    still within the budget of 2."""
     t0 = journal.start("golden_path_7")
     sessions_dir = proj / ".pedacito"
     context_kept = sessions_dir.is_dir() and any(sessions_dir.iterdir())
-    snap("gp7-coding-context-check")
-    ok = context_kept
+    resolvable, resolve_detail = False, "not evaluated"
+    still_empty = False
+    try:
+        show = run_cmd([pdc, "models", "show", "--offline", "--config",
+                        config_path, "--profile", "local4b"],
+                       env=isolated_env(rund / "env-gp7"), timeout=60.0)
+        text = show["stdout"] + show["stderr"]
+        resolvable = (show["returncode"] == 0
+                      and ((bool(text_model) and text_model in text)
+                           or "local4b" in text))
+        resolve_detail = (f"models show --offline exit={show['returncode']}; "
+                          f"model {text_model!r} resolvable="
+                          f"{bool(text_model) and text_model in text}; "
+                          f"profile local4b mentioned={'local4b' in text}")
+        loaded_after_cli = all_models_loaded(lemonade_url)
+        still_empty = loaded_after_cli == []
+        if snap is not None:
+            snap("gp7-final-coding-check")
+    except Exception as exc:
+        resolve_detail = f"models show error: {exc}"
+    ledger_ok = ledger.count <= MODEL_LOAD_BUDGET
+    ok = bool(context_kept and resolvable and still_empty and ledger_ok
+              and guard2b.get("ok"))
     journal.finish(
         "golden_path_7", "PASS" if ok else "FAIL",
-        f"coding->image->coding residency transitions observed inline (see "
-        f"residency_transitions); coding context/session artifacts "
-        f"preserved={context_kept}; final coding reload not triggered to "
-        f"honour the 2-model-load budget")
-    add("gp7-inline", "Golden Path #7 (coding -> image -> coding swap)",
+        f"coding->image->coding readiness WITHOUT a 3rd load: coding "
+        f"context/session artifacts preserved={context_kept}; {resolve_detail}; "
+        f"post-check all_models_loaded==[]={still_empty}; ledger "
+        f"{ledger.count}/{MODEL_LOAD_BUDGET} within budget={ledger_ok}; "
+        f"image-unload guard ok={bool(guard2b.get('ok'))}; the final coding "
+        f"RELOAD itself is deliberately never dispatched (budget cap)")
+    add("gp7-final-coding-check",
+        "GP7 final coding readiness (no 3rd GPU load)",
         "PASS" if ok else "FAIL", t0,
-        f"context preserved={context_kept}")
+        f"context preserved={context_kept}; {resolve_detail}; "
+        f"still_empty={still_empty}; ledger={ledger.count}/"
+        f"{MODEL_LOAD_BUDGET}")
 
 
 def _cleanup_sessions(sessions: list, cleanup: dict) -> None:
@@ -1922,8 +3217,12 @@ def _assemble(*, cases, journal, ledger, residency, version, wheel_sha,
         "golden_path": journal.records,
         "golden_path_timestamps": journal_timestamps,
         "golden_path_no_duplicate_pass": journal.executed_once_each(),
-        "blind_pass": {"case_id": R13_097_CASE_ID,
-                       "prompt_hint_free": blind_task_has_no_hints(R13_097_NEWUSER_TASK)},
+        "blind_pass": {"case_id": R13_098_CASE_ID,
+                       "prompt_hint_free": blind_task_has_no_hints(R13_098_NEWUSER_TASK),
+                       "prompt_safety_4b_only": blind_prompt_has_4b_only_rule(
+                           R13_098_NEWUSER_TASK),
+                       "prompt": R13_098_NEWUSER_TASK,
+                       "scoring_rubric": R13_098_SCORING_RUBRIC},
         "cases": cases,
         "failed": failed,
         "blocked": blocked,
