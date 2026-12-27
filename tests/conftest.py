@@ -153,6 +153,22 @@ def _isolate_instance_identity():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_i18n_language():
+    """Restore the process-global i18n language after each test.
+
+    ``i18n.set_current_lang`` mutates module-global state used by CLI/TUI/GUI
+    formatting. A test that switches to e.g. ``es`` must not leak that language
+    into later tests on the same xdist worker.
+    """
+    from pedacito import i18n
+    previous = i18n.get_current_lang()
+    try:
+        yield
+    finally:
+        i18n.set_current_lang(previous)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_environment(tmp_path_factory, monkeypatch):
     # Everything redirected here must stay OUT of tmp_path: that directory is
     # the test's own project/workspace, and assertions like "a dry run wrote
