@@ -2881,7 +2881,12 @@ function Composer() {
                 aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
                 aria-label=${PDC.t('gui.mode.pill_aria', null, 'Chat mode: ' + (S.mode === 'new' ? 'New Project' : (MODES[S.mode] || m).label) + '. Change mode')}
                 title=${PDC.t('gui.mode.pill_title', null, 'Choose how your message is handled')}
-                onClick=${() => setMenuOpen(!menuOpen)}>
+                onClick=${() => {
+                  const next = !menuOpen;
+                  if (next) S.ui.optsOpen = false;     // popovers are exclusive
+                  setMenuOpen(next);
+                  emit();
+                }}>
           <span class="mode-pill-glyph" aria-hidden="true">${m.glyph || ''}</span>
           <b>${S.mode === 'new' ? PDC.t('gui.mode.new.label', null, 'New Project') : PDC.t('gui.mode.' + S.mode + '.label', null, m.label)}</b>
           <span aria-hidden="true">\u25BE</span>
@@ -3124,7 +3129,11 @@ function Composer() {
                   title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
                   onClick=${imageGenDialog}>\uD83C\uDFA8</button>` : null}
         <button id="optsBtn" class="ghost" hidden=${!OPTS[S.mode].length}
-                onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
+                onClick=${() => {
+                  S.ui.optsOpen = !S.ui.optsOpen;
+                  if (S.ui.optsOpen) setMenuOpen(false);   // popovers are exclusive
+                  emit();
+                }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
         <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}"
                 title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
                 disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
