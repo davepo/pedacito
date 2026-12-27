@@ -47,6 +47,8 @@
         "pedacito/mcp.py::set_sampling_handler": "public_api / MCP 2.0 sampling hook (tests/test_mcp_v2.py)",
         "pedacito/mcp.py::tool_search": "public_api / MCP 2.0 deferred tool loader (tests/test_mcp_v2.py)",
         "pedacito/prompt_inspect.py::clear_current": "public_api (tests/test_prompt_inspect_v041.py)",
+        "pedacito/model_catalog.py::sign_catalog_bundle": "public_api / WP-9806B reviewed signed-catalog bundle signer (offline review/signing workflows; tests/test_wp9806b_signed_catalog.py)",
+        "pedacito/model_catalog.py::apply_catalog_bundle": "public_api / WP-9806B lifecycle helper verifying and atomically activating a signed bundle (tests/test_wp9806b_signed_catalog.py, TUI adapter)",
         "pedacito/providers.py::cache_control_allowed": "public_api / provider wire-field contract (tests/test_cross_platform_provider_matrix.py)",
         "pedacito/providers.py::clear_capability_cache": "public_api (tests/test_provider_matrix_v041.py)",
         "pedacito/providers.py::gateway_provider_ids": "public_api (tests/test_provider_matrix_v041.py)",
@@ -218,7 +220,11 @@
         "pedacito/sandbox.py::reset_linux_probe": "platform_api / test helper (tests/test_sandbox_parity.py)",
         "pedacito/sandbox.py::reset_win_probe": "platform_api / test helper (tests/test_sandbox_windows.py)",
         "pedacito/watcher.py::reset_watch_warnings": "test_helper / deterministic watch-warning reset (tests/test_wp8109_cross_platform.py)",
-        "pedacito/rpc.py::_cutover_billing_dir": "test_helper / RPC cutover session-ref containment test alias to _rpc_billing_dir (tests/test_wp9621_repair1_machine.py)"
+        "pedacito/rpc.py::_cutover_billing_dir": "test_helper / RPC cutover session-ref containment test alias to _rpc_billing_dir (tests/test_wp9621_repair1_machine.py)",
+        "pedacito/model_catalog.py::configure_test_pinned_key": "test_helper / WP-9806B test-only pinned-key injection fixture (tests/test_wp9806b_signed_catalog.py)",
+        "pedacito/model_catalog.py::configure_test_pinned_ed25519_key": "test_helper / WP-9806B test-only Ed25519 pinned-key fixture (tests/test_wp9806b_signed_catalog.py)",
+        "pedacito/model_catalog.py::clear_test_pinned_keys": "test_helper / WP-9806B test-only pinned-key teardown (tests/test_wp9806b_signed_catalog.py)",
+        "pedacito/model_catalog.py::sign_catalog_bundle_hmac": "test_helper / WP-9806B HMAC detached-key test fixture signer (tests/test_wp9806b_signed_catalog.py)"
       }
     }
   }

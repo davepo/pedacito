@@ -1533,7 +1533,6 @@ def _build_index_from_catalog(catalog: dict) -> dict[str, dict]:
             alias_norm = normalize_model_id(alias)
             if not alias_norm:
                 continue
-            base_alias_key = f"{provider}|{alias_norm}"
             for prov in providers_for_entry:
                 alias_key = f"{prov}|{alias_norm}"
                 if alias_key in canonical_keys:

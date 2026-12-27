@@ -1738,9 +1738,6 @@ _MODEL_PRICE_EFFECTIVE_DATES: dict[str, str] = {
     "deepseek-chat": "2026-12-26",
     "deepseek-reasoner": "2026-12-26",
 }
-# Suffixes that identify a distinct model variant: a bare family root must
-# never consume a model id whose next token is one of these.
-_VARIANT_SUFFIX_TOKENS = frozenset({"flash", "pro", "mini", "reasoner"})
 _MODEL_DATE_SUFFIX_RE = re.compile(
     r"-(?:20\d{6}|\d{4}-\d{2}-\d{2})$")
 
@@ -1791,29 +1788,6 @@ def _model_price_candidates(model: str) -> list[str]:
         if "/" in base:
             add(base.rsplit("/", 1)[-1])
     return out
-
-
-def _needle_boundary_match(needle: str, cand: str) -> bool:
-    """True when `needle` occurs in `cand` on token boundaries, without a bare
-    family root swallowing a distinct variant suffix (e.g. deepseek-v4-pro or
-    deepseek-v4.1-flash)."""
-    start = 0
-    needle_tokens = set(re.split(r"[^a-z0-9]+", needle))
-    while True:
-        idx = cand.find(needle, start)
-        if idx < 0:
-            return False
-        before = cand[idx - 1] if idx > 0 else ""
-        end = idx + len(needle)
-        after = cand[end] if end < len(cand) else ""
-        if (not before or not before.isalnum()) and (
-                not after or not after.isalnum()):
-            tail_tokens = set(re.split(r"[^a-z0-9]+", cand[end:]))
-            if (tail_tokens & _VARIANT_SUFFIX_TOKENS) - needle_tokens:
-                start = idx + 1
-                continue
-            return True
-        start = idx + 1
 
 
 def _match_model_price(model: str) -> tuple[tuple[float, float, float], str] | None:
