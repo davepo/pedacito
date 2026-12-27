@@ -3494,6 +3494,27 @@ def build_thinking_ablation(thinking_on: dict, thinking_off: dict) -> dict:
     }
 
 
+# WP-9803: re-export the harness-native Intelligence, Speed & Cost suite.
+from .bench_intelligence import (  # noqa: E402
+    DEFAULT_MAX_COST_USD as DEFAULT_MAX_COST_USD,
+    INTELLIGENCE_TASKS as INTELLIGENCE_TASKS,
+    IntelligenceResult as IntelligenceResult,
+    IntelligenceTask as IntelligenceTask,
+    export_json as export_json,
+    export_markdown as export_markdown,
+    get_intelligence_task as get_intelligence_task,
+    guard_info as guard_info,
+    hosted_guard as hosted_guard,
+    list_intelligence_tasks as list_intelligence_tasks,
+    normalize_task_ids as normalize_task_ids,
+    profile_is_hosted as profile_is_hosted,
+    render_intelligence_markdown as render_intelligence_markdown,
+    run_intelligence_benchmark as run_intelligence_benchmark,
+    sanitize_intelligence_report as sanitize_intelligence_report,
+    sanitize_report as sanitize_report,
+)
+
+
 __all__ = [
     "BENCHMARKS", "Benchmark", "BenchmarkResult", "BenchmarkRun", "CheckResult",
     "LANGUAGE_RUBRICS", "LanguageRubric", "RubricCheck", "SuiteResult",
@@ -3506,4 +3527,11 @@ __all__ = [
     "NOISY_WORKSPACE_TASKS", "NoisyWorkspaceTask", "build_noisy_workspace_suite",
     "noisy_workspace_descriptors", "stratified_split", "compare_benchmark_runs",
     "build_transfer_matrix", "build_thinking_ablation",
+    # WP-9803 Intelligence, Speed & Cost suite
+    "DEFAULT_MAX_COST_USD", "INTELLIGENCE_TASKS", "IntelligenceResult",
+    "IntelligenceTask", "export_json", "export_markdown",
+    "get_intelligence_task", "guard_info", "hosted_guard",
+    "list_intelligence_tasks", "normalize_task_ids", "profile_is_hosted",
+    "render_intelligence_markdown", "run_intelligence_benchmark",
+    "sanitize_intelligence_report", "sanitize_report",
 ]

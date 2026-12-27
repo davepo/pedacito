@@ -114,7 +114,7 @@ _SLASH_COMMANDS = [
     "/loop", "/bucle",
     "/creative", "/servers", "/unload", "/voice",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
-    "/procs", "/campaign", "/security",
+    "/procs", "/campaign", "/security", "/bench",
     "/theme", "/lang", "/persona", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",

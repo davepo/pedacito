@@ -2153,6 +2153,21 @@ COMMAND_SPECS = [
             default="", help=i_("cli.bench.opt.harness_version")),
         arg(("--benchmark-suite",), dest="benchmark_suite", metavar="NAME",
             default="", help=i_("cli.bench.opt.benchmark_suite")),
+        arg(("--tasks",), dest="tasks", action="extend", nargs="+",
+            default=None, metavar="IDS",
+            help="intelligence benchmark: task ids to run (comma or space "
+                 "separated; repeatable; default: all six curated tasks)"),
+        arg(("--allow-hosted",), dest="allow_hosted", action="store_true",
+            help="intelligence benchmark: explicit consent for a non-loopback "
+                 "hosted profile (also requires --max-cost > 0; refused with "
+                 "0 calls otherwise)"),
+        arg(("--max-cost",), dest="max_cost", type=ref_("_finite_fraction"),
+            default=None, metavar="USD",
+            help="intelligence benchmark: finite hard USD cap required for "
+                 "hosted runs; enforced before every request"),
+        arg(("--export",), dest="export", metavar="FILE", default=None,
+            help="intelligence benchmark: write a sanitized report to FILE "
+                 "(.json or .md)"),
     ]},
     {"name": "tune", "help": t_("cli.cmd.tune"), "args": [
         arg(("project",), nargs="?", default=None, help=t_("cli.tune.opt.project")),

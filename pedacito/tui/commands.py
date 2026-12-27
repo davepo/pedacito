@@ -5,6 +5,7 @@ import copy
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -398,6 +399,9 @@ Pedacito TUI commands
   /security                 scan and show unacknowledged secrets / .env files
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
+  /bench intelligence       Ability/Speed/Cost scorecard for the curated task
+                            suite (offline summary; a live run needs --run and,
+                            for hosted profiles, --allow-hosted --max-cost)
   /diff                     git status and working-tree diff
   /diff pane|live|off       live fullscreen diff pane (width >= 100)
   /btw QUESTION             ephemeral side question; /btw reopens, /btw clear
@@ -625,6 +629,10 @@ Comandos de Pedacito TUI
   /pin [list|add|remove|clear] fijar archivos o símbolos al contexto
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
+  /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
+                            tareas (resumen sin conexión; una ejecución real
+                            necesita --run y, para perfiles alojados,
+                            --allow-hosted --max-cost)
   /diff                     estado de git y diff del árbol de trabajo
   /diff pane|live|off       panel de diff en vivo a pantalla completa (ancho >= 100)
   /btw PREGUNTA             pregunta lateral efímera; /btw reabre, /btw clear
@@ -1474,6 +1482,316 @@ class CommandsMixin:
         self._append(
             "[security] /security ack acknowledges secret findings; "
             "/security gitignore adds .env patterns.", "system")
+
+    # --- intelligence / speed / cost benchmark (WP-9803) --------------------
+    def _bench_intel_module(self):
+        """`pedacito.bench_intelligence`, or None when this build lacks it.
+
+        Every call site stays defensive: a missing module or a missing entry
+        point degrades to a clean, offline guard-only summary."""
+        try:
+            from .. import bench_intelligence as bi
+        except Exception:
+            return None
+        return bi
+
+    def _bench_intel_hosted(self, bi, profile: str) -> bool:
+        """Endpoint-based hosted check (backend module first, roles fallback)."""
+        profile = str(profile or "").strip()
+        if not profile:
+            return False
+        if bi is not None and hasattr(bi, "profile_is_hosted"):
+            try:
+                return bool(bi.profile_is_hosted(profile, self.cfg))
+            except Exception:
+                pass
+        try:
+            return bool(roles_mod.profile_is_hosted(self.cfg, profile))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _bench_intel_flags(tokens: list[str]) -> dict:
+        """Parse `/bench intelligence` flags: --profile, --tasks, --max-cost,
+        --allow-hosted and --run (the explicit opt-in for a live run)."""
+        flags: dict = {"profile": "", "tasks": [], "allow_hosted": False,
+                       "max_cost": None, "run": False}
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--profile" and i + 1 < len(tokens):
+                flags["profile"] = tokens[i + 1]
+                i += 2
+            elif tok == "--tasks" and i + 1 < len(tokens):
+                flags["tasks"] = [t for t in re.split(r"[,\s]+", tokens[i + 1])
+                                  if t]
+                i += 2
+            elif tok == "--max-cost" and i + 1 < len(tokens):
+                try:
+                    flags["max_cost"] = float(tokens[i + 1])
+                except ValueError:
+                    flags["max_cost"] = float("nan")
+                i += 2
+            elif tok == "--allow-hosted":
+                flags["allow_hosted"] = True
+                i += 1
+            elif tok == "--run":
+                flags["run"] = True
+                i += 1
+            else:
+                i += 1
+        return flags
+
+    @staticmethod
+    def _bench_intel_scorecard_lines(run: dict, tr) -> list[str]:
+        """Render one sanitized result dict as Ability/Speed/Cost lines.
+
+        Every metric is rendered on its own labeled line segment (never one
+        opaque number) and missing fields degrade to '?' instead of crashing."""
+        def fnum(v):
+            try:
+                n = float(v)
+            except (TypeError, ValueError):
+                return None
+            return n if math.isfinite(n) else None
+
+        def secs(v):
+            n = fnum(v)
+            if n is None:
+                return "?"
+            return f"{n / 60:.1f} min" if n >= 120 else f"{n:.1f} s"
+
+        def usd(v):
+            n = fnum(v)
+            return "?" if n is None else f"${n:.2f}"
+
+        def rate(v):
+            n = fnum(v)
+            if n is None:
+                return "?"
+            return f"{(n * 100 if n <= 1 else n):.1f}%"
+
+        def count(v):
+            n = fnum(v)
+            return "?" if n is None else str(int(n))
+
+        ability = run.get("ability") or {}
+        speed = run.get("speed") or run.get("timing") or {}
+        cost = run.get("cost") or {}
+        total = fnum((ability or {}).get("total"))
+
+        head = str(run.get("profile") or "default")
+        model = str(run.get("model") or "")
+        if model:
+            head += f" · {model}"
+        if run.get("offline") or run.get("endpoint_kind") == "local":
+            head += f" · {tr('offline')}"
+        lines = [f"  {head}"]
+
+        hardware = run.get("hardware") or run.get("fingerprint") or {}
+        hw = " · ".join(
+            f"{key}: {value}" for key, value in hardware.items()
+            if value is not None and not isinstance(value, (dict, list)))
+        if hw:
+            lines.append(f"  {tr('fingerprint')}: {hw}")
+
+        ability_parts = []
+        if total is not None:
+            ability_parts.append(
+                f"{tr('first_pass')} {count(ability.get('first_pass_solved'))}"
+                f"/{count(total)} ({rate(ability.get('first_pass_rate'))})")
+            ability_parts.append(
+                f"{tr('final')} {count(ability.get('final_solved'))}"
+                f"/{count(total)} ({rate(ability.get('final_rate'))})")
+        else:
+            ability_parts.append(f"{tr('first_pass')}")
+            ability_parts.append(f"{rate(ability.get('first_pass_rate'))}")
+            ability_parts.append(f"{tr('final')}")
+            ability_parts.append(f"{rate(ability.get('final_rate'))}")
+        lines.append(f"  {tr('label_ability')}: " + " · ".join(ability_parts))
+
+        speed_parts = []
+        for key, label, spec in (
+                ("solves_per_hour", "solves_hour", "{:.1f}"),
+                ("median_solve_s", "median_solve", None),
+                ("cold_load_s", "cold_load", None),
+                ("warm_solve_s", "warm_solve", None),
+                ("ttft_s", "ttft", None),
+                ("sustained_tok_per_s", "tok_per_s", "{:.1f}"),
+                ("turns_to_solution", "turns", "{:.0f}")):
+            n = fnum((speed or {}).get(key))
+            if n is None:
+                continue
+            shown = spec.format(n) if spec else secs(n)
+            speed_parts.append(f"{tr(label)} {shown}")
+        if speed_parts:
+            lines.append(f"  {tr('label_speed')}: " + " · ".join(speed_parts))
+
+        cost_parts = []
+        per_task = fnum(cost.get("usd_per_verified_task"))
+        if per_task is not None:
+            cost_parts.append(f"{tr('per_task')} {usd(per_task)}")
+        total_usd = fnum(cost.get("total_usd"))
+        if total_usd is not None:
+            cost_parts.append(f"{tr('total_cost')} {usd(total_usd)}")
+        if run.get("offline") or cost.get("local_api_cost_usd") == 0 \
+                or cost.get("local_zero"):
+            cost_parts.append(tr("local_free"))
+
+        def mb(key_mb, key_gb):
+            n = fnum(cost.get(key_mb))
+            if n is None:
+                gb = fnum(cost.get(key_gb))
+                if gb is not None:
+                    n = gb * 1024.0
+            return n
+
+        vram = mb("peak_vram_mb", "peak_vram_gb")
+        if vram is not None:
+            cost_parts.append(f"{tr('peak_vram')} {vram:.0f} MB")
+        ram = mb("peak_ram_mb", "peak_ram_gb")
+        if ram is not None:
+            cost_parts.append(f"{tr('peak_ram')} {ram:.0f} MB")
+        if cost_parts:
+            lines.append(f"  {tr('label_cost')}: " + " · ".join(cost_parts))
+
+        for tk in (run.get("task_results") or run.get("tasks") or []):
+            if not isinstance(tk, dict):
+                continue
+
+            def mark(value):
+                if value is True:
+                    return "\u2713"
+                if value is False:
+                    return "\u2717"
+                return "\u00b7"
+
+            final_ok = tk.get("final_ok", tk.get("final_solved"))
+            first_ok = tk.get("first_pass_ok", tk.get("first_pass_solved"))
+            title = str(tk.get("title") or tk.get("id") or "?")
+            lines.append(f"    {mark(first_ok)}{mark(final_ok)} {title}")
+            grader = tk.get("grader") if isinstance(tk.get("grader"), dict) \
+                else tk
+            checks = (grader or {}).get("checks") or []
+            if checks:
+                ok_n = sum(1 for c in checks if isinstance(c, dict)
+                           and (c.get("passed") is True or c.get("ok") is True))
+                named = [c for c in checks if isinstance(c, dict)]
+                if named:
+                    lines.append(f"      {tr('checks')}: {ok_n}/{len(named)}")
+        return lines
+
+    def _bench_command(self, arg: str) -> None:
+        """/bench intelligence — offline Ability/Speed/Cost summary.
+
+        Bare `/bench intelligence` only reads the backend module's task
+        catalog and the guard (zero model calls). A live run requires the
+        explicit ``--run`` flag; hosted profiles additionally require
+        ``--allow-hosted`` AND a finite ``--max-cost`` cap, and are refused
+        with zero API calls otherwise."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(f"tui.bench.{key}", lang=lang, **kw)  # noqa: E731
+        tokens = str(arg or "").split()
+        sub = tokens[0].lower() if tokens else ""
+        if sub not in ("intelligence", "int", "i"):
+            self._append(tr("usage"), "system")
+            return
+        flags = self._bench_intel_flags(tokens[1:])
+
+        bi = self._bench_intel_module()
+        lines = [tr("header")]
+        tasks: list = []
+        guard: dict = {}
+        if bi is not None:
+            try:
+                tasks = list(bi.list_intelligence_tasks() or [])
+            except Exception:
+                tasks = []
+            try:
+                guard = dict(bi.guard_info(
+                    self.cfg,
+                    str(getattr(self.cfg, "active_profile", "") or "")) or {})
+            except Exception:
+                guard = {}
+        if tasks or guard:
+            lines.append(tr("tasks_line", n=len(tasks)))
+            if guard.get("default_max_cost") is not None:
+                try:
+                    lines.append(tr("cap_line",
+                                    cost=f"{float(guard['default_max_cost']):.2f}"))
+                except (TypeError, ValueError):
+                    pass
+        else:
+            lines.append(tr("unavailable"))
+        last = getattr(self, "_bench_intel_last", None)
+        if isinstance(last, dict) and (last.get("ability")
+                                       or last.get("task_results")):
+            lines.extend(self._bench_intel_scorecard_lines(last, tr))
+        else:
+            lines.append(tr("no_run"))
+        lines.append(tr("guard"))
+
+        if not flags["run"]:
+            self._append("\n".join(lines), "system")
+            return
+
+        # --- explicit live run (--run): guard BEFORE anything is called -----
+        if bi is None or not hasattr(bi, "run_intelligence_benchmark"):
+            lines.append(tr("unavailable"))
+            self._append("\n".join(lines), "system")
+            return
+        profile = flags["profile"] or str(
+            getattr(self.cfg, "active_profile", "") or "")
+        hosted = self._bench_intel_hosted(bi, profile)
+        max_cost = flags["max_cost"]
+        if hosted and not (flags["allow_hosted"] and max_cost is not None
+                           and math.isfinite(max_cost) and max_cost > 0):
+            self._append(tr("refused_hosted", profile=profile or "default"),
+                         "error")
+            return
+        if flags["tasks"]:
+            try:
+                bi.normalize_task_ids(flags["tasks"])
+            except ValueError as exc:
+                self._append(f"ERROR: {exc}", "error")
+                return
+        cap = max_cost if (max_cost is not None and math.isfinite(max_cost)
+                           and max_cost > 0) else None
+
+        def work():
+            def log(line) -> None:
+                text = str(line or "").strip()
+                if text:
+                    self._append("[bench] " + text, "system")
+
+            try:
+                result = bi.run_intelligence_benchmark(
+                    profile=flags["profile"],
+                    tasks=flags["tasks"] or None,
+                    cfg=self.cfg, root=self.root,
+                    allow_hosted=flags["allow_hosted"], max_cost=cap,
+                    log=log)
+            except Exception as exc:
+                self._append(f"ERROR: {exc}", "error")
+                return
+            if not isinstance(result, dict):
+                self._append(tr("unavailable"), "error")
+                return
+            self._bench_intel_last = result
+            if result.get("refused") or result.get("ok") is False:
+                reason = str(result.get("detail")
+                             or (result.get("guard") or {}).get("reason")
+                             or "?")
+                self._append(tr("refused", detail=reason), "error")
+                return
+            out = [tr("run_done")]
+            out.extend(self._bench_intel_scorecard_lines(result, tr))
+            self._append("\n".join(out), "system")
+
+        self._append(tr("started", profile=profile or "default"), "system")
+        # The run can take minutes; keep the UI responsive on the cancellable
+        # worker thread (WP-9107 helper).
+        self._run_heavy(work)
 
     # --- images ------------------------------------------------------------
     def _resolve_attach_image_path(self, raw_path: str) -> Path:
@@ -3357,6 +3675,9 @@ class CommandsMixin:
             return
         if cmd == "security":
             self._security(arg)
+            return
+        if cmd == "bench":
+            self._bench_command(arg)
             return
         if cmd == "reload":
             self._reload_packages()

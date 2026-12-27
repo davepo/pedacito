@@ -2221,6 +2221,176 @@ def _cmd_bench_economy(args) -> int:
     return 0 if viability in ("viable", "inconclusive") else 1
 
 
+def _cmd_bench_intelligence(args) -> int:
+    """`pedacito bench intelligence`: the offline-first real-world WP-9803
+    Intelligence, Speed & Cost suite.
+
+    Hosted profiles/endpoints refuse cleanly (exit 2, zero live calls) unless
+    BOTH --allow-hosted and a finite --max-cost > 0 are passed. Local and
+    loopback profiles run fully offline; exports are sanitized JSON/Markdown.
+    """
+    import json
+
+    from .. import bench_intelligence, fileio, safety, security
+
+    if getattr(args, "bench_args", None):
+        print("`bench intelligence` takes options only; unexpected "
+              f"positional arguments: {' '.join(map(str, args.bench_args))}",
+              file=sys.stderr)
+        return 2
+    try:
+        selected = bench_intelligence.normalize_task_ids(
+            getattr(args, "tasks", None))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if getattr(args, "list", False):
+        rows = bench_intelligence.list_intelligence_tasks()
+        if args.json:
+            print(json.dumps(bench_intelligence.sanitize_report(
+                {"tasks": rows}), indent=2, ensure_ascii=False))
+        else:
+            for row in rows:
+                print(f"{row['id']}  [{row['category']}]  {row['title']}")
+                print(f"  {row['description']}")
+        return 0
+    current_root = _bench_current_root(args)
+    out_dir = None
+    if getattr(args, "out_dir", None):
+        out_dir = Path(args.out_dir).expanduser()
+        if out_dir.exists() and not out_dir.is_dir():
+            print(f"--dir/--out-dir is not a directory: {out_dir}",
+                  file=sys.stderr)
+            return 2
+    profile = str(getattr(args, "profile", "") or "").strip()
+    allow_hosted = bool(getattr(args, "allow_hosted", False))
+    max_cost = getattr(args, "max_cost", None)
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    # The shared --url/--model flags are normally applied by _config(); apply
+    # them here without auto-probing a local model before the cold-load timer.
+    if getattr(args, "url", None):
+        cfg.base_url = args.url
+        cfg.sources["base_url"] = "--url"
+        # An explicit endpoint override must re-derive the local/hosted
+        # classification: otherwise a hosted default profile keeps
+        # active_tier="hosted" on a loopback --url (skipping local cold-load
+        # warmup), and a local default profile could keep tier="small" on a
+        # hosted --url.
+        try:
+            from ..config import _endpoint_is_local
+            _local_override = bool(_endpoint_is_local(cfg.base_url, ""))
+        except Exception:
+            _local_override = False
+        if _local_override:
+            cfg.active_tier = ""
+            cfg.tier = ""
+            cfg._hosted_server = False
+            cfg.provider = ""
+        else:
+            cfg.active_tier = "hosted"
+            cfg._hosted_server = True
+    if getattr(args, "model", None):
+        cfg.model = args.model
+        cfg.sources["model"] = "--model"
+    if max_cost is not None:
+        cfg.max_cost = max_cost
+        cfg.sources["max_cost"] = "--max-cost"
+    allowed, reason = bench_intelligence.hosted_guard(
+        profile, cfg, allow_hosted, max_cost)
+    if not allowed:
+        print(f"Refused: {reason}", file=sys.stderr)
+        return 2
+
+    # Validate --export BEFORE creating a client or spending billable hosted
+    # calls, so a malformed/unsafe target refuses with zero model calls.
+    export_raw = getattr(args, "export", None)
+    export_target = None
+    export_fmt = ""
+    if export_raw:
+        raw_path = Path(str(export_raw)).expanduser()
+        suffix = raw_path.suffix.lower()
+        if suffix not in (".json", ".md"):
+            print("--export path must end with .json or .md", file=sys.stderr)
+            return 2
+        try:
+            ref_root = Path(current_root).resolve()
+            if raw_path.is_absolute():
+                export_target = raw_path.resolve()
+            else:
+                export_target = security.resolve_safe_path(ref_root, raw_path)
+        except (security.SecurityError, OSError, ValueError) as exc:
+            print(f"--export refused: {safety.redact(str(exc))}",
+                  file=sys.stderr)
+            return 2
+        try:
+            rel = (export_target.relative_to(ref_root).as_posix()
+                   if export_target.is_relative_to(ref_root)
+                   else str(export_target))
+        except (OSError, ValueError):
+            rel = str(export_target)
+        allowed_write, message = security.check_sensitive_write(
+            ref_root, rel, action="write")
+        if not allowed_write:
+            print(message, file=sys.stderr)
+            return 2
+        if export_target.is_dir():
+            print(f"--export target is a directory: {export_target}",
+                  file=sys.stderr)
+            return 2
+        export_fmt = "json" if suffix == ".json" else "md"
+
+    from ..llm import LLMClient
+
+    def log(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    try:
+        client = LLMClient(cfg)
+    except Exception as exc:
+        print(f"Could not create model client: {safety.redact(str(exc))}",
+              file=sys.stderr)
+        return 2
+    try:
+        result = bench_intelligence.run_intelligence_benchmark(
+            profile=profile, tasks=selected, cfg=cfg, root=current_root,
+            client=client, allow_hosted=allow_hosted, max_cost=max_cost,
+            log=log, out_dir=out_dir)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Intelligence benchmark error: "
+              f"{safety.redact(str(exc))}", file=sys.stderr)
+        return 1
+    if result.get("refused"):
+        print(f"Refused: {result.get('detail') or result.get('guard', {}).get('reason', '')}",
+              file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(bench_intelligence.sanitize_intelligence_report(result, "json"),
+              end="")
+    else:
+        print(bench_intelligence.render_intelligence_markdown(result), end="")
+    if export_target is not None:
+        content = bench_intelligence.sanitize_intelligence_report(
+            result, export_fmt)
+        try:
+            fileio.write(export_target, content, fileio.TextStyle())
+        except OSError as exc:
+            print(f"Could not write export: {safety.redact(str(exc))}",
+                  file=sys.stderr)
+            return 1
+        print(f"Sanitized intelligence report written: {export_target}",
+              file=sys.stderr)
+    if getattr(args, "strict", False) and not result.get("ok"):
+        return 1
+    return 0
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
@@ -2233,6 +2403,8 @@ def _cmd_bench(args) -> int:
     # live-run switch here without separate authorization.
     if str(args.benchmark or "").strip() == "economy":
         return _cmd_bench_economy(args)
+    if str(args.benchmark or "").strip() == "intelligence":
+        return _cmd_bench_intelligence(args)
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)
