@@ -132,9 +132,13 @@ adicionales, así que funciona sin conexión. Ejecuta el mismo motor que los com
   [Seguridad y confianza](SECURITY.md).
 - **Settings** edita tus perfiles, cada ajuste, el asistente Auto-Tune, los servidores
   MCP con nombre y el archivo de configuración sin procesar, sin borrar tus comentarios.
-- **Benchmarks** ejecuta los ocho proyectos de diagnóstico (incluidos
-  `sqlite_ledger_cli` y `canvas_3d_viewer`) contra cualquier perfil. El
-  resultado del SVG del pelícano se dibuja en línea en su tarjeta de puntuación.
+- **Benchmarks** abre el Model Benchmark Runner con tres paneles: la suite de
+  diagnóstico de ocho proyectos (incluidos `sqlite_ledger_cli` y
+  `canvas_3d_viewer`, con el SVG del pelícano dibujado en línea), el panel
+  **Inteligencia · Velocidad · Coste** (suite curada sin conexión,
+  consentimiento y límite de coste para alojados, exportaciones JSON/Markdown
+  saneadas) y el panel **Benchmark de coste** (coste real frente al anunciado,
+  impulsores ocultos, tasa de acierto de caché y exportaciones JSON/CSV).
 - **Project ▾** contiene las acciones del proyecto: **Rename symbol…** renombra un identificador
   en todo el proyecto sin llamada al modelo, y muestra los diffs por archivo antes de
   escribir. **Calibrate All Local Models…** mide cada perfil local por turno
@@ -200,25 +204,25 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito models pack export\|import\|list [NAME_OR_FILE] [--pack-profile NAME] [--out FILE] [--apply] [--json]` | Paquetes portables de perfiles de modelo: `export` escribe los perfiles elegidos (y sus tarjetas de calibración) sin credenciales; `import` previsualiza un paquete y solo escribe con `--apply`; `list` muestra los paquetes de tu carpeta de paquetes de modelos. Ver [Exportar e importar paquetes de modelos](#exportar-e-importar-paquetes-de-modelos) |
 | `pedacito models refresh` | Actualiza ahora la caché del catálogo models.dev (ventanas de contexto y precios de proveedores alojados); si la descarga falla, se conserva la caché anterior |
 | `pedacito models recommend [--json]` | Recomienda un modelo/runtime para el hardware detectado (VRAM, RAM, disco) con motivos, y ofrece configurarlo; sin conexión, sin llamada al modelo |
-| `pedacito models update-catalog [--json]` | Fuerza un refresco de la caché del catálogo models.dev (ventanas de contexto y precios); si la descarga falla, se conserva la caché anterior |
-| `pedacito config --check` | Prueba la conexión y la generación. `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto. `--setup` ejecuta la configuración inicial; `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas; `--keys` lista, prueba y elimina ranuras de credenciales con nombre |
+| `pedacito models update-catalog [--status \| --check \| --preview \| --import FILE \| --pin REV \| --rollback] [--offline] [--url URL] [--json]` | Gestiona el catálogo de modelos firmado de esquema v2: `--status` muestra la revisión/source/fechas/pin/rutas de caché activas, `--check` comprueba si hay una actualización firmada sin activarla, `--preview` imprime un diff, `--import FILE` verifica y activa atómicamente un paquete firmado sin conexión (con `--preview`, valida sin activar), `--pin REV` fija una revisión conocida activa/incluida/LKG (`--pin none` lo borra) y `--rollback` restaura la instantánea last-known-good. Se aplican validaciones de firma Ed25519, esquema, revisión monótona y caducidad; las instantáneas fijadas/LKG y firmadas están protegidas frente a sobrescrituras sin firma. `--offline` (y `--check` cuando está sin conexión/desactivado) no hace ninguna llamada de red; ver [Ciclo de vida del catálogo firmado](#ciclo-de-vida-del-catálogo-firmado) |
+| `pedacito config [--check \| --doctor \| --setup \| --init [--path FILE] [--force] \| --reference [--path FILE] \| --resolved [--profile NAME] \| --upgrade [--dry-run] \| --keys]` | Muestra los ajustes resueltos y su origen. `--check` prueba la conexión y la generación; `--doctor` también sondea la salida estructurada y muestra el entorno resuelto del proyecto; `--setup` ejecuta la configuración inicial; `--init` escribe una configuración inicial (`--path FILE` elige el destino, `--force` sobrescribe un archivo existente); `--reference` imprime o (con `--path`) escribe la plantilla completa anotada; `--resolved` muestra los presupuestos post-auto-fit y qué valores vinieron de la configuración explícita frente a la tarjeta del modelo (úsalo con `--profile NAME`); `--upgrade [--dry-run]` agrega a tu archivo las opciones recién documentadas; `--keys` lista, prueba y elimina ranuras de credenciales con nombre |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--fix [--dry-run]]` | Alias de `pedacito config --doctor`: sondas de modelo/salida estructurada más el sandbox, el comando de pruebas detectado y el entorno resuelto sin conexión (intérprete, PATH, gestor de paquetes, evidencia). La detección nunca ejecuta un gestor de entornos. `--bundle` escribe un ZIP de diagnóstico determinista y redactado, y sale sin conectar; no incluye código fuente, `.env` ni secretos sin procesar. `--fix` inspecciona y repara estados rotos comunes (pines de contexto obsoletos, tarjetas de modelo corruptas, `run.lock` huérfano, `.git/info/exclude` ausente, `api_key` en texto plano); `--dry-run` imprime el plan de reparación sin cambiar nada |
 | `pedacito calibrate` | Mide el modelo activo (o los perfiles locales con `--all`) en las sondas de especialidad (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, además de SQL, matemáticas, traducción, pruebas y planificación), emite advertencias de contexto pequeño cuando hace falta y guarda una tarjeta de modelo que ajusta los valores por defecto. Los modelos alojados se rechazan |
 | `pedacito profiles [--recommend]` | Lista los perfiles con sus puntuaciones y sugiere enrutamiento de roles |
 | `pedacito profile [--show\|--run\|--reset]` | Muestra la instantánea de hardware, la última sonda de velocidad y el auto-ajuste activo; `--run` fuerza una sonda, `--reset` descarta las mediciones en caché |
-| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl`, `--json` o `--persona NAME` ([personas](#personas)). `pdc ask "arregla el bug"` (prompt posicional) y `echo "arregla el bug" \| pdc ask` (stdin entubado) también funcionan; `-p`/`--print` imprime solo la respuesta en stdout para scripts |
+| `pedacito ask PROJ -t "..."` | Ejecuta una tarea. Simulación por defecto. Agrega `--review`, `--apply`, `--plan`, `--refine`, `--continue` (reanuda la sesión ask más reciente), `--jsonl`, `--json`, `--persona NAME` ([personas](#personas)) o `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` para ejecutar un bucle de ejecución explícito e imprimir la justificación de su selección. `pdc ask "arregla el bug"` (prompt posicional) y `echo "arregla el bug" \| pdc ask` (stdin entubado) también funcionan; `-p`/`--print` imprime solo la respuesta en stdout para scripts |
 | `pedacito explain PROJ -q "..."` | Responde una pregunta sobre el código. Nunca edita |
-| `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea |
-| `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--json` imprime un objeto resumen |
+| `pedacito auto PROJ -t "..."` | Convierte una meta en una lista de verificación y luego la implementa tarea por tarea. `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` sobrescribe el bucle de ejecución para esta ejecución e imprime el bucle seleccionado y su justificación |
+| `pedacito goal [PROJ] -c "..."` | Ciclo continuo `/goal`: itera hasta que se cumpla la condición, con puertas deterministas y una comprobación opcional de scout/verificador, limitado por `--max-iterations` (por defecto 10), `--max-cost` y `--max-minutes` (por defecto 30). `--verify CMD` se ejecuta tras cada iteración; `--no-verifier` omite la comprobación del modelo; `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` sobrescribe el bucle de ejecución para esta ejecución; `--json` imprime un objeto resumen |
 | `pedacito autopsy --last [PROJECT]` | Clasifica por qué falló la última ejecución, a partir de sus eventos tipados registrados; solo lectura, sin llamar al modelo. Sale siempre con 0 |
-| `pedacito debug-report [PROJECT]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano (`--run ID`, `--out FILE`, `--no-model`, `--json`). No se sube nada; consulta [`debug-report`](#debug-report-un-informe-redactado-y-listo-para-compartir) |
+| `pedacito debug-report [PROJECT] [--run ID] [--out FILE] [--local-only] [--no-model] [--recheck-file FILE] [--hosted-preview] [--hosted-consent TOKEN] [--max-cost USD] [--json]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano. Solo local por defecto con 0 llamadas al modelo/red; `--no-model` es un alias obsoleto de `--local-only`. `--recheck-file FILE` (alias `--recheck-edited`) vuelve a pasar la compuerta de redacción sobre un informe editado por el usuario sin modificar el origen; `--hosted-preview` imprime la carga útil alojada redactada exacta y un token de consentimiento de un solo uso (0 llamadas), y `--hosted-consent TOKEN` con un `--max-cost > 0` finito realiza una llamada de diagnóstico alojada con consentimiento. No se sube nada; consulta [`debug-report`](#debug-report-un-informe-redactado-y-listo-para-compartir) |
 | `pedacito tools [PROJECT] [--task TEXTO]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; solo lectura. `--allow-tool NAME` en `ask`/`auto` restaura una herramienta podada solo para esa tarea |
 | `pedacito evidence impact\|failure\|completion\|recipes [TARGET] [--json]` | Primitivas de evidencia citada acotadas y sin modelo: `impact` rastrea definiciones, llamadores y pruebas afectadas; `failure` extrae clases de fallo saneadas de un registro; `completion` contrasta requisitos con el diff; `recipes` lista, muestra, selecciona o renderiza recetas de evidencia de solo lectura |
 | `pedacito plan --check [PLAN] [PROJECT]` | Valida una lista de tareas contra el índice antes de una ejecución Auto o Complex; `--impact` previsualiza llamadores y pruebas. Sale con 0 si está limpio o solo hay advertencias, 1 ante errores definitivos y 2 si el plan no es válido. `pedacito plan --init [PROJECT]` escribe un `PLAN.md` inicial (no sobrescribe sin `--force`), y un plan ausente sugiere tanto `--plan FILE` como `--init`. `--clear` archiva y elimina el `PLAN.md` activo; `--purge`/`--delete` lo elimina sin archivar |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Muestra el presupuesto y la procedencia del prompt de una ejecución: orden de secciones, conteos de tokens, método de conteo, hashes y disposiciones. `--compare` compara ids/hashes/conteos con una ejecución anterior; nunca muestra texto del prompt |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina; `--persona` aplica una [persona](#personas)) |
-| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
+| `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, `/goal` y `/loop` (muestra o fija el bucle de ejecución); `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo. `--events off` conserva solo los marcos terminales; `--describe` imprime el protocolo y sale |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
 | `pedacito daemon [start\|stop\|restart\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
@@ -261,6 +265,8 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito index`, `map`, `files`, `cost` | Construyen e inspeccionan el índice. No necesitan llamada al modelo, salvo los resúmenes de `index`. `pedacito index scope [list\|add\|remove\|init-defaults] [PATRONES...]` inspecciona o edita las carpetas indexadas (reglas de `.pedacitoignore`/`.gitignore`), y `init-defaults` escribe las exclusiones sensatas integradas |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta de regresión |
 | `pedacito bench [BENCHMARK\|all]` | Ejecuta la suite de benchmarks de diagnóstico de ocho proyectos (incluidos `sqlite_ledger_cli` y `canvas_3d_viewer`) y la rúbrica oculta de evaluación. `--list` y `--recent` no necesitan modelo; `--json` y `--strict` encajan en CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` mide el scorecard estratificado multilenguaje |
+| `pedacito bench intelligence [--tasks ID ...] [--max-cost USD] [--allow-hosted] [--export FILE] [--json] [--profile NAME] [--list]` | Benchmark realista de Inteligencia, Velocidad y Coste: seis tareas curadas mediante el bucle real de herramientas con scorecards de Capacidad/Velocidad/Coste. Los perfiles locales/loopback se ejecutan totalmente sin conexión y de forma determinista; `--tasks` selecciona ids (separados por comas o espacios, repetible; por defecto las seis) y `--export FILE` escribe un informe saneado `.json` o `.md`. Los perfiles alojados exigen `--allow-hosted` explícito más un `--max-cost > 0` finito; sin ambos la ejecución se rechaza limpiamente (salida 2, cero llamadas) |
+| `pedacito bench cost [--fixture NAME ...] [--format text\|json\|csv] [--export FILE] [--max-cost USD] [--allow-hosted] [--profile NAME]` | Benchmark de coste real frente al anunciado: reproduce fixtures deterministas grabados/loopback (`clean_control`, `cache_read_dominance`, `reasoning_inflation`, o una ruta a fixture JSON grabado; por defecto `all`) con cero envíos al proveedor por defecto. Informa conciliación Decimal con `BillingLedger`, desglose de tokens, tasa de acierto de caché, multiplicador de coste efectivo e impulsores ocultos; `--format` elige text/json/csv y `--export FILE` escribe un informe saneado. Los perfiles alojados exigen `--allow-hosted` explícito más un `--max-cost > 0` finito y rechazan ejecuciones sobre el límite con cero envíos |
 | `pedacito bench compare BASELINE CURRENT` | Compara dos scorecards de eval escritas con `pedacito eval --scorecard`: salida 0 aprobado, 1 regresión, 2 inválido o no comparable. No necesita modelo; `--max-prompt-growth` vale 0 por defecto y `--strict` (o `--tolerance 0`) falla ante cualquier caída de la tasa de aprobados |
 | `pedacito bench submit (--from-run ARCHIVO \| --import-harness NOMBRE ARCHIVO) [--out ARCHIVO] [--table] [--json]` | Crea, valida, redacta y escribe un envío abierto de clasificación (`pass@1`, primera aplicación limpia, tokens por tarea resuelta, reloj de pared, aciertos de caché KV y VRAM máxima) con la procedencia del modelo, cuantización, GPU y arnés. `--import-harness` adapta JSON de `aider`, `opencode`, `claude-code` o `generic`; `--table` muestra una tabla comparativa entre arneses sin escribir. Totalmente sin conexión |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Insights de trayectorias sin conexión más un diff de skill/prompt con puerta de evaluación: simulacro por defecto, `--apply` escribe, solo `.md`/`.txt` bajo `.pedacito/skills/` o `.pedacito/prompts/` (nunca `.py`) |
@@ -273,8 +279,44 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito artifacts audit [PROJECT] [--json]` | Escanea el directorio de estado `.pedacito/` (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) en busca de secretos sin redactar y nombres de archivo sensibles. Los hallazgos solo llevan vistas previas enmascaradas y los enlaces/junctions nunca se siguen fuera de `.pedacito/`. Salida 0 limpio, 1 hallazgos |
 | `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Herramientas de mantenimiento y de especialista. `trust --package NOMBRE_O_RUTA` fija contenido de paquetes revisados; `mcp list\|status\|login\|logout\|restart\|remove\|test\|probe` gestiona servidores MCP con nombre (`remove NOMBRE` elimina una tabla, `test`/`probe NOMBRE` sondea herramientas), `mcp add <receta> [--project] [--force] [--dry-run]` escribe una receta seleccionada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) como una tabla de servidor `trusted = false`, y `mcp serve --root .` expone las herramientas de solo lectura de Pedacito por stdio. `serve -- COMANDO...` ejecuta un servidor de desarrollo en segundo plano; `serve --host DIR --allow-remote` sirve el espacio de trabajo remoto seguro + PWA móvil |
 
-Los benchmarks también se ejecutan desde la GUI mediante el botón **Benchmarks**; el comando
-de la CLI construye los mismos proyectos y escribe los mismos informes.
+Los benchmarks también se ejecutan desde la GUI mediante el botón **Benchmarks**,
+cuyas pestañas exponen la suite de diagnóstico, el panel **Inteligencia · Velocidad ·
+Coste** y el panel **Benchmark de coste**; los comandos de la CLI construyen los
+mismos proyectos y escriben los mismos informes, con las ejecuciones alojadas
+condicionadas a consentimiento explícito y un límite de coste.
+
+### Ciclo de vida del catálogo firmado
+
+`pedacito models update-catalog` gestiona la instantánea del catálogo de modelos
+firmado de esquema v2 con una clave Ed25519 fijada. Las banderas del ciclo de
+vida eligen una operación (la ejecución heredada sin bandera refresca cuando está
+permitido y recurre a la instantánea firmada incluida sin degradar una instantánea
+activa verificada):
+
+- `--status` — solo lectura: revisión activa, esquema, número de entradas,
+  origen, fechas de efectividad/verificación/caducidad, pin, rutas de caché/LKG
+  y postura sin conexión.
+- `--check [--url URL]` — obtiene y verifica una actualización firmada sin
+  activarla; con `--offline`, `PEDACITO_OFFLINE=1` o
+  `auto_refresh_model_catalog = false`, informa sin conexión y no hace ninguna
+  llamada de red.
+- `--preview [--import FILE]` — imprime el diff validado sin escribir.
+- `--import FILE [--preview]` — verifica y activa atómicamente un paquete firmado
+  sin conexión (archivo temporal solo del propietario, fsync y reemplazo
+  atómico); `--preview` solo valida e imprime el diff.
+- `--pin REV` — fija una revisión conocida activa/incluida/last-known-good (o
+  `--pin none` para borrarla); los pines se aplican en la activación y el
+  rollback.
+- `--rollback` — restaura la instantánea firmada last-known-good respetando
+  cualquier pin.
+
+Cada paquete se comprueba con una firma Ed25519 válida de la clave fijada,
+esquema v2, una revisión monótona sin conflictos, caducidad, campos permitidos y
+límites de tamaño; los fallos dejan intactas las instantáneas activa y
+last-known-good. Una instantánea activa inválida o caducada recurre a
+last-known-good y luego a la instantánea firmada incluida. `--offline` garantiza
+cero egreso de red en todas las operaciones; `--json` emite resultados
+estructurados.
 
 ### Paquetes sin conexión (air-gapped)
 
@@ -1459,7 +1501,9 @@ Cuando una tarea interactiva necesita editar un archivo de configuración fuera 
   referenciadas dentro del sandbox del SO. Consulta [Seguridad y confianza](SECURITY.md).
 
 Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
-`/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
+`/auto! GOAL`, `/plan [GOAL]`, `/loop [MODE]` (alias `/bucle`; muestra el bucle activo
+y su justificación, o fija `auto|two_phase|interleaved|direct|micro_step|deep_refactor`
+para la sesión), `/consolidate` (`/compact`), `/profile [NAME]`,
 `/profiles`, `/model ID`, `/models [ID]`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
@@ -1631,9 +1675,12 @@ bloquean una ejecución.
 ### `debug-report`: un informe redactado y listo para compartir
 
 ```bash
-pedacito debug-report .                                  # Markdown por la salida estándar
-pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report .                                  # Markdown solo local por stdout (0 llamadas)
+pedacito debug-report . --local-only --out .pedacito/debug-report.md
 pedacito debug-report . --run SESSION_ID --json          # paquete e informe en JSON
+pedacito debug-report . --recheck-file edited.md --out .pedacito/report.md
+pedacito debug-report . --hosted-preview --max-cost 0.50 # carga útil exacta + token de un solo uso (0 llamadas)
+pedacito debug-report . --hosted-consent TOKEN --max-cost 0.50  # una llamada con consentimiento
 pdc debug-report .                                       # el mismo comando, con el nombre corto
 ```
 
@@ -1645,24 +1692,32 @@ la autopsia, los recuentos del plan y la cola del registro, redactada),
 **Hallazgos clasificados** (cada uno con su cita y evidencia), **Causas
 sospechosas: arnés frente a entorno** (un grupo sospechoso y próximas acciones)
 y **Extractos de evidencia redactados** (la evidencia tipada de la autopsia y
-los recuentos de redacción). El campo `model_status` indica qué diagnóstico
-obtuviste: `ok` (el modelo lo clasificó), `fallback` (el modelo falló o su
-respuesta no era válida, así que se usó el diagnóstico determinista) o
-`skipped` (`--no-model`).
+los recuentos de redacción). El campo `model_status` es `skipped` para el informe
+local por defecto, `ok` o `fallback` tras una llamada de diagnóstico alojada
+consumida, y `refused` cuando se rechaza una petición explícita de asistencia del
+modelo; `--no-model` sigue siendo un alias obsoleto de `--local-only`.
 
-El paquete determinista siempre se construye sin conexión. El diagnóstico del
-modelo se intenta salvo que uses `--no-model`, y usa el modelo que tengas
-configurado. Si ese modelo es un endpoint alojado, el paquete redactado se envía
-a él; usa `--no-model` para un informe totalmente sin conexión.
+El valor por defecto es solo local: **0 llamadas al modelo y 0 llamadas de
+red**. El paquete y el informe deterministas se construyen sin conexión; no se
+crea ningún cliente de modelo. La asistencia alojada es solo opt-in:
+`--hosted-preview --max-cost USD` imprime la carga útil redactada exacta y emite
+un token de consentimiento de un solo uso vinculado al hash de la carga útil y al
+límite finito (sigue siendo 0 llamadas). `--hosted-consent TOKEN --max-cost USD`
+consume ese token para una llamada de diagnóstico alojada; un token ausente,
+desajustado, caducado, reutilizado o con un límite distinto se rechaza con cero
+llamadas.
 
 La redacción se ejecuta en local antes de escribir nada. Enmascara claves API y
 tokens, los valores de las cabeceras HTTP `Authorization`, `Cookie` y
 `x-api-key`, los nombres de usuario del sistema (`<USER>`), los directorios de
 inicio (`<HOME>`) y las rutas del proyecto (`<PROJECT>`). Con `--out`, una ruta
 relativa debe quedarse dentro del proyecto, se espera `.md` (o `.json` con
-`--json`) y la escritura pasa por la barrera de archivos sensibles. El comando
-sale con `0` si escribe el informe, con `2` si se rechaza `--out` o su sufijo no
-es el esperado, y con `1` si la escritura falla.
+`--json`) y la escritura pasa por la barrera de archivos sensibles. Después de
+editar un informe a mano, `--recheck-file FILE` (alias `--recheck-edited`) aplica
+la misma compuerta de redacción sobre ese archivo antes de imprimir o guardar la
+salida limpiada, sin modificar el archivo de origen. El comando sale con `0` si
+escribe el informe, con `2` si se rechaza `--out` o su sufijo no es el esperado,
+y con `1` si la escritura falla.
 
 **Compartir es siempre manual.** El informe nunca contacta con GitHub ni con
 ningún otro servicio, y no se envía telemetría. Revisa el archivo antes de
@@ -1670,12 +1725,13 @@ compartirlo.
 
 En la GUI, el elemento **Proyecto ▾ → Informe de depuración…** (también desde el
 diálogo "¿Por qué falló?" y la tarjeta de fin del Informe de ejecución) abre el
-mismo informe en un modal. El aviso indica que está redactado en local y que no
-se envía nada automáticamente. La casilla **Incluir diagnóstico del modelo (usa
-el modelo activo)** viene marcada por defecto; desmárcala para un informe sin
-conexión y pulsa **Regenerar**. Una línea de estado muestra el estado del modelo
-y los recuentos de redacción. Usa **Copiar Markdown** para copiarlo, o **Guardar
-.md** para descargarlo. El modal escribe el texto solo con `textContent`.
+mismo informe local-first en un modal: construye el informe sin conexión (0
+llamadas al modelo/red) con el aviso de privacidad, vuelve a comprobar el texto
+actual (posiblemente editado) antes de cada copiar/guardar/exportar, y oculta la
+asistencia alojada en una sección separada de consentimiento explícito con vista
+previa de la carga útil, límite de coste, casilla de consentimiento y botón de
+envío de un solo uso. Usa **Copiar** para copiarlo, o **Guardar** para
+descargarlo. El modal escribe el texto solo con `textContent`.
 
 ### `sessions`: buscar, fijar, archivar y limpiar
 

@@ -661,7 +661,7 @@ key. `--match` is required, because hosted catalogues can hold hundreds of model
 pedacito models scan --url https://api.deepseek.com/v1 \
   --api-key-env DEEPSEEK_API_KEY --match 'deepseek-chat'
 pedacito models recommend           # offline hardware advice + specialist team suggestion
-pedacito models update-catalog      # opt-in refresh of models.dev + local family library
+pedacito models update-catalog      # signed v2 catalog: --status, --check, --preview, --import FILE, --pin REV, --rollback
 ```
 
 To measure a model again later, run `pedacito calibrate`. To measure every local
@@ -1406,7 +1406,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito models [--profile NAME] [--model ID]` | Show the active (or a named) profile's tuned numbers; `--json` prints them as JSON |
 | `pedacito models scan` | Find local servers or a hosted API, pick models, write profiles, measure them |
 | `pedacito models recommend [--vram-gb GB]` | Offline VRAM/RAM hardware model advice and local specialist team suggestion |
-| `pedacito models update-catalog` | Opt-in refresh of the `models.dev` catalog and local family library |
+| `pedacito models update-catalog [--status \| --check \| --preview \| --import FILE \| --pin REV \| --rollback] [--offline] [--json]` | Signed schema-v2 catalog lifecycle: status/check/preview, offline signed import, pin/rollback, Ed25519/schema/revision validation, atomic activation and last-known-good recovery; `--offline` makes zero network calls |
 | `pedacito calibrate` | Measure the model and save a model card that tunes defaults; `--all` walks every local profile (hosted models are refused) |
 | `pedacito profiles [--recommend]` | List profiles and their scores; suggest roles |
 | `pedacito how "..."` | Ask how to use Pedacito. No project needed |

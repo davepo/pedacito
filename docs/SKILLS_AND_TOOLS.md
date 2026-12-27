@@ -10,6 +10,7 @@ custom skills, named MCP servers, JSON hooks, and prompt overrides. Settings liv
 
 - [Bundled skills](#bundled-skills)
 - [Custom skills](#custom-skills)
+- [Tier and resource gating](#tier-and-resource-gating)
 - [Named MCP servers](#named-mcp-servers)
 - [Drop-in importers (`pdc import`)](#drop-in-importers-pdc-import)
 - [Curated MCP recipes (`pdc mcp add`)](#curated-mcp-recipes-pdc-mcp-add)
@@ -75,7 +76,8 @@ Optional `tiers:` frontmatter restricts a skill to certain model capability tier
 (`tiers: [tiny, small]`) or comma-separated names. Automatic selection skips a skill
 whose tiers exclude the active model tier, so 4B–9B models get concise procedural
 guardrails while larger/hosted models skip redundant scaffolding; a skill without
-`tiers:` applies to every tier, and an explicit `skill` load always works.
+`tiers:` applies to every tier, and an explicit `skill` load works unless the
+separate tier/resource gates below mark it `gated`.
 `pedacito tune --from-traces --tier TIER` generates such a tier-tagged skill from
 recorded trajectories (dry-run diff by default; `--apply` writes). See
 [USAGE.md](USAGE.md#model-adaptation-and-the-stratified-scorecard).
@@ -85,6 +87,45 @@ In the GUI open **Project ▾ → Skills library & creator…**, fill the form o
 trigger match, use **Use in next task** in that dialog or, in the TUI, `/skill NAME`. A pinned
 skill rides every task as `skill:NAME` until you run `/pin remove skill:NAME` or `/pin clear`.
 Details: [USAGE.md](USAGE.md#skills-catalog-on-demand-and-manual-injection).
+
+## Tier and resource gating
+
+Skills can declare deterministic tier/resource gates in frontmatter:
+`min_tier` (`tier1`, `tier2`, `tier3`), `min_context_tokens`, `min_vram_gb`,
+`min_tool_accuracy`, `min_edit_fidelity` and an optional `gate_reason`. The three
+coarse bands are Tier 1 (4B–9B / ≤16K context, compact procedural guardrails),
+Tier 2 (14B–35B / 32K–64K, multi-file/migration/review skills) and Tier 3
+(large/frontier / >64K, campaign orchestration and architecture audits). A
+compact variant can be supplied with `compact_body` or an in-body
+`<!-- compact -->` / `<!-- /compact -->` block.
+
+Each skill resolves to one gate state: `active` (full body), `compact` (the
+compact variant on Tier 1 or when compact skills are requested, unless disabled)
+or `gated` (excluded from the catalog and selection with **zero prompt tokens**;
+its body is never injected and pinning/loading it is refused until overridden).
+The state and its deterministic reason (for example `requires Tier 2 / >=32K
+ctx`) are shown everywhere: `pedacito skills list` prints `Active`, `Compact
+variant`, `Gated (reason)` or `Active (override)`; the TUI `/skills` list (alias
+`/habilidades`) shows the same status plus an indented reason and override hint;
+the GUI **Skills library & creator** browser shows matching badges and its filter
+also matches the reason text; `--json` exposes `state`, `variant`, `reason`,
+`required`, `observed` and `tokens: 0` for gated rows.
+
+To override a gate for one profile, persist it inside `[profiles.<name>]`
+without touching sibling profiles:
+
+```bash
+pedacito skills override NAME --enable [--profile NAME] [PROJECT]
+pedacito skills override NAME --clear  [--profile NAME] [PROJECT]
+```
+
+`--enable` records the skill in that profile's `skill_overrides` list and
+`--clear` removes it (the key is deleted when the list becomes empty); the
+active profile is used when `--profile` is omitted. Exactly one of `--enable` or
+`--clear` is required, and an unknown skill or profile exits `2`. In the TUI,
+`/skills override NAME` (or `/skills override NAME clear`; alias `/habilidades`)
+is a session-only override that never writes config; the GUI also offers
+session-only and per-profile override buttons.
 
 ## Named MCP servers
 

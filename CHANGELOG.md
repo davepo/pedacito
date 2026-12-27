@@ -2,6 +2,26 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.8 — 2026-12-27 (Prerelease)
+
+**v0.9.8** is a **prerelease candidate** landing adaptive execution loops and auto-selection, tiered skill gating, honest model rates and signed out-of-band model catalogs, real-world intelligence/speed/cost benchmarks, structured failure diagnosis with redacted bug reports and fresh-install polish, and Fast-Track dogfooding harness hardening — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
+
+### Highlights
+- **WP-9801 (Execution Loops & Auto-Selector):** direct, `micro_step` and `deep_refactor` loops; deterministic `execution_mode="auto"` selection with visible rationale; explicit `--loop` / `/loop` / GUI overrides; 4B edit-safety ratchet and dry-run/auto-fit messaging.
+- **WP-9802 (Skill Gates & Tiered Availability):** declarative Tier 1/2/3 skill/resource gates, compact variants, zero-token excluded gating, transparent status and session/profile override across CLI/TUI/GUI and all 7 locales.
+- **WP-9806A (Honest Model Rates & DeepSeek Pricing):** distinct DeepSeek Flash vs Pro pricing, persisted/resolved rates with provenance on both model cards and model profiles, strict-cap refusal of unverified host estimates, and visible rates across GUI/TUI/CLI EN/ES plus all 7 locales.
+- **WP-9806B (Signed Out-of-Band Model Catalog):** signed, schema-versioned catalog updates with status/check/preview/apply/pin/offline-import/rollback commands, atomic activation, last-known-good rollback, and zero local-only egress.
+- **WP-9803 (Real-World Intelligence, Speed & Cost Benchmark):** `pdc bench intelligence` and the GUI Benchmarks panel with Ability/Speed/Cost scorecards, an offline suite, strict hosted consent/cap enforcement, and sanitized exports.
+- **WP-9804 (Real-World vs Advertised Cost Benchmark):** `pdc bench cost` and the GUI Cost Benchmark view with Decimal `BillingLedger` reconciliation, token breakdown, cache-hit ratio and effective cost multiplier, plus strict over-cap refusal.
+- **WP-9805A/B (Structured Failure Diagnosis, Redacted Bug Reports, Fresh-Install Polish):** structured-only failure classification with zero default model calls and long-prose control, secret/private-path redaction with post-edit recheck, fixed `pdc doctor`/`config --init`/`ask` dry-run hints, 780x380 GUI and Desktop polish, and a hermetic local pytest wrapper.
+- **WP-9800 (Fast-Track Dogfooding Harness v0.9.8 Hardening):** §2F v0.9.8 deterministic/GPU/SH-Interactive cases, 3-point single-GPU OOM guard (zero auto-resume timers, scratch GPU lock + `/api/v1/health` empty-VRAM checks, Lemonade offline lock, 4B-only blind R13 boundary), first-paint DOM/non-blank PNG guarantees, and `cost_ledger.py`.
+
+### Qualification Status
+- **Prerelease candidate:** this entry records the v0.9.8 candidate before final qualification; Plan 11 full Fast-Track dogfooding qualification (Gate 0, Lanes B1–B3, Stage C GPU/Visual + blind R13-098-newuser, Stage D SH-Interactive) and owner approval are pending, and no final-release or publication claims are made.
+
+### Known Limits & Compatibility
+- v0.9.8 adds no breaking configuration changes on top of v0.9.7; existing v0.9.7 SQLite stores, event logs and traces load cleanly.
+
 ## v0.9.7 — 2026-12-25 (Prerelease)
 
 **v0.9.7** is a **prerelease candidate** landing explicit profile authority and policy binding, image probe and generation recovery, model-named onboarding and provider updates, watchdog/event/transcript hygiene, session organization across CLI/TUI/GUI, license and docs hygiene, and the Fast-Track dogfooding harness — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.

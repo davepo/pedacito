@@ -132,9 +132,13 @@ dependencies, so it works offline. It runs the same engine as the commands.
   `localhost:<port>` loopback bridging). See [Safety and trust](SECURITY.md).
 - **Settings** edits your profiles, every setting, the Auto-Tune wizard, named
   MCP servers, and the raw config file, without deleting your comments.
-- **Benchmarks** runs the eight diagnostic projects (including `sqlite_ledger_cli`
-  and `canvas_3d_viewer`) against any profile. The pelican SVG result is drawn
-  inline in its scorecard.
+- **Benchmarks** opens the Model Benchmark Runner with three panels: the
+  eight-project diagnostic suite (including `sqlite_ledger_cli` and
+  `canvas_3d_viewer`, with the pelican SVG drawn inline), the
+  **Intelligence · Speed · Cost** panel (offline curated suite, hosted consent +
+  hard cost cap, sanitized JSON/Markdown exports), and the **Cost Benchmark**
+  panel (real-world vs. advertised cost, hidden drivers, cache-hit ratio and
+  JSON/CSV exports).
 - **Project ▾** holds project actions: **Rename symbol…** renames an identifier
   across the project with no model call, and shows the per-file diffs before it
   writes. **Calibrate All Local Models…** measures every local profile in turn
@@ -198,25 +202,25 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito models pack export\|import\|list [NAME_OR_FILE] [--pack-profile NAME] [--out FILE] [--apply] [--json]` | Portable model profile packs: `export` writes chosen profiles (and their calibration cards) with credentials stripped; `import` previews a pack and writes only with `--apply`; `list` shows the packs in your user model-pack folder. See [Model pack export and import](#model-pack-export-and-import) |
 | `pedacito models refresh` | Refresh the cached models.dev catalog (hosted context windows and prices) now; a failed fetch keeps the old cache |
 | `pedacito models recommend [--json]` | Recommend a model/runtime for the detected hardware (VRAM, RAM, disk) with reasons, then offer to configure it; offline, no model call |
-| `pedacito models update-catalog [--json]` | Force a refresh of the hosted models.dev catalog cache (context windows and prices); a failed fetch keeps the old cache |
-| `pedacito config --check` | Test the connection and generation. `--doctor` also probes structured output and reports the resolved project environment. `--setup` runs first-time setup; `--upgrade [--dry-run]` adds newly documented options to your file; `--keys` lists, tests and deletes named credential slots |
+| `pedacito models update-catalog [--status \| --check \| --preview \| --import FILE \| --pin REV \| --rollback] [--offline] [--url URL] [--json]` | Manage the signed schema-v2 model catalog: `--status` shows the active revision/source/dates/pin/cache paths, `--check` checks for a signed update without activating it, `--preview` prints a diff, `--import FILE` verifies and atomically activates an offline signed bundle (with `--preview`, validates without activating), `--pin REV` pins a known active/bundled/LKG revision (`--pin none` clears it), and `--rollback` restores the last-known-good snapshot. Ed25519 signature, schema, monotonic revision and expiry checks apply; pinned/LKG and signed snapshots are protected from unsigned overwrites. `--offline` (and `--check` when offline/disabled) makes zero network calls; see [Signed model catalog lifecycle](#signed-model-catalog-lifecycle) |
+| `pedacito config [--check \| --doctor \| --setup \| --init [--path FILE] [--force] \| --reference [--path FILE] \| --resolved [--profile NAME] \| --upgrade [--dry-run] \| --keys]` | Show resolved settings and origins. `--check` tests the connection and generation; `--doctor` also probes structured output and reports the resolved project environment; `--setup` runs first-time setup; `--init` writes a starter config (`--path FILE` chooses the target, `--force` overwrites an existing file); `--reference` prints or (with `--path`) writes the full annotated config template; `--resolved` shows post-auto-fit budgets and which values came from explicit config vs the model card (use with `--profile NAME`); `--upgrade [--dry-run]` adds newly documented options to your file; `--keys` lists, tests and deletes named credential slots |
 | `pedacito doctor [PROJECT] [--bundle [OUT_ZIP]] [--fix [--dry-run]]` | Alias of `pedacito config --doctor`: model/structured-output probes plus the sandbox, detected test command and offline-resolved environment (interpreter, PATH, package manager, evidence). Detection never runs an environment manager. `--bundle` writes a deterministic, redacted diagnostic ZIP and exits without connecting; no source, `.env` or raw secret is included. `--fix` inspects and safely repairs common broken states (stale context pins, corrupt model cards, orphaned `run.lock`, missing `.git/info/exclude`, plaintext `api_key`); `--dry-run` prints the repair plan without changing anything |
 | `pedacito calibrate` | Measure the active model (or `--all` local profiles) across specialty probes (`coding_logic`, `frontend_ui`, `3d_graphics_svg`, `general_use`, plus SQL, math, translation, testing and planning), emit small-context warnings when needed, and save a model card that tunes defaults. Hosted models are refused |
 | `pedacito profiles [--recommend]` | List profiles with their scores, and suggest role routing |
 | `pedacito profile [--show\|--run\|--reset]` | Show the hardware snapshot, last speed probe and active auto-tune; `--run` forces one probe, `--reset` drops cached measurements |
-| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, or `--persona NAME` ([personas](#personas)). `pdc ask "fix the bug"` (positional prompt) and `echo "fix the bug" \| pdc ask` (piped stdin) work too; `-p`/`--print` prints only the answer on stdout for scripting |
+| `pedacito ask PROJ -t "..."` | Run one task. Dry run by default. Add `--review`, `--apply`, `--plan`, `--refine`, `--continue` (resume the newest ask session), `--jsonl`, `--json`, `--persona NAME` ([personas](#personas)), or `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` to run an explicit execution loop and print its selection rationale. `pdc ask "fix the bug"` (positional prompt) and `echo "fix the bug" \| pdc ask` (piped stdin) work too; `-p`/`--print` prints only the answer on stdout for scripting |
 | `pedacito explain PROJ -q "..."` | Answer a question about the code. Never edits |
-| `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task |
-| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--json` prints one summary object |
+| `pedacito auto PROJ -t "..."` | Turn a goal into a checklist, then implement it task by task. `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` overrides the execution loop for this run and prints the selected loop and rationale |
+| `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, with deterministic gates and an optional scout/verifier check, bounded by `--max-iterations` (default 10), `--max-cost` and `--max-minutes` (default 30). `--verify CMD` runs after each iteration; `--no-verifier` skips the model check; `--loop {auto,two_phase,interleaved,direct,micro_step,deep_refactor}` overrides the execution loop for this run; `--json` prints one summary object |
 | `pedacito plan --check [PLAN] [PROJECT]` | Validate a checklist against the index before an Auto or Complex run; `--impact` previews callers and tests. Exit 0 clean/warnings, 1 definite errors, 2 invalid. `pedacito plan --init [PROJECT]` writes a starter `PLAN.md` (refuses to overwrite without `--force`), and a missing checklist hints at both `--plan FILE` and `--init`. `--clear` archives and removes the active `PLAN.md`; `--purge`/`--delete` removes it without archiving |
 | `pedacito autopsy --last [PROJECT]` | Classify why the last run failed, from its recorded typed events; read-only, no model call. Exit 0 always |
-| `pedacito debug-report [PROJECT]` | Write a standardized, redacted Debug Report for sharing by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`). Nothing is uploaded; see [`debug-report`](#debug-report-a-shareable-redacted-report) |
+| `pedacito debug-report [PROJECT] [--run ID] [--out FILE] [--local-only] [--no-model] [--recheck-file FILE] [--hosted-preview] [--hosted-consent TOKEN] [--max-cost USD] [--json]` | Write a standardized, redacted Debug Report for sharing by hand. Local-only by default with 0 model/network calls; `--no-model` is a deprecated alias for `--local-only`. `--recheck-file FILE` (alias `--recheck-edited`) re-runs the redaction gate on a user-edited report without modifying the source; `--hosted-preview` prints the exact redacted hosted payload and a one-use consent token (0 calls), and `--hosted-consent TOKEN` with a finite `--max-cost > 0` makes one consent-gated hosted diagnostic call. Nothing is uploaded; see [`debug-report`](#debug-report-a-shareable-redacted-report) |
 | `pedacito tools [PROJECT] [--task TEXT]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; read-only. `--allow-tool NAME` on `ask`/`auto` restores one pruned tool for that task only |
 | `pedacito evidence impact\|failure\|completion\|recipes [TARGET] [--json]` | Offline, model-free bounded cited evidence primitives: `impact` traces definitions, callers and affected tests; `failure` extracts sanitized failure classes from a log; `completion` checks requirements against the diff; `recipes` lists, shows, selects or renders read-only evidence recipes |
 | `pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]` | Show a run's prompt budget and provenance: section order, token counts, counting method, hashes and dispositions. `--compare` diffs ids/hashes/counts against an earlier run; never prompt text |
 | `pedacito new DIR -t "..."` | Start a project from scratch |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Interactive session that keeps the index warm; resume the newest or a matching SessionStore session. (`--rpc` turns the session into a machine protocol; `--persona` applies a [persona](#personas)) |
-| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, and `/goal` are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
+| `pedacito tui PROJ` | Split-screen terminal UI: transcript, live activity/plan sidebar, and a Context Meter / token burn / tok/s telemetry footer. `Shift+Tab` toggles Plan Mode; `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan`, `/goal`, and `/loop` (shows or pins the execution loop) are available; `--headless` is scriptable; `--screen-reader` gives linear output for screen readers ([details](#screen-reader-mode)) |
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|restart\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
@@ -260,6 +264,8 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito parsers prefetch [--languages ...]` | Pre-warm the tree-sitter grammars for offline or air-gapped use and report ok or failed per language |
 | `pedacito eval` | Score the harness on fixture repositories. Use `--baseline` as a regression gate |
 | `pedacito bench [BENCHMARK\|all]` | Run the eight-project diagnostic benchmark suite (including `sqlite_ledger_cli` and `canvas_3d_viewer`) and hidden holdout rubric. `--list` and `--recent` need no model; `--json` and `--strict` fit CI; `--scorecard [--out FILE] [--tiers LIST] [--languages LIST] [--dry-run]` measures the stratified multi-language scorecard |
+| `pedacito bench intelligence [--tasks ID ...] [--max-cost USD] [--allow-hosted] [--export FILE] [--json] [--profile NAME] [--list]` | Real-world Intelligence, Speed & Cost benchmark: six curated tasks through the real tool loop with Ability/Speed/Cost scorecards. Local/loopback profiles run fully offline and deterministically; `--tasks` selects ids (comma or space separated, repeatable; default all six) and `--export FILE` writes a sanitized `.json` or `.md` report. Hosted profiles require explicit `--allow-hosted` plus a finite `--max-cost > 0`; without both the run is refused cleanly (exit 2, zero calls) |
+| `pedacito bench cost [--fixture NAME ...] [--format text\|json\|csv] [--export FILE] [--max-cost USD] [--allow-hosted] [--profile NAME]` | Real-world vs advertised cost benchmark: replays deterministic recorded/loopback fixtures (`clean_control`, `cache_read_dominance`, `reasoning_inflation`, or a recorded JSON fixture path; default `all`) with zero provider sends by default. Reports Decimal `BillingLedger` reconciliation, token breakdown, cache-hit ratio, effective cost multiplier and hidden drivers; `--format` selects text/json/csv and `--export FILE` writes a sanitized report. Hosted profiles require explicit `--allow-hosted` plus finite `--max-cost > 0` and refuse over-cap runs with zero sends |
 | `pedacito bench compare BASELINE CURRENT` | Gate two eval scorecards written by `pedacito eval --scorecard`: exit 0 pass, 1 regression, 2 invalid or incomparable. Needs no model; `--max-prompt-growth` defaults to 0, and `--strict` (or `--tolerance 0`) gates any pass-rate drop |
 | `pedacito bench submit (--from-run FILE \| --import-harness NAME FILE) [--out FILE] [--table] [--json]` | Build, validate, redact and write an open leaderboard submission (`pass@1`, first-apply-clean, tokens per solved task, wall clock, KV-cache hit and peak VRAM) with its model, quantization, GPU and harness provenance. `--import-harness` adapts `aider`, `opencode`, `claude-code` or `generic` JSON; `--table` renders a cross-harness comparison without writing. Fully offline |
 | `pedacito tune [PROJECT] --from-traces [--optimize] [--apply] [--tier TIER] [--min-delta FLOAT] [--json]` | Offline trajectory insights plus an eval-gated skill/prompt diff: dry-run by default, `--apply` writes, only `.md`/`.txt` under `.pedacito/skills/` or `.pedacito/prompts/` (never `.py`) |
@@ -272,8 +278,37 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
 | `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list\|status\|login\|logout\|restart\|remove\|test\|probe` manages named MCP servers (`remove NAME` deletes a table, `test`/`probe NAME` probes tools), `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
 
-Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
-command builds the same projects and writes the same reports.
+Benchmarks also run from the GUI through the **Benchmarks** button, whose tabs
+expose the diagnostic suite, the **Intelligence · Speed · Cost** panel and the
+**Cost Benchmark** panel; the CLI commands build the same projects and write the
+same reports, with hosted runs gated by explicit consent and a cost cap.
+
+### Signed model catalog lifecycle
+
+`pedacito models update-catalog` manages the signed schema-v2 model catalog
+snapshot with a pinned Ed25519 key. Lifecycle flags select one operation (the
+legacy no-flag run refreshes when allowed and falls back to the bundled signed
+snapshot without downgrading a verified active snapshot):
+
+- `--status` — read-only: active revision, schema, entry count, source,
+  effective/verified/expiry dates, pin, cache/LKG paths and offline posture.
+- `--check [--url URL]` — fetch and verify a signed update without activating
+  it; with `--offline`, `PEDACITO_OFFLINE=1` or `auto_refresh_model_catalog =
+  false`, it reports offline and makes zero network calls.
+- `--preview [--import FILE]` — print the validated diff without writing.
+- `--import FILE [--preview]` — verify and atomically activate an offline signed
+  bundle (owner-only temp file, fsync and atomic replace); `--preview` only
+  validates and prints the diff.
+- `--pin REV` — pin a known active/bundled/last-known-good revision (or
+  `--pin none` to clear); pins are enforced on activation and rollback.
+- `--rollback` — restore the last-known-good signed snapshot, respecting any pin.
+
+Every bundle is checked for a valid Ed25519 signature with the pinned key,
+schema v2, a monotonic conflict-free revision, expiry, allowlisted fields and
+size limits; failures leave the active and last-known-good snapshots untouched.
+An invalid or expired active snapshot falls back to last-known-good and then the
+bundled signed snapshot. `--offline` guarantees zero network egress for every
+operation; `--json` emits structured results.
 
 ### Air-gapped offline bundles
 
@@ -1426,7 +1461,9 @@ When an interactive task needs to update a host-app config file outside the proj
   [Safety and trust](SECURITY.md).
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
-`/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
+`/auto! GOAL`, `/plan [GOAL]`, `/loop [MODE]` (alias `/bucle`; shows the active loop
+and rationale, or pins `auto|two_phase|interleaved|direct|micro_step|deep_refactor`
+for the session), `/consolidate` (`/compact`), `/profile [NAME]`,
 `/profiles`, `/model ID`, `/models [ID]`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
@@ -1592,9 +1629,12 @@ Auto and Complex stop only on `1` or `2`; warnings do not block a run.
 ### `debug-report`: a shareable, redacted report
 
 ```bash
-pedacito debug-report .                                  # Markdown on stdout
-pedacito debug-report . --no-model --out .pedacito/debug-report.md
+pedacito debug-report .                                  # local-only Markdown on stdout (0 calls)
+pedacito debug-report . --local-only --out .pedacito/debug-report.md
 pedacito debug-report . --run SESSION_ID --json          # packet and report as JSON
+pedacito debug-report . --recheck-file edited.md --out .pedacito/report.md
+pedacito debug-report . --hosted-preview --max-cost 0.50 # exact payload + one-use token (0 calls)
+pedacito debug-report . --hosted-consent TOKEN --max-cost 0.50  # one consent-gated call
 pdc debug-report .                                       # the same command, short name
 ```
 
@@ -1605,34 +1645,41 @@ autopsy category, the plan counts and the redacted log tail), **Classified
 Findings** (each with its citation and evidence), **Suspected Harness vs.
 Environment Causes** (a suspected bucket and next actions), and **Redacted
 Evidence Excerpts** (the typed autopsy evidence plus redaction counts). The
-`model_status` field says which diagnosis you got: `ok` (the model
-classified it), `fallback` (the model failed or its answer was malformed, so
-the deterministic diagnosis was used) or `skipped` (`--no-model`).
+`model_status` field is `skipped` for the default local report, `ok` or
+`fallback` for a consumed hosted diagnostic call, and `refused` when an
+explicit model-assist request is rejected; `--no-model` remains a deprecated
+alias for `--local-only`.
 
-The deterministic packet is always built offline. A model diagnosis is
-attempted unless you pass `--no-model`, and it uses the model you have
-configured. If that model is a hosted endpoint, the redacted packet is sent to
-it; use `--no-model` for a fully offline report.
+The default is local-only: **0 model calls and 0 network calls**. The
+deterministic packet and report are built offline; no model client is created.
+Hosted assistance is opt-in only: `--hosted-preview --max-cost USD` prints the
+exact redacted payload and issues a one-use consent token bound to the payload
+hash and finite cap (still 0 calls). `--hosted-consent TOKEN --max-cost USD`
+consumes that token for one hosted diagnostic call; a missing, mismatched,
+expired, reused or wrong-cap token is refused with zero calls.
 
 Redaction runs locally before anything is written. It masks API keys and
 tokens, HTTP `Authorization`, `Cookie` and `x-api-key` header values, OS
 usernames (`<USER>`), home directories (`<HOME>`) and project paths
 (`<PROJECT>`). Keep the report readable with `--out`: a relative path must
 stay inside the project, `.md` is expected (`.json` with `--json`), and the
-write passes the sensitive-file gate. The command exits `0` on success, `2`
-when `--out` is refused or has the wrong suffix, and `1` when the write fails.
+write passes the sensitive-file gate. After you hand-edit a report,
+`--recheck-file FILE` (alias `--recheck-edited`) runs the same redaction gate
+over that file before printing or saving the cleaned output, without modifying
+the source file. The command exits `0` on success, `2` when `--out` is refused
+or has the wrong suffix, and `1` when the write fails.
 
 **Sharing is always manual.** The report never contacts GitHub or any other
 service, and no telemetry is sent. Review the file before you share it.
 
 In the GUI, the **Project ▾ → Debug Report…** item (also reachable from the
 "Why did this fail?" dialog and the Run Report finish card) opens the same
-report in a modal. The banner states that it is redacted locally and that
-nothing is sent automatically. The **Include model diagnosis (uses active
-model)** box is on by default; untick it for an offline report, then choose
-**Regenerate**. A status line shows the model status and the redaction counts.
-Use **Copy Markdown** to copy it, or **Save .md** to download it. The modal
-writes the text with `textContent` only.
+local-first report in a modal: it builds the offline report (0 model/network
+calls) with the privacy banner, rechecks the current (possibly edited) text
+before every copy/save/export, and hides hosted assistance in a separate
+explicit-consent section with a payload preview, max-cost cap, consent
+checkbox and one-use send button. Use **Copy** to copy it, or **Save** to
+download it. The modal writes the text with `textContent` only.
 
 ### `sessions`: find, pin, archive and clean up
 

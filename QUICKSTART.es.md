@@ -661,7 +661,7 @@ clave. `--match` es obligatorio, porque los catálogos alojados pueden contener 
 pedacito models scan --url https://api.deepseek.com/v1 \
   --api-key-env DEEPSEEK_API_KEY --match 'deepseek-chat'
 pedacito models recommend           # consejos de hardware sin conexión + equipo especialista sugerido
-pedacito models update-catalog      # actualización opcional de models.dev + biblioteca de familias
+pedacito models update-catalog      # catálogo firmado v2: --status, --check, --preview, --import FILE, --pin REV, --rollback
 ```
 
 Para medir un modelo de nuevo más tarde, ejecuta `pedacito calibrate`. Para medir cada perfil
@@ -1409,7 +1409,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito models [--profile NAME] [--model ID]` | Muestra los números ajustados del perfil activo (o de uno indicado); `--json` los imprime como JSON |
 | `pedacito models scan` | Encuentra servidores locales o una API alojada, elige modelos, escribe perfiles y los mide |
 | `pedacito models recommend [--vram-gb GB]` | Consejos sin conexión de modelos según VRAM/RAM y sugerencia de equipo especialista local |
-| `pedacito models update-catalog` | Actualización opcional del catálogo `models.dev` y la biblioteca local de familias |
+| `pedacito models update-catalog [--status \| --check \| --preview \| --import FILE \| --pin REV \| --rollback] [--offline] [--json]` | Ciclo de vida del catálogo firmado de esquema v2: status/check/preview, importación firmada sin conexión, pin/rollback, validación Ed25519/esquema/revisión, activación atómica y recuperación last-known-good; `--offline` no hace ninguna llamada de red |
 | `pedacito calibrate` | Mide el modelo y guarda una tarjeta de modelo que ajusta los valores por defecto; `--all` recorre cada perfil local (los modelos alojados se rechazan) |
 | `pedacito profiles [--recommend]` | Lista los perfiles y sus puntuaciones; sugiere roles |
 | `pedacito how "..."` | Pregunta cómo usar Pedacito. No se necesita proyecto |

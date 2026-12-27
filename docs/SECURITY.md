@@ -1170,10 +1170,14 @@ in a daemon URL.
   opens a background channel, or sends telemetry, and no network request is made for the
   report. The GUI modal offers only **Copy Markdown** and **Save .md**, and both are
   manual. Review the report before you paste it into an issue, chat or email.
-- The model diagnosis is the one step that can leave the machine: it sends the already
-  redacted packet to the model you configured, which may be a hosted endpoint. Turn it off
-  with `--no-model`, or untick "Include model diagnosis" in the modal, for a fully offline
-  report. A model failure falls back to the deterministic diagnosis.
+- **Local-only by default; hosted assistance is explicit opt-in.** `pedacito debug-report`
+  makes 0 model and 0 network calls by default (`--local-only`; `--no-model` is a deprecated
+  alias). A model diagnosis only sends the already redacted packet after
+  `--hosted-preview --max-cost USD` shows the exact payload and issues a one-use consent
+  token, then `--hosted-consent TOKEN --max-cost USD` consumes it for one call; missing,
+  mismatched, expired or reused tokens are refused with zero calls. A model failure falls
+  back to the deterministic diagnosis; the GUI exposes the same preview/consent/cap flow in
+  its separate hosted section.
 - `--out` follows the same containment as other writes. A relative path must stay inside
   the project, the suffix must be `.md` (or `.json` with `--json`), and the write passes
   the sensitive-file gate. The GUI route is loopback-only and refuses a foreign `Origin`.

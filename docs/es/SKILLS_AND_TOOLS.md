@@ -10,6 +10,7 @@ las skills personalizadas, los servidores MCP con nombre, los hooks JSON y la so
 
 - [Skills incluidas](#skills-incluidas)
 - [Skills personalizadas](#skills-personalizadas)
+- [Bloqueo por nivel y recursos](#bloqueo-por-nivel-y-recursos)
 - [Servidores MCP con nombre](#servidores-mcp-con-nombre)
 - [Importadores drop-in (`pdc import`)](#importadores-drop-in-pdc-import)
 - [Recetas MCP seleccionadas (`pdc mcp add`)](#recetas-mcp-seleccionadas-pdc-mcp-add)
@@ -75,7 +76,8 @@ El frontmatter opcional `tiers:` restringe una skill a ciertos niveles de capaci
 (`tiers: [tiny, small]`) o nombres separados por comas. La selección automática omite una skill
 cuyos niveles excluyen el nivel del modelo activo, así los modelos de 4B–9B reciben guardrails
 procedimentales concisos mientras los mayores/alojados omiten andamiaje redundante; una skill sin
-`tiers:` se aplica a todos los niveles, y una carga explícita con `skill` siempre funciona.
+`tiers:` se aplica a todos los niveles, y una carga explícita con `skill` funciona
+salvo que las compuertas separadas de nivel/recursos siguientes la marquen como `gated`.
 `pedacito tune --from-traces --tier TIER` genera una skill etiquetada por nivel a partir de
 trayectorias registradas (diff de simulacro por defecto; `--apply` escribe). Consulta
 [USAGE.md](USAGE.md#adaptación-de-modelos-y-el-scorecard-estratificado).
@@ -85,6 +87,47 @@ En la GUI abre **Proyecto ▾ → Biblioteca y creador de habilidades…**, comp
 coincidencia de disparador, usa **Use in next task** en ese diálogo o, en la TUI, `/skill NAME`. Una skill
 fijada acompaña a cada tarea como `skill:NAME` hasta que ejecutes `/pin remove skill:NAME` o `/pin clear`.
 Detalles: [USAGE.md](USAGE.md#skills-catálogo-bajo-demanda-e-inyección-manual).
+
+## Bloqueo por nivel y recursos
+
+Las skills pueden declarar compuertas deterministas de nivel/recursos en el
+frontmatter: `min_tier` (`tier1`, `tier2`, `tier3`), `min_context_tokens`,
+`min_vram_gb`, `min_tool_accuracy`, `min_edit_fidelity` y un `gate_reason`
+opcional. Las tres bandas generales son Tier 1 (4B–9B / ≤16K de contexto,
+guardrails procedimentales compactos), Tier 2 (14B–35B / 32K–64K, skills de
+varios archivos/migración/revisión) y Tier 3 (grandes/frontera / >64K,
+orquestación de campañas y auditorías de arquitectura). Se puede aportar una
+variante compacta con `compact_body` o un bloque `<!-- compact -->` /
+`<!-- /compact -->` dentro del cuerpo.
+
+Cada skill se resuelve a un estado de compuerta: `active` (cuerpo completo),
+`compact` (la variante compacta en Tier 1 o cuando se piden skills compactas,
+salvo que se desactive) o `gated` (excluida del catálogo y la selección con
+**cero tokens de prompt**; su cuerpo nunca se inyecta y fijarla/cargarla se
+rechaza hasta que se anule la compuerta). El estado y su motivo determinista (por
+ejemplo `requires Tier 2 / >=32K ctx`) se muestran en todas partes:
+`pedacito skills list` imprime `Active`, `Compact variant`, `Gated (reason)` o
+`Active (override)`; la lista `/skills` de la TUI (alias `/habilidades`) muestra
+el mismo estado más el motivo sangrado y la pista de override; el navegador
+**Skills library & creator** de la GUI muestra insignias equivalentes y su filtro
+también coincide con el texto del motivo; `--json` expone `state`, `variant`,
+`reason`, `required`, `observed` y `tokens: 0` en filas bloqueadas.
+
+Para anular una compuerta en un perfil, persístela dentro de
+`[profiles.<name>]` sin tocar perfiles hermanos:
+
+```bash
+pedacito skills override NAME --enable [--profile NAME] [PROJECT]
+pedacito skills override NAME --clear  [--profile NAME] [PROJECT]
+```
+
+`--enable` registra la skill en la lista `skill_overrides` de ese perfil y
+`--clear` la elimina (la clave se borra cuando la lista queda vacía); se usa el
+perfil activo si se omite `--profile`. Se exige exactamente uno de `--enable` o
+`--clear`, y una skill o perfil desconocido sale con `2`. En la TUI,
+`/skills override NAME` (o `/skills override NAME clear`; alias `/habilidades`)
+es un override solo de sesión que nunca escribe la configuración; la GUI ofrece
+además botones de override solo de sesión y por perfil.
 
 ## Servidores MCP con nombre
 

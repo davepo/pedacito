@@ -67,6 +67,23 @@ La evidencia de uso y coste de solo lectura vive en `pedacito usage`, y la
 cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 `pedacito cutover`.
 
+## Novedades en 0.9.8
+
+- **Bucles de ejecución y autoselector (WP-9801):** Bucles `direct`, `micro_step` y `deep_refactor`, selección determinista de `execution_mode="auto"` con justificación visible, anulaciones explícitas con `--loop` / `/loop` / GUI y trinquete de seguridad de edición para 4B con mensajes de dry-run/auto-fit.
+- **Compuertas de skills y disponibilidad por niveles (WP-9802):** Compuertas declarativas de skills/recursos de Nivel 1/2/3, variantes compactas, exclusión con cero tokens, estado transparente y anulación por sesión/perfil en CLI, TUI y GUI y en los 7 idiomas.
+- **Tarifas honestas y precios de DeepSeek (WP-9806A):** Precios distintos para DeepSeek Flash vs Pro, tarifas persistidas/resueltas con procedencia tanto en tarjetas de modelo como en perfiles de modelo, rechazo por límite estricto de estimaciones de host no verificadas y tarifas visibles en GUI/TUI/CLI EN/ES y en los 7 idiomas.
+- **Catálogo de modelos firmado fuera de banda (WP-9806B):** Actualizaciones de catálogo firmadas y versionadas por esquema con status/check/preview/apply/pin/offline-import/rollback, activación atómica, reversión al último estado conocido bueno y cero egreso en operaciones solo locales.
+- **Benchmark real de inteligencia, velocidad y coste (WP-9803):** `pdc bench intelligence` y el panel Benchmarks de la GUI con tarjetas de puntuación Ability/Speed/Cost, suite sin conexión, consentimiento/límite estricto para servicios alojados y exportaciones saneadas.
+- **Benchmark de coste real frente al anunciado (WP-9804):** `pdc bench cost` y la vista Cost Benchmark de la GUI con conciliación Decimal `BillingLedger`, desglose de tokens, proporción de aciertos de caché, multiplicador de coste efectivo y rechazo estricto al superar el límite.
+- **Diagnóstico estructurado de fallos, informes de error redactados y pulido de instalación limpia (WP-9805A/B):** Clasificación de fallos solo estructurada con cero llamadas predeterminadas al modelo y control de prosa larga, redacción de secretos/rutas privadas con reverificación tras editar, corrección de pistas dry-run de `pdc doctor`/`config --init`/`ask`, pulido de GUI y escritorio a 780x380 y envoltorio local hermético de pytest.
+- **Endurecimiento del arnés Fast-Track de dogfooding (WP-9800):** Casos §2F v0.9.8 deterministas/GPU/SH-Interactive, guardia triple contra OOM en GPU única (cero temporizadores de autorreanudación, bloqueo de GPU de borrador + comprobaciones de VRAM vacía en `/api/v1/health`, bloqueo sin conexión de Lemonade, frontera R13 ciega solo para 4B), garantías de primer pintado DOM/PNG no en blanco y `cost_ledger.py`.
+- **Estado de versión preliminar:** Este es un candidato de versión preliminar; la cualificación de dogfooding del Plan 11 y la aprobación del propietario siguen pendientes. Consulta el registro de cambios para ver las notas completas y los límites conocidos.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.7)</summary>
+
 ## Novedades en 0.9.7
 
 - **Vinculación de políticas y despacho alojado (WP-9701):** Autoridad explícita de perfiles, integridad de vinculación del cliente, no filtración de proveedores y consistencia de nivel alojado, con UX de fallo previo al despacho e indicador de política visible.
@@ -79,9 +96,6 @@ cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 - **Estado de versión preliminar:** Este es un candidato de versión preliminar; la cualificación final de dogfooding del Plan 09 y la aprobación del propietario siguen pendientes. Consulta el registro de cambios para ver las notas completas y los límites conocidos.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.6)</summary>
 
 ## Novedades en 0.9.6
 

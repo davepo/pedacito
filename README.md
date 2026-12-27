@@ -66,6 +66,23 @@ Client Protocol for editors and agent hosts.
 Read-only usage and cost evidence lives in `pedacito usage`, and the
 owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 
+## What's new in 0.9.8
+
+- **Execution loops & auto-selector (WP-9801):** `direct`, `micro_step` and `deep_refactor` loops, deterministic `execution_mode="auto"` selection with visible rationale, explicit `--loop` / `/loop` / GUI overrides, and a 4B edit-safety ratchet with dry-run/auto-fit messaging.
+- **Skill gates & tiered availability (WP-9802):** Declarative Tier 1/2/3 skill/resource gates, compact variants, zero-token excluded gating, transparent status, and session/profile overrides across CLI/TUI/GUI and all 7 locales.
+- **Honest model rates & DeepSeek pricing (WP-9806A):** Distinct DeepSeek Flash vs Pro pricing, persisted/resolved rates with provenance on model cards and model profiles, strict-cap refusal of unverified host estimates, and visible rates across GUI/TUI/CLI EN/ES plus 7 locales.
+- **Signed out-of-band model catalog (WP-9806B):** Signed, schema-versioned catalog updates with status/check/preview/apply/pin/offline-import/rollback, atomic activation, last-known-good rollback, and zero local-only egress.
+- **Real-world intelligence, speed & cost benchmark (WP-9803):** `pdc bench intelligence` and the GUI Benchmarks panel with Ability/Speed/Cost scorecards, an offline suite, strict hosted consent/cap, and sanitized exports.
+- **Real-world vs advertised cost benchmark (WP-9804):** `pdc bench cost` and the GUI Cost Benchmark view with Decimal `BillingLedger` reconciliation, token breakdown, cache-hit ratio, effective cost multiplier, and strict over-cap refusal.
+- **Structured failure diagnosis, redacted bug reports & fresh-install polish (WP-9805A/B):** Structured-only failure classification with zero default model calls and long-prose control, secret/private-path redaction with post-edit recheck, fixed `pdc doctor`/`config --init`/`ask` dry-run hints, 780x380 GUI and Desktop polish, and a hermetic local pytest wrapper.
+- **Fast-Track dogfooding harness hardening (WP-9800):** §2F v0.9.8 deterministic/GPU/SH-Interactive cases, 3-point single-GPU OOM guard (zero auto-resume timers, scratch GPU lock + `/api/v1/health` empty-VRAM checks, Lemonade offline lock, 4B-only blind R13 boundary), first-paint DOM/non-blank PNG guarantees, and `cost_ledger.py`.
+- **Prerelease status:** This is a prerelease candidate; Plan 11 dogfooding qualification and owner approval are pending. See the changelog for complete notes and known limits.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.7)</summary>
+
 ## What's new in 0.9.7
 
 - **Policy binding & hosted dispatch (WP-9701):** Explicit profile authority, client binding integrity, provider non-leakage, and hosted-tier consistency, with pre-dispatch failure UX and a visible policy indicator.
@@ -78,9 +95,6 @@ owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 - **Prerelease status:** This is a prerelease candidate; final Plan 09 dogfooding qualification and owner approval are pending. See the changelog for complete notes and known limits.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.6)</summary>
 
 ## What's new in 0.9.6
 

@@ -1196,10 +1196,14 @@ colocarlos en una URL del daemon.
   no genera ninguna petición de red. El modal de la GUI solo ofrece **Copiar Markdown** y
   **Guardar .md**, y ambos son manuales. Revisa el informe antes de pegarlo en una
   incidencia, un chat o un correo.
-- El diagnóstico del modelo es el único paso que puede salir de la máquina: envía el paquete
-  ya redactado al modelo que tengas configurado, que puede ser un endpoint alojado. Desactívalo
-  con `--no-model`, o desmarca "Incluir diagnóstico del modelo" en el modal, para un informe
-  totalmente sin conexión. Si el modelo falla, se usa el diagnóstico determinista.
+- **Solo local por defecto; la asistencia alojada es opt-in explícito.** `pedacito debug-report`
+  no hace ninguna llamada al modelo ni de red por defecto (`--local-only`; `--no-model` es un
+  alias obsoleto). Un diagnóstico de modelo solo envía el paquete ya redactado después de que
+  `--hosted-preview --max-cost USD` muestre la carga útil exacta y emita un token de
+  consentimiento de un solo uso; luego `--hosted-consent TOKEN --max-cost USD` lo consume para
+  una llamada; los tokens ausentes, desajustados, caducados o reutilizados se rechazan con
+  cero llamadas. Si el modelo falla, se usa el diagnóstico determinista; la GUI expone el
+  mismo flujo de vista previa/consentimiento/límite en su sección alojada separada.
 - `--out` sigue la misma contención que otras escrituras. Una ruta relativa debe quedarse
   dentro del proyecto, el sufijo debe ser `.md` (o `.json` con `--json`), y la escritura pasa
   por la barrera de archivos sensibles. La ruta de la GUI solo acepta loopback y rechaza un

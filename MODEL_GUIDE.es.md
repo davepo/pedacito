@@ -768,6 +768,29 @@ Para los modelos alojados, define el plan y la política de gasto en el perfil:
 
 Los servidores locales nunca se limitan con ninguno de estos ajustes.
 
+### Tarifas de modelo en tarjetas y perfiles
+
+Las tarifas resueltas por token se muestran tanto en las tarjetas de modelo como
+en los perfiles de modelo en la GUI, la TUI y la CLI (`pedacito models show|list`,
+`pedacito profiles`, tarjetas de modelo, `/profile` y `/profiles` de la TUI, y las
+tarjetas y el editor de perfiles/descubrimiento de la GUI). Cada fila lleva las
+tarifas y su procedencia — una de `explicit` (tu override `price_*`), `provider`
+(informado por el proveedor), `signed_catalog` (catálogo firmado de esquema v2
+verificado), `models_dev` (caché viva de models.dev), `builtin_estimate` (tabla
+integrada) o `unknown` — más la fecha efectiva y el estado verificado/sin
+verificar.
+
+Las tarifas son por millón de tokens (Mtok), con entrada / lectura de caché /
+salida por separado. Por ejemplo, DeepSeek Flash es **$0.15 entrada / $0.003
+lectura de caché / $0.60 salida por Mtok**, mientras que DeepSeek Pro es **$0.66
+entrada / $0.022 lectura de caché / $1.98 salida por Mtok**; una coincidencia por
+nombre de familia nunca confunde Flash con Pro. Un fallback sin verificar por host
+se muestra como **Desconocido / sin verificar** (`Unknown / unverified`) y nunca
+tiene efecto vinculante bajo límites estrictos de coste (el libro mayor estricto
+rechaza precios desconocidos en lugar de estimarlos). Los perfiles locales
+muestran **$0 local** (facturación cero por token), y un override explícito de
+cero sigue siendo una tarifa real de `$0`.
+
 ## Motor de ejecución, hardware y Eval Harness v3 (v0.9.0)
 
 ### Doble bucle `execution_mode = "auto"`
@@ -788,8 +811,12 @@ según la banda del modelo y su tarjeta medida:
 - **`pdc models recommend`:** imprime consejos de hardware según VRAM/RAM sin conexión
   desde `arch_library.json` más una sugerencia de equipo especialista local (`--vram-gb GB`,
   `--json`).
-- **`pdc models update-catalog`:** actualización opcional del catálogo alojado
-  `models.dev` y de la biblioteca local de familias (nunca se ejecuta sin pedirlo).
+- **`pdc models update-catalog`:** ciclo de vida del catálogo firmado de esquema
+  v2 con `--status`, `--check`, `--preview`, `--import FILE` sin conexión,
+  `--pin REV` y `--rollback`, con validación de firma Ed25519,
+  esquema/monotonía de revisión, activación atómica, recuperación
+  last-known-good y protección de pines/firmas; `--offline` no hace ninguna
+  llamada de red y `--check` es seguro sin conexión.
 - **VRAM multiplataforma y telemetría de velocidad separada:** sondea memoria de GPU
   en NVIDIA (`nvidia-smi`), AMD (`rocm-smi` / sysfs de Linux), Windows (DXGI + WMI)
   y memoria unificada de Apple Silicon en macOS, separando **TTFT**,

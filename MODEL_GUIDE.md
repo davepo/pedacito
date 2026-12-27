@@ -765,6 +765,26 @@ For hosted models, set the plan and the spend policy in the profile:
 
 Local servers are never throttled by any of these settings.
 
+### Model rates on cards & profiles
+
+Resolved per-token rates are shown on both model cards and model profiles across
+the GUI, TUI and CLI (`pedacito models show|list`, `pedacito profiles`, model
+cards, TUI `/profile` and `/profiles`, and the GUI profile/discovery cards and
+editor). Each row carries the rates and their provenance — one of `explicit`
+(your `price_*` override), `provider` (provider-reported), `signed_catalog`
+(verified signed schema-v2 catalog), `models_dev` (live models.dev cache),
+`builtin_estimate` (built-in table) or `unknown` — plus the effective date and
+verified/unverified status.
+
+Rates are per million tokens (Mtok) with input / cache read / output kept
+distinct. For example, DeepSeek Flash is **$0.15 in / $0.003 cache read / $0.60
+out per Mtok**, while DeepSeek Pro is **$0.66 in / $0.022 cache read / $1.98 out
+per Mtok**; a family-name match never blurs Flash into Pro. An unverified
+per-host fallback is displayed as **Unknown / unverified** and is never binding
+under strict cost caps (the strict ledger refuses unknown pricing instead of
+estimating). Local profiles display **$0 local** (zero per-token billing), and an
+explicit zero override stays a real `$0` rate.
+
 ## Execution engine, hardware & Eval Harness v3 (v0.9.0)
 
 ### Dual-loop `execution_mode = "auto"`
@@ -785,8 +805,11 @@ model's band and measured card:
 - **`pdc models recommend`:** prints offline VRAM/RAM hardware model advice from
   `arch_library.json` plus a suggested local specialist team (`--vram-gb GB`,
   `--json`).
-- **`pdc models update-catalog`:** opt-in refresh of the `models.dev` hosted
-  catalog and local family library (never runs unsolicited offline).
+- **`pdc models update-catalog`:** signed schema-v2 catalog lifecycle with
+  `--status`, `--check`, `--preview`, offline `--import FILE`, `--pin REV` and
+  `--rollback`, enforcing Ed25519 signatures, schema/revision monotonicity,
+  atomic activation, last-known-good recovery and pinned/signed protection;
+  `--offline` makes zero network calls and `--check` is offline-safe.
 - **Cross-platform VRAM & separated speed telemetry:** probes GPU memory across
   NVIDIA (`nvidia-smi`), AMD (`rocm-smi` / Linux sysfs), Windows (DXGI + WMI),
   and macOS Apple Silicon unified memory, while separating **TTFT**,
