@@ -493,6 +493,19 @@ def _calibration_map(cfg, out: dict) -> dict:
             meta.get("calibrated") and meta.get("image_ok") is True
         ):
             meta.update(image_ok=False, image_latency_s=0.0, card_score=0.0)
+    try:
+        from .. import economy_benchmark as _econ_bench
+        evidence = _econ_bench.load_benchmark_evidence(
+            view, profiles=list(cal.keys()))
+        for name, meta in cal.items():
+            ev = evidence.get(name)
+            if isinstance(ev, dict):
+                ev_copy = dict(ev)
+                ev_copy["label"] = _econ_bench.COST_BENCHMARK_LABEL
+                meta["benchmark_efficiency"] = ev_copy
+                meta["measured_benchmark_evidence"] = dict(ev_copy)
+    except Exception:
+        pass
     return cal
 
 
@@ -617,6 +630,9 @@ def _profile_org_entries(
             "calibrated": bool(cal.get("calibrated")),
             "calibrated_stale": bool(cal.get("calibrated_stale")),
             "card_score": float(cal.get("card_score") or 0.0),
+            "benchmark_efficiency": cal.get("benchmark_efficiency"),
+            "measured_benchmark_evidence": cal.get(
+                "measured_benchmark_evidence"),
             "active": bool(active_profile and name == active_profile),
             "sort_order": so,
         })
@@ -772,6 +788,36 @@ def payload() -> dict:
     prefs = read_profile_prefs()
     out["profile_prefs"] = prefs
     cal_map = out["calibration"]
+    try:
+        from .. import economy_benchmark as _econ_bench
+        _bench_view = _merged_profile_view(cfg, out)
+        _bench_ev = _econ_bench.load_benchmark_evidence(
+            _bench_view, profiles=list(cal_map.keys()) + (
+                [out["active_profile"]] if out.get("active_profile") else []))
+        _latest = (max(_bench_ev.values(),
+                       key=lambda e: str(e.get("measured_at") or ""))
+                   if _bench_ev else None)
+        _bench_bundle = {
+            "label": _econ_bench.COST_BENCHMARK_LABEL,
+            "profiles": _bench_ev,
+            "latest": _latest,
+        }
+        if isinstance(_latest, dict):
+            for _key in ("effective_multiplier", "measured_at",
+                         "workload_suite", "simulated"):
+                if _key in _latest:
+                    _bench_bundle[_key] = _latest[_key]
+        for _pname, _ev in _bench_ev.items():
+            _bench_bundle.setdefault(_pname, _ev)
+        out["measured_benchmark_evidence"] = _bench_bundle
+        out["benchmark_evidence"] = _bench_bundle
+    except Exception:
+        out["measured_benchmark_evidence"] = {
+            "label": "Measured benchmark evidence (not a settled invoice)",
+            "profiles": {},
+            "latest": None,
+        }
+        out["benchmark_evidence"] = out["measured_benchmark_evidence"]
     active_prof = out["active_profile"]
     merged_view = _merged_profile_view(cfg, out)
     profile_rates: dict = {}

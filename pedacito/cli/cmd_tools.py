@@ -2391,6 +2391,111 @@ def _cmd_bench_intelligence(args) -> int:
     return 0
 
 
+def _cmd_bench_cost(args) -> int:
+    """`pedacito bench cost`: WP-9804 real-world vs advertised cost benchmark.
+
+    Runs deterministic recorded/loopback fixtures with zero provider network
+    calls. Hosted profiles require --allow-hosted AND a finite --max-cost > 0;
+    refusal or an over-cap projection exits nonzero with 0 sends.
+    """
+    import json
+
+    from .. import economy_benchmark, safety
+
+    if getattr(args, "bench_args", None):
+        print("`bench cost` takes options only; unexpected positional "
+              f"arguments: {' '.join(map(str, args.bench_args))}",
+              file=sys.stderr)
+        return 2
+    fmt = str(getattr(args, "format", "text") or "text").strip().lower()
+    if fmt not in ("text", "json", "csv"):
+        print("--format must be text, json or csv", file=sys.stderr)
+        return 2
+    profile = str(getattr(args, "profile", "") or "").strip()
+    allow_hosted = bool(getattr(args, "allow_hosted", False))
+    max_cost = getattr(args, "max_cost", None)
+    fixture_arg = getattr(args, "fixture", None)
+    try:
+        fixtures = economy_benchmark.normalize_cost_fixtures(fixture_arg)
+    except ValueError as exc:
+        print(f"Cost benchmark fixture error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        cfg = _light_config(args)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "url", None):
+        cfg.base_url = args.url
+        cfg.sources["base_url"] = "--url"
+        try:
+            from ..config import _endpoint_is_local
+            _local_override = bool(_endpoint_is_local(cfg.base_url, ""))
+        except Exception:
+            _local_override = False
+        if _local_override:
+            cfg.active_tier = ""
+            cfg.tier = ""
+            cfg._hosted_server = False
+            cfg.provider = ""
+        else:
+            cfg.active_tier = "hosted"
+            cfg._hosted_server = True
+    if getattr(args, "model", None):
+        cfg.model = args.model
+        cfg.sources["model"] = "--model"
+    if max_cost is not None:
+        cfg.max_cost = max_cost
+        cfg.sources["max_cost"] = "--max-cost"
+    try:
+        result = economy_benchmark.run_cost_benchmark(
+            profile=profile, fixture=fixtures, cfg=cfg,
+            allow_hosted=allow_hosted, max_cost=max_cost, persist=True)
+    except ValueError as exc:
+        print(f"Cost benchmark error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Cost benchmark error: {safety.redact(str(exc))}",
+              file=sys.stderr)
+        return 1
+    if result.get("refused"):
+        detail = str(result.get("detail")
+                     or (result.get("guard") or {}).get("reason") or "")
+        print(f"Refused: {detail}", file=sys.stderr)
+        print("sends: 0  live_calls: 0", file=sys.stderr)
+        if fmt == "json":
+            print(json.dumps(result, indent=2, ensure_ascii=False,
+                             default=str))
+        return 2
+    export_raw = getattr(args, "export", None)
+    export_target = None
+    if export_raw:
+        target = Path(str(export_raw)).expanduser()
+        if target.exists() and target.is_dir():
+            print(f"--export target is a directory: {target}",
+                  file=sys.stderr)
+            return 2
+        export_target = target
+    if export_target is not None:
+        try:
+            economy_benchmark.export_cost_report(
+                result, export_target, fmt=fmt)
+        except (OSError, ValueError) as exc:
+            print(f"Could not write export: {safety.redact(str(exc))}",
+                  file=sys.stderr)
+            return 1
+        print(f"Cost benchmark export written: {export_target}",
+              file=sys.stderr)
+        return 0
+    if fmt == "json":
+        print(economy_benchmark.render_cost_json(result))
+    elif fmt == "csv":
+        print(economy_benchmark.render_cost_csv(result), end="")
+    else:
+        print(economy_benchmark.render_cost_text(result))
+    return 0
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
@@ -2405,6 +2510,8 @@ def _cmd_bench(args) -> int:
         return _cmd_bench_economy(args)
     if str(args.benchmark or "").strip() == "intelligence":
         return _cmd_bench_intelligence(args)
+    if str(args.benchmark or "").strip() == "cost":
+        return _cmd_bench_cost(args)
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)

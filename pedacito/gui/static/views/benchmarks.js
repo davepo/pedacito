@@ -21,7 +21,9 @@ function openBenchmarks() {
                running: false, last: null,
                intTab: false, intLoaded: false, intJobId: 0, intTimer: 0,
                intPolls: 0, intRunning: false, intLast: null, intPrev: '',
-               intHosted: new Set(), intTasks: [] };
+               intHosted: new Set(), intTasks: [],
+               costLoaded: false, costRunning: false, costLast: null,
+               costHosted: new Set(), costGuard: null, costMaxTouched: false };
   const benchSel = h('select', { id: 'benchSelect' });
   const profSel = h('select', { id: 'benchProfile' });
   const baseIn = h('input', { type: 'text', class: 'mono grow', spellcheck: false,
@@ -37,8 +39,17 @@ function openBenchmarks() {
   } });
 
   const ti = (key, vars, fb) => PDC.t('gui.benchint.' + key, vars, fb);
+  const tc = (key, vars, fb) => PDC.t('gui.benchcost.' + key, vars, fb);
+  const costLabel = () => tc('label', null, 'Measured benchmark evidence (not a settled invoice)');
   const na = '\u2014';
-  const num = (v) => (typeof v === 'number' && isFinite(v)) ? v : null;
+  const num = (v) => {
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v);
+      return isFinite(n) ? n : null;
+    }
+    return null;
+  };
   const fmt = (n) => PDC.fmtInt(n);
   const sec = (v) => {
     const n = num(v);
@@ -548,6 +559,451 @@ function openBenchmarks() {
     });
   };
 
+  // ------------------------------------------------- cost benchmark (WP-9804)
+  const costProfSel = h('select', { id: 'benchCostProfile' });
+  const costFixtureSel = h('select', { id: 'benchCostFixture' });
+  const costMaxCost = h('input', { type: 'number', id: 'benchCostMaxCost', min: 0.01,
+    step: 0.01, class: 'bc-cost' });
+  const costConsent = h('input', { type: 'checkbox', id: 'benchCostConsent' });
+  const costStatus = h('div', { class: 'bench-status', role: 'status' });
+  const costRefusal = h('div', { class: 'bench-status bc-refusal', role: 'alert' });
+  const costRefusalText = h('span', { text: '' });
+  costRefusal.appendChild(costRefusalText);
+  costRefusal.hidden = true;
+  const costResult = h('div', { class: 'bench-result bc-result' });
+  const costRunBtn = h('button', { class: 'primary', text: tc('run') });
+  const costReloadBtn = h('button', { text: tc('reload') });
+
+  const costUsd = (v) => {
+    const n = num(v);
+    if (n == null) return na;
+    if (n === 0) return '$0.00';
+    const a = Math.abs(n);
+    return '$' + n.toFixed(a < 0.01 ? 6 : (a < 1 ? 4 : 2));
+  };
+  const costRate = (v) => {
+    const n = num(v);
+    if (n == null) return na;
+    if (n === 0) return '$0';
+    if (Math.abs(n) >= 0.1) return '$' + n.toFixed(2);
+    return '$' + n.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+  };
+  const costMult = (v) => {
+    const n = num(v);
+    return n == null ? na : n.toFixed(2) + '\u00d7';
+  };
+  const costCount = (v) => {
+    const n = num(v);
+    return n == null ? na : fmt(n);
+  };
+  const safeId = (item, keys) => {
+    if (item == null) return '';
+    if (typeof item === 'string' || typeof item === 'number') return String(item);
+    if (typeof item === 'object') {
+      for (let i = 0; i < keys.length; i += 1) {
+        const v = item[keys[i]];
+        if (v != null && String(v).trim()) return String(v).trim();
+      }
+    }
+    return '';
+  };
+  const driverKnown = {
+    cache_read_dominance: 1, reasoning_inflation: 1, uncached_rebuilds: 1,
+    tool_turn_churn: 1, long_context_cliff: 1, usage_discrepancy: 1,
+  };
+  const driverHighlight = { cache_read_dominance: 1, reasoning_inflation: 1 };
+  const normalizeDriver = (raw) => {
+    if (typeof raw === 'string') {
+      return { id: raw.trim(), severity: 'info', title: raw.trim(), detail: '' };
+    }
+    const o = (raw && typeof raw === 'object') ? raw : {};
+    const id = String(o.id || o.driver || o.code || '').trim();
+    const sev = String(o.severity || o.level || 'info').trim().toLowerCase();
+    return {
+      id,
+      severity: /^[a-z0-9_-]+$/.test(sev) && sev ? sev : 'info',
+      title: txt(o.title || o.label || o.name, ''),
+      detail: txt(o.detail || o.description || o.message || o.reason, ''),
+    };
+  };
+  const driverTitleText = (d) => {
+    if (d.title) return d.title;
+    if (d.id && driverKnown[d.id]) return tc('driver_' + d.id, null, d.id);
+    return d.id || tc('severity_info');
+  };
+  const driverSeverityText = (sev) => tc('severity_' + sev, null, sev.toUpperCase());
+
+  const isCostHosted = (name) => {
+    // An empty selection is the deterministic offline/default replay and is
+    // never hosted, even when the configured default profile is hosted.
+    const wanted = String(name || '').trim();
+    if (!wanted) return false;
+    return st.costHosted.has(wanted);
+  };
+  const costCap = () => {
+    const n = Number(costMaxCost.value);
+    return (isFinite(n) && n > 0) ? n : null;
+  };
+  const refreshCostGate = () => {
+    if (st.costRunning) { costRunBtn.disabled = true; return; }
+    const hosted = isCostHosted(costProfSel.value);
+    const cap = costCap();
+    const allowed = !hosted || (costConsent.checked && cap != null);
+    costRunBtn.disabled = !allowed;
+    costRefusal.hidden = allowed;
+    if (!allowed) costRefusalText.textContent = tc('guard');
+  };
+
+  const costCard = (label, value, title) =>
+    h('div', { class: 'bc-card', title: title || null },
+      h('span', { class: 'muted small-text', text: label }),
+      h('b', { text: value }));
+
+  const renderCostReport = (report, meta) => {
+    clear(costResult);
+    if (!report || typeof report !== 'object') {
+      costResult.appendChild(h('div', { class: 'muted small-text', text: tc('no_report') }));
+      return;
+    }
+    const summary = (report.summary && typeof report.summary === 'object') ? report.summary : {};
+    const workloads = Array.isArray(report.workloads) ? report.workloads : [];
+    const rates = (report.advertised_list_rates && typeof report.advertised_list_rates === 'object')
+      ? report.advertised_list_rates : {};
+    const panel = h('div', { class: 'bc-panel' });
+
+    const kindKnown = typeof report.simulated === 'boolean';
+    const kindText = kindKnown ? (report.simulated ? tc('simulated') : tc('measured')) : '';
+    const evidenceRow = h('div', { class: 'bc-evidence-row' },
+      h('span', { class: 'bc-label', text: costLabel() }));
+    if (kindText) {
+      evidenceRow.appendChild(h('span', {
+        class: 'tag ' + (report.simulated ? 'act' : 'ok'), text: kindText }));
+    }
+    const metaText = tc('meta_line', {
+      fixture: txt(report.fixture, na),
+      profile: txt(report.profile, 'default'),
+      model: txt(report.model, na),
+    });
+    evidenceRow.appendChild(h('span', { class: 'muted small-text bc-meta', text: metaText }));
+    panel.appendChild(evidenceRow);
+
+    // Advertised list rates.
+    const rateBits = [
+      [tc('rate_input'), rates.input_per_mtok],
+      [tc('rate_output'), rates.output_per_mtok],
+      [tc('rate_cached'), rates.cached_per_mtok],
+      [tc('rate_cache_write'), rates.cache_write_per_mtok],
+      [tc('rate_reasoning'), rates.reasoning_per_mtok],
+    ].filter((pair) => pair[1] != null && pair[1] !== '')
+      .map((pair) => pair[0] + ' ' + costRate(pair[1]));
+    if (rateBits.length) {
+      panel.appendChild(h('div', { class: 'bc-section-title', text: tc('rates_heading') }));
+      panel.appendChild(h('div', { class: 'bc-rates', text: rateBits.join(' \u00b7 ') }));
+    }
+
+    // Aggregate summary cards.
+    panel.appendChild(h('div', { class: 'bc-section-title', text: tc('summary_heading') }));
+    const cards = h('div', { class: 'bc-cards' });
+    cards.appendChild(costCard(tc('card_total_spend'), costUsd(summary.total_spend_usd)));
+    cards.appendChild(costCard(tc('card_per_task'), costUsd(summary.effective_cost_per_verified_task)));
+    cards.appendChild(costCard(tc('card_multiplier'), costMult(summary.effective_cost_multiplier)));
+    cards.appendChild(costCard(tc('card_cache'), pct(summary.cache_hit_ratio)));
+    cards.appendChild(costCard(tc('card_verified_tasks'), costCount(summary.verified_tasks)));
+    cards.appendChild(costCard(tc('card_retry'), costUsd(summary.retry_overhead_usd)));
+    if (meta && meta.sends != null) {
+      cards.appendChild(costCard(tc('card_sends'), costCount(meta.sends)));
+    }
+    panel.appendChild(cards);
+
+    // Advertised vs effective comparison table.
+    panel.appendChild(h('div', { class: 'bc-section-title', text: tc('comparison_heading') }));
+    const columns = [
+      [tc('col_workload'), false],
+      [tc('col_advertised'), true],
+      [tc('col_actual'), true],
+      [tc('col_multiplier'), true],
+      [tc('col_cache'), true],
+      [tc('col_retry'), true],
+      [tc('col_verified'), false],
+    ];
+    const thead = h('thead', {}, h('tr', {}, columns.map((c) =>
+      h('th', { class: c[1] ? 'num' : '', text: c[0] }))));
+    const tbody = h('tbody', {});
+    workloads.forEach((w) => {
+      const row = (w && typeof w === 'object') ? w : {};
+      const verified = row.verified === true ? '\u2713'
+        : row.verified === false ? '\u2717' : '\u00b7';
+      const verifiedTitle = row.verified === true ? tc('verified_yes')
+        : row.verified === false ? tc('verified_no') : '';
+      const titleCell = h('td', {},
+        h('div', { class: 'bc-wl-title', text: txt(row.title || row.task_id || row.id) }),
+        row.task_id ? h('div', { class: 'muted small-text mono', text: String(row.task_id) }) : null);
+      tbody.appendChild(h('tr', { class: row.verified === false ? 'bc-unverified' : '' },
+        titleCell,
+        h('td', { class: 'num', text: costUsd(row.advertised_expectation_usd) }),
+        h('td', { class: 'num', text: costUsd(row.total_spend_usd) }),
+        h('td', { class: 'num', text: costMult(row.effective_cost_multiplier) }),
+        h('td', { class: 'num', text: pct(row.cache_hit_ratio) }),
+        h('td', { class: 'num', text: costUsd(row.retry_overhead_usd) }),
+        h('td', { title: verifiedTitle || null }, h('span', { class: row.verified === true ? 'bi-mark' : 'bi-mark', text: verified }))));
+    });
+    if (!workloads.length) {
+      tbody.appendChild(h('tr', {}, h('td', { colspan: String(columns.length),
+        class: 'muted small-text', text: tc('no_workloads') })));
+    }
+    panel.appendChild(h('div', { class: 'bc-table-wrap' },
+      h('table', { class: 'bc-table' }, thead, tbody)));
+
+    // Token breakdown.
+    panel.appendChild(h('div', { class: 'bc-section-title', text: tc('token_heading') }));
+    const tb = (summary.token_breakdown && typeof summary.token_breakdown === 'object')
+      ? summary.token_breakdown
+      : ((report.token_breakdown && typeof report.token_breakdown === 'object') ? report.token_breakdown : {});
+    const tokenGrid = h('div', { class: 'bc-tokens' });
+    [
+      ['fresh_input', 'tok_fresh_input'],
+      ['cache_read', 'tok_cache_read'],
+      ['cache_write', 'tok_cache_write'],
+      ['visible_output', 'tok_visible_output'],
+      ['reasoning', 'tok_reasoning'],
+    ].forEach(([key, labelKey]) => {
+      const val = tb[key] != null ? costCount(tb[key]) : na;
+      tokenGrid.appendChild(h('div', { class: 'bc-token' },
+        h('span', { class: 'muted small-text', text: tc(labelKey) }),
+        h('b', { text: val })));
+    });
+    panel.appendChild(tokenGrid);
+
+    // Hidden cost drivers.
+    panel.appendChild(h('div', { class: 'bc-section-title', text: tc('drivers_heading') }));
+    let rawDrivers = [];
+    if (Array.isArray(summary.hidden_drivers)) rawDrivers = summary.hidden_drivers.slice();
+    else if (Array.isArray(report.hidden_drivers)) rawDrivers = report.hidden_drivers.slice();
+    else if (report.drivers && Array.isArray(report.drivers)) rawDrivers = report.drivers.slice();
+    if (!rawDrivers.length) {
+      workloads.forEach((w) => {
+        if (w && Array.isArray(w.hidden_drivers)) rawDrivers = rawDrivers.concat(w.hidden_drivers);
+      });
+    }
+    const seenDrivers = {};
+    const drivers = [];
+    rawDrivers.forEach((raw) => {
+      const d = normalizeDriver(raw);
+      const key = (d.id || d.title || '') + '|' + d.severity;
+      if (!key || seenDrivers[key]) return;
+      seenDrivers[key] = 1;
+      drivers.push(d);
+    });
+    if (!drivers.length) {
+      panel.appendChild(h('div', { class: 'muted small-text', text: tc('drivers_none') }));
+    } else {
+      const driverBox = h('div', { class: 'bc-drivers' });
+      drivers.forEach((d) => {
+        const keyDriver = !!driverHighlight[d.id];
+        driverBox.appendChild(h('div', {
+          class: 'bc-driver' + (keyDriver ? ' bc-driver-key' : ''),
+          'data-driver': d.id || null,
+        },
+          h('div', { class: 'bc-driver-head' },
+            h('span', { class: 'bc-sev bc-sev-' + d.severity, text: driverSeverityText(d.severity) }),
+            h('span', { class: 'bc-driver-title', text: driverTitleText(d) }),
+            d.id ? h('span', { class: 'muted small-text mono', text: d.id }) : null),
+          d.detail ? h('div', { class: 'bc-driver-detail', text: d.detail }) : null));
+      });
+      panel.appendChild(driverBox);
+    }
+
+    // Ledger Decimal reconciliation.
+    panel.appendChild(h('div', { class: 'bc-section-title', text: tc('reconciliation_heading') }));
+    const rec = (summary.ledger_reconciliation && typeof summary.ledger_reconciliation === 'object')
+      ? summary.ledger_reconciliation : null;
+    if (!rec || !Object.keys(rec).length) {
+      panel.appendChild(h('div', { class: 'muted small-text', text: tc('recon_unavailable') }));
+    } else {
+      const reconciled = rec.reconciled === true;
+      const reconBox = h('div', { class: 'bc-recon ' + (reconciled ? 'bc-recon-ok' : 'bc-recon-bad') });
+      reconBox.appendChild(h('div', { text: reconciled ? tc('recon_ok') : tc('recon_bad') }));
+      const reconGrid = h('div', { class: 'bc-recon-grid' },
+        h('span', {}, h('span', { class: 'muted small-text', text: tc('recon_ledger') + ': ' }),
+          h('b', { text: costUsd(rec.ledger_total_usd) })),
+        h('span', {}, h('span', { class: 'muted small-text', text: tc('recon_computed') + ': ' }),
+          h('b', { text: costUsd(rec.computed_total_usd) })),
+        h('span', {}, h('span', { class: 'muted small-text', text: tc('recon_receipts') + ': ' }),
+          h('b', { text: costCount(rec.receipt_count) })),
+        rec.root_task_id ? h('span', {}, h('span', { class: 'muted small-text', text: tc('recon_root') + ': ' }),
+          h('b', { class: 'mono', text: String(rec.root_task_id) })) : null);
+      reconBox.appendChild(reconGrid);
+      panel.appendChild(reconBox);
+    }
+
+    // Export actions.
+    panel.appendChild(h('div', { class: 'row gap bench-actions' },
+      h('button', { text: tc('export_json'), onclick: () => exportCost('json') }),
+      h('button', { text: tc('export_csv'), onclick: () => exportCost('csv') })));
+    costResult.appendChild(panel);
+  };
+
+  const exportCost = (format) => {
+    costStatus.textContent = PDC.t('common.loading');
+    PDC.api('/api/benchmarks/cost/export?format=' + encodeURIComponent(format)).then((j) => {
+      if (j && j.ok && typeof j.content === 'string') {
+        downloadText(j.filename || ('cost-benchmark.' + (j.format || format)), j.content);
+        costStatus.textContent = '';
+      } else {
+        costStatus.textContent = tc('export_fail') + (j && j.detail ? ' \u2014 ' + j.detail : '');
+        PDC.toast(tc('export_fail'), true);
+      }
+    }).catch(() => { costStatus.textContent = tc('export_fail'); PDC.toast(tc('export_fail'), true); });
+  };
+
+  const fillCostFixtures = (fixtures, report) => {
+    clear(costFixtureSel);
+    (fixtures || []).forEach((f) => {
+      const id = safeId(f, ['id', 'fixture', 'name']);
+      if (!id) return;
+      const title = (f && typeof f === 'object')
+        ? txt(f.title || f.label || f.description, '') : '';
+      costFixtureSel.appendChild(h('option', {
+        value: id, text: title && title !== id ? id + ' \u2014 ' + title : id }));
+    });
+    const repFix = report && report.fixture ? String(report.fixture) : '';
+    const opts = Array.from(costFixtureSel.options || []);
+    if (repFix && opts.some((o) => o.value === repFix)) costFixtureSel.value = repFix;
+    else if (!costFixtureSel.value && opts.length) costFixtureSel.value = opts[0].value;
+  };
+
+  const fillCostProfiles = (profiles, hostedList, report) => {
+    clear(costProfSel);
+    const names = (profiles || []).map((p) => safeId(p, ['name', 'id', 'profile']))
+      .filter((p) => !!p);
+    const hostedArr = Array.isArray(hostedList)
+      ? hostedList.map((p) => safeId(p, ['name', 'id', 'profile'])).filter(Boolean)
+      : null;
+    if (hostedArr) st.costHosted = new Set(hostedArr);
+    else {
+      const org = PDC.organizeProfiles
+        ? PDC.organizeProfiles(S.status, names)
+        : { groups: { local: [], hosted: [] } };
+      st.costHosted = new Set((org.groups.hosted || []).map((p) => String(p)));
+    }
+    costProfSel.appendChild(h('option', { value: '',
+      text: '(default' + (S.status.default_profile ? ': ' + S.status.default_profile : '') + ')' }));
+    const localNames = names.filter((p) => !st.costHosted.has(p));
+    const hostedNames = names.filter((p) => st.costHosted.has(p));
+    const addOptGroup = (label, list, isHosted) => {
+      if (!list.length) return;
+      const og = h('optgroup', { label });
+      list.forEach((p) => {
+        og.appendChild(h('option', { value: p,
+          text: p + (st.profileModels[p] ? ' \u00b7 ' + st.profileModels[p] : '')
+            + (isHosted ? ' [hosted]' : '') }));
+      });
+      costProfSel.appendChild(og);
+    };
+    addOptGroup(PDC.t('settings.profiles.group.local', null, 'Local'), localNames, false);
+    addOptGroup(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), hostedNames, true);
+    const active = String(S.status.profile || '');
+    const reportProfile = report && report.profile ? String(report.profile) : '';
+    const activeLocal = active && names.includes(active) && !st.costHosted.has(active);
+    const reportLocal = reportProfile && names.includes(reportProfile)
+      && !st.costHosted.has(reportProfile);
+    if (activeLocal) costProfSel.value = active;
+    else if (reportLocal) costProfSel.value = reportProfile;
+    else if (localNames.length) costProfSel.value = localNames[0];
+    else costProfSel.value = '';
+  };
+
+  const loadCost = () => {
+    st.costLoaded = true;
+    clear(costResult);
+    costResult.appendChild(h('div', { class: 'muted small-text', text: PDC.t('common.loading') }));
+    costStatus.textContent = PDC.t('common.loading');
+    PDC.api('/api/benchmarks/cost').then((j) => {
+      if (!j || !j.ok) {
+        clear(costResult);
+        costStatus.textContent = txt(j && j.detail, PDC.t('errors.connection_failed'));
+        costResult.appendChild(h('div', { class: 'muted small-text',
+          text: txt(j && j.detail, PDC.t('errors.connection_failed')) }));
+        return;
+      }
+      st.costGuard = (j.guard && typeof j.guard === 'object') ? j.guard : {};
+      const defCost = num(j.default_max_cost) != null ? num(j.default_max_cost)
+        : num(st.costGuard.default_max_cost);
+      if (defCost != null && defCost > 0) costMaxCost.value = String(defCost);
+      else if (!costMaxCost.value) costMaxCost.value = '1.00';
+      const report = (j.report && typeof j.report === 'object') ? j.report : null;
+      st.costLast = report;
+      fillCostFixtures(j.fixtures || [], report);
+      fillCostProfiles(j.profiles || st.profiles || [], j.hosted_profiles, report);
+      costStatus.textContent = '';
+      renderCostReport(report, j);
+      refreshCostGate();
+    }).catch(() => {
+      clear(costResult);
+      costStatus.textContent = PDC.t('errors.connection_failed');
+      costResult.appendChild(h('div', { class: 'muted small-text',
+        text: PDC.t('errors.connection_failed') }));
+    });
+  };
+
+  const runCost = () => {
+    if (st.costRunning) return;
+    const hosted = isCostHosted(costProfSel.value);
+    const cap = costCap();
+    if (hosted && !(costConsent.checked && cap != null)) {
+      refreshCostGate();
+      return;
+    }
+    // Hosted runs always send the cap. Offline/local runs only send a cap if
+    // the user explicitly entered one (optional local cap testing); otherwise
+    // the server's prefilled suggestion must not cap successive local runs.
+    const sendCap = (hosted || st.costMaxTouched) ? cap : null;
+    st.costRunning = true;
+    costRunBtn.disabled = true;
+    costRunBtn.textContent = tc('running');
+    costRefusal.hidden = true;
+    clear(costResult);
+    costStatus.textContent = PDC.t('common.loading');
+    PDC.api('/api/benchmarks/cost/run', {
+      profile: costProfSel.value,
+      fixture: costFixtureSel.value,
+      allow_hosted: hosted && costConsent.checked,
+      max_cost: sendCap,
+    }).then((j) => {
+      st.costRunning = false;
+      costRunBtn.textContent = tc('run');
+      refreshCostGate();
+      if (!j || !j.ok) {
+        costRunBtn.disabled = false;
+        costRefusal.hidden = false;
+        costRefusalText.textContent =
+          (j && j.refused ? tc('refused') + ': ' : '') + txt(j && j.detail, PDC.t('errors.unknown'));
+        costStatus.textContent = '';
+        PDC.toast(costRefusalText.textContent, true);
+        return;
+      }
+      const report = (j.report && typeof j.report === 'object') ? j.report : j;
+      st.costLast = report;
+      renderCostReport(report, j);
+      costStatus.textContent = tc('run_done')
+        + (j.sends != null ? ' \u00b7 ' + tc('card_sends') + ': ' + costCount(j.sends) : '');
+    }).catch((e) => {
+      st.costRunning = false;
+      costRunBtn.disabled = false;
+      costRunBtn.textContent = tc('run');
+      refreshCostGate();
+      costStatus.textContent = PDC.t('errors.connection_failed') + (e ? ' (' + e + ')' : '');
+    });
+  };
+  costRunBtn.addEventListener('click', runCost);
+  costConsent.addEventListener('change', refreshCostGate);
+  costMaxCost.addEventListener('input', () => {
+    st.costMaxTouched = true;
+    refreshCostGate();
+  });
+  costProfSel.addEventListener('change', refreshCostGate);
+  costReloadBtn.addEventListener('click', loadCost);
+
   // ------------------------------------------------------------- tabs + body ---
   const diagPane = h('div', { class: 'bench-wrap' },
     h('div', { class: 'bench-intro' },
@@ -580,6 +1036,73 @@ function openBenchmarks() {
     h('div', { class: 'row gap bench-runrow' }, intRunBtn, intStatus),
     intRefusal,
     intResult);
+
+  const costPane = h('div', { class: 'bench-wrap', hidden: true },
+    h('div', { class: 'bench-intro' },
+      h('h4', { text: tc('heading') }),
+      h('div', { class: 'muted small-text', text: tc('intro') }),
+      h('div', { class: 'tip', text: tc('guard') })),
+    h('div', { class: 'bench-form bc-form' },
+      h('label', { class: 'bench-field' }, h('span', { text: tc('profile') }), costProfSel),
+      h('label', { class: 'bench-field' }, h('span', { text: tc('fixture') }), costFixtureSel),
+      h('label', { class: 'bench-field' }, h('span', { text: tc('max_cost') }), costMaxCost)),
+    h('label', { class: 'bi-consent bc-consent' }, costConsent, h('span', { text: tc('hosted_consent') })),
+    h('div', { class: 'row gap bench-runrow' }, costRunBtn, costReloadBtn, costStatus),
+    costRefusal,
+    costResult);
+
+  if (!document.getElementById('pdc-benchcost-style')) {
+    const style = h('style', { id: 'pdc-benchcost-style', text: [
+      '.bc-panel { display: flex; flex-direction: column; gap: 10px; }',
+      '.bc-evidence-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }',
+      '.bc-label { font-weight: 700; font-size: 12px; color: var(--accent); }',
+      '.bc-meta { overflow-wrap: anywhere; }',
+      '.bc-section-title { font-weight: 700; font-size: 12px; color: var(--accent); margin-top: 2px; }',
+      '.bc-rates { font-size: 12px; overflow-wrap: anywhere; }',
+      '.bc-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }',
+      '.bc-card { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;',
+      '  background: var(--surface-alt); display: flex; flex-direction: column; gap: 4px; min-width: 0; }',
+      '.bc-card b { font-size: 14px; overflow-wrap: anywhere; }',
+      '.bc-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }',
+      '.bc-table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 640px; }',
+      '.bc-table th, .bc-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);',
+      '  vertical-align: top; }',
+      '.bc-table th { font-weight: 700; font-size: 11px; color: var(--muted); white-space: nowrap; }',
+      '.bc-table tr:last-child td { border-bottom: 0; }',
+      '.bc-table td.num, .bc-table th.num { text-align: right; white-space: nowrap;',
+      '  font-variant-numeric: tabular-nums; }',
+      '.bc-table tr.bc-unverified { border-left: 3px solid var(--warning); }',
+      '.bc-wl-title { font-weight: 600; overflow-wrap: anywhere; }',
+      '.bc-tokens { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }',
+      '.bc-token { border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px;',
+      '  background: var(--surface-alt); display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
+      '.bc-token b { font-size: 12px; overflow-wrap: anywhere; }',
+      '.bc-drivers { display: flex; flex-direction: column; gap: 6px; }',
+      '.bc-driver { border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;',
+      '  display: flex; flex-direction: column; gap: 2px; font-size: 12px; }',
+      '.bc-driver.bc-driver-key { border-left: 3px solid var(--danger); background: var(--surface-alt); }',
+      '.bc-driver-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }',
+      '.bc-driver-title { font-weight: 700; overflow-wrap: anywhere; }',
+      '.bc-driver-detail { color: var(--muted); overflow-wrap: anywhere; }',
+      '.bc-sev { font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;',
+      '  border: 1px solid var(--border); text-transform: uppercase; }',
+      '.bc-sev-high { color: var(--danger); border-color: var(--danger); }',
+      '.bc-sev-medium { color: var(--warning); border-color: var(--warning); }',
+      '.bc-sev-low, .bc-sev-info { color: var(--muted); }',
+      '.bc-recon { border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;',
+      '  font-size: 12px; display: flex; flex-direction: column; gap: 4px; }',
+      '.bc-recon-ok { border-left: 3px solid var(--success); }',
+      '.bc-recon-bad { border-left: 3px solid var(--danger); }',
+      '.bc-recon-grid { display: flex; flex-wrap: wrap; gap: 4px 14px; }',
+      '.bc-refusal { color: var(--danger); }',
+      '.bc-cost { width: 120px; }',
+      '@media (max-width: 760px) { .bc-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }',
+      '  .bc-tokens { grid-template-columns: repeat(2, minmax(0, 1fr)); } }',
+      '@media (max-width: 480px) { .bc-cards { grid-template-columns: 1fr; }',
+      '  .bc-tokens { grid-template-columns: 1fr; } }',
+    ].join('\n') });
+    document.head.appendChild(style);
+  }
 
   if (!document.getElementById('pdc-benchint-style')) {
     const style = h('style', { id: 'pdc-benchint-style', text: [
@@ -614,24 +1137,26 @@ function openBenchmarks() {
 
   const tabs = h('div', { class: 'stabs' });
   const tabBtns = {};
-  [['diag', ti('tab_diag')], ['int', ti('tab')]].forEach(([key, label]) => {
+  const tabPanes = { diag: diagPane, int: intPane, cost: costPane };
+  const selectTab = (key) => {
+    st.intTab = key === 'int';
+    Object.keys(tabBtns).forEach((k) => { tabBtns[k].className = k === key ? 'on' : ''; });
+    Object.keys(tabPanes).forEach((k) => { tabPanes[k].hidden = k !== key; });
+    if (key === 'int' && !st.intLoaded) { st.intLoaded = true; loadIntelligence(); }
+    if (key === 'cost' && !st.costLoaded) loadCost();
+  };
+  [['diag', ti('tab_diag')], ['int', ti('tab')], ['cost', tc('tab')]].forEach(([key, label]) => {
     const btn = h('button', {
       class: key === 'diag' ? 'on' : '', text: label,
-      onclick: () => {
-        st.intTab = key === 'int';
-        tabBtns.diag.className = st.intTab ? '' : 'on';
-        tabBtns.int.className = st.intTab ? 'on' : '';
-        diagPane.hidden = st.intTab;
-        intPane.hidden = !st.intTab;
-        if (st.intTab && !st.intLoaded) { st.intLoaded = true; loadIntelligence(); }
-      },
+      onclick: () => { selectTab(key); },
     });
     tabBtns[key] = btn;
     tabs.appendChild(btn);
   });
 
-  const body = h('div', {}, tabs, diagPane, intPane);
+  const body = h('div', {}, tabs, diagPane, intPane, costPane);
   const m = PDC.modal('Model Benchmark Runner', body, [{ label: 'Close' }], { wide: true });
+  loadCost();
   PDC.api('/api/benchmarks').then((j) => {
     if (!j.ok) { statusLine.textContent = j.detail || 'Could not load benchmarks.'; return; }
     st.catalog = j.benchmarks || [];

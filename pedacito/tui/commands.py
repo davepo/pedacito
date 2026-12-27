@@ -402,6 +402,9 @@ Pedacito TUI commands
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
                             suite (offline summary; a live run needs --run and,
                             for hosted profiles, --allow-hosted --max-cost)
+  /bench cost [fixture]     Real-world vs. advertised cost benchmark summary
+                            (deterministic loopback fixture; never calls hosted
+                            networks; --format json prints the raw report)
   /diff                     git status and working-tree diff
   /diff pane|live|off       live fullscreen diff pane (width >= 100)
   /btw QUESTION             ephemeral side question; /btw reopens, /btw clear
@@ -633,6 +636,10 @@ Comandos de Pedacito TUI
                             tareas (resumen sin conexión; una ejecución real
                             necesita --run y, para perfiles alojados,
                             --allow-hosted --max-cost)
+  /bench cost [fixture]     resumen del benchmark de coste real frente al
+                            anunciado (fixture determinista de bucle local; nunca
+                            llama a redes alojadas; --format json muestra el
+                            informe sin procesar)
   /diff                     estado de git y diff del árbol de trabajo
   /diff pane|live|off       panel de diff en vivo a pantalla completa (ancho >= 100)
   /btw PREGUNTA             pregunta lateral efímera; /btw reabre, /btw clear
@@ -1681,6 +1688,379 @@ class CommandsMixin:
                     lines.append(f"      {tr('checks')}: {ok_n}/{len(named)}")
         return lines
 
+    # --- real-world vs advertised cost benchmark (WP-9804) ------------------
+    def _bench_cost_module(self):
+        """Lazy import of the cost benchmark engine, or None when unavailable."""
+        mods = []
+        try:
+            from .. import economy_benchmark as eb
+            mods.append(eb)
+        except Exception:
+            pass
+        try:
+            from .. import bench_cost as bc
+            mods.append(bc)
+        except Exception:
+            pass
+        names = ("run_cost_benchmark", "run_cost_benchmark_report",
+                 "run_cost_report", "render_cost_benchmark_report")
+        for mod in mods:
+            if any(callable(getattr(mod, name, None)) for name in names):
+                return mod
+        return mods[0] if mods else None
+
+    def _bench_cost_default_fixture(self, module) -> str:
+        """Best-effort discovery of the deterministic default fixture id."""
+        for attr in ("list_cost_fixtures", "cost_fixtures", "list_fixtures",
+                     "COST_FIXTURES"):
+            val = getattr(module, attr, None)
+            if callable(val):
+                try:
+                    val = val()
+                except Exception:
+                    continue
+            if isinstance(val, dict) and val:
+                return str(next(iter(val.keys())))
+            if isinstance(val, (list, tuple)) and val:
+                first = val[0]
+                if isinstance(first, str) and first.strip():
+                    return first.strip()
+                if isinstance(first, dict):
+                    for key in ("id", "fixture", "name"):
+                        if first.get(key):
+                            return str(first[key])
+        for attr in ("DEFAULT_COST_FIXTURE", "DEFAULT_FIXTURE_ID",
+                     "DEFAULT_FIXTURE"):
+            val = getattr(module, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return "cache_read_dominance"
+
+    def _bench_cost_invoke(self, module, fn, profile: str, fixture: str):
+        """Call the engine's cost-run helper with signature-filtered kwargs.
+
+        Only the offline deterministic fixture path is ever requested:
+        ``allow_hosted`` is always False and no cost cap/live network path is
+        enabled from the TUI."""
+        import inspect
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return fn(profile=profile or "",
+                      fixture=fixture or None,
+                      allow_hosted=False, max_cost=None), fixture
+        params = sig.parameters
+        has_var_kw = any(p.kind == p.VAR_KEYWORD for p in params.values())
+
+        def accepts(name):
+            return name in params or has_var_kw
+
+        kwargs: dict = {}
+        fixture_used = fixture or ""
+        if accepts("profile"):
+            kwargs["profile"] = profile or ""
+        if accepts("cfg"):
+            kwargs["cfg"] = self.cfg
+        if accepts("root"):
+            kwargs["root"] = self.root
+        if accepts("allow_hosted"):
+            kwargs["allow_hosted"] = False
+        if accepts("max_cost"):
+            kwargs["max_cost"] = None
+        fixture_names = [n for n in ("fixture", "fixture_id", "fixture_name")
+                         if n in params]
+        if fixture:
+            if fixture_names:
+                kwargs[fixture_names[0]] = fixture
+            elif has_var_kw:
+                kwargs["fixture"] = fixture
+        else:
+            required = [n for n in fixture_names
+                        if params[n].default is inspect.Parameter.empty]
+            if required:
+                fixture_used = self._bench_cost_default_fixture(module)
+                kwargs[required[0]] = fixture_used
+        for name, param in params.items():
+            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+                continue
+            if param.default is not param.empty or name in kwargs:
+                continue
+            if name in ("profile", "profile_name"):
+                kwargs[name] = profile or ""
+            elif name in ("fixture", "fixture_id", "fixture_name"):
+                fixture_used = fixture_used or self._bench_cost_default_fixture(module)
+                kwargs[name] = fixture_used
+            elif name in ("cfg", "config"):
+                kwargs[name] = self.cfg
+            elif name == "root":
+                kwargs[name] = self.root
+        pos_args = []
+        for name, param in params.items():
+            if param.kind == param.POSITIONAL_ONLY and name in kwargs:
+                pos_args.append(kwargs.pop(name))
+        return fn(*pos_args, **kwargs), fixture_used
+
+    @staticmethod
+    def _bench_cost_lines(report: dict, tr, fixture: str, profile: str) -> list[str]:
+        """Readable TUI summary: advertised vs effective, tokens, drivers, ledger."""
+        def fnum(value):
+            if isinstance(value, bool):
+                return None
+            try:
+                n = float(value)
+            except (TypeError, ValueError):
+                return None
+            return n if math.isfinite(n) else None
+
+        def usd(value):
+            n = fnum(value)
+            if n is None:
+                return "?"
+            if n == 0:
+                return "$0.00"
+            return f"${n:.6f}" if abs(n) < 0.01 else (
+                f"${n:.4f}" if abs(n) < 1 else f"${n:.2f}")
+
+        def pct(value):
+            n = fnum(value)
+            if n is None:
+                return "?"
+            return f"{(n * 100 if n <= 1 else n):.1f}%"
+
+        def mult(value):
+            n = fnum(value)
+            return "?" if n is None else f"{n:.2f}x"
+
+        def count(value):
+            n = fnum(value)
+            if n is None:
+                return "?"
+            return str(int(n)) if n == int(n) else f"{n:.2f}"
+
+        summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+        workloads = report.get("workloads") if isinstance(report.get("workloads"), list) else []
+        rates = (report.get("advertised_list_rates")
+                 if isinstance(report.get("advertised_list_rates"), dict) else {})
+        tokens = summary.get("token_breakdown")
+        if not isinstance(tokens, dict):
+            tokens = report.get("token_breakdown")
+        if not isinstance(tokens, dict):
+            tokens = {}
+
+        lines = [tr("header"), "  " + tr("label")]
+        kind = ""
+        if isinstance(report.get("simulated"), bool):
+            kind = tr("simulated") if report["simulated"] else tr("measured")
+        lines.append("  " + tr(
+            "fixture_line",
+            fixture=str(report.get("fixture") or fixture or "?"),
+            profile=str(report.get("profile") or profile or "default"),
+            model=str(report.get("model") or "?")))
+        if kind:
+            lines.append("  " + tr("mode_line", kind=kind))
+
+        advertised_total = fnum(summary.get("advertised_expectation_usd"))
+        if advertised_total is None:
+            advertised_parts = [fnum(w.get("advertised_expectation_usd"))
+                                for w in workloads if isinstance(w, dict)]
+            advertised_parts = [x for x in advertised_parts if x is not None]
+            if advertised_parts:
+                advertised_total = sum(advertised_parts)
+        lines.append("  " + tr(
+            "advertised_vs_effective",
+            advertised=usd(advertised_total),
+            actual=usd(summary.get("total_spend_usd")),
+            multiplier=mult(summary.get("effective_cost_multiplier")),
+            cache=pct(summary.get("cache_hit_ratio")),
+            retry=usd(summary.get("retry_overhead_usd"))))
+        lines.append("  " + tr(
+            "summary_line",
+            total=usd(summary.get("total_spend_usd")),
+            per_task=usd(summary.get("effective_cost_per_verified_task")),
+            verified=count(summary.get("verified_tasks")),
+            multiplier=mult(summary.get("effective_cost_multiplier")),
+            cache=pct(summary.get("cache_hit_ratio")),
+            retry=usd(summary.get("retry_overhead_usd"))))
+        lines.append("  " + tr(
+            "tokens_line",
+            fresh_input=count(tokens.get("fresh_input")),
+            cache_read=count(tokens.get("cache_read")),
+            cache_write=count(tokens.get("cache_write")),
+            visible_output=count(tokens.get("visible_output")),
+            reasoning=count(tokens.get("reasoning"))))
+        if rates:
+            lines.append("  " + tr(
+                "rates_line",
+                input=usd(rates.get("input_per_mtok")),
+                output=usd(rates.get("output_per_mtok")),
+                cached=usd(rates.get("cached_per_mtok")),
+                cache_write=usd(rates.get("cache_write_per_mtok")),
+                reasoning=usd(rates.get("reasoning_per_mtok"))))
+
+        if workloads:
+            lines.append(tr("workloads_heading"))
+        for w in workloads:
+            if not isinstance(w, dict):
+                continue
+            verified = (tr("verified_yes") if w.get("verified") is True
+                        else tr("verified_no") if w.get("verified") is False
+                        else "?")
+            lines.append("  " + tr(
+                "workload_line",
+                title=str(w.get("title") or w.get("task_id") or w.get("id") or "?"),
+                id=str(w.get("task_id") or w.get("id") or "?"),
+                verified=verified,
+                advertised=usd(w.get("advertised_expectation_usd")),
+                actual=usd(w.get("total_spend_usd")),
+                multiplier=mult(w.get("effective_cost_multiplier")),
+                cache=pct(w.get("cache_hit_ratio")),
+                retry=usd(w.get("retry_overhead_usd"))))
+
+        raw_drivers = summary.get("hidden_drivers")
+        if not isinstance(raw_drivers, list):
+            raw_drivers = report.get("hidden_drivers")
+        if not isinstance(raw_drivers, list):
+            raw_drivers = []
+        if not raw_drivers:
+            for w in workloads:
+                if isinstance(w, dict) and isinstance(w.get("hidden_drivers"), list):
+                    raw_drivers = raw_drivers + list(w["hidden_drivers"])
+        drivers = []
+        seen = set()
+        for raw in raw_drivers:
+            if isinstance(raw, str):
+                d = {"id": raw, "severity": "info", "title": raw, "detail": ""}
+            elif isinstance(raw, dict):
+                d = {
+                    "id": str(raw.get("id") or raw.get("driver") or ""),
+                    "severity": str(raw.get("severity") or raw.get("level") or "info"),
+                    "title": str(raw.get("title") or raw.get("label") or ""),
+                    "detail": str(raw.get("detail") or raw.get("description") or ""),
+                }
+            else:
+                continue
+            key = (d["id"], d["title"], d["severity"])
+            if key in seen:
+                continue
+            seen.add(key)
+            drivers.append(d)
+        lines.append(tr("drivers_heading"))
+        if not drivers:
+            lines.append("  " + tr("drivers_none"))
+        for d in drivers:
+            title = d["title"] or d["id"] or tr("unknown")
+            lines.append("  " + tr(
+                "driver_line", severity=d["severity"].upper(),
+                title=title, id=d["id"] or "-", detail=d["detail"] or ""))
+
+        lines.append(tr("reconciliation_heading"))
+        rec = summary.get("ledger_reconciliation")
+        if isinstance(rec, dict) and rec:
+            values = dict(
+                ledger=usd(rec.get("ledger_total_usd")),
+                computed=usd(rec.get("computed_total_usd")),
+                receipts=count(rec.get("receipt_count")),
+                root=str(rec.get("root_task_id") or "?"))
+            key = ("recon_ok" if rec.get("reconciled") is True
+                   else "recon_bad" if rec.get("reconciled") is False
+                   else "recon_missing")
+            lines.append("  " + (tr(key, **values) if key != "recon_missing"
+                                 else tr("recon_missing")))
+        else:
+            lines.append("  " + tr("recon_missing"))
+        return lines
+
+    def _bench_cost_command(self, tokens: list[str]) -> None:
+        """/bench cost [fixture] [--fixture NAME] [--profile NAME] [--format text|json].
+
+        Deterministic loopback fixture only: never enables hosted calls and
+        never touches the network."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(f"tui.bench_cost.{key}", lang=lang, **kw)  # noqa: E731
+        fixture = ""
+        profile = ""
+        fmt = "text"
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--fixture" and i + 1 < len(tokens):
+                fixture = tokens[i + 1]
+                i += 2
+            elif tok.startswith("--fixture="):
+                fixture = tok.split("=", 1)[1]
+                i += 1
+            elif tok == "--profile" and i + 1 < len(tokens):
+                profile = tokens[i + 1]
+                i += 2
+            elif tok.startswith("--profile="):
+                profile = tok.split("=", 1)[1]
+                i += 1
+            elif tok == "--format" and i + 1 < len(tokens):
+                fmt = tokens[i + 1].lower()
+                i += 2
+            elif tok.startswith("--format="):
+                fmt = tok.split("=", 1)[1].lower()
+                i += 1
+            elif tok in ("--allow-hosted", "--max-cost"):
+                # Never enable hosted calls from the TUI cost summary.
+                if tok == "--max-cost" and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+            elif tok.startswith("--"):
+                i += 1
+            else:
+                if not fixture:
+                    fixture = tok
+                i += 1
+        if fmt not in ("text", "json"):
+            self._append(tr("usage"), "error")
+            return
+
+        module = self._bench_cost_module()
+        run_fn = None
+        if module is not None:
+            for name in ("run_cost_benchmark", "run_cost_benchmark_report",
+                         "run_cost_report", "cost_benchmark"):
+                fn = getattr(module, name, None)
+                if callable(fn):
+                    run_fn = fn
+                    break
+        if module is None or run_fn is None:
+            self._append(tr("unavailable"), "error")
+            return
+        # Only forward an explicit --profile. With no explicit profile, leave
+        # it empty so the backend runs the deterministic offline replay even
+        # when the configured active profile happens to be hosted.
+        try:
+            result, fixture_used = self._bench_cost_invoke(
+                module, run_fn, profile, fixture)
+        except Exception as exc:
+            self._append(f"ERROR: {exc}", "error")
+            return
+        report = result
+        if isinstance(result, dict):
+            if result.get("refused") or result.get("ok") is False:
+                detail = str(result.get("detail")
+                             or (result.get("guard") or {}).get("reason")
+                             or tr("unknown"))
+                self._append(tr("refused", detail=detail), "error")
+                return
+            if isinstance(result.get("report"), dict):
+                report = result["report"]
+            elif isinstance(result.get("cost_benchmark"), dict):
+                report = result["cost_benchmark"]
+        if not isinstance(report, dict):
+            self._append(tr("summary_missing"), "error")
+            return
+        self._bench_cost_last = report
+        if fmt == "json":
+            self._append(json.dumps(report, indent=2, ensure_ascii=False,
+                                    default=str), "system")
+            return
+        self._append("\n".join(self._bench_cost_lines(
+            report, tr, fixture_used, profile)), "system")
+
     def _bench_command(self, arg: str) -> None:
         """/bench intelligence — offline Ability/Speed/Cost summary.
 
@@ -1688,11 +2068,15 @@ class CommandsMixin:
         catalog and the guard (zero model calls). A live run requires the
         explicit ``--run`` flag; hosted profiles additionally require
         ``--allow-hosted`` AND a finite ``--max-cost`` cap, and are refused
-        with zero API calls otherwise."""
+        with zero API calls otherwise. ``/bench cost`` prints the deterministic
+        real-world vs. advertised cost benchmark summary with zero network."""
         lang = self.lang
         tr = lambda key, **kw: i18n.t(f"tui.bench.{key}", lang=lang, **kw)  # noqa: E731
         tokens = str(arg or "").split()
         sub = tokens[0].lower() if tokens else ""
+        if sub in ("cost", "costs", "c"):
+            self._bench_cost_command(tokens[1:])
+            return
         if sub not in ("intelligence", "int", "i"):
             self._append(tr("usage"), "system")
             return

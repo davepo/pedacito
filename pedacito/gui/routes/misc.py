@@ -394,3 +394,221 @@ def _benchmarks_intelligence_export(q, body):
         "content": content,
     }
 
+
+# --------------------------------------------------------------------------- #
+# WP-9804: Real-world vs advertised cost benchmark API
+# --------------------------------------------------------------------------- #
+
+
+def _cost_last_locked():
+    sentinel = getattr(STATE, "_benchmark_cost_lock", None)
+    if sentinel is STATE.lock:
+        return getattr(STATE, "benchmark_cost", None)
+    if sentinel is None:
+        return getattr(STATE, "benchmark_cost", None)
+    return None
+
+
+def _cost_set_last(data):
+    with STATE.lock:
+        STATE.benchmark_cost = data
+        STATE._benchmark_cost_lock = STATE.lock
+
+
+def _cost_cfg():
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is not None:
+        return cfg
+    try:
+        return STATE.global_config()
+    except Exception:
+        return None
+
+
+def _cost_profiles(cfg):
+    try:
+        known = list(settings_api.known_profiles())
+    except Exception:
+        known = []
+    if not known and cfg is not None:
+        profiles = getattr(cfg, "profiles", None)
+        if isinstance(profiles, dict) and profiles:
+            known = sorted(profiles)
+    return known
+
+
+def _query_first(q, key, default=""):
+    if not isinstance(q, dict):
+        return default
+    val = q.get(key)
+    if isinstance(val, (list, tuple)):
+        return val[0] if val else default
+    if val is None:
+        return default
+    return val
+
+
+def _cost_evidence_bundle(cfg, profiles):
+    from .. import economy_benchmark
+    evidence = economy_benchmark.load_benchmark_evidence(
+        cfg, profiles=profiles)
+    latest = None
+    if evidence:
+        latest = max(evidence.values(),
+                     key=lambda e: str(e.get("measured_at") or ""))
+    bundle = {
+        "label": economy_benchmark.COST_BENCHMARK_LABEL,
+        "profiles": evidence,
+        "latest": latest,
+    }
+    if isinstance(latest, dict):
+        for key in ("effective_multiplier", "measured_at", "workload_suite",
+                    "simulated"):
+            if key in latest:
+                bundle[key] = latest[key]
+    for name, ev in evidence.items():
+        bundle.setdefault(name, ev)
+    return bundle
+
+
+@get("/api/benchmarks/cost")
+def _benchmarks_cost(q, body=None):
+    """List cost benchmark fixtures, profiles, guard state and latest report.
+
+    Deterministic recorded/loopback replays only; this route never constructs
+    a model client and never makes a provider network call.
+    """
+    from .. import economy_benchmark
+    with STATE.lock:
+        last = _cost_last_locked()
+        job = STATE.job if STATE.job is not None and STATE.job.active else None
+        job_info = ({"id": job.id, "kind": job.kind, "title": job.title}
+                    if job else None)
+    cfg = _cost_cfg()
+    profiles = _cost_profiles(cfg)
+    hosted = [name for name in profiles
+              if economy_benchmark.profile_is_hosted(name, cfg)]
+    local = [name for name in profiles if name not in hosted]
+    guard = economy_benchmark.cost_guard_info(cfg)
+    guard["profiles"] = profiles
+    guard["hosted_profiles"] = hosted
+    guard["local_profiles"] = local
+    fixtures = list(economy_benchmark.COST_FIXTURE_NAMES)
+    catalog = economy_benchmark.list_cost_fixtures()
+    if isinstance(last, dict):
+        report = dict(last)
+    else:
+        report = economy_benchmark.run_cost_benchmark(
+            fixture="all", cfg=cfg, persist=False)
+        _cost_set_last(dict(report))
+    return 200, {
+        "ok": True,
+        "schema": economy_benchmark.COST_BENCHMARK_SCHEMA,
+        "label": economy_benchmark.COST_BENCHMARK_LABEL,
+        "report": report,
+        "last_run": report,
+        "fixtures": fixtures,
+        "catalog": catalog,
+        "fixture_catalog": catalog,
+        "profiles": profiles,
+        "hosted_profiles": hosted,
+        "local_profiles": local,
+        "guard": guard,
+        "model_card_evidence": _cost_evidence_bundle(cfg, profiles),
+        "default_max_cost": 1.0,
+        "default_max_cost_usd": 1.0,
+        "job": job_info,
+        "supported_formats": ["json", "csv"],
+    }
+
+
+@post("/api/benchmarks/cost/run")
+def _benchmarks_cost_run(q, body):
+    """Run the WP-9804 cost benchmark with strict hosted consent/cap guard."""
+    from decimal import Decimal, InvalidOperation
+
+    from .. import economy_benchmark
+    body = body if isinstance(body, dict) else {}
+    profile = str(body.get("profile") or "").strip()
+    allow_hosted = _coerce_allow_hosted(body.get("allow_hosted"))
+    raw_max = body.get("max_cost")
+    max_cost = None
+    if raw_max is not None and str(raw_max).strip() != "":
+        if isinstance(raw_max, bool):
+            return 400, {"ok": False,
+                         "detail": "max_cost must be a finite number > 0"}
+        try:
+            dec = Decimal(str(raw_max))
+        except (InvalidOperation, ValueError, TypeError):
+            return 400, {"ok": False,
+                         "detail": "max_cost must be a finite number > 0"}
+        if not dec.is_finite():
+            return 400, {"ok": False,
+                         "detail": "max_cost must be a finite number > 0"}
+        max_cost = raw_max
+    try:
+        fixtures = economy_benchmark.normalize_cost_fixtures(
+            body.get("fixture", "all"))
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    cfg = _cost_cfg()
+    known = _cost_profiles(cfg)
+    if profile and known and profile not in known:
+        return 400, {"ok": False,
+                     "detail": f"no profile named {profile!r} "
+                               f"(profiles: {', '.join(known) or 'none configured'})"}
+    try:
+        result = economy_benchmark.run_cost_benchmark(
+            profile=profile, fixture=fixtures, cfg=cfg,
+            allow_hosted=allow_hosted, max_cost=max_cost, persist=True)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    if result.get("refused"):
+        out = dict(result)
+        out.update({
+            "ok": False,
+            "refused": True,
+            "detail": str(result.get("detail") or ""),
+            "sends": 0,
+            "live_calls": 0,
+            "report": dict(result),
+        })
+        return 403, out
+    _cost_set_last(dict(result))
+    out = dict(result)
+    out["ok"] = True
+    out["report"] = dict(result)
+    return 200, out
+
+
+@get("/api/benchmarks/cost/export")
+def _benchmarks_cost_export(q, body=None):
+    """Return a deterministic JSON/CSV export of the latest cost benchmark."""
+    from .. import economy_benchmark
+    body = body if isinstance(body, dict) else {}
+    fmt = str(_query_first(q, "format", "")
+              or body.get("format") or "json").strip().lower()
+    if fmt not in ("json", "csv"):
+        return 400, {"ok": False,
+                     "detail": "format must be 'json' or 'csv'"}
+    run = body.get("run")
+    if run is None:
+        with STATE.lock:
+            run = _cost_last_locked()
+    if run is None:
+        return 400, {"ok": False,
+                     "detail": "No cost benchmark run available to export yet."}
+    if not isinstance(run, dict):
+        return 400, {"ok": False, "detail": "run must be a JSON object"}
+    try:
+        content = economy_benchmark.cost_export_content(run, fmt)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {
+        "ok": True,
+        "format": fmt,
+        "filename": f"cost-benchmark.{fmt}",
+        "content": content,
+    }
+

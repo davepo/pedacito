@@ -1440,6 +1440,34 @@ def _model_policy_payload(cfg, *, task_type: str = "implementation") -> dict:
             out["recommendation"] = rec.to_dict()
     except Exception as exc:
         out["recommendation"] = {"error": str(exc)}
+    try:
+        from pedacito import economy_benchmark as _econ_bench
+        _bench_ev = _econ_bench.load_benchmark_evidence(cfg)
+        _latest = None
+        if _bench_ev:
+            _latest = max(
+                _bench_ev.values(),
+                key=lambda e: str(e.get("measured_at") or ""))
+        _bench_bundle = {
+            "label": _econ_bench.COST_BENCHMARK_LABEL,
+            "profiles": _bench_ev,
+            "latest": _latest,
+        }
+        if isinstance(_latest, dict):
+            for _key in ("effective_multiplier", "measured_at",
+                         "workload_suite", "simulated"):
+                if _key in _latest:
+                    _bench_bundle[_key] = _latest[_key]
+        for _pname, _ev in _bench_ev.items():
+            _bench_bundle.setdefault(_pname, _ev)
+    except Exception:
+        _bench_bundle = {
+            "label": "Measured benchmark evidence (not a settled invoice)",
+            "profiles": {},
+            "latest": None,
+        }
+    out["benchmark_evidence"] = _bench_bundle
+    out["measured_benchmark_evidence"] = _bench_bundle
     return out
 
 

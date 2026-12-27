@@ -347,6 +347,52 @@ function cancelPolicy(ctx) {
   rerender(ctx, 'policyPreviewBtn');
 }
 
+function pickBenchmarkEvidence() {
+  const keys = ['benchmark_evidence', 'cost_benchmark', 'measured_benchmark_evidence', 'model_card_evidence'];
+  function search(obj, depth) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 3) return null;
+    for (let i = 0; i < keys.length; i++) {
+      const v = obj[keys[i]];
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        return (v.report && typeof v.report === 'object' && !Array.isArray(v.report)) ? v.report : v;
+      }
+    }
+    const nested = [obj.resolved, obj.decision, obj.recommendation, obj.evidence, obj.cost];
+    for (let j = 0; j < nested.length; j++) {
+      const hit = search(nested[j], depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const sources = [POLICY.preview, POLICY.data];
+  for (let i = 0; i < sources.length; i++) {
+    const hit = search(sources[i], 0);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function benchmarkEvidenceView(ev) {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return null;
+  const summary = (ev.summary && typeof ev.summary === 'object') ? ev.summary : {};
+  const candidates = [
+    ev.effective_multiplier, ev.effective_cost_multiplier,
+    summary.effective_cost_multiplier, summary.effective_multiplier,
+  ];
+  let mult = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const raw = candidates[i];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const n = Number(raw);
+    if (isFinite(n)) { mult = n; break; }
+  }
+  const measuredAt = String(ev.measured_at || ev.measuredAt || '').trim();
+  const suite = String(ev.workload_suite || ev.fixture || ev.suite || '').trim();
+  const simulated = (typeof ev.simulated === 'boolean') ? ev.simulated : null;
+  if (mult == null && !measuredAt && !suite && simulated == null) return null;
+  return { mult: mult, measuredAt: measuredAt, suite: suite, simulated: simulated };
+}
+
 function paintModeDetail(box, mode) {
   const modes = currentResolved().modes || {};
   const spec = modes[mode] || {};
@@ -413,6 +459,46 @@ function paintResult(box) {
       if (decision.preview_required) flags.push('preview required');
       if (flags.length) box.appendChild(h('div', { class: 'policy-kv' }, h('b', { text: 'Guard: ' }), h('span', { text: flags.join(', ') })));
     }
+  }
+
+  const benchEv = benchmarkEvidenceView(pickBenchmarkEvidence());
+  if (benchEv) {
+    const label = t('gui.benchcost.label', null,
+      'Measured benchmark evidence (not a settled invoice)');
+    const section = h('div', { id: 'policyBenchmarkEvidence', class: 'note-box', role: 'status',
+      style: 'margin:8px 0;overflow-wrap:anywhere' });
+    section.appendChild(h('div', { style: 'font-weight:700;margin-bottom:4px', text: label }));
+    section.appendChild(h('div', { class: 'policy-kv' },
+      h('b', { text: t('gui.benchcost.policy_heading', null,
+        'Measured benchmark efficiency evidence') })));
+    if (benchEv.mult != null) {
+      section.appendChild(h('div', { class: 'policy-kv' },
+        h('span', { class: 'muted small-text',
+          text: t('gui.benchcost.policy_multiplier', null, 'Effective cost multiplier') + ': ' }),
+        h('b', { text: '\u00d7' + benchEv.mult.toFixed(2) })));
+    }
+    if (benchEv.simulated != null) {
+      const kind = benchEv.simulated === true
+        ? t('gui.benchcost.simulated', null, 'Simulated')
+        : t('gui.benchcost.measured', null, 'Measured');
+      section.appendChild(h('div', { class: 'policy-kv' },
+        h('span', { class: 'muted small-text',
+          text: t('gui.benchcost.policy_type', null, 'Evidence type') + ': ' }),
+        h('span', { class: benchEv.simulated ? 'tag act' : 'tag ok', text: kind })));
+    }
+    if (benchEv.suite) {
+      section.appendChild(h('div', { class: 'policy-kv' },
+        h('span', { class: 'muted small-text',
+          text: t('gui.benchcost.policy_suite', null, 'Workload suite') + ': ' }),
+        h('span', { text: benchEv.suite })));
+    }
+    if (benchEv.measuredAt) {
+      section.appendChild(h('div', { class: 'policy-kv' },
+        h('span', { class: 'muted small-text',
+          text: t('gui.benchcost.policy_measured_at', null, 'Measured at') + ': ' }),
+        h('span', { text: benchEv.measuredAt })));
+    }
+    box.appendChild(section);
   }
 
   box.appendChild(h('div', { class: 'policy-subhead', text: 'Cost uncertainty' }));

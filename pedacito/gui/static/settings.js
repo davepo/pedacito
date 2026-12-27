@@ -14,22 +14,17 @@ import {
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
   catalogSection,
 } from './views/settings_providers.js';
-import {
-  MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
-} from './views/settings_mcp.js';
+import { MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp } from './views/settings_mcp.js';
 import { policyPanel, resetPolicy } from './views/settings_policy.js';
+import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceChip, benchmarkEvidenceLine } from './views/settings_bench_cost.js';
 (function () {
   'use strict';
   var PDC = window.PDC, h = PDC.h;
   var t = function (key, vars, fb) {
     return (PDC.t ? PDC.t(key, vars, fb) : (fb !== undefined ? fb : key));
   };
-  var picardText = function (label) {
-    return PDC.picardText ? PDC.picardText(label) : label;
-  };
-  var picardTitle = function (label, baseTitle) {
-    return PDC.picardTitle ? PDC.picardTitle(label, baseTitle) : (baseTitle || '');
-  };
+  var picardText = function (label) { return PDC.picardText ? PDC.picardText(label) : label; };
+  var picardTitle = function (label, baseTitle) { return PDC.picardTitle ? PDC.picardTitle(label, baseTitle) : (baseTitle || ''); };
   var COMMON = ['base_url', 'api_key', 'model', 'tier', 'vram_gb', 'json_mode', 'timeout',
     'allow_write', 'allow_shell', 'allow_browser', 'allow_screenshots', 'semantic_search', 'review',
     'scout_profile', 'specialties', 'enforce_json_schema', 'language', 'llm_reply_language'];
@@ -925,6 +920,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         var rescanHosted = hosted || String(p.tier || '').toLowerCase() === 'hosted';
         var isImg = !!cal.is_image_model;
         var calibrating = profileCalibrating(n);
+        var evInfo = benchmarkEvidenceInfo(benchmarkEvidenceForProfile(n, cal, p, X.data), t);
         var row = h('div', { class: 'prow' },
           h('div', { class: 'prow-main' },
             h('div', { class: 'prow-head' },
@@ -934,7 +930,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
               isImg ? h('span', { class: 'tag image', text: '\uD83C\uDFA8 image' }) : null,
               hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null, ratePill(n)),
             h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
-            h('div', { class: 'prow-chips' }, calChips(cal)),
+            h('div', { class: 'prow-chips' }, calChips(cal), benchmarkEvidenceChip(evInfo, h)),
+            evInfo ? h('div', { class: 'muted small-text', style: 'margin-top:2px;overflow-wrap:anywhere', text: benchmarkEvidenceLine(evInfo), title: evInfo.title }) : null,
             h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'), style: 'white-space:pre-wrap;overflow-wrap:anywhere',
               text: calLine(cal), title: calTitle(cal) })),
           h('span', { class: 'prow-actions' },
@@ -1445,6 +1442,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
       save({ file: X.which, profile: null, changes: { default_profile: name } }, '/api/settings/set', '"' + name + '" is now the default profile.');
     } });
     var cal = ((X.data && X.data.calibration) || {})[name] || {};
+    var evInfo = benchmarkEvidenceInfo(benchmarkEvidenceForProfile(name, cal, body, X.data), t);
+    var evRow = evInfo ? h('div', { class: 'muted small-text', style: 'margin:0 0 8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere' }, benchmarkEvidenceChip(evInfo, h), h('span', { text: benchmarkEvidenceLine(evInfo), title: evInfo.title })) : null;
     var calCh = (currentCalibration(cal) && !cal.is_hosted && !cal.is_image_model) ? (cal.card_choices || {}) : null;
     var calBanner = null;
     if (calCh && (calCh.temperature !== undefined || calCh.temperature_answer !== undefined)) {
@@ -1461,7 +1460,7 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
         h('div', { class: 'ovr-head' },
           h('b', { text: 'Reasoning & Execution Overrides' }),
           h('span', { class: 'muted small-text', text: 'how this model thinks and lands edits \u2014 blank fields use the calibrated card (if present), else universal defaults' })),
-        calBanner, ovr),
+        evRow, calBanner, ovr),
       h('div', { class: 'ovr-group' },
         h('div', { class: 'ovr-head' }, h('b', { text: 'Connection & Capabilities' })),
         form),

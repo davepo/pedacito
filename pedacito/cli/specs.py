@@ -2083,10 +2083,11 @@ COMMAND_SPECS = [
     ]},
     {"name": "bench", "help": t_("cli.cmd.bench"), "args": [
         arg(("benchmark",), nargs="?", default="",
-            help="benchmark id to run, 'all' to run all six sequentially, or "
+            help="benchmark id to run, 'all' to run all six sequentially, "
                  "'economy' for the offline WP-9306 economy benchmark "
-                 "readiness comparator (no model, no live runs) "
-                 "(default: all)"),
+                 "readiness comparator, 'intelligence' for WP-9803, or "
+                 "'cost' for the WP-9804 real-world vs advertised cost "
+                 "benchmark (default: all)"),
         arg(("bench_args",), nargs="*", default=[], help=SUPPRESS),
         arg(("--max-prompt-growth",), type=ref_("_finite_fraction"), default=0.0,
             metavar="FRAC",
@@ -2157,17 +2158,25 @@ COMMAND_SPECS = [
             default=None, metavar="IDS",
             help="intelligence benchmark: task ids to run (comma or space "
                  "separated; repeatable; default: all six curated tasks)"),
+        arg(("--fixture",), dest="fixture", action="append",
+            default=SUPPRESS, metavar="NAME",
+            help="cost benchmark: fixture name(s) (comma separated, "
+                 "repeatable) or a path to a recorded JSON fixture; "
+                 "default 'all'"),
+        arg(("--format",), dest="format", choices=("text", "json", "csv"),
+            default=SUPPRESS,
+            help="cost benchmark: stdout/export format (default: text)"),
         arg(("--allow-hosted",), dest="allow_hosted", action="store_true",
-            help="intelligence benchmark: explicit consent for a non-loopback "
-                 "hosted profile (also requires --max-cost > 0; refused with "
-                 "0 calls otherwise)"),
+            help="intelligence/cost benchmark: explicit consent for a "
+                 "non-loopback hosted profile (also requires --max-cost > 0; "
+                 "refused with 0 calls otherwise)"),
         arg(("--max-cost",), dest="max_cost", type=ref_("_finite_fraction"),
             default=None, metavar="USD",
-            help="intelligence benchmark: finite hard USD cap required for "
-                 "hosted runs; enforced before every request"),
+            help="intelligence/cost benchmark: finite hard USD cap required "
+                 "for hosted runs; enforced before every request"),
         arg(("--export",), dest="export", metavar="FILE", default=None,
-            help="intelligence benchmark: write a sanitized report to FILE "
-                 "(.json or .md)"),
+            help="intelligence/cost benchmark: write report to FILE "
+                 "(.json/.md for intelligence; .json/.csv/.txt for cost)"),
     ]},
     {"name": "tune", "help": t_("cli.cmd.tune"), "args": [
         arg(("project",), nargs="?", default=None, help=t_("cli.tune.opt.project")),
