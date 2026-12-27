@@ -163,7 +163,8 @@ include-package-data = false
 "pedacito.gui" = ["static/*", "static/views/*", "static/styles/*", "static/icons/*"]
 "pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json",
               "data/personas/*.json", "data/arch_library.json",
-              "data/routing_benchmark_en_es.json"]
+              "data/routing_benchmark_en_es.json",
+              "data/model_catalog.v2.json"]
 
 # `pedacito how` reads these files at runtime. Keep them in a normal
 # (non-editable) install as well as in a checkout. The modular guides keep

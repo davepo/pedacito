@@ -3481,7 +3481,8 @@ def probe_provider(body: dict) -> dict:
         cfg = STATE.cfg
     if not model_catalog.is_local_base_url(base_url) \
             and model_catalog.catalog_enabled(cfg):
-        if model_catalog.read_cache(allow_stale=False) is None:
+        _cached = model_catalog.read_cache(allow_stale=False)
+        if _cached is None or _cached.get("bundled"):
             model_catalog.refresh_catalog(force=False, cfg=cfg)
 
     if error:
@@ -3596,7 +3597,8 @@ def rescan_provider(body: dict | None = None) -> dict:
         cfg = STATE.cfg
     if not model_catalog.is_local_base_url(base_url) \
             and model_catalog.catalog_enabled(cfg):
-        if model_catalog.read_cache(allow_stale=False) is None:
+        _cached = model_catalog.read_cache(allow_stale=False)
+        if _cached is None or _cached.get("bundled"):
             model_catalog.refresh_catalog(force=False, cfg=cfg)
     default_profile, keep_default = _default_profile_state(which)
     rows = _provider_rows(
@@ -3633,11 +3635,80 @@ rescan_hosted_provider = rescan_provider
 
 def refresh_provider_catalog(body: dict | None = None) -> dict:
     """``POST /api/providers/refresh``: force-refresh ``model_catalog.json``
-    from ``models.dev/api.json``."""
+    from ``models.dev/api.json`` (respects ``PEDACITO_OFFLINE``)."""
     from .. import model_catalog
     with STATE.lock:
         cfg = STATE.cfg
     return model_catalog.refresh_catalog(force=True, cfg=cfg)
+
+
+def _catalog_cfg():
+    """The live GUI config (or None) for read-only catalog status calls."""
+    try:
+        with STATE.lock:
+            return STATE.cfg
+    except Exception:
+        return None
+
+
+def catalog_status(body: dict | None = None) -> dict:
+    """``GET /api/models/catalog``: signed catalog status payload."""
+    from .. import model_catalog
+    return model_catalog.catalog_status(_catalog_cfg())
+
+
+model_catalog_status = catalog_status
+
+
+def catalog_action(body: dict | None = None) -> dict:
+    """``POST /api/models/catalog`` action dispatcher for the GUI catalog
+    panel. Local-only actions (status/preview/import/rollback/pin) never
+    perform network I/O; check/apply respect offline mode through
+    ``model_catalog``."""
+    from .. import model_catalog
+    body = body if isinstance(body, dict) else {}
+    action = str(body.get("action") or "status").strip().lower()
+    cfg = _catalog_cfg()
+    if action == "status":
+        return model_catalog.catalog_status(cfg)
+    if action == "check":
+        return model_catalog.check_catalog_update(
+            cfg, url=str(body.get("url") or "").strip() or None)
+    if action == "preview":
+        bundle = body.get("bundle_text")
+        if bundle is None:
+            bundle = body.get("bundle")
+        if bundle is None:
+            return {"ok": False, "error": "bundle_text is required"}
+        return model_catalog.preview_catalog_bundle(bundle, cfg=cfg)
+    if action == "apply":
+        bundle = body.get("bundle_text")
+        if bundle is None:
+            bundle = body.get("bundle")
+        if bundle is not None:
+            return model_catalog.import_catalog_bundle(
+                bundle, cfg=cfg, apply=True)
+        return model_catalog.apply_catalog_update(
+            cfg, url=str(body.get("url") or "").strip() or None)
+    if action == "pin":
+        rev = body.get("revision", body.get("pin", body.get("rev")))
+        return model_catalog.pin_catalog_revision(rev, cfg=cfg)
+    if action == "import":
+        bundle = body.get("bundle_text")
+        if bundle is None:
+            bundle = body.get("bundle")
+        if bundle is None:
+            return {"ok": False, "error": "bundle_text is required"}
+        return model_catalog.import_catalog_bundle(
+            bundle, cfg=cfg,
+            apply=bool(body.get("apply", False)),
+            preview=bool(body.get("preview", False)))
+    if action == "rollback":
+        return model_catalog.rollback_catalog(cfg)
+    return {"ok": False, "error": f"unknown catalog action: {action}"}
+
+
+model_catalog_action = catalog_action
 
 
 # --- named credential slots (F-04 / WP-9012) ---------------------------------

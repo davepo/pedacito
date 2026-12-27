@@ -14,10 +14,16 @@ Mirrors ``pedacito/update.py``'s zero-startup-cost, silent-fallback contract:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
+import math
 import os
 import re
+import tempfile
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -29,6 +35,31 @@ CATALOG_URL = "https://models.dev/api.json"
 FETCH_TIMEOUT = 3.0
 CACHE_TTL = 24 * 3600.0
 CACHE_NAME = "model_catalog.json"
+
+# WP-9806B: signed schema-v2 model catalog snapshots/bundles.
+SCHEMA_VERSION = 2
+MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+LKG_NAME = "model_catalog.lkg.json"
+PIN_NAME = "model_catalog.pin.json"
+BUNDLED_SNAPSHOT_NAME = "model_catalog.v2.json"
+
+# Development/ephemeral Ed25519 signing key pinned in code (only the public
+# key is ever embedded). Production rotation: replace PINNED_KEY_ID and
+# PINNED_PUBLIC_KEY_B64 together in a release, keep the previous public key
+# in _PINNED_PUBLIC_KEYS during a bounded overlap window so a newer signed
+# snapshot can still be verified, and sign release bundles with the matching
+# private key held outside the repo (HSM / release signing service). Never
+# commit the private key or accept an unsigned/unknown-key bundle.
+PINNED_KEY_ID = "pedacito-catalog-2026-12-26"
+PINNED_PUBLIC_KEY_B64 = "//HuLt2ICg9jTIAEK95TtReQ/itNFDRiETkRMTYx0Gg="
+_PINNED_PUBLIC_KEYS: dict[str, str] = {
+    PINNED_KEY_ID: PINNED_PUBLIC_KEY_B64,
+}
+# Test-only pinned keys injected explicitly by a test process. Production
+# verification only accepts Ed25519 keys pinned above; HMAC is used solely by
+# offline fixtures when a test explicitly installs its own pinned key.
+_TEST_HMAC_KEYS: dict[str, bytes] = {}
+_TEST_ED25519_KEYS: dict[str, str] = {}
 # WP-9806A: provenance date for the bundled offline snapshot. This is the
 # effective date of the list prices captured at bundle time; a live
 # models.dev refresh records its own fetched_at date instead.
@@ -105,14 +136,48 @@ def cache_path() -> Path:
         return config_mod.USER_CONFIG.parent / CACHE_NAME
 
 
+def _env_truthy(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def offline_env() -> bool:
+    """True when ``PEDACITO_OFFLINE`` explicitly forces offline mode."""
+    return _env_truthy("PEDACITO_OFFLINE") is True
+
+
 def catalog_enabled(cfg=None) -> bool:
-    """True unless disabled by ``PEDACITO_AUTO_REFRESH_MODEL_CATALOG`` or ``cfg``."""
-    raw = os.environ.get("PEDACITO_AUTO_REFRESH_MODEL_CATALOG")
-    if raw is not None and raw.strip():
-        return raw.strip().lower() not in ("0", "false", "no", "off")
+    """True unless networking is disabled by ``PEDACITO_OFFLINE``,
+    ``PEDACITO_AUTO_REFRESH_MODEL_CATALOG``, a per-call CLI offline flag or
+    ``cfg.auto_refresh_model_catalog``. Disabled means ZERO network access for
+    catalog check/apply/startup/paid-probe paths."""
+    if offline_env():
+        return False
+    if cfg is not None and bool(getattr(cfg, "_catalog_offline", False)):
+        return False
+    raw = _env_truthy("PEDACITO_AUTO_REFRESH_MODEL_CATALOG")
+    if raw is not None:
+        return raw
     if cfg is not None:
         return bool(getattr(cfg, "auto_refresh_model_catalog", True))
     return True
+
+
+def lkg_path() -> Path:
+    """Path to the last-known-good signed snapshot backup."""
+    return cache_path().parent / LKG_NAME
+
+
+def pin_path() -> Path:
+    """Path to the signed-catalog revision pin file."""
+    return cache_path().parent / PIN_NAME
+
+
+def bundled_snapshot_path() -> Path:
+    """Path to the shipped signed schema-v2 bundled snapshot."""
+    return Path(__file__).with_name("data") / BUNDLED_SNAPSHOT_NAME
 
 
 def normalize_model_id(model: str) -> str:
@@ -246,21 +311,7 @@ def parse_models_dev(payload) -> dict[str, dict]:
     return index
 
 
-def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict | None:
-    """Read ``model_catalog.json`` from disk.
-
-    Returns ``{"fetched_at": float, "index": dict, "source": str}`` or ``None``
-    when absent, corrupt, or stale (unless ``allow_stale=True``). ``source`` is
-    ``"models.dev"`` for a live fetch (or an older cache without the field) and
-    ``"offline-fallback"`` for the bundled air-gapped snapshot.
-    """
-    now = time.time() if now is None else now
-    try:
-        data = json.loads(cache_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
+def _cache_from_v1(data: dict, now: float, allow_stale: bool) -> dict | None:
     fetched_at = data.get("fetched_at")
     index = data.get("index")
     if not isinstance(fetched_at, (int, float)) or not isinstance(index, dict):
@@ -272,6 +323,76 @@ def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict |
     return {"fetched_at": float(fetched_at), "index": index,
             "source": str(source) if isinstance(source, str) and source
             else "models.dev"}
+
+
+def _read_cache_file_payload(now: float | None = None, *,
+                             allow_stale: bool = False) -> dict | None:
+    """Read only the on-disk cache file (v1 or signed v2), never the bundled
+    fallback. Used by update_catalog's legacy stale-cache branch."""
+    now = time.time() if now is None else now
+    try:
+        cpath = cache_path()
+        if cpath.stat().st_size > MAX_BUNDLE_BYTES:
+            return None
+        raw = cpath.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if _looks_like_v2_envelope(data):
+        res = _verify_bundle_obj(data, now=now)
+        if not res.get("ok"):
+            return None
+        return _cache_payload_from_verified(res, now=now, active_kind="cache")
+    return _cache_from_v1(data, now, allow_stale)
+
+
+def read_cache(now: float | None = None, *, allow_stale: bool = False) -> dict | None:
+    """Read the active model catalog index.
+
+    Signed schema-v2 snapshots are verified (signature, schema, policy
+    boundary, expiry) and returned with ``source="signed_catalog"``. On an
+    invalid/expired/tampered active file the last-known-good backup and then
+    the shipped signed bundle are tried; invalid data is never trusted. Old
+    v1 ``model_catalog.json`` caches remain supported for compatibility and
+    fresh installs fall back to the bundled signed snapshot.
+    """
+    now = time.time() if now is None else now
+    try:
+        cpath = cache_path()
+        if cpath.stat().st_size > MAX_BUNDLE_BYTES:
+            raw = None
+        else:
+            raw = cpath.read_text(encoding="utf-8")
+    except OSError:
+        raw = None
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            if _looks_like_v2_envelope(data):
+                res = _verify_bundle_obj(data, now=now)
+                if res.get("ok"):
+                    return _cache_payload_from_verified(
+                        res, now=now, active_kind="cache")
+                # Tampered/expired active cache: try the verified LKG, then
+                # the shipped signed bundle; never trust the bad bytes.
+                lkg = _read_signed_file(lkg_path(), now=now)
+                if lkg is not None:
+                    return _cache_payload_from_verified(
+                        lkg, now=now, active_kind="last_known_good")
+                return _bundled_cache(now=now)
+            return _cache_from_v1(data, now, allow_stale)
+    # No active cache file: use a verified LKG if present, else the shipped
+    # bundled signed snapshot (so air-gapped installs see bundled models).
+    lkg = _read_signed_file(lkg_path(), now=now)
+    if lkg is not None:
+        return _cache_payload_from_verified(
+            lkg, now=now, active_kind="last_known_good")
+    return _bundled_cache(now=now)
 
 
 def write_cache(index: dict, now: float | None = None, *,
@@ -318,22 +439,29 @@ def refresh_catalog(
         is disabled.
     Every network/parse failure is caught and returned as ``{"ok": False, ...}``.
     """
+    if offline_env():
+        return {
+            "ok": False,
+            "refreshed": False,
+            "cached": False,
+            "detail": "offline",
+            "path": str(cache_path()),
+        }
     if not force:
         fresh = read_cache(allow_stale=False)
-        if fresh is not None:
-            # A bundled offline-fallback cache must not block a later live
-            # refresh while networking is enabled; a real fresh cache does.
-            if fresh.get("source") != "offline-fallback" \
-                    or not catalog_enabled(cfg):
-                return {
-                    "ok": True,
-                    "refreshed": False,
-                    "cached": True,
-                    "count": len(fresh["index"]),
-                    "fetched_at": fresh["fetched_at"],
-                    "path": str(cache_path()),
-                }
-        elif not catalog_enabled(cfg):
+        is_bundled = bool(fresh and (
+            fresh.get("bundled")
+            or fresh.get("source") == "offline-fallback"))
+        if fresh is not None and not is_bundled:
+            return {
+                "ok": True,
+                "refreshed": False,
+                "cached": True,
+                "count": len(fresh["index"]),
+                "fetched_at": fresh["fetched_at"],
+                "path": str(cache_path()),
+            }
+        if not catalog_enabled(cfg):
             return {
                 "ok": False,
                 "refreshed": False,
@@ -500,6 +628,45 @@ _OFFLINE_FALLBACK_INDEX: dict[str, dict] = {
                                      "price_input_per_mtok": 0.59,
                                      "price_cached_per_mtok": 0.059,
                                      "price_output_per_mtok": 0.79},
+    # WP-9806B: live-verified catalog IDs carried into the signed v2 snapshot
+    # and the legacy fallback view for air-gapped lookups.
+    "openrouter|z-ai/glm-5.3-flash": {"context_tokens": 200000,
+                                       "output_tokens": 65536,
+                                       "price_input_per_mtok": 0.10,
+                                       "price_cached_per_mtok": 0.01,
+                                       "price_output_per_mtok": 0.40},
+    "openrouter|glm-5.3-flash": {"context_tokens": 200000,
+                                 "output_tokens": 65536,
+                                 "price_input_per_mtok": 0.10,
+                                 "price_cached_per_mtok": 0.01,
+                                 "price_output_per_mtok": 0.40},
+    "openrouter|deepseek/deepseek-flash": {"context_tokens": 131072,
+                                           "output_tokens": 16384,
+                                           "price_input_per_mtok": 0.15,
+                                           "price_cached_per_mtok": 0.003,
+                                           "price_output_per_mtok": 0.60},
+    "openrouter|amazon/ergo-1.0": {"context_tokens": 200000,
+                                   "output_tokens": 32768,
+                                   "price_input_per_mtok": 0.20,
+                                   "price_cached_per_mtok": 0.02,
+                                   "price_output_per_mtok": 0.80},
+    "openrouter|ergo-1.0": {"context_tokens": 200000,
+                            "output_tokens": 32768,
+                            "price_input_per_mtok": 0.20,
+                            "price_cached_per_mtok": 0.02,
+                            "price_output_per_mtok": 0.80},
+    "alibaba|qwen4-35b-a3b": {"context_tokens": 131072, "output_tokens": 16384,
+                              "price_input_per_mtok": 0.15,
+                              "price_cached_per_mtok": 0.015,
+                              "price_output_per_mtok": 0.60},
+    "google|gemini-4-neon": {"context_tokens": 1048576, "output_tokens": 65536,
+                             "price_input_per_mtok": 0.15,
+                             "price_cached_per_mtok": 0.0375,
+                             "price_output_per_mtok": 0.60},
+    "deepseek|deepseek-v4": {"context_tokens": 131072, "output_tokens": 16384,
+                             "price_input_per_mtok": 0.27,
+                             "price_cached_per_mtok": 0.07,
+                             "price_output_per_mtok": 1.10},
 }
 
 # Every bundled row carries the same provenance metadata so callers can show
@@ -529,15 +696,16 @@ def update_catalog(cfg=None, *, force: bool = False,
          air-gapped. A later enabled refresh supersedes the fallback.
     """
     enabled = catalog_enabled(cfg)
-    if enabled or force:
+    if enabled:
         res = refresh_catalog(force=True, cfg=cfg, timeout=timeout, url=url)
         if res.get("ok"):
             return res
     else:
         res = {"ok": False, "refreshed": False, "cached": False,
-               "detail": "disabled", "path": str(cache_path())}
+               "detail": "offline" if offline_env() else "disabled",
+               "path": str(cache_path())}
 
-    stale = read_cache(allow_stale=True)
+    stale = _read_cache_file_payload(allow_stale=True)
     if stale is not None and stale.get("index"):
         out = dict(res)
         out.update({"ok": True, "cached": True, "offline": True,
@@ -608,7 +776,8 @@ def lookup_model_meta(
         return {}
 
     if allow_fetch and catalog_enabled(cfg):
-        if read_cache(allow_stale=False) is None:
+        cached = read_cache(allow_stale=False)
+        if cached is None or cached.get("bundled"):
             refresh_catalog(force=False, cfg=cfg)
 
     cache = read_cache(allow_stale=True)
@@ -643,3 +812,1490 @@ def lookup_model_meta(
                 return _decorate_catalog_hit(hit, cache)
 
     return {}
+
+
+# ============================================================================
+# WP-9806B: signed schema-v2 model catalog lifecycle
+# ============================================================================
+
+class _CatalogError(ValueError):
+    """Validation/signature refusal for a catalog bundle (fail closed)."""
+
+
+_FORBIDDEN_KEY_EXACT = frozenset({
+    "spend_cap", "spend_caps", "max_cost", "max_cost_usd", "max_session_cost",
+    "max_session_spend", "strict_cost", "strict_cost_cap", "strict_cap",
+    "cost_cap", "budget", "max_budget", "max_spend", "execution_policy",
+    "model_policy", "model_policy_mode", "model_policy_pin",
+    "model_policy_override", "model_policy_rules", "policy", "policies",
+    "tools", "tool", "allowed_tools", "allow_tools", "credentials",
+    "credential", "credentials_store", "api_key", "api_key_env",
+    "api_key_ref", "api_key_keyring", "secret", "secrets", "base_url",
+    "base_url_override", "endpoint_override", "override_base_url",
+    "provider_base_url", "install", "installer", "plugin", "plugins",
+    "extension", "extensions", "code", "command", "commands", "hook",
+    "hooks", "script", "scripts", "shell", "exec", "mcp", "mcp_servers",
+    "profile", "profiles", "config", "settings", "env", "environment",
+    "system_prompt", "prompt", "permissions", "approval_policy", "sandbox",
+    "sandbox_mode", "billing_ledger", "ledger_path", "url", "urls",
+    "fetch_url", "download_url", "callback", "webhook", "execution",
+})
+_FORBIDDEN_KEY_PREFIXES = (
+    "allow_", "spend_", "max_cost", "strict_cost", "api_key", "credential",
+    "secret", "tool_", "install", "plugin", "hook", "base_url", "sandbox",
+    "approval_policy", "model_policy", "execution_policy", "billing_ledger",
+)
+
+_CATALOG_ALLOWED_KEYS = frozenset({
+    "schema_version", "revision", "effective_date", "verified_at",
+    "expires_at", "source", "entries", "notes", "generated_at",
+})
+_ENTRY_ALLOWED_KEYS = frozenset({
+    "provider", "endpoint", "upstream", "model_id", "aliases", "revision",
+    "context_tokens", "output_tokens", "pricing", "pricing_status",
+    "rate_status", "deprecated_at", "source", "effective_date",
+    "verified_at", "display_name", "family", "notes",
+})
+_PRICING_ALLOWED_KEYS = frozenset({
+    "currency", "unit", "status", "verified", "input", "output",
+    "cache_read", "cache_write", "reasoning", "long_context", "tiers",
+    "source", "effective_date", "verified_at", "notes",
+})
+_TIER_ALLOWED_KEYS = frozenset({
+    "threshold_tokens", "min_tokens", "from_tokens", "context_threshold",
+    "input", "output", "cache_read", "cache_write", "reasoning", "label",
+    "notes",
+})
+_ENVELOPE_ALLOWED_KEYS = frozenset({"schema_version", "catalog", "signature"})
+_SIGNATURE_ALLOWED_KEYS = frozenset({"algorithm", "key_id", "value"})
+_PRICING_STATUSES = frozenset({
+    "verified", "absent", "stale", "invalid", "unverified",
+})
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_SCAN_DEPTH = 24
+
+
+def _now_date(now=None) -> date:
+    if now is None:
+        return datetime.now(timezone.utc).date()
+    if isinstance(now, datetime):
+        return (now.astimezone(timezone.utc).date() if now.tzinfo
+                else now.date())
+    if isinstance(now, date):
+        return now
+    if isinstance(now, (int, float)):
+        return datetime.fromtimestamp(float(now), tz=timezone.utc).date()
+    parsed = _parse_iso_date(str(now))
+    return parsed or datetime.now(timezone.utc).date()
+
+
+def _now_timestamp(now=None) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, (int, float)):
+        return float(now)
+    if isinstance(now, datetime):
+        return now.timestamp()
+    if isinstance(now, date):
+        return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
+    try:
+        return datetime.fromisoformat(str(now)).timestamp()
+    except Exception:
+        return time.time()
+
+
+def _parse_iso_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    s = str(value or "").strip()
+    if not _DATE_RE.match(s):
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _forbidden_key(key) -> bool:
+    k = str(key).strip().lower().replace("-", "_")
+    if not k:
+        return False
+    if k in _FORBIDDEN_KEY_EXACT:
+        return True
+    if any(k.startswith(prefix) for prefix in _FORBIDDEN_KEY_PREFIXES):
+        return True
+    compact = re.sub(r"[^a-z0-9]", "", k)
+    compact_exact = {re.sub(r"[^a-z0-9]", "", item)
+                     for item in _FORBIDDEN_KEY_EXACT}
+    if compact in compact_exact:
+        return True
+    return any(compact.startswith(re.sub(r"[^a-z0-9]", "", prefix))
+               for prefix in _FORBIDDEN_KEY_PREFIXES)
+
+
+def _scan_forbidden_keys(obj, path: str = "$", depth: int = 0) -> None:
+    if depth > _MAX_SCAN_DEPTH:
+        raise _CatalogError("bundle nesting too deep")
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if _forbidden_key(key):
+                raise _CatalogError(f"forbidden key in catalog bundle: {path}.{key}")
+            _scan_forbidden_keys(value, f"{path}.{key}", depth + 1)
+    elif isinstance(obj, list):
+        if len(obj) > 20000:
+            raise _CatalogError("bundle list too large")
+        for idx, item in enumerate(obj):
+            _scan_forbidden_keys(item, f"{path}[{idx}]", depth + 1)
+
+
+def configure_test_pinned_key(key_id: str, secret, *,
+                              algorithm: str = "hmac-sha256") -> None:
+    """Explicitly install a test-only pinned key (never called in production).
+
+    ``algorithm='hmac-sha256'`` accepts a secret str/bytes; tests may then
+    sign fixtures with :func:`sign_catalog_bundle_hmac`. Ed25519 test keys use
+    :func:`configure_test_pinned_ed25519_key`.
+    """
+    kid = str(key_id or "").strip()
+    if not kid:
+        raise ValueError("key_id is required")
+    alg = str(algorithm or "").strip().lower()
+    if alg == "hmac-sha256":
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        if not raw:
+            raise ValueError("test HMAC secret must not be empty")
+        _TEST_HMAC_KEYS[kid] = raw
+    elif alg == "ed25519":
+        pub = secret.decode("ascii") if isinstance(secret, bytes) else str(secret)
+        _TEST_ED25519_KEYS[kid] = pub.strip()
+    else:
+        raise ValueError(f"unsupported test pinned key algorithm: {algorithm}")
+
+
+def configure_test_pinned_ed25519_key(key_id: str, public_key_b64: str) -> None:
+    configure_test_pinned_key(key_id, public_key_b64, algorithm="ed25519")
+
+
+def clear_test_pinned_keys() -> None:
+    """Remove all test-injected pinned keys."""
+    _TEST_HMAC_KEYS.clear()
+    _TEST_ED25519_KEYS.clear()
+
+
+def canonical_bundle_bytes(envelope: dict) -> bytes:
+    """Canonical JSON bytes signed/verified for a bundle envelope."""
+    payload = {
+        "schema_version": envelope.get("schema_version"),
+        "catalog": envelope.get("catalog"),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def _canonical_envelope_bytes(envelope: dict) -> bytes:
+    return json.dumps(envelope, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def sign_catalog_bundle(catalog: dict, *, key_id: str,
+                        private_key_b64: str,
+                        algorithm: str = "ed25519") -> dict:
+    """Sign a schema-v2 catalog dict with an Ed25519 private key (base64 raw
+    32-byte key) or an HMAC test secret via
+    :func:`sign_catalog_bundle_hmac`. Returns the full signed envelope."""
+    alg = str(algorithm or "ed25519").strip().lower()
+    if alg == "hmac-sha256":
+        return sign_catalog_bundle_hmac(catalog, key_id=key_id,
+                                        secret=private_key_b64)
+    if alg != "ed25519":
+        raise ValueError(f"unsupported signing algorithm: {algorithm}")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("cryptography is required for Ed25519 signing") from exc
+    raw = base64.b64decode(str(private_key_b64 or ""), validate=True)
+    sk = Ed25519PrivateKey.from_private_bytes(raw)
+    envelope = {"schema_version": SCHEMA_VERSION, "catalog": catalog}
+    sig = sk.sign(canonical_bundle_bytes(envelope))
+    envelope["signature"] = {
+        "algorithm": "ed25519",
+        "key_id": str(key_id),
+        "value": base64.b64encode(sig).decode("ascii"),
+    }
+    return envelope
+
+
+def sign_catalog_bundle_hmac(catalog: dict, *, key_id: str,
+                             secret) -> dict:
+    """Sign a bundle envelope with HMAC-SHA256 for explicit test fixtures."""
+    raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    envelope = {"schema_version": SCHEMA_VERSION, "catalog": catalog}
+    digest = hmac.new(raw, canonical_bundle_bytes(envelope),
+                      hashlib.sha256).digest()
+    envelope["signature"] = {
+        "algorithm": "hmac-sha256",
+        "key_id": str(key_id),
+        "value": base64.b64encode(digest).decode("ascii"),
+    }
+    return envelope
+
+
+def _verify_signature(envelope: dict) -> tuple[bool, str, dict]:
+    sig = envelope.get("signature")
+    if not isinstance(sig, dict):
+        return False, "missing signature", {}
+    if set(sig) - _SIGNATURE_ALLOWED_KEYS:
+        return False, "unexpected signature field", {}
+    algorithm = str(sig.get("algorithm") or "").strip().lower()
+    key_id = str(sig.get("key_id") or "").strip()
+    value = sig.get("value")
+    if not algorithm or not key_id or not isinstance(value, str) or not value:
+        return False, "invalid signature metadata", {}
+    try:
+        sig_bytes = base64.b64decode(value, validate=True)
+    except Exception:
+        return False, "invalid signature encoding", {}
+    if algorithm == "ed25519":
+        keys = dict(_PINNED_PUBLIC_KEYS)
+        keys.update(_TEST_ED25519_KEYS)
+        pub_b64 = keys.get(key_id)
+        if not pub_b64:
+            return False, "unknown signing key", {}
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey,
+            )
+        except ImportError:
+            return False, ("signature verification unavailable "
+                           "(cryptography not installed)"), {}
+        try:
+            pub_raw = base64.b64decode(pub_b64, validate=True)
+            pub = Ed25519PublicKey.from_public_bytes(pub_raw)
+            pub.verify(sig_bytes, canonical_bundle_bytes(envelope))
+        except Exception:
+            return False, "invalid signature", {}
+        return True, "", {"algorithm": "ed25519", "key_id": key_id}
+    if algorithm == "hmac-sha256":
+        secret = _TEST_HMAC_KEYS.get(key_id)
+        if secret is None:
+            return False, "unknown signing key", {}
+        expected = hmac.new(secret, canonical_bundle_bytes(envelope),
+                            hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, sig_bytes):
+            return False, "invalid signature", {}
+        return True, "", {"algorithm": "hmac-sha256", "key_id": key_id}
+    return False, f"unsupported signature algorithm: {algorithm}", {}
+
+
+def _as_int_positive(value, field: str) -> int:
+    if isinstance(value, bool):
+        raise _CatalogError(f"{field} must be a positive integer")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise _CatalogError(f"{field} must be a positive integer")
+    if n <= 0 or (isinstance(value, float) and value != n):
+        raise _CatalogError(f"{field} must be a positive integer")
+    return n
+
+
+def _strict_price(value):
+    if value is None:
+        return None, True
+    if isinstance(value, bool):
+        return None, False
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(n) or n < 0:
+        return None, False
+    return n, True
+
+
+_PRICE_KEYS = ("input", "output", "cache_read", "cache_write", "reasoning")
+
+
+def _normalize_tiers(raw_tiers) -> tuple[list[dict], bool]:
+    if raw_tiers is None:
+        return [], True
+    if not isinstance(raw_tiers, list):
+        return [], False
+    out: list[dict] = []
+    for raw in raw_tiers:
+        if not isinstance(raw, dict):
+            return [], False
+        threshold = None
+        for key in ("threshold_tokens", "min_tokens", "from_tokens",
+                    "context_threshold"):
+            if key in raw and raw[key] is not None:
+                try:
+                    threshold = int(raw[key])
+                except (TypeError, ValueError):
+                    return [], False
+                if isinstance(raw[key], bool) or threshold <= 0:
+                    return [], False
+                break
+        if threshold is None:
+            return [], False
+        tier: dict = {"threshold_tokens": threshold}
+        for key in _PRICE_KEYS:
+            if key in raw and raw[key] is not None:
+                val, ok = _strict_price(raw[key])
+                if not ok:
+                    return [], False
+                if val is not None:
+                    tier[key] = val
+        out.append(tier)
+    out.sort(key=lambda item: item["threshold_tokens"])
+    return out, True
+
+
+def _normalize_pricing(raw_pricing, entry: dict) -> dict:
+    status_hint = entry.get("pricing_status") or entry.get("rate_status")
+    if raw_pricing is None:
+        status = str(status_hint or "absent").strip().lower()
+        if status not in _PRICING_STATUSES:
+            status = "invalid"
+        return {"status": status, "verified": False,
+                "currency": "USD", "unit": "per_mtok",
+                "long_context_tiers": []}
+    if not isinstance(raw_pricing, dict):
+        return {"status": "invalid", "verified": False,
+                "currency": "USD", "unit": "per_mtok",
+                "long_context_tiers": []}
+    status = str(raw_pricing.get("status") or status_hint or "absent")
+    status = status.strip().lower()
+    if status not in _PRICING_STATUSES:
+        status = "invalid"
+    verified_flag = raw_pricing.get("verified")
+    if status == "verified" and verified_flag is False:
+        status = "unverified"
+    pricing: dict = {
+        "status": status,
+        "verified": status == "verified",
+        "currency": str(raw_pricing.get("currency") or "USD").strip() or "USD",
+        "unit": str(raw_pricing.get("unit") or "per_mtok").strip() or "per_mtok",
+        "long_context_tiers": [],
+    }
+    tiers_raw = raw_pricing.get("long_context")
+    if tiers_raw is None:
+        tiers_raw = raw_pricing.get("tiers")
+    tiers, tiers_ok = _normalize_tiers(tiers_raw)
+    if not tiers_ok:
+        status = "invalid"
+    for key in _PRICE_KEYS:
+        if key not in raw_pricing:
+            continue
+        val, ok = _strict_price(raw_pricing.get(key))
+        if not ok:
+            status = "invalid"
+            break
+        if val is not None:
+            pricing[key] = val
+    if status != "verified":
+        for key in _PRICE_KEYS:
+            pricing.pop(key, None)
+        pricing["long_context_tiers"] = []
+        pricing["status"] = status
+        pricing["verified"] = False
+        return pricing
+    if not any(key in pricing for key in _PRICE_KEYS):
+        pricing["status"] = "absent"
+        pricing["verified"] = False
+        pricing["long_context_tiers"] = []
+        return pricing
+    pricing["status"] = "verified"
+    pricing["verified"] = True
+    pricing["long_context_tiers"] = tiers
+    return pricing
+
+
+def _normalize_entry(raw: dict, *, default_effective: str,
+                     default_verified: str) -> dict:
+    if not isinstance(raw, dict):
+        raise _CatalogError("catalog entry must be an object")
+    provider = str(raw.get("provider") or "").strip().lower()
+    model_id = str(raw.get("model_id") or "").strip()
+    if not provider:
+        raise _CatalogError("catalog entry missing provider")
+    if not model_id:
+        raise _CatalogError("catalog entry missing model_id")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in provider + model_id):
+        raise _CatalogError("catalog entry contains control characters")
+    aliases_raw = raw.get("aliases")
+    aliases: list[str] = []
+    if aliases_raw is not None:
+        if not isinstance(aliases_raw, list):
+            raise _CatalogError("entry aliases must be a list")
+        for alias in aliases_raw:
+            if not isinstance(alias, str):
+                raise _CatalogError("entry alias must be a string")
+            cleaned = alias.strip()
+            if cleaned and cleaned not in aliases and cleaned != model_id:
+                aliases.append(cleaned)
+    deprecated_at = raw.get("deprecated_at")
+    if deprecated_at is not None:
+        if _parse_iso_date(deprecated_at) is None:
+            raise _CatalogError("invalid deprecated_at date")
+        deprecated_at = str(deprecated_at).strip()
+    ctx = _int_pos(raw.get("context_tokens"))
+    out_tok = _int_pos(raw.get("output_tokens"))
+    entry_rev = raw.get("revision", 1)
+    try:
+        entry_rev_int = int(entry_rev) if not isinstance(entry_rev, bool) else 1
+        if entry_rev_int <= 0:
+            entry_rev_int = 1
+    except (TypeError, ValueError):
+        entry_rev_int = 1
+    effective = str(raw.get("effective_date") or default_effective or "").strip()
+    verified_at = str(raw.get("verified_at") or default_verified or "").strip()
+    if effective and _parse_iso_date(effective) is None:
+        raise _CatalogError("invalid entry effective_date")
+    if verified_at and _parse_iso_date(verified_at) is None:
+        raise _CatalogError("invalid entry verified_at")
+    pricing = _normalize_pricing(raw.get("pricing"), raw)
+    status = pricing["status"]
+    return {
+        "provider": provider,
+        "endpoint": str(raw.get("endpoint") or "").strip(),
+        "upstream": str(raw.get("upstream") or "").strip(),
+        "model_id": model_id,
+        "aliases": aliases,
+        "revision": entry_rev_int,
+        "context_tokens": ctx,
+        "output_tokens": out_tok,
+        "pricing": pricing,
+        "pricing_status": status,
+        "rate_status": status,
+        "deprecated_at": deprecated_at,
+        "source": str(raw.get("source") or "signed_catalog").strip(),
+        "effective_date": effective,
+        "verified_at": verified_at,
+    }
+
+
+def _normalize_catalog_or_raise(catalog: dict, *, now=None) -> dict:
+    if not isinstance(catalog, dict):
+        raise _CatalogError("catalog must be an object")
+    if catalog.get("schema_version") != SCHEMA_VERSION:
+        raise _CatalogError("catalog schema_version must be 2")
+    revision = _as_int_positive(catalog.get("revision"), "catalog revision")
+    effective_date = str(catalog.get("effective_date") or "").strip()
+    verified_at = str(catalog.get("verified_at") or "").strip()
+    expires_raw = catalog.get("expires_at")
+    expires_date = _parse_iso_date(expires_raw)
+    if not expires_raw or expires_date is None:
+        raise _CatalogError("catalog expires_at must be an ISO date")
+    if effective_date and _parse_iso_date(effective_date) is None:
+        raise _CatalogError("invalid catalog effective_date")
+    if verified_at and _parse_iso_date(verified_at) is None:
+        raise _CatalogError("invalid catalog verified_at")
+    if expires_date < _now_date(now):
+        raise _CatalogError("bundle expired")
+    source = str(catalog.get("source") or "").strip()
+    if not source:
+        raise _CatalogError("catalog source is required")
+    raw_entries = catalog.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise _CatalogError("catalog entries must be a non-empty list")
+    if len(raw_entries) > 20000:
+        raise _CatalogError("catalog has too many entries")
+    entries: list[dict] = []
+    seen_keys: dict[str, str] = {}
+    for raw in raw_entries:
+        entry = _normalize_entry(raw, default_effective=effective_date,
+                                 default_verified=verified_at)
+        key = f"{entry['provider']}|{normalize_model_id(entry['model_id'])}"
+        if key in seen_keys:
+            raise _CatalogError(f"duplicate catalog entry: {key}")
+        seen_keys[key] = key
+        entries.append(entry)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "revision": revision,
+        "effective_date": effective_date,
+        "verified_at": verified_at,
+        "expires_at": str(expires_raw).strip(),
+        "source": source,
+        "entries": entries,
+    }
+
+
+_PROVIDER_INDEX_ALIASES = {
+    "google": ("gemini",),
+}
+
+
+def _record_from_entry(entry: dict) -> dict:
+    pricing = entry.get("pricing") or {}
+    status = str(pricing.get("status") or entry.get("rate_status") or "absent")
+    rec: dict = {
+        "context_tokens": entry.get("context_tokens") or 0,
+        "output_tokens": entry.get("output_tokens") or 0,
+        "provider": entry.get("provider") or "",
+        "endpoint": entry.get("endpoint") or "",
+        "upstream": entry.get("upstream") or "",
+        "model_id": entry.get("model_id") or "",
+        "aliases": list(entry.get("aliases") or []),
+        "revision": entry.get("revision"),
+        "deprecated_at": entry.get("deprecated_at"),
+        "source": "signed_catalog",
+        "provenance": "signed_catalog",
+        "effective_date": entry.get("effective_date") or "",
+        "verified_at": entry.get("verified_at") or "",
+        "pricing_status": status,
+        "rate_status": status,
+        "verified": status == "verified",
+        "pricing": dict(pricing),
+        "long_context_tiers": list(pricing.get("long_context_tiers") or []),
+    }
+    if status == "verified":
+        mapping = (
+            ("input", "price_input_per_mtok"),
+            ("output", "price_output_per_mtok"),
+            ("cache_read", "price_cached_per_mtok"),
+            ("cache_write", "price_cache_write_per_mtok"),
+            ("reasoning", "price_reasoning_per_mtok"),
+        )
+        for src_key, dst_key in mapping:
+            if src_key in pricing and pricing[src_key] is not None:
+                rec[dst_key] = pricing[src_key]
+    return rec
+
+
+def _build_index_from_catalog(catalog: dict) -> dict[str, dict]:
+    index: dict[str, dict] = {}
+    alias_owners: dict[str, str] = {}
+    for entry in catalog.get("entries") or []:
+        rec = _record_from_entry(entry)
+        provider = str(entry.get("provider") or "").lower()
+        model_norm = normalize_model_id(entry.get("model_id") or "")
+        if not provider or not model_norm:
+            continue
+        key = f"{provider}|{model_norm}"
+        providers_for_entry = [provider]
+        for extra in _PROVIDER_INDEX_ALIASES.get(provider, ()):
+            if extra not in providers_for_entry:
+                providers_for_entry.append(extra)
+        endpoint_host = _host(entry.get("endpoint") or "")
+        if endpoint_host and endpoint_host not in providers_for_entry:
+            providers_for_entry.append(endpoint_host)
+        for prov in providers_for_entry:
+            index[f"{prov}|{model_norm}"] = dict(rec)
+        for alias in entry.get("aliases") or []:
+            alias_norm = normalize_model_id(alias)
+            if not alias_norm:
+                continue
+            alias_key = f"{provider}|{alias_norm}"
+            owner = alias_owners.get(alias_key)
+            if owner is not None and owner != key:
+                raise _CatalogError(f"conflicting catalog alias: {alias_key}")
+            alias_owners[alias_key] = key
+            for prov in providers_for_entry:
+                index[f"{prov}|{alias_norm}"] = dict(rec)
+    return index
+
+
+def _catalog_digest(catalog: dict) -> str:
+    try:
+        raw = json.dumps(catalog, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode("utf-8")
+    except Exception:
+        raw = repr(catalog).encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _looks_like_v2_envelope(data) -> bool:
+    return (isinstance(data, dict)
+            and (data.get("schema_version") == SCHEMA_VERSION
+                 or "catalog" in data or "signature" in data))
+
+
+def _verify_bundle_obj(data, *, now=None) -> dict:
+    try:
+        if not isinstance(data, dict):
+            raise _CatalogError("bundle must be a JSON object")
+        _scan_forbidden_keys(data)
+        extra = set(data) - _ENVELOPE_ALLOWED_KEYS
+        if extra:
+            raise _CatalogError(
+                f"unexpected bundle key: {sorted(extra)[0]}")
+        if data.get("schema_version") != SCHEMA_VERSION:
+            raise _CatalogError("bundle schema_version must be 2")
+        catalog_raw = data.get("catalog")
+        if not isinstance(catalog_raw, dict):
+            raise _CatalogError("bundle catalog must be an object")
+        sig_ok, sig_err, sig_meta = _verify_signature(data)
+        if not sig_ok:
+            raise _CatalogError(sig_err)
+        catalog = _normalize_catalog_or_raise(catalog_raw, now=now)
+        index = _build_index_from_catalog(catalog)
+        return {
+            "ok": True,
+            "error": "",
+            "catalog": catalog,
+            "index": index,
+            "envelope": data,
+            "raw_catalog": catalog_raw,
+            "signature": sig_meta,
+            "key_id": sig_meta.get("key_id", ""),
+            "algorithm": sig_meta.get("algorithm", ""),
+            "catalog_digest": _catalog_digest(catalog),
+        }
+    except _CatalogError as exc:
+        return {"ok": False, "error": str(exc), "catalog": {}, "index": {}}
+    except Exception as exc:
+        return {"ok": False,
+                "error": f"invalid catalog bundle: {type(exc).__name__}: {exc}",
+                "catalog": {}, "index": {}}
+
+
+def verify_catalog_bundle(bundle, *, now=None) -> dict:
+    """Verify signature/schema/policy boundary/expiry/size of a bundle.
+
+    Accepts bundle JSON text/bytes or an envelope dict. Never raises; always
+    returns a dict with ``ok`` and (on failure) ``error``.
+    """
+    parsed = _read_bundle_source(bundle, allow_file=False)
+    if parsed[2]:
+        return {"ok": False, "error": parsed[2], "catalog": {}, "index": {}}
+    return _verify_bundle_obj(parsed[1], now=now)
+
+
+def _read_bundle_source(value, *, allow_file: bool):
+    """Return ``(raw_bytes, parsed_obj, error)`` for a bundle input."""
+    raw = b""
+    path = None
+    if isinstance(value, dict):
+        try:
+            raw = _canonical_envelope_bytes(value)
+        except (TypeError, ValueError) as exc:
+            return b"", None, f"bundle is not JSON serializable: {exc}"
+        if len(raw) > MAX_BUNDLE_BYTES:
+            return b"", None, "bundle exceeds maximum size"
+        return raw, value, ""
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        if len(raw) > MAX_BUNDLE_BYTES:
+            return b"", None, "bundle exceeds maximum size"
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            return b"", None, f"invalid catalog JSON: {exc}"
+        return raw, obj, ""
+    if isinstance(value, os.PathLike):
+        path = Path(value)
+        allow_file = True
+    elif isinstance(value, str):
+        stripped = value.lstrip()
+        looks_like_path = (not stripped.startswith(("{", "["))
+                           and "\n" not in value and len(value) < 4096)
+        if allow_file and looks_like_path:
+            path = Path(value).expanduser()
+        else:
+            raw = value.encode("utf-8")
+            if len(raw) > MAX_BUNDLE_BYTES:
+                return b"", None, "bundle exceeds maximum size"
+            try:
+                obj = json.loads(value)
+            except Exception as exc:
+                return b"", None, f"invalid catalog JSON: {exc}"
+            return raw, obj, ""
+    else:
+        return b"", None, "unsupported bundle input type"
+    if path is not None:
+        try:
+            if not path.is_file():
+                return b"", None, f"bundle file not found: {path}"
+            if path.stat().st_size > MAX_BUNDLE_BYTES:
+                return b"", None, "bundle exceeds maximum size"
+            raw = path.read_bytes()
+        except OSError as exc:
+            return b"", None, f"cannot read bundle file: {exc}"
+        if len(raw) > MAX_BUNDLE_BYTES:
+            return b"", None, "bundle exceeds maximum size"
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            return b"", None, f"invalid catalog JSON: {exc}"
+        if isinstance(obj, dict) and not isinstance(obj.get("signature"), dict):
+            for cand in (Path(str(path) + ".sig"), path.with_suffix(".sig")):
+                if not cand.is_file():
+                    continue
+                try:
+                    sig_text = cand.read_text(encoding="utf-8").strip()
+                    if sig_text.startswith("{"):
+                        sig = json.loads(sig_text)
+                    else:
+                        sig = {"algorithm": "ed25519",
+                               "key_id": PINNED_KEY_ID,
+                               "value": sig_text}
+                except Exception:
+                    break
+                if isinstance(sig, dict):
+                    obj["signature"] = sig
+                break
+        return raw, obj, ""
+    return b"", None, "unsupported bundle input type"
+
+
+def _cache_payload_from_verified(res: dict, *, now=None,
+                                 active_kind: str = "cache",
+                                 bundled: bool = False) -> dict:
+    catalog = res.get("catalog") or {}
+    ts = _now_timestamp(now)
+    return {
+        "fetched_at": ts,
+        "index": res.get("index") or {},
+        "source": "signed_catalog",
+        "schema_version": SCHEMA_VERSION,
+        "revision": catalog.get("revision"),
+        "effective_date": catalog.get("effective_date") or "",
+        "verified_at": catalog.get("verified_at") or "",
+        "expires_at": catalog.get("expires_at") or "",
+        "catalog_source": catalog.get("source") or "",
+        "bundled": bool(bundled),
+        "active_kind": active_kind,
+        "signature_key_id": res.get("key_id") or "",
+        "signature_algorithm": res.get("algorithm") or "",
+        "signature_verified": True,
+        "catalog_digest": res.get("catalog_digest") or "",
+    }
+
+
+def _read_signed_file(path: Path, *, now=None) -> dict | None:
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > MAX_BUNDLE_BYTES:
+            return None
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    res = _verify_bundle_obj(data, now=now)
+    return res if res.get("ok") else None
+
+
+def _read_bundled_verified(*, now=None) -> dict:
+    path = bundled_snapshot_path()
+    try:
+        if not path.is_file():
+            return {"ok": False, "error": "bundled catalog snapshot missing",
+                    "catalog": {}, "index": {}}
+        if path.stat().st_size > MAX_BUNDLE_BYTES:
+            return {"ok": False, "error": "bundled catalog snapshot oversized",
+                    "catalog": {}, "index": {}}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False,
+                "error": f"bundled catalog snapshot unreadable: {exc}",
+                "catalog": {}, "index": {}}
+    return _verify_bundle_obj(data, now=now)
+
+
+def _bundled_cache(*, now=None) -> dict | None:
+    res = _read_bundled_verified(now=now)
+    if not res.get("ok"):
+        return None
+    return _cache_payload_from_verified(res, now=now, active_kind="bundled",
+                                        bundled=True)
+
+
+def _choose_signed_active(*, now=None) -> dict:
+    errors: list[str] = []
+    cache_file = cache_path()
+    if cache_file.is_file():
+        try:
+            if cache_file.stat().st_size <= MAX_BUNDLE_BYTES:
+                data = json.loads(cache_file.read_text(encoding="utf-8"))
+                if _looks_like_v2_envelope(data):
+                    res = _verify_bundle_obj(data, now=now)
+                    if res.get("ok"):
+                        return {"kind": "cache", "verified": res,
+                                "path": str(cache_file), "error": ""}
+                    errors.append(f"active cache: {res.get('error')}")
+            else:
+                errors.append("active cache: bundle exceeds maximum size")
+        except (OSError, ValueError) as exc:
+            errors.append(f"active cache: {exc}")
+    lkg_file = lkg_path()
+    if lkg_file.is_file():
+        try:
+            if lkg_file.stat().st_size <= MAX_BUNDLE_BYTES:
+                data = json.loads(lkg_file.read_text(encoding="utf-8"))
+                if _looks_like_v2_envelope(data):
+                    res = _verify_bundle_obj(data, now=now)
+                    if res.get("ok"):
+                        return {"kind": "last_known_good", "verified": res,
+                                "path": str(lkg_file),
+                                "error": "; ".join(errors)}
+                    errors.append(f"last-known-good: {res.get('error')}")
+            else:
+                errors.append("last-known-good: bundle exceeds maximum size")
+        except (OSError, ValueError) as exc:
+            errors.append(f"last-known-good: {exc}")
+    res = _read_bundled_verified(now=now)
+    if res.get("ok"):
+        return {"kind": "bundled", "verified": res,
+                "path": str(bundled_snapshot_path()),
+                "error": "; ".join(errors)}
+    errors.append(f"bundled: {res.get('error')}")
+    return {"kind": "none", "verified": None, "path": "",
+            "error": "; ".join(errors)}
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *,
+                        mode: int = 0o600) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=p.name + ".",
+                               suffix=".pedacito-tmp", dir=str(p.parent))
+    try:
+        try:
+            os.fchmod(fd, mode)
+        except (AttributeError, OSError):
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+        try:
+            dfd = os.open(str(p.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_pin_state() -> tuple[int | None, str]:
+    path = pin_path()
+    try:
+        if not path.is_file():
+            return None, ""
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"pin file unreadable: {exc}"
+    rev = None
+    if isinstance(raw, dict):
+        for key in ("pinned_revision", "pinned", "pin", "revision"):
+            if key in raw and raw[key] is not None:
+                rev = raw[key]
+                break
+    elif isinstance(raw, (int, str)):
+        rev = raw
+    if rev is None or rev == "":
+        return None, ""
+    try:
+        n = int(rev)
+        if n <= 0 or isinstance(rev, bool):
+            raise ValueError
+    except (TypeError, ValueError):
+        return None, f"invalid pin revision: {rev!r}"
+    return n, ""
+
+
+def _known_snapshot_for_revision(rev: int, *, now=None) -> dict | None:
+    active = _choose_signed_active(now=now)
+    current = active.get("verified")
+    if current and current.get("catalog", {}).get("revision") == rev:
+        return {"source": active.get("kind"), "verified": current,
+                "bytes": _canonical_envelope_bytes(current["envelope"])}
+    lkg = _read_signed_file(lkg_path(), now=now)
+    if lkg and lkg.get("catalog", {}).get("revision") == rev:
+        return {"source": "last_known_good", "verified": lkg,
+                "bytes": _canonical_envelope_bytes(lkg["envelope"])}
+    bundled = _read_bundled_verified(now=now)
+    if bundled.get("ok") and bundled.get("catalog", {}).get("revision") == rev:
+        return {"source": "bundled", "verified": bundled,
+                "bytes": _canonical_envelope_bytes(bundled["envelope"])}
+    return None
+
+
+def _activate_verified(res: dict, *, cfg=None, now=None,
+                       update_lkg: bool = True) -> dict:
+    try:
+        envelope = res.get("envelope")
+        if not isinstance(envelope, dict):
+            return {"ok": False, "applied": False, "error": "invalid bundle"}
+        catalog = res.get("catalog") or {}
+        new_rev = int(catalog.get("revision") or 0)
+        if new_rev <= 0:
+            return {"ok": False, "applied": False,
+                    "error": "invalid catalog revision"}
+        pinned, pin_err = _read_pin_state()
+        if pin_err:
+            return {"ok": False, "applied": False, "error": pin_err,
+                    "pinned": None}
+        if pinned is not None and new_rev != pinned:
+            return {
+                "ok": False,
+                "applied": False,
+                "error": (f"catalog is pinned to revision {pinned}; "
+                          f"refusing revision {new_rev}"),
+                "pinned": pinned,
+                "active_revision": pinned,
+            }
+        current = _choose_signed_active(now=now)
+        current_ok = current.get("verified")
+        base_rev = None
+        if current_ok:
+            base_rev = int(current_ok.get("catalog", {}).get("revision") or 0)
+        if base_rev is not None:
+            if new_rev < base_rev:
+                return {
+                    "ok": False,
+                    "applied": False,
+                    "error": (f"non-monotonic catalog revision {new_rev} "
+                              f"< active revision {base_rev}"),
+                    "from_revision": base_rev,
+                    "to_revision": new_rev,
+                }
+            if new_rev == base_rev:
+                old_digest = _catalog_digest(current_ok.get("catalog") or {})
+                if old_digest != res.get("catalog_digest"):
+                    return {
+                        "ok": False,
+                        "applied": False,
+                        "error": (f"conflicting catalog content for "
+                                  f"revision {new_rev}"),
+                        "from_revision": base_rev,
+                        "to_revision": new_rev,
+                    }
+                return {
+                    "ok": True,
+                    "applied": False,
+                    "unchanged": True,
+                    "from_revision": base_rev,
+                    "to_revision": new_rev,
+                    "active_revision": new_rev,
+                    "pinned": pinned,
+                    "path": str(cache_path()),
+                    "lkg_path": str(lkg_path()),
+                }
+        new_bytes = _canonical_envelope_bytes(envelope)
+        if update_lkg:
+            try:
+                if current_ok:
+                    if current.get("kind") == "cache":
+                        backup_bytes = cache_path().read_bytes()
+                    else:
+                        backup_bytes = _canonical_envelope_bytes(
+                            current_ok["envelope"])
+                else:
+                    backup_bytes = _read_bundled_verified(
+                        now=now).get("envelope")
+                    if isinstance(backup_bytes, dict):
+                        backup_bytes = _canonical_envelope_bytes(backup_bytes)
+                    else:
+                        backup_bytes = None
+                if backup_bytes:
+                    _atomic_write_bytes(lkg_path(), backup_bytes, mode=0o600)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "applied": False,
+                    "error": f"cannot write last-known-good backup: {exc}",
+                    "from_revision": base_rev,
+                    "to_revision": new_rev,
+                }
+        try:
+            _atomic_write_bytes(cache_path(), new_bytes, mode=0o600)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "applied": False,
+                "error": f"cannot activate catalog snapshot: {exc}",
+                "from_revision": base_rev,
+                "to_revision": new_rev,
+            }
+        return {
+            "ok": True,
+            "applied": True,
+            "unchanged": False,
+            "from_revision": base_rev if base_rev is not None else 0,
+            "to_revision": new_rev,
+            "active_revision": new_rev,
+            "pinned": pinned,
+            "path": str(cache_path()),
+            "lkg_path": str(lkg_path()),
+            "key_id": res.get("key_id") or "",
+            "algorithm": res.get("algorithm") or "",
+        }
+    except Exception as exc:
+        return {"ok": False, "applied": False,
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _entry_key(entry: dict) -> str:
+    return (f"{str(entry.get('provider') or '').lower()}|"
+            f"{normalize_model_id(entry.get('model_id') or '')}")
+
+
+def _pricing_brief(entry: dict) -> dict:
+    pricing = entry.get("pricing") or {}
+    out = {
+        "status": pricing.get("status") or entry.get("rate_status") or "absent",
+        "verified": bool(pricing.get("verified")),
+    }
+    for key in _PRICE_KEYS:
+        if key in pricing:
+            out[key] = pricing[key]
+    tiers = pricing.get("long_context_tiers") or []
+    if tiers:
+        out["long_context_tiers"] = tiers
+    return out
+
+
+def _preview_diff(old_catalog: dict, new_catalog: dict) -> dict:
+    old_entries = {_entry_key(e): e for e in (old_catalog.get("entries") or [])}
+    new_entries = {_entry_key(e): e for e in (new_catalog.get("entries") or [])}
+    old_keys = set(old_entries)
+    new_keys = set(new_entries)
+    added = sorted(new_keys - old_keys)
+    removed = sorted(old_keys - new_keys)
+    changed: list[str] = []
+    pricing_changes: list[dict] = []
+    for key in sorted(old_keys & new_keys):
+        old_e = old_entries[key]
+        new_e = new_entries[key]
+        if (_catalog_digest(old_e) != _catalog_digest(new_e)):
+            changed.append(key)
+        old_p = _pricing_brief(old_e)
+        new_p = _pricing_brief(new_e)
+        if old_p != new_p:
+            pricing_changes.append({
+                "key": key,
+                "provider": new_e.get("provider"),
+                "model_id": new_e.get("model_id"),
+                "old": old_p,
+                "new": new_p,
+            })
+    new_aliases: set[str] = set()
+    for e in new_entries.values():
+        for alias in e.get("aliases") or []:
+            new_aliases.add(normalize_model_id(alias))
+    old_aliases: set[str] = set()
+    for key, e in old_entries.items():
+        for alias in e.get("aliases") or []:
+            alias_norm = normalize_model_id(alias)
+            if alias_norm:
+                old_aliases.add(alias_norm)
+    aliases_retired = sorted(old_aliases - new_aliases)
+    aliases_added = sorted(new_aliases - old_aliases)
+    return {
+        "added": added,
+        "changed": changed,
+        "removed": removed,
+        "aliases_retired": aliases_retired,
+        "aliases_added": aliases_added,
+        "pricing_changes": pricing_changes,
+        "added_count": len(added),
+        "changed_count": len(changed),
+        "removed_count": len(removed),
+    }
+
+
+def _preview_verified(res: dict, *, cfg=None, now=None) -> dict:
+    new_catalog = res.get("catalog") or {}
+    active = _choose_signed_active(now=now)
+    old_catalog = (active.get("verified") or {}).get("catalog") or {}
+    from_rev = old_catalog.get("revision")
+    to_rev = new_catalog.get("revision")
+    pinned, _pin_err = _read_pin_state()
+    monotonic = (from_rev is None or to_rev is None
+                 or int(to_rev) > int(from_rev))
+    pin_ok = pinned is None or int(to_rev) == int(pinned)
+    diff = _preview_diff(old_catalog, new_catalog)
+    out = {
+        "ok": True,
+        "from_revision": from_rev,
+        "to_revision": to_rev,
+        "active_revision": from_rev,
+        "monotonic": monotonic,
+        "pinned": pinned,
+        "pin_allows": pin_ok,
+        "schema_version": new_catalog.get("schema_version"),
+        "source": new_catalog.get("source"),
+        "effective_date": new_catalog.get("effective_date"),
+        "verified_at": new_catalog.get("verified_at"),
+        "expires_at": new_catalog.get("expires_at"),
+        "entry_count": len(new_catalog.get("entries") or []),
+        "key_id": res.get("key_id") or "",
+        "algorithm": res.get("algorithm") or "",
+        "catalog_digest": res.get("catalog_digest") or "",
+        **diff,
+    }
+    return out
+
+
+def preview_catalog_bundle(bundle_text_or_dict, cfg=None, *, now=None) -> dict:
+    """Preview a signed bundle against the active snapshot without writing."""
+    res = verify_catalog_bundle(bundle_text_or_dict, now=now)
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("error") or "invalid bundle",
+                "applied": False}
+    return _preview_verified(res, cfg=cfg, now=now)
+
+
+def import_catalog_bundle(file_path_or_text, cfg=None, *, apply: bool = False,
+                          preview: bool = False, now=None) -> dict:
+    """Verify an offline bundle file/text; optionally preview or activate it
+    atomically. Local-only (never network); never raises."""
+    parsed = _read_bundle_source(file_path_or_text, allow_file=True)
+    if parsed[2]:
+        return {"ok": False, "applied": False,
+                "error": parsed[2]}
+    res = _verify_bundle_obj(parsed[1], now=now)
+    if not res.get("ok"):
+        return {"ok": False, "applied": False,
+                "error": res.get("error") or "invalid bundle"}
+    diff = _preview_verified(res, cfg=cfg, now=now)
+    if preview or not apply:
+        out = dict(diff)
+        out["applied"] = False
+        out["valid"] = True
+        out["previewed"] = True
+        return out
+    act = _activate_verified(res, cfg=cfg, now=now)
+    out = dict(diff)
+    out.update(act)
+    out["preview"] = diff
+    out["valid"] = True
+    if not act.get("ok"):
+        out["applied"] = False
+    return out
+
+
+def apply_catalog_bundle(bundle_text_or_dict, cfg=None, *, now=None) -> dict:
+    """Verify and atomically activate a signed catalog bundle."""
+    return import_catalog_bundle(bundle_text_or_dict, cfg=cfg, apply=True,
+                                 now=now)
+
+
+def _fetch_bundle_text(url: str, timeout: float) -> tuple[str | None, str]:
+    try:
+        with urlopen(url, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = getattr(resp, "code", 200)
+            if status != 200:
+                return None, f"HTTP {status}"
+            data = resp.read(MAX_BUNDLE_BYTES + 1)
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if len(data) > MAX_BUNDLE_BYTES:
+        return None, "bundle exceeds maximum size"
+    try:
+        return bytes(data).decode("utf-8"), ""
+    except UnicodeDecodeError as exc:
+        return None, f"bundle is not UTF-8: {exc}"
+
+
+def check_catalog_update(cfg=None, *, url: str | None = None,
+                         timeout: float = FETCH_TIMEOUT) -> dict:
+    """Check a signed catalog bundle URL without activating it.
+
+    Offline-safe: ``PEDACITO_OFFLINE`` or a disabled
+    ``auto_refresh_model_catalog`` guarantees zero network I/O and returns
+    ``{"ok": True, "offline": True, "checked": False, ...}``.
+    """
+    if not catalog_enabled(cfg):
+        return {
+            "ok": True,
+            "offline": True,
+            "checked": False,
+            "skipped": True,
+            "network": False,
+            "update_available": False,
+            "detail": "offline" if offline_env() else "disabled",
+            "path": str(cache_path()),
+        }
+    target = str(url or "").strip()
+    if not target:
+        return {
+            "ok": False,
+            "offline": False,
+            "checked": False,
+            "network": False,
+            "update_available": False,
+            "error": "no catalog bundle URL configured",
+            "path": str(cache_path()),
+        }
+    text, err = _fetch_bundle_text(target, timeout)
+    if err:
+        return {
+            "ok": False,
+            "offline": False,
+            "checked": True,
+            "network": True,
+            "update_available": False,
+            "error": err,
+            "url": target,
+            "path": str(cache_path()),
+        }
+    diff = preview_catalog_bundle(text, cfg=cfg)
+    diff.update({
+        "checked": True,
+        "network": True,
+        "offline": False,
+        "url": target,
+        "update_available": bool(
+            diff.get("ok")
+            and diff.get("monotonic")
+            and diff.get("pin_allows")
+            and (diff.get("from_revision") != diff.get("to_revision"))),
+    })
+    return diff
+
+
+def apply_catalog_update(cfg=None, *, url: str | None = None,
+                         timeout: float = FETCH_TIMEOUT, now=None) -> dict:
+    """Fetch, verify and atomically activate a signed catalog update bundle."""
+    if not catalog_enabled(cfg):
+        return {
+            "ok": False,
+            "applied": False,
+            "offline": True,
+            "network": False,
+            "detail": "offline" if offline_env() else "disabled",
+            "path": str(cache_path()),
+        }
+    target = str(url or "").strip()
+    if not target:
+        return {
+            "ok": False,
+            "applied": False,
+            "offline": False,
+            "network": False,
+            "error": "no catalog bundle URL configured",
+            "path": str(cache_path()),
+        }
+    text, err = _fetch_bundle_text(target, timeout)
+    if err:
+        return {
+            "ok": False,
+            "applied": False,
+            "offline": False,
+            "network": True,
+            "error": err,
+            "url": target,
+            "path": str(cache_path()),
+        }
+    result = import_catalog_bundle(text, cfg=cfg, apply=True, now=now)
+    result.setdefault("url", target)
+    result.setdefault("network", True)
+    return result
+
+
+def rollback_catalog(cfg=None, *, now=None) -> dict:
+    """Roll the active signed snapshot back to the last-known-good backup."""
+    lkg = _read_signed_file(lkg_path(), now=now)
+    if lkg is None:
+        return {"ok": False, "rolled_back": False,
+                "error": "no valid last-known-good catalog snapshot",
+                "lkg_path": str(lkg_path())}
+    pinned, pin_err = _read_pin_state()
+    if pin_err:
+        return {"ok": False, "rolled_back": False, "error": pin_err}
+    lkg_rev = int((lkg.get("catalog") or {}).get("revision") or 0)
+    if pinned is not None and lkg_rev != pinned:
+        return {
+            "ok": False,
+            "rolled_back": False,
+            "error": (f"catalog is pinned to revision {pinned}; "
+                      f"refusing rollback to {lkg_rev}"),
+            "pinned": pinned,
+        }
+    active = _choose_signed_active(now=now)
+    from_rev = (active.get("verified") or {}).get("catalog", {}).get("revision")
+    data = _canonical_envelope_bytes(lkg["envelope"])
+    try:
+        _atomic_write_bytes(cache_path(), data, mode=0o600)
+    except OSError as exc:
+        return {"ok": False, "rolled_back": False,
+                "error": f"cannot activate last-known-good snapshot: {exc}",
+                "lkg_path": str(lkg_path())}
+    return {
+        "ok": True,
+        "rolled_back": True,
+        "from_revision": from_rev,
+        "to_revision": lkg_rev,
+        "active_revision": lkg_rev,
+        "path": str(cache_path()),
+        "lkg_path": str(lkg_path()),
+        "pinned": pinned,
+    }
+
+
+def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
+    """Pin the active signed catalog to a known revision (active/bundled/LKG).
+
+    ``rev`` of None/""/"none"/"unpin" clears the pin. A pinned revision is
+    respected by apply/rollback (different revisions are refused).
+    """
+    if rev is None or (isinstance(rev, str)
+                       and rev.strip().lower() in ("", "none", "unpin", "clear")):
+        try:
+            p = pin_path()
+            if p.is_file():
+                p.unlink()
+        except OSError as exc:
+            return {"ok": False, "error": f"cannot clear catalog pin: {exc}"}
+        return {"ok": True, "pinned": None, "pinned_revision": None,
+                "pin_path": str(pin_path())}
+    try:
+        if isinstance(rev, bool):
+            raise ValueError
+        rev_int = int(str(rev).strip()) if isinstance(rev, str) else int(rev)
+        if rev_int <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"invalid catalog revision: {rev!r}"}
+    known = _known_snapshot_for_revision(rev_int, now=now)
+    if known is None:
+        active = _choose_signed_active(now=now)
+        known_revs = []
+        cur = (active.get("verified") or {}).get("catalog", {}).get("revision")
+        if cur:
+            known_revs.append(cur)
+        lkg = _read_signed_file(lkg_path(), now=now)
+        if lkg:
+            lr = lkg.get("catalog", {}).get("revision")
+            if lr and lr not in known_revs:
+                known_revs.append(lr)
+        bundled = _read_bundled_verified(now=now)
+        if bundled.get("ok"):
+            br = bundled.get("catalog", {}).get("revision")
+            if br and br not in known_revs:
+                known_revs.append(br)
+        return {
+            "ok": False,
+            "error": f"unknown catalog revision: {rev_int}",
+            "known_revisions": sorted(known_revs),
+        }
+    active = _choose_signed_active(now=now)
+    active_rev = (active.get("verified") or {}).get("catalog", {}).get(
+        "revision")
+    activated = False
+    if active_rev != rev_int:
+        try:
+            _atomic_write_bytes(cache_path(), known["bytes"], mode=0o600)
+            activated = True
+        except OSError as exc:
+            return {"ok": False,
+                    "error": f"cannot activate pinned revision: {exc}"}
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "pin": rev_int,
+        "pinned_revision": rev_int,
+        "revision": rev_int,
+        "pinned_at": datetime.now(timezone.utc).replace(
+            microsecond=0).isoformat(),
+    }
+    try:
+        _atomic_write_bytes(
+            pin_path(),
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"),
+            mode=0o600,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"cannot write catalog pin: {exc}"}
+    return {
+        "ok": True,
+        "pinned": rev_int,
+        "pinned_revision": rev_int,
+        "active_revision": rev_int,
+        "activated": activated,
+        "pin_path": str(pin_path()),
+        "path": str(cache_path()),
+    }
+
+
+def catalog_status(cfg=None, now=None) -> dict:
+    """Read-only signed catalog status: active revision/source/dates, pin,
+    cache/LKG paths, offline posture and any last validation error."""
+    now_ts = _now_timestamp(now)
+    active_state = _choose_signed_active(now=now_ts)
+    active_res = active_state.get("verified") or {}
+    cat = active_res.get("catalog") or {}
+    active = {
+        "revision": cat.get("revision"),
+        "schema_version": cat.get("schema_version"),
+        "effective_date": cat.get("effective_date") or "",
+        "verified_at": cat.get("verified_at") or "",
+        "expires_at": cat.get("expires_at") or "",
+        "source": cat.get("source") or "",
+        "entry_count": len(cat.get("entries") or []),
+        "active_kind": active_state.get("kind") or "none",
+        "path": active_state.get("path") or "",
+        "key_id": active_res.get("key_id") or "",
+        "algorithm": active_res.get("algorithm") or "",
+        "signature_verified": bool(active_res.get("ok")),
+        "catalog_digest": active_res.get("catalog_digest") or "",
+    }
+    pinned, pin_err = _read_pin_state()
+    lkg = _read_signed_file(lkg_path(), now=now_ts)
+    lkg_info = None
+    if lkg:
+        lcat = lkg.get("catalog") or {}
+        lkg_info = {
+            "revision": lcat.get("revision"),
+            "schema_version": lcat.get("schema_version"),
+            "effective_date": lcat.get("effective_date") or "",
+            "verified_at": lcat.get("verified_at") or "",
+            "source": lcat.get("source") or "",
+            "entry_count": len(lcat.get("entries") or []),
+            "key_id": lkg.get("key_id") or "",
+        }
+    legacy_cache = False
+    try:
+        cache_file = cache_path()
+        if cache_file.is_file() and cache_file.stat().st_size <= MAX_BUNDLE_BYTES:
+            raw_obj = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict) and not _looks_like_v2_envelope(raw_obj):
+                legacy_cache = True
+    except (OSError, ValueError):
+        pass
+    last_error = active_state.get("error") or pin_err
+    return {
+        "ok": bool(active_res.get("ok")),
+        "active": active,
+        "pinned": pinned,
+        "pinned_revision": pinned,
+        "pin_path": str(pin_path()),
+        "cache_path": str(cache_path()),
+        "lkg_path": str(lkg_path()),
+        "bundled_path": str(bundled_snapshot_path()),
+        "lkg": lkg_info,
+        "legacy_cache": legacy_cache,
+        "legacy_cache_path": str(cache_path()) if legacy_cache else "",
+        "last_error": last_error,
+        "offline": not catalog_enabled(cfg),
+        "offline_env": offline_env(),
+        "network_allowed": catalog_enabled(cfg),
+        "max_bundle_bytes": MAX_BUNDLE_BYTES,
+        "schema_version": SCHEMA_VERSION,
+    }

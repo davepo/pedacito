@@ -1186,6 +1186,29 @@ def _models_import(q, body):
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
+@get("/api/models/catalog")
+def _models_catalog(q, body=None):
+    """Signed model catalog status (active revision, source, dates, pin,
+    cache/LKG paths, last validation error). Local-only, zero network I/O."""
+    try:
+        res = settings_api.catalog_status(body or {})
+    except Exception as e:
+        return 400, {"ok": False, "error": str(e), "detail": str(e)}
+    return 200, res
+
+
+@post("/api/models/catalog")
+def _models_catalog_action(q, body):
+    """Signed model catalog lifecycle actions: status/check/preview/apply/
+    pin/import/rollback. ``body`` accepts ``{action, revision?, bundle_text?,
+    apply?, preview?, url?}``; offline mode blocks all check/apply egress."""
+    try:
+        res = settings_api.catalog_action(body or {})
+    except Exception as e:
+        return 400, {"ok": False, "error": str(e), "detail": str(e)}
+    return (200 if res.get("ok") else 400), res
+
+
 @post("/api/models/calibrate")
 def _models_calibrate(q, body):
     """Run `pedacito calibrate`'s suite against one profile as a background

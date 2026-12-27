@@ -233,21 +233,186 @@ def _cmd_models_recommend(args) -> int:
 
 
 def _cmd_models_update_catalog(args) -> int:
-    """`pedacito models update-catalog`: offline-safe hosted-model catalog
-    update (live refresh, then disk cache, then the bundled fallback)."""
+    """`pedacito models update-catalog`: signed schema-v2 catalog lifecycle
+    (status/check/preview/apply/pin/import/rollback) plus the legacy
+    offline-safe models.dev refresh/fallback path."""
     from .. import model_catalog
     try:
         cfg = _light_config(args)
     except ConfigError:
         cfg = None
     if getattr(args, "offline", False):
-        # B-02: `--offline` skips the live refresh and reads only the cached /
-        # bundled catalog (the same air-gapped path as a disabled refresh).
+        # B-02: `--offline` skips live refresh/check/apply network access.
         if cfg is None:
             cfg = Config()
         cfg.auto_refresh_model_catalog = False
+        cfg._catalog_offline = True
+    as_json = bool(getattr(args, "json", False))
+
+    status_flag = bool(getattr(args, "catalog_status", False))
+    check_flag = bool(getattr(args, "catalog_check", False))
+    preview_flag = bool(getattr(args, "catalog_preview", False))
+    apply_flag = bool(getattr(args, "apply", False))
+    pin_rev = getattr(args, "pin", None)
+    import_file = getattr(args, "catalog_import", None)
+    rollback_flag = bool(getattr(args, "catalog_rollback", False))
+
+    def emit(res: dict, human_fn) -> int:
+        if as_json:
+            print(json.dumps(res, indent=1, default=str))
+        else:
+            human_fn(res)
+        return 0 if res.get("ok") else 1
+
+    def _print_diff(res: dict) -> None:
+        print(f"Catalog revision {res.get('from_revision')} -> "
+              f"{res.get('to_revision')} "
+              f"(entries={res.get('entry_count', 0)}, "
+              f"source={res.get('source', '-')})")
+        for label, key in (("added", "added"), ("changed", "changed"),
+                           ("removed", "removed"),
+                           ("aliases retired", "aliases_retired")):
+            items = res.get(key) or []
+            if items:
+                print(f"  {label}: {', '.join(str(x) for x in items)}")
+        for change in res.get("pricing_changes") or []:
+            print(f"  pricing: {change.get('key')}: "
+                  f"{change.get('old')} -> {change.get('new')}")
+
+    if status_flag:
+        res = model_catalog.catalog_status(cfg)
+
+        def _human_status(r: dict) -> None:
+            if not r.get("ok"):
+                print("Signed model catalog unavailable: "
+                      f"{r.get('last_error') or 'no verified snapshot'}",
+                      file=sys.stderr)
+            active = r.get("active") or {}
+            print(f"Signed model catalog: revision {active.get('revision')} "
+                  f"(schema v{active.get('schema_version')}, "
+                  f"{active.get('entry_count', 0)} models)")
+            print(f"  source: {active.get('source') or '-'}")
+            print(f"  effective: {active.get('effective_date') or '-'}  "
+                  f"verified: {active.get('verified_at') or '-'}  "
+                  f"expires: {active.get('expires_at') or '-'}")
+            print(f"  active: {active.get('active_kind')}  "
+                  f"pinned: {r.get('pinned') if r.get('pinned') is not None else '-'}")
+            print(f"  cache: {r.get('cache_path')}")
+            print(f"  lkg:   {r.get('lkg_path')}")
+            print(f"  offline: {'yes' if r.get('offline') else 'no'}")
+            if r.get("last_error"):
+                print(f"  last error: {r.get('last_error')}")
+        return emit(res, _human_status)
+
+    if check_flag:
+        res = model_catalog.check_catalog_update(cfg)
+
+        def _human_check(r: dict) -> None:
+            if r.get("offline"):
+                print(f"Catalog check skipped: offline ({r.get('detail')}).")
+            elif not r.get("ok"):
+                print("Catalog check failed: "
+                      f"{r.get('error') or r.get('detail') or 'unknown error'}",
+                      file=sys.stderr)
+            elif r.get("update_available"):
+                print("Signed catalog update available:")
+                _print_diff(r)
+            else:
+                print(f"Catalog is up to date "
+                      f"(revision {r.get('active_revision')}).")
+        return emit(res, _human_check)
+
+    if pin_rev is not None:
+        res = model_catalog.pin_catalog_revision(pin_rev, cfg=cfg)
+
+        def _human_pin(r: dict) -> None:
+            if r.get("ok"):
+                if r.get("pinned") is None:
+                    print("Cleared the catalog revision pin.")
+                else:
+                    act = (" and activated" if r.get("activated") else "")
+                    print(f"Pinned model catalog revision {r.get('pinned')}"
+                          f"{act}.")
+            else:
+                known = r.get("known_revisions")
+                extra = f" (known: {known})" if known else ""
+                print(f"Failed to pin catalog revision: "
+                      f"{r.get('error') or 'unknown error'}{extra}",
+                      file=sys.stderr)
+        return emit(res, _human_pin)
+
+    if rollback_flag:
+        res = model_catalog.rollback_catalog(cfg)
+
+        def _human_rollback(r: dict) -> None:
+            if r.get("ok"):
+                print(f"Rolled back signed model catalog to revision "
+                      f"{r.get('active_revision')} "
+                      f"(from {r.get('from_revision')}).")
+            else:
+                print(f"Catalog rollback failed: "
+                      f"{r.get('error') or 'unknown error'}", file=sys.stderr)
+        return emit(res, _human_rollback)
+
+    if import_file:
+        res = model_catalog.import_catalog_bundle(
+            import_file, cfg=cfg,
+            apply=(not preview_flag), preview=preview_flag)
+
+        def _human_import(r: dict) -> None:
+            if not r.get("ok"):
+                print(f"Catalog bundle refused: "
+                      f"{r.get('error') or 'unknown error'}", file=sys.stderr)
+                return
+            if r.get("applied"):
+                print(f"Activated signed model catalog revision "
+                      f"{r.get('active_revision')} "
+                      f"(from {r.get('from_revision')}) -> {r.get('path')}")
+                _print_diff(r)
+            elif r.get("unchanged"):
+                print(f"Signed catalog revision {r.get('active_revision')} "
+                      "is already active.")
+            else:
+                print("Valid signed catalog bundle (preview; not applied):")
+                _print_diff(r)
+        return emit(res, _human_import)
+
+    if preview_flag:
+        res = model_catalog.check_catalog_update(cfg)
+
+        def _human_preview(r: dict) -> None:
+            if r.get("offline"):
+                print(f"Catalog preview skipped: offline ({r.get('detail')}).")
+            elif not r.get("ok"):
+                print(f"Catalog preview failed: "
+                      f"{r.get('error') or 'unknown error'}", file=sys.stderr)
+            else:
+                _print_diff(r)
+        return emit(res, _human_preview)
+
+    if apply_flag:
+        res = model_catalog.apply_catalog_update(cfg)
+
+        def _human_apply(r: dict) -> None:
+            if not r.get("ok"):
+                print(f"Catalog apply failed: "
+                      f"{r.get('error') or r.get('detail') or 'unknown error'}",
+                      file=sys.stderr)
+            elif r.get("applied"):
+                print(f"Activated signed model catalog revision "
+                      f"{r.get('active_revision')} "
+                      f"(from {r.get('from_revision')}) -> {r.get('path')}")
+            elif r.get("unchanged"):
+                print(f"Signed catalog revision {r.get('active_revision')} "
+                      "is already active.")
+            else:
+                print("Catalog already up to date.")
+        return emit(res, _human_apply)
+
+    # Legacy behavior (no lifecycle flag): live refresh when allowed, then
+    # cached snapshot, then bundled signed/fallback snapshot.
     res = model_catalog.update_catalog(cfg)
-    if getattr(args, "json", False):
+    if as_json:
         print(json.dumps(res, indent=1, default=str))
         return 0 if res.get("ok") else 1
     if not res.get("ok"):
@@ -267,7 +432,6 @@ def _cmd_models_update_catalog(args) -> int:
         print(f"Refreshed model catalog ({res.get('count', 0)} models, "
               f"source={source}) -> {res.get('path', '')}")
     return 0
-
 
 def _economy_settings_presence(cfg) -> tuple[bool, str]:
     """``(present, validation-error)`` for the WP-9306 economy settings.

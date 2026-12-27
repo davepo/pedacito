@@ -1519,6 +1519,35 @@ COMMAND_SPECS = [
             help=t_("cli.models.pack.profile")),
         arg(("--out",), metavar="FILE", help=t_("cli.models.pack.out")),
         arg(("--apply",), action="store_true", help=t_("cli.models.pack.apply")),
+        arg(("--status",), dest="catalog_status", action="store_true",
+            default=SUPPRESS,
+            help=ot_("cli.models.catalog.status",
+                     "with update-catalog: show the active signed catalog "
+                     "revision, source, dates, pin and cache paths")),
+        arg(("--check",), dest="catalog_check", action="store_true",
+            default=SUPPRESS,
+            help=ot_("cli.models.catalog.check",
+                     "with update-catalog: check for a signed catalog update "
+                     "without activating it (offline-safe)")),
+        arg(("--preview",), dest="catalog_preview", action="store_true",
+            default=SUPPRESS,
+            help=ot_("cli.models.catalog.preview",
+                     "with update-catalog --import FILE: validate the signed "
+                     "bundle and print the diff without activating it")),
+        arg(("--pin",), dest="pin", metavar="REV", default=SUPPRESS,
+            help=ot_("cli.models.catalog.pin",
+                     "with update-catalog: pin the catalog to a known "
+                     "revision (active/bundled/LKG); REV none clears the pin")),
+        arg(("--import",), dest="catalog_import", metavar="FILE",
+            default=SUPPRESS,
+            help=ot_("cli.models.catalog.import",
+                     "with update-catalog: verify and activate an offline "
+                     "signed catalog bundle FILE (use --preview for a dry run)")),
+        arg(("--rollback",), dest="catalog_rollback", action="store_true",
+            default=SUPPRESS,
+            help=ot_("cli.models.catalog.rollback",
+                     "with update-catalog: restore the last-known-good signed "
+                     "catalog snapshot")),
     ]},
     {"name": "setup", "help": t_("cli.cmd.setup"), "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
