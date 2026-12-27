@@ -1326,9 +1326,18 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
             _write_json(run_dir / out_name, res)
             return res
 
-        # In-process test doubles (no __file__) must never mutate the real host
+        # In-process test doubles (no __file__ or a monkeypatched spy function
+        # defined outside the stage script) must never mutate the real host
         # Lemonade config or require a live local server on CI.
-        real_stage = bool(getattr(mod, "__file__", ""))
+        mod_file = str(getattr(mod, "__file__", "") or "")
+        stage_fn = getattr(mod, fn_name, None)
+        fn_file = str(getattr(getattr(stage_fn, "__code__", None),
+                              "co_filename", "") or "")
+        try:
+            real_stage = bool(mod_file and fn_file and
+                              Path(mod_file).resolve() == Path(fn_file).resolve())
+        except OSError:
+            real_stage = False
         lock = gpu_lock_path(Path(args.scratch_root).expanduser().resolve())
         owner = f"fast_runner:{os.getpid()}"
         saved_env: dict[str, str | None] = {}
