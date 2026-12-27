@@ -718,6 +718,201 @@ def _line_of(node: ast.AST) -> int:
     return int(getattr(node, "lineno", 0) or 0)
 
 
+# Linux -> Windows guards used by the local pre-push gate. Existing baseline
+# files are allowlisted only where the legacy shape predates the guard; new or
+# changed files are always checked.
+_ENCODING_ALLOWLIST = frozenset({
+    "scripts/bench_baseline_profile.py",
+    "scripts/dogfood/lanes_nongpu.py",
+})
+_RAW_REPLACE_ALLOWLIST = frozenset({
+    # Test fixtures writing scratch files inside tmp workspaces and the
+    # WinError-32 simulator regression exercises, not app state/catalog/cache
+    # persistence.
+    "tests/test_wp9314_revision_evidence_and_root_task_undo.py",
+    "tests/test_wp9805b_onboarding_and_polish.py",
+})
+_REPLACE_HELPER_NAMES = frozenset({
+    "_os_replace", "_atomic_replace", "atomic_replace",
+    "_replace_with_retry",
+})
+
+
+def _attr_root_name(node: ast.AST) -> str:
+    cur: Any = node
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else ""
+
+
+def _call_keyword(call: ast.Call, name: str):
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _open_call_mode(call: ast.Call) -> str | None:
+    """Literal mode of an open() call ('r' when omitted), None if unknown."""
+    mode = "r"
+    if len(call.args) >= 2:
+        arg = call.args[1]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            mode = arg.value
+        else:
+            return None
+    mode_kw = _call_keyword(call, "mode")
+    if mode_kw is not None:
+        if isinstance(mode_kw, ast.Constant) and isinstance(mode_kw.value, str):
+            mode = mode_kw.value
+        else:
+            return None
+    return mode
+
+
+def _encoding_findings_for_tree(tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+    """Flag text I/O missing explicit ``encoding=`` (Windows cp1252 guard)."""
+    if normalize_path(rel) in _ENCODING_ALLOWLIST:
+        return []
+    findings: list[dict[str, Any]] = []
+
+    def add(node: ast.AST, message: str) -> None:
+        findings.append({
+            "file": normalize_path(rel),
+            "line": _line_of(node),
+            "rule": "missing-encoding",
+            "message": message,
+        })
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_builtin_open = (
+            (isinstance(fn, ast.Name) and fn.id == "open")
+            or (isinstance(fn, ast.Attribute) and fn.attr == "open"
+                and _attr_root_name(fn) in ("builtins", "io"))
+        )
+        if is_builtin_open:
+            mode = _open_call_mode(node)
+            if mode is not None and "b" in mode:
+                continue
+            if _call_keyword(node, "encoding") is None:
+                add(node, "open() without explicit encoding= (would use the "
+                          "locale encoding, e.g. cp1252 on Windows)")
+            continue
+        if isinstance(fn, ast.Attribute) and \
+                fn.attr in ("read_text", "write_text"):
+            # fileio.read_text/write_text own their byte-level encoding.
+            if _attr_root_name(fn) == "fileio":
+                continue
+            if _call_keyword(node, "encoding") is None:
+                add(node, f".{fn.attr}() without explicit encoding= (would "
+                          "use the locale encoding, e.g. cp1252 on Windows)")
+    return findings
+
+
+def _enclosing_function(node: ast.AST,
+                        parents: dict[int, ast.AST]) -> ast.AST | None:
+    cur: ast.AST | None = node
+    while cur is not None and id(cur) in parents:
+        cur = parents[id(cur)]
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cur
+    return None
+
+
+def _is_retry_replace_helper(func: ast.AST) -> bool:
+    """True when a raw replace lives inside an atomic retry helper."""
+    name = str(getattr(func, "name", "") or "")
+    if name in _REPLACE_HELPER_NAMES:
+        return True
+    has_permission = False
+    has_retry = False
+    for sub in ast.walk(func):
+        if isinstance(sub, (ast.For, ast.While)):
+            has_retry = True
+        elif isinstance(sub, ast.ExceptHandler):
+            exc_type = sub.type
+            names: list[str] = []
+            if isinstance(exc_type, ast.Name):
+                names = [exc_type.id]
+            elif isinstance(exc_type, ast.Tuple):
+                names = [e.id for e in exc_type.elts
+                         if isinstance(e, ast.Name)]
+            if any(name in ("PermissionError", "OSError") for name in names):
+                has_permission = True
+    return has_permission and has_retry
+
+
+def _is_path_replace_call(call: ast.Call) -> bool:
+    fn = call.func
+    if not isinstance(fn, ast.Attribute) or fn.attr != "replace":
+        return False
+    if _dotted_name(fn) == "os.replace":
+        return False
+    # Path.replace(target) takes exactly one target argument; str.replace takes
+    # two, datetime.replace takes keywords and dataclasses.replace takes >=2.
+    if len(call.args) == 1 and not call.keywords:
+        return True
+    if not call.args and any(kw.arg == "target" for kw in call.keywords):
+        return True
+    return False
+
+
+def _raw_replace_findings_for_tree(tree: ast.AST,
+                                   rel: str) -> list[dict[str, Any]]:
+    """Flag raw os.replace()/Path.replace() outside the retry helper."""
+    norm = normalize_path(rel)
+    if norm == "pedacito/fileio.py" or norm in _RAW_REPLACE_ALLOWLIST:
+        return []
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    os_modules = {"os"}
+    replace_names: set[str] = set()
+    for sub in ast.walk(tree):
+        if isinstance(sub, ast.Import):
+            for alias in sub.names:
+                if alias.name == "os":
+                    os_modules.add(alias.asname or "os")
+        elif isinstance(sub, ast.ImportFrom) and sub.module == "os":
+            for alias in sub.names:
+                if alias.name == "replace":
+                    replace_names.add(alias.asname or "replace")
+    findings: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        dotted = _dotted_name(node.func)
+        is_os_replace = (
+            dotted == "os.replace"
+            or (isinstance(node.func, ast.Attribute)
+                and node.func.attr == "replace"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in os_modules)
+            or (isinstance(node.func, ast.Name)
+                and node.func.id in replace_names)
+        )
+        is_path_replace = _is_path_replace_call(node)
+        if not (is_os_replace or is_path_replace):
+            continue
+        func = _enclosing_function(node, parents)
+        if func is not None and _is_retry_replace_helper(func):
+            continue
+        label = "os.replace()" if is_os_replace else "Path.replace()"
+        findings.append({
+            "file": norm,
+            "line": _line_of(node),
+            "rule": "raw-replace",
+            "message": (f"raw {label} on a file outside fileio.py's "
+                        "Windows-retry atomic helper; use fileio.write/"
+                        "write_bytes/_os_replace to retry WinError 5/32"),
+        })
+    return findings
+
+
 def _portability_findings_for_tree(
     tree: ast.AST,
     rel: str,
@@ -864,6 +1059,10 @@ def _portability_findings_for_tree(
                         f"{node.name}: assumes user-config/state root is empty or "
                         "missing; snapshot before/after instead (Windows fixtures "
                         "create APPDATA/LOCALAPPDATA)")
+    # 5. Cross-platform text-encoding and atomic-replace guards (whole file,
+    # including helpers and non-test modules when scanned explicitly).
+    findings.extend(_encoding_findings_for_tree(tree, rel))
+    findings.extend(_raw_replace_findings_for_tree(tree, rel))
     return findings
 
 

@@ -545,8 +545,8 @@ def _manifest_commit_binding_problems(manifest: dict) -> list[tuple[str, str, st
             problems.append((
                 "manifest_provenance_commit_mismatch", name,
                 f"{kind} artifact {name!r} provenance commit "
-                f"{str(prov_commit)[:12]}… differs from manifest commit "
-                f"{str(top_commit)[:12]}…"))
+                f"{str(prov_commit)[:12]}... differs from manifest commit "
+                f"{str(top_commit)[:12]}..."))
     return problems
 
 
@@ -856,8 +856,8 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
                 code, SEV_FAIL, "local_readiness", ref=str(name),
                 message=(
                     f"{artifact['kind']} bytes differ from approved manifest "
-                    f"(approved {str(artifact['sha256'])[:12]}…, found "
-                    f"{actual[:12]}…); possible substitution or rebuild")))
+                    f"(approved {str(artifact['sha256'])[:12]}..., found "
+                    f"{actual[:12]}...); possible substitution or rebuild")))
         if isinstance(artifact.get("size"), int) \
                 and path.stat().st_size != artifact["size"]:
             findings.append(finding(
@@ -1125,8 +1125,8 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
             "mismatched_commit", SEV_FAIL, "qualification",
             message=(
                 f"observed candidate commit "
-                f"{str(observed.get('candidate_commit'))[:12]}… differs from "
-                f"the planned commit {str(candidate_commit)[:12]}…")))
+                f"{str(observed.get('candidate_commit'))[:12]}... differs from "
+                f"the planned commit {str(candidate_commit)[:12]}...")))
 
     # --- expected vs observed IDs (rounds and unattended days) ------------
     exceptions_by_id = {
@@ -1192,7 +1192,7 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                 "stale_evidence", SEV_INCOMPLETE, "qualification", ref=rid,
                 message=(
                     f"evidence for {rid} is bound to superseded commit "
-                    f"{str(record_commit)[:12]}…; requalify on the "
+                    f"{str(record_commit)[:12]}...; requalify on the "
                     f"candidate commit")))
         ts = _parse_iso(record.get("timestamp"))
         if freeze_dt is not None:
@@ -1236,9 +1236,9 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
             "qualification_reconciliation_required", SEV_FAIL,
             "qualification",
             message=(
-                f"qualified wheel {qualified[:12]}… differs from the "
+                f"qualified wheel {qualified[:12]}... differs from the "
                 f"approved wheel "
-                f"{str(approved.get('wheel_sha256'))[:12]}…; fresh "
+                f"{str(approved.get('wheel_sha256'))[:12]}...; fresh "
                 f"qualification against the approved wheel is required. "
                 f"Note: different hashes alone do not establish a product "
                 f"defect.")))
@@ -1569,9 +1569,9 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
             "manifest_plan_commit_mismatch", SEV_FAIL, "qualification",
             message=(
                 f"manifest commit "
-                f"{str(manifest.get('commit'))[:12]}… differs from the "
+                f"{str(manifest.get('commit'))[:12]}... differs from the "
                 f"planned candidate commit "
-                f"{str(plan.get('candidate_commit'))[:12]}…")))
+                f"{str(plan.get('candidate_commit'))[:12]}...")))
     if plan.get("release") and manifest.get("release") != plan.get("release"):
         binding_findings.append(finding(
             "manifest_plan_release_mismatch", SEV_FAIL, "qualification",
@@ -1804,7 +1804,7 @@ def _cmd_manifest_record(args) -> int:
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
     print(f"recorded artifact integrity manifest: {out}")
-    print(f"  release={manifest['release']} commit={manifest['commit'][:12]}… "
+    print(f"  release={manifest['release']} commit={manifest['commit'][:12]}... "
           f"artifacts={len(manifest['artifacts'])}")
     return 0
 

@@ -344,8 +344,12 @@ TEMPLATE = '''\
 # --profile NAME, PEDACITO_PROFILE, or default_profile below.
 #
 # MANDATORY for a local setup: base_url and model in your profile table.
-# vram_gb is a shared hardware setting below; override it inside a profile only
-# when that model runs on a different GPU. Hosted APIs do not need vram_gb.
+# vram_gb in [universal] is the total GPU VRAM in whole gigabytes on the
+# machine running the model server (e.g. 8, 12 or 24) -- auto-fit uses it to
+# size the context window. Override it inside a profile only when that model
+# runs on a different GPU. Find yours with `nvidia-smi` / `rocm-smi`, or run
+# `pedacito config --setup` (or `pedacito setup`) to detect it for you.
+# Hosted APIs do not need vram_gb at all.
 #
 # Precedence: built-ins < this file < project .pedacito.toml < --config FILE
 #             < --profile NAME < CLI flags.
@@ -732,12 +736,24 @@ max_tokens_plan = 2000
 max_tokens_build = 8000
 
 [profiles.default]
-# Example profile: setup replaces this table with one named after your model.
+# Starter profile: replace the placeholder below with the exact id your server
+# reports, or run `pedacito config --setup` to auto-detect a running local
+# model and write a model-named profile for you.
 base_url = "http://localhost:1234/v1"
-model    = "google/gemma-3-27b"
+model    = "REPLACE_WITH_MODEL_ID"
 # modality = ""                 # text | image | audio | embedding (auto = "")
+'''
 
-# --- Local model example (Qwen) --------------------------------------------
+
+# `--init` writes TEMPLATE; `--reference` appends these longer notes and
+# commented example profiles (kept out of TEMPLATE so a generated starter
+# config never leaks a block of example comments into its first profile table).
+REFERENCE_TEMPLATE = TEMPLATE + '''
+
+# --- Detailed notes ----------------------------------------------------------
+#
+# --- Example profiles -------------------------------------------------------
+# Local model example (Qwen):
 # [profiles.example_qwen]
 # base_url = "http://127.0.0.1:11434/v1"
 # model    = "Qwen3.8-27B-GSQ-RCO-GGUF"
@@ -752,8 +768,8 @@ model    = "google/gemma-3-27b"
 # allow_browser = true
 # max_gathered_chars = 48000
 # max_read_lines = 200
-
-# --- Hosted API example (DeepSeek) -----------------------------------------
+#
+# Hosted API example (DeepSeek):
 # [profiles.example_deepseek]
 # base_url = "https://api.deepseek.com/v1"
 # api_key  = "sk-..."
@@ -765,8 +781,8 @@ model    = "google/gemma-3-27b"
 # context_tokens = 128000
 # max_gathered_chars = 100000
 # max_read_lines = 400
-
-# --- Local image generation example (Flux via Lemonade) ----------------------
+#
+# Local image generation example (Flux via Lemonade):
 # [profiles.example_image]
 # base_url = "http://localhost:8001/v1"
 # model    = "flux-schnell"
@@ -776,13 +792,8 @@ model    = "google/gemma-3-27b"
 # Then set image_profile = "example_image" in [universal], or run with
 # --profile example_image, and set allow_image_gen = true to give the agent
 # the generate_image tool.
-'''
-
-
-# `--init` writes TEMPLATE; `--reference` appends these longer notes.
-REFERENCE_TEMPLATE = TEMPLATE + '''
-
-# --- Detailed notes ----------------------------------------------------------
+#
+# --- Notes ------------------------------------------------------------------
 #
 # The value on each commented line is the built-in default. Uncomment what you
 # need. Section names are organizational; any valid field is accepted under any
@@ -1180,9 +1191,22 @@ def interactive_setup(path: Path | None = None, force: bool = False,
 
     say("Pedacito setup -- three settings are mandatory: where your model")
     say("lives (base_url), its exact name (model), and the VRAM on the machine")
-    say("running the server (vram_gb). Everything else has a working default.")
+    say("running the server (vram_gb). vram_gb is your GPU's total memory in")
+    say("whole GB (e.g. 8, 12, 24); auto-fit uses it to size the context window.")
+    say("Everything else has a working default.")
     say("Press Enter to accept any suggestion in [brackets].")
     say()
+
+    def _gb(prompt: str, default: str) -> int:
+        raw = _live_config()._ask(prompt, default)
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ConfigError(f"{prompt}: expected a whole number of GB, "
+                              f"got {raw!r}")
+        if value <= 0:
+            raise ConfigError(f"{prompt}: must be greater than zero")
+        return value
 
     servers = _live_config().discover_servers()
     base_url = model = ""
@@ -1191,6 +1215,8 @@ def interactive_setup(path: Path | None = None, force: bool = False,
     scan = False
     scan_label = scan_url = ""
     scan_ids: list[str] = []
+    fit_default = ""
+    vram_gb = 0
     if servers:
         say("Found running model servers on this machine:")
         for i, (label, url, ids) in enumerate(servers, 1):
@@ -1204,19 +1230,33 @@ def interactive_setup(path: Path | None = None, force: bool = False,
                 label, base_url, ids = servers[int(choice) - 1]
             except (ValueError, IndexError):
                 raise ConfigError(f"not a valid server choice: {choice!r}")
+            ids = [str(m) for m in (ids or []) if str(m).strip()]
+            # Hosted APIs need no GPU VRAM on this machine (CLI-02): never ask
+            # for it. For a local server ask VRAM before selecting a model so
+            # the default is the hardware-fit choice, not blind ids[0].
+            if not hosted:
+                vram_gb = _gb(
+                    "GPU VRAM on the model server, in GB (total GPU memory; "
+                    "auto-fit uses it to size the context window)", "8")
             if ids:
+                from .. import setup_wizard
+                fit_default = setup_wizard.pick_fit_model(
+                    ids, vram_gb=vram_gb or None)
                 say("Models that server reports:")
                 for i, m in enumerate(ids, 1):
                     say(f"  {i}) {m}")
+                if fit_default:
+                    say(f"  Recommended fit for {vram_gb} GB VRAM: {fit_default}")
                 if len(ids) > 1:
                     ans = _live_config()._ask("Add a profile for every model listed "
                                "(recommended)? [Y/n]", "y")
                     if ans.lower() != "n":
                         scan = True
                         scan_label, scan_url, scan_ids = label, base_url, ids
-                        model = ids[0]   # placeholder; the scan writes all
+                        model = fit_default or ids[0]
                 if not scan:
-                    pick = _live_config()._ask("Which model should Pedacito use?", ids[0])
+                    fallback = fit_default or ids[0]
+                    pick = _live_config()._ask("Which model should Pedacito use?", fallback)
                     try:
                         model = ids[int(pick) - 1]
                     except (ValueError, IndexError):
@@ -1234,32 +1274,23 @@ def interactive_setup(path: Path | None = None, force: bool = False,
         api_key_env = _live_config()._ask("Env var holding the API key (e.g. DEEPSEEK_API_KEY); "
                            "the key itself is never written to this file")
         model = _live_config()._ask("Model name", "deepseek-chat")
+        vram_gb = 0
+    elif not servers:
+        vram_gb = _gb(
+            "GPU VRAM on the model server, in GB (total GPU memory; "
+            "auto-fit uses it to size the context window)", "8")
 
     if not base_url or not model:
         raise ConfigError("base_url and model are mandatory -- setup needs both")
 
-    def _gb(prompt: str, default: str) -> int:
-        raw = _live_config()._ask(prompt, default)
-        try:
-            value = int(raw)
-        except ValueError:
-            raise ConfigError(f"{prompt}: expected a whole number of GB, "
-                              f"got {raw!r}")
-        if value <= 0:
-            raise ConfigError(f"{prompt}: must be greater than zero")
-        return value
-
-    # Hosted APIs need no GPU VRAM on this machine (CLI-02): never ask for it.
-    vram_gb = 0 if hosted else _gb("GPU VRAM on the model server, in GB", "8")
-
     if scan:
-        # The first listed model becomes the default profile; the rest are
-        # appended below as their own profiles.
-        model = scan_ids[0]
+        # Prefer the hardware-fit model as the default profile; the rest of
+        # the discovered models are appended below as their own profiles.
+        model = fit_default or scan_ids[0]
         base_url = scan_url
         tier = _endpoints._guess_tier(model, {"model": model,
                                    "base_url": base_url}) or "medium"
-        scan_extra = scan_ids[1:]
+        scan_extra = [mid for mid in scan_ids if mid != model]
     else:
         tier = "hosted" if hosted else _live_config()._ask(
             "Model size tier -- tiny (3-4B), small (~9B), medium (~14-27B), "
@@ -1296,7 +1327,11 @@ def interactive_setup(path: Path | None = None, force: bool = False,
     try:
         probe.parent.mkdir(parents=True, exist_ok=True)
         probe.write_text(body, encoding="utf-8")
-        _live_config().load(explicit=probe)
+        # Validate without diagnostics chatter: the just-generated starter
+        # must not print budget-overflow warnings that auto-fit resolves.
+        _live_config().load(
+            explicit=probe, use_env=False, require_hardware=False,
+            warn_budgets=False, upgrade_user_config=False)
     finally:
         try:
             probe.unlink()
@@ -1331,7 +1366,7 @@ def interactive_setup(path: Path | None = None, force: bool = False,
 # model to send it, how much VRAM it has, and which profile answers for every
 # project. They are mandatory in the user starter, and wrong in a project file.
 _USER_SCOPE_KEYS = ('base_url = "http://localhost:1234/v1"',
-                    'model    = "google/gemma-3-27b"',
+                    'model    = "REPLACE_WITH_MODEL_ID"',
                     "vram_gb = 8")
 
 

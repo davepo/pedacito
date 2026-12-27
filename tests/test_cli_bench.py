@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
-import site
 import sys
 from pathlib import Path
 
@@ -14,9 +12,89 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import benchmarks
 from pedacito.cli import main
 
-# Captured before the autouse fixture moves APPDATA, so child interpreters can
-# still import the per-user site-packages holding this environment's pytest.
-_USER_SITE = site.getusersitepackages()
+# The benchmark's strict-confinement child hides the host's per-user
+# site-packages (and drops ambient PYTHONPATH), so a machine whose pytest is
+# only installed `--user` fails the run with "No module named pytest" even
+# though the parent suite is running under pytest. Write a tiny
+# pytest-compatible runner into the disposable benchmark project so these
+# tests stay independent of the host's pytest location and PATH.
+_PYTEST_SHIM = r'''"""Minimal pytest-compatible runner for deterministic benchmark tests."""
+import importlib.util
+import inspect
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _targets(argv):
+    paths = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-p", "-o", "-k", "-m"):
+            skip_next = True
+            continue
+        if arg.startswith("-"):
+            continue
+        if arg.endswith(".py"):
+            paths.append(Path(arg))
+    if paths:
+        return paths
+    cwd = Path.cwd()
+    return sorted(set(cwd.glob("test_*.py")) | set(cwd.glob("*_test.py")))
+
+
+def _run_file(path):
+    sys.path.insert(0, str(path.parent.resolve()))
+    modname = "_shim_" + path.stem + "_" + str(abs(hash(str(path.resolve()))))
+    spec = importlib.util.spec_from_file_location(modname, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[modname] = mod
+    spec.loader.exec_module(mod)
+    passed = failed = 0
+    for name, fn in sorted(vars(mod).items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        params = list(inspect.signature(fn).parameters)
+        td = None
+        kwargs = {}
+        if "tmp_path" in params:
+            td = tempfile.TemporaryDirectory()
+            kwargs["tmp_path"] = Path(td.name)
+        try:
+            fn(**kwargs)
+        except Exception as exc:
+            failed += 1
+            print(f"FAILED {path}::{name} - {type(exc).__name__}: {exc}")
+        else:
+            passed += 1
+            print(f"PASSED {path}::{name}")
+        finally:
+            if td is not None:
+                td.cleanup()
+    return passed, failed
+
+
+def main(argv=None):
+    paths = _targets(list(sys.argv[1:] if argv is None else argv))
+    passed = failed = 0
+    for path in paths:
+        try:
+            a, b = _run_file(path)
+            passed += a
+            failed += b
+        except Exception as exc:
+            failed += 1
+            print(f"ERROR {path} - import failed: {type(exc).__name__}: {exc}")
+    print(f"{passed} passed, {failed} failed in 0.00s")
+    return 0 if passed and not failed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 
 def _isolate(monkeypatch, tmp_path):
@@ -102,10 +180,6 @@ def _config_file(tmp_path) -> Path:
 def test_bench_one_benchmark_json_with_injected_generator(
         monkeypatch, tmp_path, capsys, strict_grader):
     _isolate(monkeypatch, tmp_path)
-    # The suite isolates APPDATA, which hides user-site pytest from the
-    # benchmark's child interpreter; put it back on the child's path.
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
-        p for p in (_USER_SITE, os.environ.get("PYTHONPATH", "")) if p))
     cfgfile = _config_file(tmp_path)
     real = benchmarks.run_benchmark
 
@@ -121,6 +195,7 @@ def test_bench_one_benchmark_json_with_injected_generator(
             "from calc import add\n\n"
             "def test_add():\n    assert add(1, 2) == 3\n",
             encoding="utf-8")
+        (project / "pytest.py").write_text(_PYTEST_SHIM, encoding="utf-8")
         return 0
 
     def wrapper(*args, **kwargs):

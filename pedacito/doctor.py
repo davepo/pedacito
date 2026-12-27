@@ -29,11 +29,24 @@ plain JSON-serializable dicts.
 from __future__ import annotations
 
 import json
+import shlex
+import socket
 import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
 
 REPORT_VERSION = 1
 
 SEVERITIES = ("error", "warning", "info")
+
+# Standard local runtime ports scanned when the configured endpoint is dead.
+# 11434: Ollama / some Lemonade builds; 1234: LM Studio; 8080/8000: llama.cpp
+# and Lemonade's OpenAI-compatible server.
+LOCAL_RUNTIME_PORTS = (11434, 1234, 8080, 8000)
+ENDPOINT_PROBE_TIMEOUT = 2.0
+LOCAL_SCAN_TIMEOUT = 0.6
+LOCAL_SCAN_BUDGET = 2.0
 
 # The checks this service can run, in report order.
 CHECK_IDS = ("model_cards", "chat_templates", "reasoning_parsers",
@@ -311,6 +324,231 @@ def check_vram_fit(bodies, rows=None, cfg=None) -> list[dict]:
 
 
 # ------------------------------------------------------------ server reachability
+
+def _probe_headers(cfg=None) -> dict:
+    """Auth headers for the bounded endpoint probe from a config, if any."""
+    headers = {"Accept": "application/json"}
+    if cfg is None:
+        return headers
+    token = str(getattr(cfg, "api_key", "") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def probe_endpoint(base_url: str, timeout: float = ENDPOINT_PROBE_TIMEOUT,
+                   *, headers: dict | None = None) -> dict:
+    """Bounded single-request reachability probe for a configured endpoint.
+
+    Returns ``{"reachable", "status", "models", "reason", "elapsed",
+    "base_url"}``. A refused/blackholed port fails within ``timeout`` (never
+    the 600s model timeout); an HTTP error status still counts as reachable so
+    the caller can surface the server's own auth/HTTP diagnostic. Testable by
+    monkeypatching this function or ``urllib.request.urlopen``.
+    """
+    started = time.monotonic()
+    raw = str(base_url or "").strip()
+    out = {
+        "reachable": False,
+        "status": None,
+        "models": [],
+        "reason": "",
+        "elapsed": 0.0,
+        "base_url": raw,
+    }
+    if not raw:
+        out["reason"] = "no base_url configured"
+        return out
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        out["reason"] = f"invalid endpoint URL {raw!r}"
+        return out
+    url = raw.rstrip("/") + "/models"
+    req = urllib.request.Request(url, method="GET")
+    for key, value in (headers or _probe_headers()).items():
+        req.add_header(str(key), str(value))
+    try:
+        with urllib.request.urlopen(req, timeout=max(0.05, float(timeout))) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            body = resp.read(1_048_576)
+        out["reachable"] = True
+        out["status"] = status
+        try:
+            payload = json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, UnicodeError):
+            payload = {}
+        entries = []
+        if isinstance(payload, dict):
+            entries = payload.get("data") or payload.get("models") or []
+        elif isinstance(payload, list):
+            entries = payload
+        for entry in entries or ():
+            if not isinstance(entry, dict):
+                continue
+            mid = entry.get("id") or entry.get("name") or entry.get("model")
+            if mid:
+                out["models"].append(str(mid))
+    except urllib.error.HTTPError as exc:
+        out["reachable"] = True
+        out["status"] = int(getattr(exc, "code", 0) or 0)
+        out["reason"] = f"HTTP {out['status']}"
+        try:
+            exc.close()
+        except Exception:
+            pass
+    except (TimeoutError, socket.timeout):
+        out["reason"] = f"timed out after {float(timeout):g}s"
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (TimeoutError, socket.timeout)) or \
+                "timed out" in str(reason).lower():
+            out["reason"] = f"timed out after {float(timeout):g}s"
+        elif isinstance(reason, ConnectionRefusedError) or \
+                "connection refused" in str(reason).lower():
+            out["reason"] = "connection refused"
+        else:
+            out["reason"] = str(reason) or "connection failed"
+    except OSError as exc:
+        out["reason"] = str(exc) or "connection failed"
+    out["elapsed"] = round(max(0.0, time.monotonic() - started), 3)
+    return out
+
+
+def discover_local_servers(*, ports=LOCAL_RUNTIME_PORTS,
+                           timeout: float = LOCAL_SCAN_TIMEOUT,
+                           budget: float = LOCAL_SCAN_BUDGET) -> list[dict]:
+    """Probe the standard local runtime ports for live OpenAI-compatible servers.
+
+    Bounded by ``budget`` and mockable through ``pedacito.discovery``; never
+    raises (a scan failure is reported as an empty list).
+    """
+    try:
+        from . import discovery
+        kwargs = {
+            "timeout": max(0.05, float(timeout)),
+            "ports": tuple(ports),
+            "budget": max(0.05, float(budget)),
+        }
+        try:
+            found = discovery.discover_servers(**kwargs)
+        except TypeError:
+            try:
+                found = discovery.discover_servers(
+                    timeout=kwargs["timeout"], ports=kwargs["ports"])
+            except TypeError:
+                try:
+                    found = discovery.discover_servers(
+                        timeout=kwargs["timeout"])
+                except TypeError:
+                    found = discovery.discover_servers()
+    except Exception:
+        return []
+    out: list[dict] = []
+    for item in found or ():
+        if isinstance(item, dict):
+            label = str(item.get("label") or "OpenAI-compatible")
+            base_url = str(item.get("base_url") or item.get("url") or "")
+            models = list(item.get("models") or ())
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            label = str(item[0] or "OpenAI-compatible")
+            base_url = str(item[1] or "")
+            models = list(item[2]) if len(item) > 2 and item[2] else []
+        else:
+            continue
+        if not base_url:
+            continue
+        out.append({
+            "label": label,
+            "base_url": base_url,
+            "models": [str(m) for m in models if str(m).strip()],
+        })
+    return out
+
+
+def _runtime_for_server_label(label: str) -> str:
+    low = str(label or "").strip().lower()
+    if "ollama" in low:
+        return "ollama"
+    if "lemonade" in low or "lemond" in low:
+        return "lemonade"
+    if "lm studio" in low or "lmstudio" in low:
+        return "lmstudio"
+    if "llama" in low:
+        return "llama.cpp"
+    return ""
+
+
+def format_local_server_guide(servers, *, configured_url: str = "",
+                              model: str = "", vram_gb: float | None = None
+                              ) -> str:
+    """Actionable next-step text for a failed doctor probe plus local scan."""
+    lines: list[str] = []
+    normalized: list[dict] = []
+    for srv in servers or ():
+        if isinstance(srv, dict):
+            normalized.append(srv)
+        elif isinstance(srv, (tuple, list)) and len(srv) >= 2:
+            normalized.append({
+                "label": str(srv[0] or "OpenAI-compatible"),
+                "base_url": str(srv[1] or ""),
+                "models": [str(m) for m in (srv[2] if len(srv) > 2 and srv[2]
+                                            else ()) if str(m).strip()],
+            })
+    servers = normalized
+    if servers:
+        lines.append("Reachable local model server(s) found:")
+        for srv in servers:
+            label = str(srv.get("label") or "OpenAI-compatible")
+            url = str(srv.get("base_url") or "")
+            models = [str(m) for m in (srv.get("models") or ()) if str(m).strip()]
+            summary = ""
+            if models:
+                shown = ", ".join(models[:4])
+                if len(models) > 4:
+                    shown += f", ... (+{len(models) - 4} more)"
+                summary = f"  models: {shown}"
+            lines.append(f"  - {label}: {url}{summary}")
+        first = servers[0]
+        first_models = [str(m) for m in (first.get("models") or ())
+                        if str(m).strip()]
+        runtime = _runtime_for_server_label(first.get("label", ""))
+        chosen = str(model or "").strip()
+        if chosen and first_models and chosen not in first_models:
+            # Do not recommend the dead config's placeholder/model id; pick
+            # what the live server actually advertises.
+            chosen = ""
+        if not chosen and first_models:
+            try:
+                from . import setup_wizard
+                chosen = setup_wizard.pick_fit_model(
+                    first_models, vram_gb=vram_gb or 8)
+            except Exception:
+                chosen = first_models[0]
+        cmd = "pdc setup --yes"
+        if runtime:
+            cmd += f" --runtime {runtime}"
+        if chosen:
+            cmd += f" --model {shlex.quote(chosen)}"
+        lines.append(f"Next: {cmd}")
+        lines.append(
+            f"  or point base_url/model in your config at {first.get('base_url')} "
+            "and re-run `pdc config --check`.")
+        if configured_url:
+            lines.append(
+                f"  (configured endpoint {configured_url} needs attention; "
+                "the local server above is live now.)")
+    else:
+        ports = ", ".join(str(p) for p in LOCAL_RUNTIME_PORTS)
+        lines.append(
+            f"No local model server answered on standard ports ({ports}: "
+            "11434 Ollama/Lemonade, 1234 LM Studio, 8080/8000 llama.cpp).")
+        lines.append(
+            "Next: start a local runtime (LM Studio, Ollama, Lemonade or "
+            "llama.cpp), run `pdc setup` for per-OS installation guidance, "
+            "or set base_url/model in your config and re-run "
+            "`pdc config --check`.")
+    return "\n".join(lines)
+
 
 def check_server_reachability(scan) -> list[dict]:
     """Offline recovery guidance from a discovery scan (WP-9317 P1 slice

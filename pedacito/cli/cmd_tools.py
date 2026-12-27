@@ -4429,11 +4429,20 @@ def _cmd_config(args, cfg) -> int:
             print("Mandatory settings: base_url, model and vram_gb in your "
                   "profile table\n(setup names it after the model, e.g. "
                   "[profiles.qwen3-8b]).\n"
+                  "The starter profile uses the explicit placeholder "
+                  "REPLACE_WITH_MODEL_ID -- replace it with the exact model\n"
+                  "id your server reports, or let setup detect one for you.\n"
+                  "vram_gb is your GPU's total memory in whole GB (e.g. 8, "
+                  "12, 24) on the machine\nrunning the model server; auto-fit "
+                  "uses it to size the context window. Find yours with\n"
+                  "`nvidia-smi` / `rocm-smi`, or run `pedacito config "
+                  "--setup` to have it detected\nand written for you "
+                  "(hosted APIs do not need vram_gb).\n"
                   "Everything else has a working default -- see\n"
-                  "`pedacito config --reference` for the annotated full list, "
-                  "or run\n`pedacito config --setup` to have it built and "
-                  "tested interactively.\n"
-                  "Then: pedacito config --check", file=sys.stderr)
+                  "`pedacito config --reference` for the annotated full list.\n"
+                  "Then: pedacito config --check\n"
+                  "Or:   pedacito doctor   (bounded probe + live local-server "
+                  "discovery + structured-output checks)", file=sys.stderr)
         return 0
 
     if getattr(args, "resolved", False):
@@ -4576,8 +4585,10 @@ def _cmd_config(args, cfg) -> int:
         # WP-8106: this routine hint goes to stdout, not stderr, so a
         # PowerShell pipeline (`pdc config | ...`, 2>&1) does not raise a
         # false NativeCommandError on a successful, purely informational run.
-        print("\nRun `pedacito config --check` to test the connection, or "
-              "`--doctor` to also probe its structured-output modes.")
+        print("\nRun `pedacito config --check` for a quick connect + "
+              "generation test, or `pedacito doctor` (`config --doctor`) "
+              "for a bounded probe, live local-port scan and structured-"
+              "output checks.")
         return 0
 
     if doctor:
@@ -4621,11 +4632,55 @@ def _cmd_config(args, cfg) -> int:
               file=sys.stderr)
         return 2
     print(f"\nConnecting to {cfg.base_url} ...")
+    # `pdc doctor` / `config --doctor`: bound the reachability probe so a
+    # dead/blackholed endpoint fails fast with a crisp FAIL verdict and a scan
+    # of standard local runtime ports instead of hanging or exiting silently.
+    # Monkeypatched test clients (LLMClient != llm_mod.LLMClient) keep their
+    # injected behavior with no real probe.
+    real_client = LLMClient is getattr(llm_mod, "LLMClient", None)
+    if doctor and real_client:
+        from .. import doctor as _doctor_mod
+        probe = _doctor_mod.probe_endpoint(
+            cfg.base_url,
+            timeout=_doctor_mod.ENDPOINT_PROBE_TIMEOUT,
+            headers=_doctor_mod._probe_headers(cfg),
+        )
+        if not probe.get("reachable"):
+            sys.stdout.flush()
+            reason = str(probe.get("reason") or "unreachable")
+            elapsed = float(probe.get("elapsed") or 0.0)
+            print(
+                f"FAIL: cannot reach model endpoint {cfg.base_url}: "
+                f"{reason} (bounded probe {elapsed:.2f}s)",
+                file=sys.stderr,
+            )
+            servers = _doctor_mod.discover_local_servers()
+            print(
+                _doctor_mod.format_local_server_guide(
+                    servers, configured_url=cfg.base_url, model=cfg.model,
+                    vram_gb=getattr(cfg, "vram_gb", None) or 8),
+                file=sys.stderr,
+            )
+            return 1
     client = LLMClient(cfg)
     try:
         loaded = client.check(warn=False)
     except LLMError as e:
-        print(e, file=sys.stderr)
+        sys.stdout.flush()
+        print(f"FAIL: {e}", file=sys.stderr)
+        if doctor:
+            from .. import doctor as _doctor_mod
+            servers = _doctor_mod.discover_local_servers()
+            if servers:
+                print(
+                    _doctor_mod.format_local_server_guide(
+                        servers, configured_url=cfg.base_url, model=cfg.model,
+                        vram_gb=getattr(cfg, "vram_gb", None) or 8),
+                    file=sys.stderr,
+                )
+        else:
+            print("  Run `pdc doctor` to scan standard local runtime ports "
+                  "and print a full diagnostic.", file=sys.stderr)
         return 1
     print(f"  reachable. Models available: {loaded}")
     try:

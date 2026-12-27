@@ -366,10 +366,16 @@ function TelemetryBar({ children }) {
   const t = s.telemetry || {};
   const profile = s.profile || s.default_profile || s.model || '—';
   const pending = s.pending_permission || s.review?.pending;
+  // WP-9805B retry: core.py's engine() always supplies a phase ("idle" on a
+  // fresh session), so a truthy raw "idle" must not print lowercase English.
+  // Empty/idle engine phases normalize to the localized "Idle · ready".
+  const enginePhase = String(s.engine?.phase || '').trim().toLowerCase();
+  const idleReady = PDC.t('gui.phase.idle_ready', null, 'Idle \u00b7 ready');
   const phase = pending ? PDC.t('gui.approval', null, 'Approval')
-    : s.job ? (s.engine?.phase || s.job.kind || 'Running')
+    : s.job ? (enginePhase && enginePhase !== 'idle'
+      ? enginePhase : (s.job.kind || 'Running'))
     : s.terminal_status || RT.lastEndedJob ? resolveTerminalStatus(s, null)
-    : s.engine?.phase || PDC.t('gui.phase.idle', null, 'Idle');
+    : enginePhase && enginePhase !== 'idle' ? enginePhase : idleReady;
   const pct = Number(t.context_utilization_pct || 0);
   const heat = pct > 85 ? 'hot' : pct >= 70 ? 'warm' : 'cool';
   const role = t.active_model_role || {};
@@ -391,14 +397,31 @@ function TelemetryBar({ children }) {
   const vramText = mem ? `${fmt1(vram.used_gb)} / ${fmt1(vram.total_gb)} GB` : '\u2014';
   const ramText = mem ? `${fmt1(ram.used_gb)} / ${fmt1(ram.total_gb)} GB` : '\u2014';
   const spend = usageCostText(s);
-  const footerSpend = usageFooterCostText(s);
+  // WP-9805B retry: cost_state_fields() always supplies the legacy placeholder
+  // pair for a fresh client (session_cost_usd 0.0 + session_cost_display
+  // "unknown"), so none of those three alone is usage data. Only show the
+  // footer cost chip once real usage/cost evidence exists (a usage report, a
+  // display value other than bare "unknown" — e.g. "$0.000000 [confirmed
+  // zero]" / "[provisional]" — a non-zero legacy amount, or non-zero counts).
+  const costDisplay = String(s.session_cost_display || '').trim();
+  const hasUsageData = !!(s.usage_evidence
+    || (costDisplay && costDisplay.toLowerCase() !== 'unknown')
+    || (s.session_cost_usd != null
+      && Number.isFinite(Number(s.session_cost_usd))
+      && Number(s.session_cost_usd) !== 0)
+    || (s.usage && (s.usage.calls || s.usage.tokens_in || s.usage.tokens_out)));
+  const footerSpend = hasUsageData ? usageFooterCostText(s) : '';
   const usageReport = s.usage_evidence || null;
   const usageQuery = (usageReport?.identity?.query) || {};
   const usageScope = String(usageQuery.scope || '').toLowerCase() === 'tree'
     ? 'tree' : 'session';
   const usageRoot = usageScope === 'tree'
     ? String(usageQuery.root_task_id || '') : '';
-  const remaining = t.context_tokens ? Math.max(0, 100 - pct).toFixed(1) + '%' : '—';
+  const hasCtx = !!t.context_tokens;
+  const remaining = hasCtx ? Math.max(0, 100 - pct).toFixed(1) + '%'
+    // WP-9805B: "Context — left" on a fresh session was ambiguous empty-state
+    // copy; localized "Context ready" says the same thing without the dashes.
+    : PDC.t('gui.tele.context_ready', null, 'ready');
   const drawer = html`
     <div class="tele-drawer" id="teleDrawer" hidden=${!open} tabIndex="0">
       ${children}
@@ -435,10 +458,10 @@ function TelemetryBar({ children }) {
         <span class=${'tele-bar ' + heat} title=${PDC.t('gui.tele.ctx_util', { pct: pct }, 'context utilization ' + pct + '%')}>
           <i style=${'width:' + Math.max(0, Math.min(100, pct)) + '%'}></i>
         </span>
-        <span class="tele-item"><span class="tele-label">${PDC.t('gui.tele.context', null, 'Context')} </span><b>${remaining}</b> ${PDC.t('gui.tele.left', null, 'left')}</span>
+        <span class="tele-item"><span class="tele-label">${PDC.t('gui.tele.context', null, 'Context')} </span><b>${remaining}</b>${hasCtx ? ' ' + PDC.t('gui.tele.left', null, 'left') : ''}</span>
         <span class="tele-item tele-profile" title=${profile}>${profile}</span>
         <span class="tele-item tele-state" title=${phase}>${phase}</span>
-        <span class="tele-item tele-cost" title=${spend}>${footerSpend}</span>
+        ${footerSpend ? html`<span class="tele-item tele-cost" title=${spend}>${footerSpend}</span>` : null}
         <i class="tele-caret">${open ? '▾' : '▴'}</i>
       </button>
       ${drawer}
@@ -587,6 +610,11 @@ function ActivityPane() {
     ? resolveTerminalStatus(s, null)
     : '';
   const phase = (termStatus && termStatus !== 'done') ? termStatus : rawPhase;
+  // WP-9805B retry: running/terminal phases keep their raw contract text
+  // ("failed" etc. is pinned by stop-UI tests); the empty "idle" boilerplate
+  // is localized instead of printing lowercase engine jargon.
+  const phaseLabel = phase === 'idle'
+    ? PDC.t('gui.phase.idle', null, 'Idle') : phase;
   const stopLabel = stopButtonLabel(j, forceStopReady);
   const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
@@ -595,7 +623,7 @@ function ActivityPane() {
         <h2>${PDC.t('gui.panel.activity', null, 'Activity')}</h2>
         ${!j ? html`<button class="small" aria-expanded=${history} aria-controls="activityBody" onClick=${() => setHistory(!history)}>${PDC.t('gui.history', null, 'History')} ${history ? '▾' : '▸'}</button>` : null}
         <span class="chip">
-          <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
+          <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phaseLabel}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
         ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
@@ -606,7 +634,7 @@ function ActivityPane() {
       <div id="activityBody" hidden=${!j && !history}>
         <${LiveStreamDrawer} />
         <div class="eng-bar" title=${PDC.t('gui.activity.engine_title', null, 'Engine V2 state (during and after runs)')}>
-          <span class=${'phase ' + phase}>${phase}</span>
+          <span class=${'phase ' + phase}>${phaseLabel}</span>
           <span class="estat" title=${PDC.t('gui.activity.calls_title', null, 'model calls this session')}>${PDC.t('gui.calls', null, 'calls')}
             <b>${PDC.fmtInt(eng.calls || 0)}</b></span>
           <span class="estat" title=${PDC.t('gui.activity.step_title', null, 'gather steps in the last run')}>${PDC.t('gui.activity.step', null, 'step')}

@@ -546,7 +546,11 @@ function MessageList() {
       S.pendingScroll = null;
       el.scrollTop = want.top;
       stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
-    } else if (el && stick.current) el.scrollTop = el.scrollHeight;   // follow, but
+    } else if (el && stick.current && (S.msgs.length || j)) {
+      // Follow new output, but never on the fresh welcome screen (WP-9805B):
+      // jumping to the bottom clipped the .hello bullets off the top edge.
+      el.scrollTop = el.scrollHeight;
+    }
   }, [S.msgTick, j && j.id, j && j.live_updated, j && (j.tool_timeline || []).length]); // never hijack
   const onscroll = () => {
     const el = listRef.current;

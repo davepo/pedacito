@@ -32,6 +32,8 @@ __all__ = [
     "format_setup_report",
     "installation_guidance",
     "manual_setup_path",
+    "model_fit_info",
+    "pick_fit_model",
     "probe_hardware",
     "recommend_configuration",
     "recommend_models",
@@ -964,8 +966,100 @@ def _model_match_key(value: str) -> str:
     return text
 
 
+def model_fit_info(model_id: str, *, vram_gb: float | None = None,
+                   ram_gb: float | None = None) -> dict:
+    """Explainable hardware-fit estimate for one model id.
+
+    Uses the model-name parameter count and quantization when present, keeps
+    ~20% VRAM headroom for KV cache/runtime overhead, and reports whether the
+    weights fit the available memory. Unknown sizes return ``fits=None`` so a
+    caller can fall back to its existing ordering instead of guessing.
+    """
+    raw = str(model_id or "").strip()
+    try:
+        # Ollama-style ids use ':' for the parameter/tag suffix
+        # (`qwen2.5-coder:7b`, `qwen3:30b-a3b`, `name:latest`). Normalize the
+        # colon separator for the shared parser; unknown tags stay unsized.
+        parse_text = raw.replace(":", "-") if ":" in raw else raw
+        total_b, active_b, is_moe = profiler._parse_params_from_name(
+            parse_text)
+        if total_b <= 0 and parse_text != raw:
+            total_b, active_b, is_moe = profiler._parse_params_from_name(raw)
+    except Exception:
+        total_b, active_b, is_moe = 0.0, 0.0, False
+    try:
+        quant = profiler._quant_from_name(raw) or "q4_k_m"
+        bpp = float(profiler.quant_bytes_per_param(quant) or 0.6)
+    except Exception:
+        quant, bpp = "", 0.6
+    weights_gb = round(float(total_b) * bpp, 3) if total_b > 0 else 0.0
+    required_gb = round(weights_gb * 1.15, 3) if weights_gb > 0 else 0.0
+    budget_gb = 0.0
+    for raw_budget, factor in ((vram_gb, 0.80), (ram_gb, 0.50)):
+        try:
+            candidate = float(raw_budget or 0.0)
+        except (TypeError, ValueError):
+            candidate = 0.0
+        if candidate > 0:
+            budget_gb = round(candidate * factor, 3)
+            break
+    if budget_gb <= 0 or required_gb <= 0:
+        fits: bool | None = None
+        headroom_gb: float | None = None
+    else:
+        headroom_gb = round(budget_gb - required_gb, 3)
+        fits = headroom_gb >= 0
+    return {
+        "model_id": raw,
+        "total_params_b": float(total_b),
+        "active_params_b": float(active_b),
+        "is_moe": bool(is_moe),
+        "quant": quant,
+        "weights_gb": weights_gb,
+        "required_gb": required_gb,
+        "available_gb": budget_gb,
+        "headroom_gb": headroom_gb,
+        "fits": fits,
+    }
+
+
+def pick_fit_model(models, *, vram_gb: float | None = None,
+                   ram_gb: float | None = None) -> str:
+    """Pick the best-fitting model id from a server's listing.
+
+    A model whose estimated weights (plus headroom) fit the VRAM/RAM budget
+    always beats one that does not; among fitting models the largest is
+    preferred for quality, while when nothing fits the smallest overflow is
+    chosen. IDs with unparseable sizes retain their original relative order
+    after sized candidates, and an empty listing returns ``""``.
+    """
+    ids = [str(item).strip() for item in (models or ())
+           if str(item).strip()]
+    if not ids:
+        return ""
+    ranked: list[tuple[tuple, int, str]] = []
+    for index, model_id in enumerate(ids):
+        info = model_fit_info(model_id, vram_gb=vram_gb, ram_gb=ram_gb)
+        fits = info["fits"]
+        total = float(info["total_params_b"] or 0.0)
+        required = float(info["required_gb"] or 0.0)
+        if fits is True:
+            rank = (0, -total, 0.0, index)
+        elif fits is False:
+            rank = (1, required, -total, index)
+        elif total > 0:
+            rank = (2, -total, 0.0, index)
+        else:
+            rank = (3, 0.0, 0.0, index)
+        ranked.append((rank, index, model_id))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return ranked[0][2]
+
+
 def _pick_rec_for_models(models: list[str],
-                         recs: tuple[ModelRecommendation, ...]
+                         recs: tuple[ModelRecommendation, ...],
+                         *, vram_gb: float | None = None,
+                         ram_gb: float | None = None
                          ) -> tuple[str, str, dict | None]:
     wanted = {str(m): m for m in models}
     keys = {_model_match_key(m): str(m) for m in models}
@@ -976,11 +1070,14 @@ def _pick_rec_for_models(models: list[str],
         if key in keys:
             return keys[key], rec.tier, {**asdict(rec), "model_id": keys[key]}
     if models:
-        first = str(models[0])
-        tier = config._guess_tier(first, {"model": first}) or recs[-1].tier
+        # Do not silently pick the first-listed model (often a 27B/30B that
+        # blows past VRAM): score the live listing against the hardware budget.
+        chosen = pick_fit_model(models, vram_gb=vram_gb, ram_gb=ram_gb)
+        chosen = chosen or str(models[0])
+        tier = config._guess_tier(chosen, {"model": chosen}) or recs[-1].tier
         rec = next((asdict(r) for r in recs if r.tier == tier),
                    asdict(recs[-1]))
-        return first, tier, {**rec, "model_id": first, "tier": tier}
+        return chosen, tier, {**rec, "model_id": chosen, "tier": tier}
     return "", "", None
 
 
@@ -1088,7 +1185,8 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
         if server is not None:
             chosen_rt = server["runtime"] or chosen_rt
             chosen_model, chosen_tier, matched = _pick_rec_for_models(
-                list(server.get("models") or []), recs)
+                list(server.get("models") or []), recs,
+                vram_gb=hw_obj.vram_gb, ram_gb=hw_obj.ram_gb)
             if matched:
                 selected_rec = matched
                 base_url = server["base_url"]

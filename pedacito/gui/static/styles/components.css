@@ -679,6 +679,8 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
 }
 @media (max-height: 540px) {
+  /* WP-9805B: the welcome screen must not waste its tight height on padding. */
+  .hello { padding: 10px 14px; }
   #shell #topbar[data-tb-expanded="1"] { max-height: 16vh; overflow-y: auto; }
   #shell #chatPanel { overflow-y: auto; }
   #chatPanel #messages { padding-block: 4px; }
@@ -1002,5 +1004,20 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   .sess-group-count, .sess-time, .cp-id, .sess-search-meta { color: var(--text); }
   .wt-preview-files { border: 2px solid currentColor; color: var(--text); }
   .sess-tag-remove, .sess-tag-remove:hover { color: var(--text); }
+}
+
+/* WP-9805B (r3-webgui 780x380 AAR): at narrow+short viewports the composer
+   chips must wrap onto extra rows instead of scrolling/clipping behind Send
+   (the higher specificity here beats the (max-height:760px)/(max-width:980px)
+   nowrap rule above; the #composerBtns wrap tie stays in app.css, after its
+   base rule). Taller narrow windows keep the WP-9316 single-row scroll layout
+   that the compact-surface tests pin. Two chip rows cost one composer row, so
+   reclaim the hint text and the resizer handle (the editor is height-locked
+   to 38px here anyway) and keep the tools capped at the base 2-row/58px
+   scrollport so the composer never overflows and #input stays reachable. */
+@media (max-width: 980px) and (max-height: 540px) {
+  #chatPanel #composerBtns .composer-tools { flex-wrap: wrap; max-height: 58px;
+    overflow-x: hidden; overflow-y: auto; }
+  #chatPanel #modeHint, #chatPanel #composer > .composer-resizer { display: none; }
 }
 

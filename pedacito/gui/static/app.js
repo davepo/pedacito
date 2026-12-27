@@ -3170,7 +3170,7 @@ function App() {
             <button class="ghost small" id="clearChat" title=${S.mode === 'how' ? PDC.t('gui.how.clear_title', null, 'Clear the How / Help answer') : PDC.t('gui.thread.clear_title', null, 'clear the conversation')}
                     onClick=${() => (S.mode === 'how' ? clearHow() : PDC.api('/api/clear', {}))}>${PDC.t('gui.clear', null, 'Clear')}</button>
             <input type="search" class="in-thread-search" id="inThreadSearch"
-                   placeholder=${PDC.t('gui.search.placeholder', null, 'Search conversation (Ctrl+F)')}
+                   placeholder=${isNarrow ? PDC.t('gui.search.placeholder_short', null, 'Search (Ctrl+F)') : PDC.t('gui.search.placeholder', null, 'Search conversation (Ctrl+F)')}
                    value=${S.search.q}
                    oninput=${(e) => { S.search.q = e.target.value; emit(); }}
                    onKeyDown=${(e) => {

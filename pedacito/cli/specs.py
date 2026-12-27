@@ -246,22 +246,25 @@ COMMAND_SPECS = [
         arg(("--path",), metavar="FILE", help="write --init here instead"),
         arg(("--force",), action="store_true", help="overwrite an existing file"),
         arg(("--check",), action="store_true",
-            help="connect to the model server and verify the model is loaded"),
+            help="quick connection check: GET /models, verify the configured "
+                 "model is listed and test one generation (no structured-"
+                 "output probes or local-port scan)"),
         arg(("--doctor",), action="store_true",
-            help="like --check, plus probe which structured-output "
-                 "mode (json_schema / json_object / plain prompting) "
-                 "this server+model actually supports, and report "
-                 "its context length, tokenizer ratio, the "
-                 "tree-sitter syntax-check status and the resolved "
-                 "project environment"),
+            help="full doctor (alias: `pdc doctor`): bounded endpoint probe "
+                 "with a FAIL verdict + scan of standard local runtime ports "
+                 "(11434, 1234, 8080, 8000) when unreachable, then probe "
+                 "structured-output modes (json_schema / json_object / plain), "
+                 "context length, tokenizer ratio, tree-sitter status and the "
+                 "resolved project environment"),
         arg(("--fix",), action="store_true",
             help="with --doctor: inspect and safely repair common broken "
                  "states (stale context pins, expired/corrupt model cards, "
                  "orphaned run.lock, missing .git/info/exclude, plaintext "
                  "api_key)"),
         arg(("--setup",), action="store_true",
-            help="interactive first-run setup: finds a local server, "
-                 "writes and validates a minimal config"),
+            help="interactive or piped first-run setup: finds a local server, "
+                 "scores models for the VRAM/RAM fit, writes and validates a "
+                 "compact config with a model-named profile"),
         arg(("--reference",), action="store_true",
             help="print (or with --path, write) the full annotated "
                  "config template"),
@@ -284,7 +287,16 @@ COMMAND_SPECS = [
         arg(("paths",), nargs="*", default=["."], help=SUPPRESS),
         arg(("--config",), metavar="FILE"),
     ]},
-    {"name": "doctor", "help": t_("cli.cmd.doctor"), "args": [
+    {"name": "doctor", "help": t_("cli.cmd.doctor"),
+     "description": "Alias of `pedacito config --doctor` (bounded endpoint "
+                    "probe and full diagnostics). It fails fast with a crisp "
+                    "FAIL verdict and scans standard local runtime ports "
+                    "(11434 Ollama/Lemonade, 1234 LM Studio, 8080/8000 "
+                    "llama.cpp) to suggest a live local server + next command. "
+                    "Use `pedacito config --check` for a quick connect/model/"
+                    "generation test, or `--json` for the offline structured "
+                    "report.",
+     "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
         arg(("paths",), nargs="*", default=["."],
             help="the project (default: current directory)"),

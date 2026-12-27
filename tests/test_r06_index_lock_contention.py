@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -74,20 +73,28 @@ def test_pdc_index_clean_error_on_exclusive_db_lock_and_recovers(
     (root / "app.py").write_text(
         "def new_symbol():\n    return 2\n", encoding="utf-8")
 
-    _short_busy_waits(monkeypatch, attempts=2, backoff=0.0)
+    _short_busy_waits(monkeypatch, attempts=3, backoff=0.0)
+    retry_waits = {"n": 0}
+
+    def count_retry_wait(delay: float) -> None:
+        retry_waits["n"] += 1
+
+    monkeypatch.setattr(sqlite_store, "_busy_backoff_sleep", count_retry_wait)
     holder = sqlite3.connect(str(db), timeout=1)
     try:
         holder.execute("BEGIN EXCLUSIVE")
-        t0 = time.monotonic()
         rc = cli.main(argv)
-        elapsed = time.monotonic() - t0
         captured = capsys.readouterr()
     finally:
         holder.rollback()
         holder.close()
 
     assert rc != 0
-    assert elapsed < 5.0, "persistent contention must stay bounded"
+    # Bounded contention is proven by the exact retry budget, not a
+    # load-sensitive wall-clock cutoff: 3 attempts -> 2 backoff waits, then
+    # fail closed without looping or waiting on the default 5s busy timeout.
+    assert retry_waits["n"] == 2, (
+        f"expected bounded retries (2 waits), got {retry_waits['n']}")
     assert "Traceback" not in captured.err
     assert "sqlite3.OperationalError" not in captured.err
     lines = [ln for ln in captured.err.splitlines() if ln.strip()]
