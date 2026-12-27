@@ -1817,34 +1817,26 @@ def _needle_boundary_match(needle: str, cand: str) -> bool:
 
 
 def _match_model_price(model: str) -> tuple[tuple[float, float, float], str] | None:
-    """Match a model against `_MODEL_PRICES` most-specific first.
+    """Match a model against `_MODEL_PRICES` by exact normalized id only.
+
+    Candidates strip only benign wrappers (``models/``, vendor prefix,
+    ``:tag`` suffix and a trailing date stamp); variant tokens are never
+    stripped. There is deliberately NO fuzzy/token-boundary fallback: an
+    unknown family extension such as ``deepseek-v4-turbo-xyz`` must not
+    inherit a sibling/family row as a binding quote and instead falls through
+    to the unverified host estimate / PRICE_STATUS_UNKNOWN path.
 
     Returns ``((in, cached, out), effective_date)`` or ``None``.
     """
     table = {str(needle).lower(): (p_in, p_cached, p_out)
              for needle, p_in, p_cached, p_out in _MODEL_PRICES}
     candidates = _model_price_candidates(model)
-    # 1. Exact normalized match wins (variant ids can never be swallowed by a
-    #    bare family root because the lookup is key equality, not substring).
     for cand in candidates:
         hit = table.get(cand)
         if hit is not None:
             return hit, _MODEL_PRICE_EFFECTIVE_DATES.get(
                 cand, BUILTIN_PRICE_EFFECTIVE_DATE)
-    # 2. Conservative token-boundary fallback for suffixed/unknown releases:
-    #    pick the longest matching needle, and never let a bare root consume a
-    #    variant suffix token.
-    matches: list[tuple[int, str]] = []
-    for cand in candidates:
-        for needle in table:
-            if _needle_boundary_match(needle, cand):
-                matches.append((len(needle), needle))
-    if not matches:
-        return None
-    matches.sort(reverse=True)
-    best = matches[0][1]
-    return table[best], _MODEL_PRICE_EFFECTIVE_DATES.get(
-        best, BUILTIN_PRICE_EFFECTIVE_DATE)
+    return None
 
 
 def default_prices_with_meta(base_url: str, model: str = "") -> tuple[

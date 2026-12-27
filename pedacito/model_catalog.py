@@ -2409,13 +2409,25 @@ def pin_catalog_revision(rev, cfg=None, *, now=None) -> dict:
         return {"ok": True, "pinned": None, "pinned_revision": None,
                 "pin_path": str(pin_path())}
     try:
-        if isinstance(rev, bool):
+        if isinstance(rev, bool) or isinstance(rev, float):
             raise ValueError
-        rev_int = int(str(rev).strip()) if isinstance(rev, str) else int(rev)
+        if isinstance(rev, int):
+            rev_int = rev
+        elif isinstance(rev, str):
+            stripped = rev.strip()
+            if not re.fullmatch(r"[0-9]+", stripped):
+                raise ValueError
+            rev_int = int(stripped)
+        else:
+            raise ValueError
         if rev_int <= 0:
             raise ValueError
-    except (TypeError, ValueError):
-        return {"ok": False, "error": f"invalid catalog revision: {rev!r}"}
+    except (TypeError, ValueError, OverflowError):
+        return {
+            "ok": False,
+            "error": (f"invalid catalog revision: {rev!r} "
+                      "(expected a positive integer or digit string)"),
+        }
     known = _known_snapshot_for_revision(rev_int, now=now)
     active = _choose_signed_active(now=now)
     active_res = active.get("verified")

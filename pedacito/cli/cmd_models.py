@@ -256,6 +256,11 @@ def _cmd_models_update_catalog(args) -> int:
     pin_rev = getattr(args, "pin", None)
     import_file = getattr(args, "catalog_import", None)
     rollback_flag = bool(getattr(args, "catalog_rollback", False))
+    raw_urls = getattr(args, "url", None) or []
+    if isinstance(raw_urls, str):
+        raw_urls = [raw_urls]
+    catalog_url = next(
+        (str(u).strip() for u in raw_urls if str(u or "").strip()), None)
 
     def emit(res: dict, human_fn) -> int:
         if as_json:
@@ -305,7 +310,7 @@ def _cmd_models_update_catalog(args) -> int:
         return emit(res, _human_status)
 
     if check_flag:
-        res = model_catalog.check_catalog_update(cfg)
+        res = model_catalog.check_catalog_update(cfg, url=catalog_url)
 
         def _human_check(r: dict) -> None:
             if r.get("offline"):
@@ -378,7 +383,7 @@ def _cmd_models_update_catalog(args) -> int:
         return emit(res, _human_import)
 
     if preview_flag:
-        res = model_catalog.check_catalog_update(cfg)
+        res = model_catalog.check_catalog_update(cfg, url=catalog_url)
 
         def _human_preview(r: dict) -> None:
             if r.get("offline"):
@@ -391,7 +396,7 @@ def _cmd_models_update_catalog(args) -> int:
         return emit(res, _human_preview)
 
     if apply_flag:
-        res = model_catalog.apply_catalog_update(cfg)
+        res = model_catalog.apply_catalog_update(cfg, url=catalog_url)
 
         def _human_apply(r: dict) -> None:
             if not r.get("ok"):
@@ -411,7 +416,10 @@ def _cmd_models_update_catalog(args) -> int:
 
     # Legacy behavior (no lifecycle flag): live refresh when allowed, then
     # cached snapshot, then bundled signed/fallback snapshot.
-    res = model_catalog.update_catalog(cfg)
+    if catalog_url:
+        res = model_catalog.update_catalog(cfg, url=catalog_url)
+    else:
+        res = model_catalog.update_catalog(cfg)
     if as_json:
         print(json.dumps(res, indent=1, default=str))
         return 0 if res.get("ok") else 1
