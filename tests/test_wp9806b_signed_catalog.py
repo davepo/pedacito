@@ -23,20 +23,32 @@ Coverage map (Plan 05 checklist):
      see partial JSON, and explicit user ``price_*`` overrides plus historical
      BillingLedger receipts are never overwritten.
   4. Adverse security controls: tampered/invalid/missing signature, wrong key
-     id, expired payload, oversized payload (> MAX_BUNDLE_BYTES), schema
-     mismatch, conflicting sources (duplicate entries/aliases) fail closed,
+     id, signature length, expired payload, oversized payload (>
+     MAX_BUNDLE_BYTES) and oversized detached .sig (> MAX_SIGNATURE_BYTES),
+     schema mismatch, unknown-key schema allowlists (catalog/entry/pricing/
+     tier), conflicting sources (duplicate entries, alias-vs-alias and
+     alias-vs-canonical collisions in both entry orders) fail closed,
      forbidden keys cannot raise spend caps / alter execution policy / install
-     code / change credential destinations / base_url credentials, stale
-     offline cache preserved (PEDACITO_OFFLINE=1 / auto_refresh off), and zero
-     egress on local-only operations.
-  5. CLI ``pdc models update-catalog`` (human + --json, EN/ES help, offline),
-     TUI ``/models catalog status|check|apply|rollback`` routing (with the
-     offline check guard), and the GUI ``/api/models/catalog`` settings API +
-     routes (no server needed), all offline-safe.
-  6. 7-locale parity for ``settings.catalog.*`` and ``tui.models.catalog.*``
-     (EN/ES localized); ``cli.models.catalog.*`` keys are asserted only once
-     the pending Slice 5B follow-up lands them (the parser uses the ``ot_``
-     English fallback meanwhile) -- a skip reports that clearly.
+     code / change credential destinations / base_url credentials, URL scheme
+     restriction (https remote, http loopback only, no embedded credentials,
+     file/ftp/data refused before urlopen), stale offline cache preserved,
+     signed/pinned snapshots never downgraded by unsigned writes
+     (write_cache/refresh_catalog/update_catalog), and zero egress on local-only
+     operations. Neon-audit regressions: pin atomic ordering restores prior
+     pin/LKG/active on failure, pin float/bool/NaN rejected, read_cache serves
+     the pinned revision, verified $0.00 resolves EXPLICIT_ZERO with
+     signed_catalog source, absent/stale/invalid signed pricing stays unknown,
+     signed long-context tiers drive billing.resolve_rates, explicit
+     long-context cfg overrides preserved, and fuzzy family roots never bind
+     (exact-only builtin matching -> unverified_host_estimate + strict refusal).
+  5. CLI ``pdc models update-catalog`` (human + --json, EN/ES localized help,
+     --url threading, offline), TUI ``/models catalog status|check|preview
+     [FILE]|apply [FILE]|pin REV|import FILE|rollback`` routing to the real
+     core API (kwargs cfg, offline guards, pin revision rendering), and the
+     GUI ``/api/models/catalog`` settings API + routes (no server needed), all
+     offline-safe.
+  6. 7-locale parity for ``settings.catalog.*``, ``tui.models.catalog.*`` and
+     ``cli.models.catalog.*`` (EN/ES localized; 110 catalog keys per locale).
 
 Everything is offline and hermetic: a network-fail fixture kills any
 socket/urlopen that slips through, catalog state lives in a per-test XDG
@@ -65,7 +77,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pedacito import billing, i18n, model_catalog  # noqa: E402
+from pedacito import billing, i18n, model_catalog, providers  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -495,20 +507,157 @@ def test_strict_cap_refuses_unknown_family(iso_xdg, tmp_path):
     assert exc.value.reason_code == "unknown_pricing"
 
 
-def test_provider_fallback_binds_fuzzy_root_current_behavior(iso_xdg):
-    # FINDING (Slice 5C cross-review; WP-9806A providers.py territory):
-    # the signed catalog itself never fuzzy-matches, but billing's fallback
-    # chain to providers.default_prices_with_meta binds a fuzzy family
-    # extension of a builtin root (deepseek-v4-turbo-xyz -> deepseek-v4 row)
-    # as builtin_estimate, and that quote PASSES a strict cap reserve. The
-    # plan's "fuzzy family matches never bind under strict caps" holds for
-    # the catalog layer but not for this providers fallback. Reported to the
-    # coordinator; if providers hardens this, invert this test.
+def test_fuzzy_family_root_does_not_bind_and_strict_refuses(iso_xdg, tmp_path):
+    # WP-9806B Neon-audit hardening: providers builtin price matching is
+    # exact-normalized only (the fuzzy token-boundary fallback is gone), so a
+    # fuzzy family extension inherits no sibling/family row: it falls through
+    # to the unverified host estimate and a strict cap refuses it.
+    _prices, source, meta = providers.default_prices_with_meta(
+        DS_URL, "deepseek-v4-turbo-xyz")
+    assert source == "unverified_host_estimate"
+    assert meta.get("verified") is False
+    assert meta.get("unverified_host_estimate") is True
     rates = billing.resolve_rates(_hosted_cfg("deepseek-v4-turbo-xyz"),
                                   wire_model="deepseek-v4-turbo-xyz",
                                   endpoint=DS_URL)
+    assert rates.price_status == billing.PRICE_STATUS_UNKNOWN
+    assert rates.rate_source == "unverified_host_estimate"
+    cfg = _hosted_cfg("deepseek-v4-turbo-xyz")
+    quote = _quote(cfg, "deepseek-v4-turbo-xyz")
+    assert quote.price_status == billing.PRICE_STATUS_UNKNOWN
+    ledger = billing.create_task_ledger(
+        "wp9806b-fuzzy", max_cost_usd=5.0, strict=True,
+        ledger_path=tmp_path / "fuzzy.json")
+    with pytest.raises(billing.StrictBudgetRefusal) as exc:
+        ledger.reserve(dataclasses.replace(
+            quote, quote_id="qt_fz", attempt_id="att_fz",
+            request_id="req_fz"))
+    assert exc.value.reason_code == "unknown_pricing"
+    # exact rows still bind and stay distinct (hardening did not break them)
+    assert providers.default_prices_with_meta(
+        DS_URL, "deepseek-v4")[0]["price_input_per_mtok"] == 0.27
+    assert providers.default_prices_with_meta(
+        DS_URL, "deepseek-v4-pro")[0]["price_input_per_mtok"] == 0.66
+
+
+def _hosted_cfg_at(base_url: str, model: str) -> Config:
+    cfg = Config()
+    cfg.base_url = base_url
+    cfg.model = model
+    cfg.provider = "openai"
+    cfg.tier = "hosted"
+    cfg.active_tier = "hosted"
+    return cfg
+
+
+def test_billing_verified_zero_signed_entry_resolves_explicit_zero(iso_xdg):
+    # Neon audit: a verified $0.00 signed rate is a real binding quote
+    cat = _catalog(2, [
+        _entry("testprov", "free-model", endpoint=TESTPROV_URL,
+               pricing=_pricing(input_=0.0, output=0.0, cache_read=0.0)),
+    ])
+    assert model_catalog.import_catalog_bundle(_sign(cat),
+                                               apply=True)["applied"]
+    rates = billing.resolve_rates(_hosted_cfg_at(TESTPROV_URL, "free-model"),
+                                  wire_model="free-model",
+                                  endpoint=TESTPROV_URL)
+    assert rates.price_status == billing.PRICE_STATUS_EXPLICIT_ZERO
+    assert rates.rate_source == "signed_catalog"
+    assert rates.input_per_mtok == 0.0
+    assert rates.output_per_mtok == 0.0
+    assert rates.cached_per_mtok == 0.0
+    # and a strict cap reserves the $0 quote instead of refusing it
+    quote = _quote(_hosted_cfg_at(TESTPROV_URL, "free-model"), "free-model")
+    assert quote.price_status == billing.PRICE_STATUS_EXPLICIT_ZERO
+    ledger = billing.create_task_ledger(
+        "wp9806b-zero", max_cost_usd=5.0, strict=True,
+        ledger_path=str(iso_xdg / "ledger-zero.json"))
+    res_id = ledger.reserve(dataclasses.replace(
+        quote, quote_id="qt_zero", attempt_id="att_zero",
+        request_id="req_zero"))
+    assert res_id.startswith("res_")
+
+
+def test_billing_absent_stale_invalid_signed_pricing_unknown(iso_xdg):
+    cat = _catalog(2, [
+        _entry("testprov", "no-pricing-row", endpoint=TESTPROV_URL),
+        _entry("testprov", "stale-row", endpoint=TESTPROV_URL,
+               pricing=_pricing(status="stale", input_=1.0)),
+        _entry("testprov", "invalid-row", endpoint=TESTPROV_URL,
+               pricing=_pricing(input_=-1.0)),
+    ])
+    assert model_catalog.import_catalog_bundle(_sign(cat),
+                                               apply=True)["applied"]
+    for model in ("no-pricing-row", "stale-row", "invalid-row"):
+        rates = billing.resolve_rates(_hosted_cfg_at(TESTPROV_URL, model),
+                                      wire_model=model, endpoint=TESTPROV_URL)
+        assert rates.price_status == billing.PRICE_STATUS_UNKNOWN, model
+        assert rates.input_per_mtok is None, model
+        assert rates.output_per_mtok is None, model
+
+
+def test_billing_signed_long_context_tier_applied(iso_xdg):
+    # the bundled signed snapshot carries absolute long-context tiers for
+    # deepseek-flash (threshold 65536 -> 0.30 in / 1.20 out / 0.06 cache)
+    rates = billing.resolve_rates(_hosted_cfg_at(DS_URL, "deepseek-flash"),
+                                  wire_model="deepseek-flash",
+                                  endpoint=DS_URL, prompt_tokens=100000)
     assert rates.price_status == billing.PRICE_STATUS_KNOWN
-    assert rates.rate_source == "builtin_estimate"
+    assert rates.rate_source == "signed_catalog"
+    assert rates.input_per_mtok == 0.30
+    assert rates.output_per_mtok == 1.20
+    assert rates.cached_per_mtok == 0.06
+    # below the threshold the base signed rates apply
+    base = billing.resolve_rates(_hosted_cfg_at(DS_URL, "deepseek-flash"),
+                                 wire_model="deepseek-flash",
+                                 endpoint=DS_URL, prompt_tokens=1000)
+    assert base.input_per_mtok == 0.15
+    assert base.output_per_mtok == 0.60
+    assert base.cached_per_mtok == 0.003
+    # deepseek-v4-pro tier: threshold 65536 -> 1.32 / 3.96 / 0.088
+    pro = billing.resolve_rates(_hosted_cfg_at(DS_URL, "deepseek-v4-pro"),
+                                wire_model="deepseek-v4-pro",
+                                endpoint=DS_URL, prompt_tokens=100000)
+    assert pro.input_per_mtok == 1.32
+    assert pro.output_per_mtok == 3.96
+    assert pro.cached_per_mtok == 0.088
+
+
+def test_billing_explicit_long_context_overrides_preserved(iso_xdg):
+    # explicit cfg threshold/multipliers keep winning over the catalog tier
+    cfg = _hosted_cfg_at(DS_URL, "deepseek-flash")
+    cfg.price_long_context_threshold = 1000
+    cfg.price_long_context_input_multiplier = 3.0
+    cfg.price_long_context_output_multiplier = 3.0
+    rates = billing.resolve_rates(cfg, wire_model="deepseek-flash",
+                                  endpoint=DS_URL, prompt_tokens=100000)
+    # base x 3.0 multipliers (0.45/1.80/0.009), NOT the catalog tier
+    assert rates.input_per_mtok == 0.45
+    assert rates.output_per_mtok == 1.80
+    assert rates.cached_per_mtok == 0.009
+
+
+def test_billing_explicit_price_with_catalog_tier_current_behavior(iso_xdg):
+    # FINDING (Slice 5C follow-up review; billing.py owner): when a prompt
+    # crosses a signed catalog tier threshold, the tier's ABSOLUTE rates
+    # replace an explicit user price_* override even though rate_source still
+    # labels the quote "explicit" (0.9 -> 0.30 here). The catalog-apply
+    # lifecycle never touches config files (covered above), but resolve_rates
+    # precedence looks wrong: an explicit user price should not be silently
+    # replaced by a catalog tier. Reported; invert this test once billing
+    # restores explicit-overrides-win precedence.
+    cfg = _hosted_cfg_at(DS_URL, "deepseek-flash")
+    cfg.price_input_per_mtok = 0.9
+    cfg.price_output_per_mtok = 3.0
+    cfg.sources["price_input_per_mtok"] = "profile 'p' (explicit)"
+    cfg.sources["price_output_per_mtok"] = "profile 'p' (explicit)"
+    rates = billing.resolve_rates(cfg, wire_model="deepseek-flash",
+                                  endpoint=DS_URL, prompt_tokens=100000)
+    assert rates.rate_source == "profile 'p' (explicit)"
+    # CURRENT (questionable) behavior: the catalog tier replaces the override
+    assert rates.input_per_mtok == 0.30
+    assert rates.output_per_mtok == 1.20
+    assert rates.cached_per_mtok == 0.06
 
 
 @pytest.mark.parametrize("url", [
@@ -749,10 +898,143 @@ def test_pin_activates_known_revision(iso_xdg):
     assert again["ok"] and again["applied"] and again["to_revision"] == 2
 
 
-@pytest.mark.parametrize("rev", [0, -1, "abc", True])
+@pytest.mark.parametrize("rev", [0, -1, "abc", True, 1.5, "2.5",
+                                 float("nan"), float("inf")])
 def test_invalid_pin_revisions_rejected(rev, iso_xdg):
+    # floats, bools and NaN/inf are refused outright (Neon audit hardening);
+    # digit strings only
     r = model_catalog.pin_catalog_revision(rev)
     assert not r["ok"] and "invalid catalog revision" in r["error"]
+    assert not Path(model_catalog.pin_path()).exists()
+
+
+def test_pin_atomic_ordering_failure_restores_state(iso_xdg, monkeypatch):
+    # pin writes the pin file first, preserves the displaced active snapshot
+    # as LKG, then switches the cache; a failure restores the prior state
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    cache_before = model_catalog.cache_path().read_bytes()
+    lkg_before = model_catalog.lkg_path().read_bytes()
+    real_replace = os.replace
+
+    def fail_cache_switch(src, dst):
+        if str(dst) == str(model_catalog.cache_path()):
+            raise OSError("switch failed")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", fail_cache_switch)
+        r = model_catalog.pin_catalog_revision(1)  # known bundled rev
+    assert not r["ok"] and "cannot activate pinned revision" in r["error"]
+    # the pin, the LKG and the active cache are all restored
+    assert not Path(model_catalog.pin_path()).exists()
+    assert model_catalog.cache_path().read_bytes() == cache_before
+    assert model_catalog.lkg_path().read_bytes() == lkg_before
+    st = model_catalog.catalog_status()
+    assert st["pinned"] is None
+    assert st["active"]["revision"] == 2
+
+
+def test_pin_lkg_preservation_failure_restores_pin(iso_xdg, monkeypatch):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    cache_before = model_catalog.cache_path().read_bytes()
+    lkg_before = model_catalog.lkg_path().read_bytes()
+    real_replace = os.replace
+
+    def fail_lkg_write(src, dst):
+        if str(dst) == str(model_catalog.lkg_path()):
+            raise OSError("backup failed")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", fail_lkg_write)
+        r = model_catalog.pin_catalog_revision(1)
+    assert not r["ok"]
+    assert "cannot preserve last-known-good before pin switch" in r["error"]
+    assert not Path(model_catalog.pin_path()).exists()
+    assert model_catalog.cache_path().read_bytes() == cache_before
+    assert model_catalog.lkg_path().read_bytes() == lkg_before
+
+
+def test_read_cache_serves_pinned_revision(iso_xdg):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    pinned = model_catalog.pin_catalog_revision(1)
+    assert pinned["ok"] and pinned["activated"] is True
+    # lose the active cache file while pinned: the pinned revision is still
+    # served from the bundled snapshot, flagged as the pinned kind
+    model_catalog.cache_path().unlink()
+    rc = model_catalog.read_cache()
+    assert rc is not None
+    assert rc["revision"] == 1
+    assert rc["active_kind"] == "pinned"
+    assert rc["source"] == "signed_catalog"
+
+
+def test_write_cache_refuses_when_signed_snapshot_active(iso_xdg):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    before = model_catalog.cache_path().read_bytes()
+    res = model_catalog.write_cache(
+        {"openai|gpt-5": {"context_tokens": 1, "price_input_per_mtok": 9.9}})
+    assert res["ok"] is False and res["written"] is False
+    assert res["detail"] == "signed_catalog_protected"
+    assert "downgraded" in res["error"]
+    assert model_catalog.cache_path().read_bytes() == before
+
+
+def test_write_cache_refuses_when_pinned(iso_xdg):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    assert model_catalog.pin_catalog_revision(2)["ok"]
+    res = model_catalog.write_cache({"openai|gpt-5": {"context_tokens": 1}})
+    assert res["ok"] is False and res["written"] is False
+    assert res["detail"] == "signed_catalog_protected"
+    assert "revision pin exists" in res["error"]
+
+
+def test_write_cache_refuses_corrupt_signed_envelope(iso_xdg):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    data = json.loads(model_catalog.cache_path().read_text(encoding="utf-8"))
+    data["catalog"]["entries"][0]["pricing"]["input"] = 99.0
+    model_catalog.cache_path().write_text(json.dumps(data),
+                                          encoding="utf-8")
+    res = model_catalog.write_cache({"openai|gpt-5": {"context_tokens": 1}})
+    assert res["ok"] is False and res["written"] is False
+    assert res["detail"] == "signed_catalog_protected"
+    assert "signed v2 catalog envelope" in res["error"]
+
+
+def test_write_cache_allowed_without_signed_active(iso_xdg):
+    res = model_catalog.write_cache(
+        {"openai|gpt-5": {"context_tokens": 400000,
+                          "price_input_per_mtok": 1.25}},
+        source="models.dev")
+    assert res["ok"] is True and res["written"] is True
+    data = json.loads(model_catalog.cache_path().read_text(encoding="utf-8"))
+    assert data["version"] == 1
+    assert data["source"] == "models.dev"
+
+
+def test_refresh_catalog_refuses_when_signed_active(iso_xdg, monkeypatch):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", raising=False)
+    calls = []
+    monkeypatch.setattr(model_catalog, "urlopen",
+                        lambda *a, **k: calls.append(a))
+    res = model_catalog.refresh_catalog(force=True)
+    assert res["ok"] is False and res["refreshed"] is False
+    assert res["detail"] == "signed_catalog_protected"
+    assert calls == []  # refused BEFORE any network I/O
+
+
+def test_update_catalog_offline_never_downgrades_signed(iso_xdg, monkeypatch):
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    before = model_catalog.cache_path().read_bytes()
+    monkeypatch.setenv("PEDACITO_OFFLINE", "1")
+    res = model_catalog.update_catalog()
+    assert res["ok"] is True and res["cached"] is True
+    assert res["offline"] is True
+    assert res.get("signed_catalog") is True
+    assert res["source"] == "signed_catalog"
+    assert res["revision"] == 2
+    assert model_catalog.cache_path().read_bytes() == before
 
 
 def test_pin_unknown_revision_lists_known(iso_xdg):
@@ -1125,11 +1407,24 @@ def test_schema_mismatch_rejected():
     env = _bundle(2)
     env["schema_version"] = 1
     res = model_catalog.verify_catalog_bundle(env)
-    assert not res["ok"] and "bundle schema_version must be 2" in res["error"]
+    assert not res["ok"] and "bundle schema_version must be integer 2" \
+        in res["error"]
+    # a float schema_version (2.0) is not an integer 2 and is refused
+    env = _bundle(2)
+    env["schema_version"] = 2.0
+    res = model_catalog.verify_catalog_bundle(env)
+    assert not res["ok"] and "bundle schema_version must be integer 2" \
+        in res["error"]
     cat = _catalog(2, [_simple_entry()])
     cat["schema_version"] = 3
     res = model_catalog.verify_catalog_bundle(_sign(cat))
-    assert not res["ok"] and "catalog schema_version must be 2" in res["error"]
+    assert not res["ok"] and "catalog schema_version must be integer 2" \
+        in res["error"]
+    cat = _catalog(2, [_simple_entry()])
+    cat["schema_version"] = 2.0
+    res = model_catalog.verify_catalog_bundle(_sign(cat))
+    assert not res["ok"] and "catalog schema_version must be integer 2" \
+        in res["error"]
     env = _bundle(2)
     env["notes"] = "x"
     res = model_catalog.verify_catalog_bundle(env)
@@ -1183,6 +1478,115 @@ def test_too_many_entries_rejected():
     assert not res["ok"] and "too" in res["error"]
 
 
+@pytest.mark.parametrize("level,expected", [
+    ("catalog", "unknown catalog key"),
+    ("entry", "unknown entry key"),
+    ("pricing", "unknown pricing key"),
+    ("tier", "unknown long-context tier key"),
+])
+def test_unknown_keys_rejected_by_allowlists(level, expected):
+    # Strict schema allowlists: unknown keys at every catalog level fail
+    # closed (Neon audit hardening). Mutate BEFORE signing so the refusal
+    # comes from the allowlist, not the signature check.
+    cat = _catalog(2, [_simple_entry()])
+    if level == "catalog":
+        cat["mystery_field"] = 1
+    elif level == "entry":
+        cat["entries"][0]["mystery_field"] = 1
+    elif level == "pricing":
+        cat["entries"][0]["pricing"]["mystery_field"] = 1
+    else:
+        cat["entries"][0]["pricing"]["long_context"] = [
+            {"threshold_tokens": 1000, "input": 1.0, "mystery_field": 1}]
+    res = model_catalog.verify_catalog_bundle(_sign(cat))
+    assert not res["ok"]
+    assert expected in res["error"], (level, res["error"])
+
+
+def test_signature_length_validated():
+    # Ed25519 signatures must be 64 bytes, HMAC-SHA256 ones 32 bytes
+    env = _bundle(2)
+    env["signature"]["value"] = base64.b64encode(b"short").decode("ascii")
+    res = model_catalog.verify_catalog_bundle(env)
+    assert not res["ok"] and "invalid signature length" in res["error"]
+    env = _bundle(2)
+    env["signature"]["value"] = base64.b64encode(b"x" * 64).decode("ascii")
+    res = model_catalog.verify_catalog_bundle(env)
+    assert not res["ok"] and "invalid signature length" in res["error"]
+
+
+def test_detached_sig_oversize_rejected(iso_xdg, tmp_path):
+    envelope = {"schema_version": 2,
+                "catalog": _catalog(2, [_simple_entry()])}
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(envelope), encoding="utf-8")
+    sig_path = tmp_path / "bundle.json.sig"
+    sig_path.write_text(json.dumps({
+        "algorithm": "hmac-sha256", "key_id": KEY_ID,
+        "value": "A" * (model_catalog.MAX_SIGNATURE_BYTES + 16)}),
+        encoding="utf-8")
+    r = model_catalog.import_catalog_bundle(bundle_path, apply=True)
+    assert not r["ok"]
+    assert "detached signature exceeds maximum size" in r["error"]
+    assert not model_catalog.cache_path().exists()
+
+
+@pytest.mark.parametrize("url,error_substr", [
+    ("file:///tmp/evil.json", "unsupported catalog URL scheme: file"),
+    ("ftp://feed.test/f.json", "unsupported catalog URL scheme: ftp"),
+    ("data:text/plain,hello", "unsupported catalog URL scheme: data"),
+    ("https://user:pass@feed.test/f.json", "must not embed credentials"),
+    ("http://feed.test/f.json", "https required for remote endpoints"),
+    ("https://", "missing host"),
+])
+def test_catalog_url_schemes_rejected_before_urlopen(url, error_substr,
+                                                    iso_xdg, monkeypatch):
+    monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", raising=False)
+    calls = []
+
+    def spy_urlopen(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("urlopen must not run for a rejected URL")
+
+    monkeypatch.setattr(model_catalog, "urlopen", spy_urlopen)
+    res = model_catalog.check_catalog_update(url=url)
+    assert not res["ok"] and error_substr in res["error"]
+    assert res["network"] is False and calls == []
+    res = model_catalog.apply_catalog_update(url=url)
+    assert not res["ok"] and error_substr in res["error"]
+    assert calls == []
+
+
+def test_loopback_http_catalog_url_allowed(iso_xdg, monkeypatch):
+    # plain HTTP stays available for loopback/offline dogfooding
+    monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", raising=False)
+    fetched = []
+    payload = json.dumps(_bundle(2)).encode("utf-8")
+
+    class FakeResp:
+        status = 200
+
+        def read(self, n=-1):
+            return payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(url, timeout=3.0):
+        fetched.append(url)
+        return FakeResp()
+
+    monkeypatch.setattr(model_catalog, "urlopen", fake_urlopen)
+    res = model_catalog.check_catalog_update(
+        url="http://127.0.0.1:9/feed.json")
+    assert res["ok"] and res["update_available"] is True
+    assert res["to_revision"] == 2
+    assert fetched == ["http://127.0.0.1:9/feed.json"]
+
+
 def test_conflicting_sources_fail_closed():
     # duplicate provider|model entries
     dup = _catalog(2, [
@@ -1211,6 +1615,27 @@ def test_conflicting_sources_fail_closed():
     ])
     res = model_catalog.verify_catalog_bundle(_sign(self_alias))
     assert res["ok"] and res["index"]["p|m"]["aliases"] == []
+    # an alias colliding with ANOTHER entry's canonical model_id fails closed
+    # in BOTH entry orders (canonical keys are seeded before any alias)
+    alias_entry = _entry("p", "aaa", aliases=["bbb"],
+                         pricing=_pricing(input_=1.0))
+    model_entry = _entry("p", "bbb", pricing=_pricing(input_=2.0))
+    for order, entries in (("alias-first", [alias_entry, model_entry]),
+                           ("model-first", [model_entry, alias_entry])):
+        res = model_catalog.verify_catalog_bundle(
+            _sign(_catalog(2, entries)))
+        assert not res["ok"], order
+        assert "collides with canonical key" in res["error"], \
+            (order, res["error"])
+    # endpoint-host rows can never hijack a canonical provider row
+    hijack = _catalog(2, [
+        _entry("p", "m", endpoint="https://host.test/v1",
+               pricing=_pricing(input_=1.0)),
+        _entry("host.test", "m", pricing=_pricing(input_=2.0)),
+    ])
+    res = model_catalog.verify_catalog_bundle(_sign(hijack))
+    assert res["ok"], res.get("error")
+    assert res["index"]["host.test|m"]["price_input_per_mtok"] == 2.0
 
 
 _FORBIDDEN_MUTATIONS = [
@@ -1319,18 +1744,22 @@ def test_stale_offline_cache_preserved_config(iso_xdg):
     assert model_catalog.cache_path().read_bytes() == before
 
 
-def test_offline_fresh_install_writes_fallback(iso_xdg, monkeypatch):
+def test_offline_fresh_install_returns_bundled_signed_snapshot(iso_xdg,
+                                                               monkeypatch):
+    # Neon-audit hardening: a fresh offline update_catalog serves the bundled
+    # signed snapshot and NEVER writes an unsigned v1 cache beside it
     monkeypatch.setenv("PEDACITO_OFFLINE", "1")
     res = model_catalog.update_catalog()
     assert res["ok"] and res["fallback"] is True and res["offline"] is True
+    assert res.get("signed_catalog") is True
+    assert res["source"] == "signed_catalog"
+    assert res["revision"] == 1
     assert res["count"] > 0
-    data = json.loads(model_catalog.cache_path().read_text(encoding="utf-8"))
-    assert data["version"] == 1
-    assert data["source"] == "offline-fallback"
-    assert data["index"]
+    assert not model_catalog.cache_path().exists()
     st = model_catalog.catalog_status()
-    assert st["legacy_cache"] is True
-    assert st["legacy_cache_path"] == str(model_catalog.cache_path())
+    assert st["legacy_cache"] is False
+    assert st["active"]["active_kind"] == "bundled"
+    assert st["active"]["signature_verified"] is True
 
 
 def test_zero_egress_on_local_only_operations(iso_xdg, monkeypatch):
@@ -1557,15 +1986,21 @@ def test_cli_rollback_flow(iso_xdg, tmp_path, capsys):
 
 
 def test_cli_pin_and_unpin(iso_xdg, capsys):
+    # fresh install: the bundled snapshot is active but not materialized in
+    # the cache, so pinning it ACTIVATES it (Neon-audit pin ordering)
     code, out, _err = _run_cli(["models", "update-catalog", "--pin", "1"],
                                capsys)
     assert code == 0
-    assert "Pinned model catalog revision 1." in out
-    assert Path(model_catalog.pin_path()).exists()
+    assert "Pinned model catalog revision 1 and activated." in out
+    assert model_catalog.cache_path().exists()
+    assert json.loads(model_catalog.cache_path().read_text(encoding="utf-8")) \
+        ["catalog"]["revision"] == 1
+    # re-pinning the already-active cached revision is a no-op activation
     code, out, _err = _run_cli(
         ["models", "update-catalog", "--pin", "1", "--json"], capsys)
     payload = json.loads(out)
     assert payload["ok"] and payload["pinned"] == 1
+    assert payload["activated"] is False
     code, _out, err = _run_cli(["models", "update-catalog", "--pin", "999"],
                                capsys)
     assert code == 1
@@ -1575,6 +2010,58 @@ def test_cli_pin_and_unpin(iso_xdg, capsys):
     assert code == 0
     assert "Cleared the catalog revision pin." in out
     assert not Path(model_catalog.pin_path()).exists()
+
+
+def test_cli_url_threaded_into_lifecycle(iso_xdg, monkeypatch, capsys):
+    # the first --url is threaded into check/preview/apply/legacy update
+    from pedacito import cli
+    monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", raising=False)
+    recorded = {}
+
+    def spy_check(cfg=None, *, url=None, **kw):
+        recorded["check"] = url
+        return {"ok": True, "offline": False, "checked": True,
+                "update_available": False, "from_revision": 1,
+                "active_revision": 1}
+
+    def spy_apply(cfg=None, *, url=None, **kw):
+        recorded["apply"] = url
+        return {"ok": True, "applied": True, "from_revision": 1,
+                "to_revision": 2, "active_revision": 2}
+
+    def spy_update(cfg=None, *, url=None, **kw):
+        recorded["update"] = url
+        return {"ok": True, "cached": True, "count": 1,
+                "source": "models.dev", "path": "/tmp/x"}
+
+    monkeypatch.setattr(model_catalog, "check_catalog_update", spy_check)
+    monkeypatch.setattr(model_catalog, "apply_catalog_update", spy_apply)
+    monkeypatch.setattr(model_catalog, "update_catalog", spy_update)
+    url = "https://feed.test/f.json"
+    assert cli.main(["models", "update-catalog", "--check", "--url", url]) == 0
+    assert recorded.get("check") == url
+    assert cli.main(["models", "update-catalog", "--preview",
+                     "--url", url]) == 0
+    assert recorded.get("check") == url  # preview goes through check
+    assert cli.main(["models", "update-catalog", "--apply", "--url", url]) == 0
+    assert recorded.get("apply") == url
+    assert cli.main(["models", "update-catalog", "--url", url]) == 0
+    assert recorded.get("update") == url
+
+
+def test_cli_check_bad_url_scheme_refused(iso_xdg, monkeypatch, capsys):
+    monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG", raising=False)
+    calls = []
+    monkeypatch.setattr(model_catalog, "urlopen",
+                        lambda *a, **k: calls.append(a))
+    code, _out, _err = _run_cli(
+        ["models", "update-catalog", "--check", "--json",
+         "--url", "file:///tmp/evil.json"], capsys)
+    assert code == 1
+    payload = json.loads(_out)
+    assert not payload["ok"]
+    assert "unsupported catalog URL scheme: file" in payload["error"]
+    assert calls == []
 
 
 def test_cli_apply_without_url_fails(iso_xdg, monkeypatch, capsys):
@@ -1606,15 +2093,23 @@ def test_cli_offline_flag_status(iso_xdg, capsys):
     assert payload["network_allowed"] is False
 
 
-def test_cli_legacy_update_catalog_offline_fallback(iso_xdg, monkeypatch,
-                                                   capsys):
+def test_cli_legacy_update_catalog_offline_signed_snapshot(iso_xdg,
+                                                           monkeypatch,
+                                                           capsys):
+    # legacy update-catalog offline on a fresh install: the bundled signed
+    # snapshot is used and NO unsigned v1 cache is written (Neon audit)
     monkeypatch.setenv("PEDACITO_OFFLINE", "1")
     code, out, _err = _run_cli(["models", "update-catalog"], capsys)
     assert code == 0
-    assert "bundled offline catalog fallback" in out
-    data = json.loads(model_catalog.cache_path().read_text(encoding="utf-8"))
-    assert data["source"] == "offline-fallback"
-    assert data["index"]
+    assert "Using the bundled signed model catalog" in out
+    assert "revision=1" in out and "source=signed_catalog" in out
+    assert not model_catalog.cache_path().exists()
+    code, out, _err = _run_cli(["models", "update-catalog", "--json"], capsys)
+    payload = json.loads(out)
+    assert payload["ok"] and payload.get("signed_catalog") is True
+    assert payload["source"] == "signed_catalog"
+    assert payload["revision"] == 1
+    assert payload["offline"] is True
 
 
 def test_cli_update_catalog_help_en_es(iso_xdg, capsys):
@@ -1649,14 +2144,16 @@ def test_tui_status_routes_to_real_core(iso_xdg, tui, monkeypatch):
     calls = []
     real = model_catalog.catalog_status
 
-    def spy(cfg_arg=None, **kw):
-        calls.append(cfg_arg)
-        return real(cfg_arg, **kw)
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(model_catalog, "catalog_status", spy)
     h = Harness(cfg)
     h.run("status")
-    assert calls == [cfg]
+    # cfg always travels as a keyword, never positionally
+    assert calls and calls[0][0] == ()
+    assert calls[0][1] == {"cfg": cfg}
     kind, text = h.last()
     assert kind == "system"
     assert "Model catalog revision 1" in text
@@ -1670,14 +2167,15 @@ def test_tui_rollback_routes_to_real_core(iso_xdg, tui, monkeypatch):
     calls = []
     real = model_catalog.rollback_catalog
 
-    def spy(cfg_arg=None, **kw):
-        calls.append(cfg_arg)
-        return real(cfg_arg, **kw)
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(model_catalog, "rollback_catalog", spy)
     h = Harness(cfg)
     h.run("rollback")
-    assert calls == [cfg]
+    assert calls and calls[0][0] == ()
+    assert calls[0][1] == {"cfg": cfg}
     kind, text = h.last()
     assert kind == "system"
     assert "Rolled back to revision 1." in text
@@ -1688,19 +2186,25 @@ _TUI_SPY_RESULTS = {
                "active": {"revision": 4, "schema_version": 2,
                           "entry_count": 3, "source": "src",
                           "effective_date": "2026-12-26",
-                          "verified_at": "2026-12-26"},
+                          "verified_at": "2026-12-26",
+                          "signature_verified": True},
                "pinned": None, "cache_path": "/tmp/c", "lkg_path": "/tmp/l",
-               "last_error": ""},
-    "check": {"ok": True, "update_available": True, "latest_revision": 5,
-              "from_revision": 4},
+               "last_error": "", "offline": False},
+    "check": {"ok": True, "update_available": True, "to_revision": 5,
+              "from_revision": 4, "added": ["p|m"], "changed": [],
+              "removed": [], "aliases_retired": [], "pricing_changes": []},
     "preview": {"ok": True, "from_revision": 4, "to_revision": 5,
                 "added": ["p|m"], "changed": [], "removed": [],
                 "aliases_retired": [], "pricing_changes": []},
     "apply": {"ok": True, "applied": True, "from_revision": 4,
-              "to_revision": 5, "active_revision": 5},
-    "pin": {"ok": True, "pinned": 5, "pinned_revision": 5, "activated": True},
+              "to_revision": 5, "active_revision": 5,
+              "added": ["p|m"], "changed": [], "removed": [],
+              "aliases_retired": [], "pricing_changes": []},
+    "pin": {"ok": True, "pinned": 5, "pinned_revision": 5,
+            "activated": False},
     "import": {"ok": True, "applied": True, "to_revision": 5,
-               "active_revision": 5},
+               "active_revision": 5, "added": ["p|m"], "changed": [],
+               "removed": [], "aliases_retired": [], "pricing_changes": []},
     "rollback": {"ok": True, "rolled_back": True, "from_revision": 5,
                  "to_revision": 4, "active_revision": 4},
 }
@@ -1710,47 +2214,61 @@ _TUI_EXPECTED_SUBSTR = {
     "check": "A newer catalog revision is available: 5",
     "preview": "Preview: 4 -> 5",
     "apply": "Catalog applied: now at revision 5.",
-    "pin": "Catalog pinned to revision",
+    "pin": "Catalog pinned to revision 5.",
     "import": "Signed bundle imported: now at revision 5.",
     "rollback": "Rolled back to revision 4.",
 }
 
 
-@pytest.mark.parametrize("action", ["status", "check", "preview", "apply",
-                                    "pin", "import", "rollback"])
-def test_tui_catalog_dispatch_routes_to_named_function(action, iso_xdg,
-                                                       tui, monkeypatch,
-                                                       tmp_path):
-    """Every documented candidate adapter name dispatches to the resolved
-    `pedacito.model_catalog` function with the right arguments."""
+@pytest.mark.parametrize("case,argline,fn_name,expected_args", [
+    ("status", "status", "catalog_status", ()),
+    ("check", "check", "check_catalog_update", ()),
+    ("preview", "preview", "check_catalog_update", ()),
+    ("preview-file", "preview", "preview_catalog_bundle", ("TEXT",)),
+    ("apply", "apply", "apply_catalog_update", ()),
+    ("apply-file", "apply", "apply_catalog_bundle", ("TEXT",)),
+    ("pin", "pin 3", "pin_catalog_revision", ("3",)),
+    ("import", "import", "import_catalog_bundle", ("TEXT",)),
+    ("rollback", "rollback", "rollback_catalog", ()),
+])
+def test_tui_catalog_dispatch_routes_to_real_api(case, argline, fn_name,
+                                                 expected_args, iso_xdg, tui,
+                                                 monkeypatch, tmp_path):
+    """The 5B follow-up pinned the adapter map to the real Slice 5A API:
+    every action (and the preview/apply FILE variants) dispatches to the
+    named `pedacito.model_catalog` function with positional bundle args and
+    `cfg` as a keyword (plus `apply=True` for import)."""
     tui_commands, Harness = tui
+    result_key = case.split("-")[0]
     calls = []
 
     def spy(*args, **kwargs):
         calls.append((args, kwargs))
-        return _TUI_SPY_RESULTS[action]
+        return _TUI_SPY_RESULTS[result_key]
 
-    candidate = tui_commands._CATALOG_FN_CANDIDATES[action][0]
-    monkeypatch.setattr(model_catalog, candidate, spy, raising=False)
+    monkeypatch.setattr(model_catalog, fn_name, spy)
     cfg = Config()
     monkeypatch.delenv("PEDACITO_AUTO_REFRESH_MODEL_CATALOG",
-                       raising=False)  # keep the check guard from firing
-    h = Harness(cfg)
-    if action == "pin":
-        h.run("pin 3")
-        assert calls and calls[0][0] == ("3", cfg)
-    elif action == "import":
+                       raising=False)  # keep offline guards from firing
+    text = json.dumps(_bundle(2))
+    line = argline
+    if expected_args and expected_args[0] == "TEXT":
         bundle_path = tmp_path / "tui-bundle.json"
-        text = json.dumps(_bundle(2))
         bundle_path.write_text(text, encoding="utf-8")
-        h.run(f"import {bundle_path}")
-        assert calls and calls[0][0] == (text, cfg)
-    else:
-        h.run(action)
-        assert calls and calls[0][0] == (cfg,)
+        line = f"{argline} {bundle_path}"
+        expected_args = (text,)
+    h = Harness(cfg)
+    h.run(line)
+    assert len(calls) == 1
+    got_args, got_kwargs = calls[0]
+    assert got_args == expected_args, (case, got_args)
+    expected_kwargs = {"cfg": cfg}
+    if result_key == "import":
+        expected_kwargs["apply"] = True
+    assert got_kwargs == expected_kwargs, (case, got_kwargs)
     kind, out = h.last()
     assert kind == "system"
-    assert _TUI_EXPECTED_SUBSTR[action] in out
+    assert _TUI_EXPECTED_SUBSTR[result_key] in out
 
 
 def test_tui_check_offline_guard_never_calls_core(iso_xdg, tui, monkeypatch):
@@ -1761,7 +2279,7 @@ def test_tui_check_offline_guard_never_calls_core(iso_xdg, tui, monkeypatch):
         calls.append((args, kwargs))
         return _TUI_SPY_RESULTS["check"]
 
-    monkeypatch.setattr(model_catalog, "catalog_check", spy, raising=False)
+    monkeypatch.setattr(model_catalog, "check_catalog_update", spy)
     cfg = Config()
     monkeypatch.setenv("PEDACITO_OFFLINE", "1")
     h = Harness(cfg)
@@ -1781,12 +2299,48 @@ def test_tui_check_guard_fires_on_disabled_auto_refresh(iso_xdg, tui,
         calls.append((args, kwargs))
         return _TUI_SPY_RESULTS["check"]
 
-    monkeypatch.setattr(model_catalog, "catalog_check", spy, raising=False)
+    monkeypatch.setattr(model_catalog, "check_catalog_update", spy)
     # conftest already pins PEDACITO_AUTO_REFRESH_MODEL_CATALOG=false
     h = Harness(Config())
     h.run("check")
     assert calls == []
     assert "Offline mode is on" in h.last()[1]
+
+
+def test_tui_preview_apply_offline_guard_without_file(iso_xdg, tui,
+                                                     monkeypatch):
+    # preview/apply WITHOUT a FILE argument fetch the configured URL and are
+    # refused while offline; WITH a FILE they stay local (no guard)
+    tui_commands, Harness = tui
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _TUI_SPY_RESULTS["preview"]
+
+    monkeypatch.setattr(model_catalog, "check_catalog_update", spy)
+    monkeypatch.setattr(model_catalog, "apply_catalog_update", spy)
+    monkeypatch.setenv("PEDACITO_OFFLINE", "1")
+    h = Harness(Config())
+    h.run("preview")
+    h.run("apply")
+    assert calls == []
+    assert "Offline mode is on" in h.last()[1]
+
+
+def test_tui_pin_renders_revision_not_placeholder(iso_xdg, tui):
+    # the pin result renders the real pinned revision (never "?")
+    tui_commands, Harness = tui
+    assert model_catalog.apply_catalog_bundle(_bundle(2))["ok"]
+    h = Harness(Config())
+    h.run("pin 2")
+    kind, text = h.last()
+    assert kind == "system"
+    assert "Catalog pinned to revision 2." in text
+    assert "?" not in text
+    # unpin renders the cleared message
+    h.run("pin none")
+    assert "Cleared the catalog revision pin." in h.last()[1]
 
 
 def test_tui_unknown_action_usage_and_missing_args(iso_xdg, tui):
@@ -1809,63 +2363,44 @@ def test_tui_unknown_action_usage_and_missing_args(iso_xdg, tui):
     assert "Usage: /models catalog import FILE" in h.last()[1]
 
 
-def test_tui_import_file_errors(iso_xdg, tui, monkeypatch, tmp_path):
+@pytest.mark.parametrize("action", ["preview", "apply", "import"])
+def test_tui_file_arg_errors_before_resolve(action, iso_xdg, tui, tmp_path):
+    # FILE arguments are read BEFORE function resolution: a missing or empty
+    # bundle file is reported without touching the core at all
     tui_commands, Harness = tui
-    monkeypatch.setattr(model_catalog, "catalog_import",
-                        lambda *a, **k: {"ok": True}, raising=False)
-    cfg = Config()
-    h = Harness(cfg)
+    h = Harness(Config())
     missing = tmp_path / "missing.json"
-    h.run(f"import {missing}")
+    h.run(f"{action} {missing}")
     kind, text = h.last()
     assert kind == "error"
     assert "Could not read" in text
     empty = tmp_path / "empty.json"
     empty.write_text("", encoding="utf-8")
-    h.run(f"import {empty}")
+    h.run(f"{action} {empty}")
     assert "bundle file is empty" in h.last()[1]
 
 
-_TUI_GAP_ACTIONS = ("check", "preview", "apply", "pin", "import")
-
-
-@pytest.mark.parametrize("action,argline", [
-    ("check", "check"), ("preview", "preview"), ("apply", "apply"),
-    ("pin", "pin 2"), ("import", "import /nonexistent-bundle.json"),
-])
-def test_tui_missing_adapter_degrades_gracefully(action, argline, iso_xdg,
-                                                 tui, monkeypatch):
-    """Slice 5C cross-review note: `_CATALOG_FN_CANDIDATES` in
-    `pedacito/tui/commands.py` currently lacks the core's real function names
-    (check_catalog_update / preview_catalog_bundle / apply_catalog_update /
-    pin_catalog_revision / import_catalog_bundle), so check/preview/apply/pin/
-    import do not resolve yet -- the Slice 5B follow-up owns that fix. This
-    test pins the graceful contract either way: never raise, always emit text.
-    """
-    tui_commands, Harness = tui
-    fn = tui_commands._resolve_catalog_fn(model_catalog, action)
-    h = Harness(Config())
-    h.run(argline)  # must never raise
-    kind, text = h.last()
-    assert text.strip()
-    if fn is None:
-        assert "not available in this install" in text
-    else:
-        # adapters landed (5B follow-up): a real result is rendered instead
-        assert kind in ("system", "error")
-
-
-def test_tui_adapter_resolution_report(iso_xdg, tui):
+def test_tui_adapter_resolution_all_actions_resolve(iso_xdg, tui):
+    # the 5B follow-up pinned every adapter candidate to a real Slice 5A API
+    # function; all of them resolve in-process
     tui_commands, _Harness = tui
-    resolved = {}
-    for action in ("status", "check", "preview", "apply", "pin", "import",
-                   "rollback"):
-        fn = tui_commands._resolve_catalog_fn(model_catalog, action)
-        resolved[action] = fn is not None
-    # the two actions whose core names match a candidate always resolve
-    assert resolved["status"] and resolved["rollback"]
-    missing = sorted(a for a, ok in resolved.items() if not ok)
-    assert set(missing) <= set(_TUI_GAP_ACTIONS)
+    expected = {
+        "status": "catalog_status",
+        "check": "check_catalog_update",
+        "preview": "preview_catalog_bundle",
+        "preview_check": "check_catalog_update",
+        "apply": "apply_catalog_update",
+        "apply_bundle": "apply_catalog_bundle",
+        "pin": "pin_catalog_revision",
+        "import": "import_catalog_bundle",
+        "rollback": "rollback_catalog",
+    }
+    for action, name in expected.items():
+        names = tui_commands._CATALOG_FN_CANDIDATES[action]
+        assert name in names, (action, names)
+        fn = tui_commands._resolve_catalog_fn(model_catalog, names)
+        assert fn is not None, action
+        assert fn.__name__ == name, (action, fn.__name__)
 
 
 def test_tui_help_text_lists_catalog_command():
@@ -1979,9 +2514,14 @@ TUI_CATALOG_KEYS = (
     "offline_check", "import_read_failed", "import_empty", "failed", "done",
     "status_header", "status_effective", "status_verified", "status_source",
     "status_entries", "status_none", "status_pinned", "status_unpinned",
-    "status_cache", "status_lkg", "status_last_error",
+    "status_cache", "status_lkg", "status_last_error", "status_offline",
+    "status_unverified",
     "check_available", "check_same", "preview_head", "diff_line",
     "apply_done", "pin_done", "import_done", "rollback_done",
+    "apply_unchanged", "pin_cleared", "pin_activated",
+    "diff_items", "diff_label_added", "diff_label_changed",
+    "diff_label_removed", "diff_label_aliases", "diff_label_pricing",
+    "pricing_change",
 )
 
 
@@ -2010,7 +2550,7 @@ def test_settings_catalog_keys_present_nonempty_and_parity():
 def test_tui_catalog_keys_present_nonempty_and_parity():
     en = _locale("en")
     keys = _prefix_keys("en", "tui.models.catalog.")
-    assert len(keys) >= 25, keys
+    assert len(keys) >= 35, keys
     # every key the TUI command code references must exist
     for suffix in TUI_CATALOG_KEYS:
         key = f"tui.models.catalog.{suffix}"
@@ -2043,8 +2583,9 @@ def test_catalog_locale_strings_are_localized():
     assert "Aplicar" == es["settings.catalog.btn_apply"]
 
 
-def test_cli_catalog_locale_keys_parity_or_pending_followup():
-    # specs.py declares the CLI help keys via ot_("cli.models.catalog.X", ...)
+def test_cli_catalog_locale_keys_parity_all_seven():
+    # specs.py declares the CLI help keys via ot_("cli.models.catalog.X", ...);
+    # the Slice 5B follow-up landed them in all seven locales
     specs_src = (ROOT / "pedacito" / "cli" / "specs.py").read_text(
         encoding="utf-8")
     declared = set(re.findall(r'ot_\(\s*"cli\.models\.catalog\.([a-z_]+)"',
@@ -2052,15 +2593,10 @@ def test_cli_catalog_locale_keys_parity_or_pending_followup():
     assert declared == {"status", "check", "preview", "pin", "import",
                         "rollback"}, sorted(declared)
     en = _locale("en")
-    present = {k for k in en if k.startswith("cli.models.catalog.")}
-    if not present:
-        pytest.skip("cli.models.catalog.* locale keys are pending the Slice "
-                    "5B follow-up; pedacito/cli/specs.py uses the ot_() "
-                    "English fallback for EN/ES help meanwhile")
     expected = {f"cli.models.catalog.{name}" for name in declared}
-    missing_in_en = sorted(expected - present)
-    assert not missing_in_en, f"en.json missing cli catalog keys: " \
-        f"{missing_in_en}"
+    present = {k for k in en if k.startswith("cli.models.catalog.")}
+    assert expected <= present, sorted(expected - present)
+    assert present == expected, sorted(present - expected)
     for code in SEVEN:
         cat = _locale(code)
         for key in sorted(expected):
@@ -2069,6 +2605,19 @@ def test_cli_catalog_locale_keys_parity_or_pending_followup():
             assert isinstance(val, str) and val.strip(), (code, key)
             assert set(PLACEHOLDER_RE.findall(val)) == \
                 set(PLACEHOLDER_RE.findall(en[key])), (code, key)
+            assert i18n.t(key, lang=code) != key, (code, key)
+
+
+def test_catalog_key_totals_match_across_locales():
+    # 110 catalog-prefixed keys per locale (settings + TUI + CLI), identical
+    # key sets across all seven locales
+    prefixes = ("settings.catalog.", "tui.models.catalog.",
+                "cli.models.catalog.")
+    en_total = sum(len(_prefix_keys("en", p)) for p in prefixes)
+    assert en_total == 110, en_total
+    for code in SEVEN[1:]:
+        total = sum(len(_prefix_keys(code, p)) for p in prefixes)
+        assert total == en_total, (code, total)
 
 
 def test_js_catalog_panel_wiring():
