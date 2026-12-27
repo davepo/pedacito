@@ -418,9 +418,8 @@ def test_w003_per_project_option_isolation(mock_gui):
 
             # Switch to Auto mode & set project-specific verify command in Project A
             page.click("#modePill")
-            # Regression: opening the mode menu must close the Options popover
-            # (#optsBox), or it intercepts pointer events over the menu items.
-            page.wait_for_selector("#optsBox", state="hidden", timeout=5000)
+            # Regression: the mode menu must paint above the still-open Options
+            # popover so the menu item is actually clickable at its click point.
             page.click('#modeMenu [role="menuitemradio"] >> nth=3')
             page.click("#optsBtn")
             page.fill('#optsBox input[placeholder*="pytest"]', "pytest tests/test_proj_a.py")
@@ -431,14 +430,12 @@ def test_w003_per_project_option_isolation(mock_gui):
             page.wait_for_function("() => window.PDC.S.status.root === '/tmp/proj-b'", timeout=8000)
 
             page.click("#modePill")
-            page.wait_for_selector("#optsBox", state="hidden", timeout=5000)
             page.click('#modeMenu [role="menuitemradio"] >> nth=2')
             page.click("#optsBtn")
             write_val_b = page.locator('#optsBox select >> nth=0').input_value()
             assert write_val_b == "review", f"Project B leaked Task write={write_val_b}"
 
             page.click("#modePill")
-            page.wait_for_selector("#optsBox", state="hidden", timeout=5000)
             page.click('#modeMenu [role="menuitemradio"] >> nth=3')
             page.click("#optsBtn")
             verify_val_b = page.locator('#optsBox input[placeholder*="pytest"]').input_value()

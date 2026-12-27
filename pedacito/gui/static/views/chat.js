@@ -2688,7 +2688,7 @@ function Composer() {
       }
     };
     const onDown = (e) => {
-      if (!e.target.closest || !e.target.closest('#modeBar')) setMenuOpen(false);
+      if (!e.target.closest || !e.target.closest('#modeBar, #modeMenu')) setMenuOpen(false);
     };
     document.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDown);
@@ -2836,6 +2836,30 @@ function Composer() {
         ${OPTS[S.mode].some((o) => o.type === 'check') ? html`<div class="opts-checks">${OPTS[S.mode].filter((o) => o.type === 'check').map((o, idx) => html`<${OptField} key=${'c' + idx} o=${o} />`)}</div>` : null}
       </div>`;
   })();
+  // The mode menu must live outside #composer's stacking context (z-index 3)
+  // or its own z-index 230 is trapped and #optsBox (z-index 210, a composer
+  // sibling) paints over it and intercepts clicks on the menu items.
+  const modeMenu = !menuOpen ? null : (() => {
+    let style = '';
+    const pill = document.getElementById('modePill');
+    if (pill) {
+      const r = pill.getBoundingClientRect();
+      style = 'position:fixed;left:' + Math.round(r.left) + 'px;bottom:'
+        + Math.round(window.innerHeight - r.top + 6) + 'px;';
+    }
+    return html`
+      <div id="modeMenu" role="menu" aria-label=${PDC.t('gui.mode.menu_aria', null, 'Chat mode')} style=${style}>
+        ${MODE_ORDER.map((k) => html`
+          <button key=${k} type="button" role="menuitemradio" aria-checked=${k === S.mode ? 'true' : 'false'}
+                  class=${'mode-item' + (k === S.mode ? ' on' : '')}
+                  title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
+                  onClick=${() => { setMenuOpen(false); setMode(k); }}>
+            <span class="mode-item-glyph" aria-hidden="true">${MODES[k].glyph}</span>
+            <span class="mode-item-text"><b>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</b>
+              <span class="muted small-text">${PDC.t('gui.mode.' + k + '.desc', null, MODES[k].desc)}</span></span>
+          </button>`)}
+      </div>`;
+  })();
   return [
     html`
     <div id="composer"
@@ -2881,37 +2905,11 @@ function Composer() {
                 aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
                 aria-label=${PDC.t('gui.mode.pill_aria', null, 'Chat mode: ' + (S.mode === 'new' ? 'New Project' : (MODES[S.mode] || m).label) + '. Change mode')}
                 title=${PDC.t('gui.mode.pill_title', null, 'Choose how your message is handled')}
-                onClick=${() => {
-                  const next = !menuOpen;
-                  if (next) S.ui.optsOpen = false;     // popovers are exclusive
-                  setMenuOpen(next);
-                  emit();
-                }}>
+                onClick=${() => setMenuOpen(!menuOpen)}>
           <span class="mode-pill-glyph" aria-hidden="true">${m.glyph || ''}</span>
           <b>${S.mode === 'new' ? PDC.t('gui.mode.new.label', null, 'New Project') : PDC.t('gui.mode.' + S.mode + '.label', null, m.label)}</b>
           <span aria-hidden="true">\u25BE</span>
         </button>
-        ${!menuOpen ? null : (() => {
-          let style = '';
-          const pill = document.getElementById('modePill');
-          if (pill) {
-            const r = pill.getBoundingClientRect();
-            style = 'position:fixed;left:' + Math.round(r.left) + 'px;bottom:'
-              + Math.round(window.innerHeight - r.top + 6) + 'px;';
-          }
-          return html`
-            <div id="modeMenu" role="menu" aria-label=${PDC.t('gui.mode.menu_aria', null, 'Chat mode')} style=${style}>
-              ${MODE_ORDER.map((k) => html`
-                <button key=${k} type="button" role="menuitemradio" aria-checked=${k === S.mode ? 'true' : 'false'}
-                        class=${'mode-item' + (k === S.mode ? ' on' : '')}
-                        title=${PDC.t('gui.mode.' + k + '.title', null, MODES[k].title)}
-                        onClick=${() => { setMenuOpen(false); setMode(k); }}>
-                  <span class="mode-item-glyph" aria-hidden="true">${MODES[k].glyph}</span>
-                  <span class="mode-item-text"><b>${PDC.t('gui.mode.' + k + '.label', null, MODES[k].label)}</b>
-                    <span class="muted small-text">${PDC.t('gui.mode.' + k + '.desc', null, MODES[k].desc)}</span></span>
-                </button>`)}
-            </div>`;
-        })()}
       </div>
       <p id="modeHint">
         ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
@@ -3129,11 +3127,7 @@ function Composer() {
                   title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
                   onClick=${imageGenDialog}>\uD83C\uDFA8</button>` : null}
         <button id="optsBtn" class="ghost" hidden=${!OPTS[S.mode].length}
-                onClick=${() => {
-                  S.ui.optsOpen = !S.ui.optsOpen;
-                  if (S.ui.optsOpen) setMenuOpen(false);   // popovers are exclusive
-                  emit();
-                }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
+                onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
         <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}"
                 title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
                 disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
@@ -3202,6 +3196,7 @@ function Composer() {
     ctxMenu,
     slashMenu,
     optsBox,
+    modeMenu,
   ];
 }
 
