@@ -911,7 +911,7 @@ def test_pin_activates_known_revision(iso_xdg):
     # bundled rev 1 is known (bundled + LKG): pinning it activates it
     r = model_catalog.pin_catalog_revision(1)
     assert r["ok"] and r["pinned"] == 1 and r["activated"] is True
-    assert json.loads(model_catalog.cache_path().read_text()) \
+    assert json.loads(model_catalog.cache_path().read_text(encoding="utf-8")) \
         ["catalog"]["revision"] == 1
     st = model_catalog.catalog_status()
     assert st["pinned"] == 1 and st["active"]["revision"] == 1
@@ -1126,7 +1126,7 @@ def test_activation_failure_preserves_active_and_lkg(iso_xdg, monkeypatch):
     assert "cannot activate catalog snapshot" in r["error"]
     # active + LKG both retain the previous revision; no temp litter
     assert model_catalog.cache_path().read_bytes() == cache_before
-    assert json.loads(model_catalog.cache_path().read_text()) \
+    assert json.loads(model_catalog.cache_path().read_text(encoding="utf-8")) \
         ["catalog"]["revision"] == 2
     assert not [p for p in model_catalog.cache_path().parent.iterdir()
                 if p.name.endswith(".pedacito-tmp")]
