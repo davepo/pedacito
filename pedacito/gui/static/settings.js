@@ -97,7 +97,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
   var DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
   // WP-9806B: signed out-of-band model catalog panel state (Updates tab).
   var CAT = { data: null, loaded: false, busy: '', err: '', note: '',
-              preview: null, pinRev: '' };
+              diff: null, pinRev: '', bundleText: '', bundleName: '',
+              pickMode: 'import' };
   var liveCalFingerprint = null, liveCalJob = '', liveSettingsBusy = false,
       liveSettingsAgain = false;
   var SETTINGS_LOAD_TIMEOUT_MS = 15000;
@@ -203,7 +204,8 @@ import { policyPanel, resetPolicy } from './views/settings_policy.js';
     UPD = { data: null, loaded: false, busy: false, err: '' };
     DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
     CAT = { data: null, loaded: false, busy: '', err: '', note: '',
-            preview: null, pinRev: '' };
+            diff: null, pinRev: '', bundleText: '', bundleName: '',
+            pickMode: 'import' };
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
     if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
     X.body = X.modal.body;

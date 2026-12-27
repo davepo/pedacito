@@ -1916,44 +1916,105 @@ function checkedAtText(sec) {
 // made on its own is the local status GET when the panel first renders; Check,
 // Preview, Apply, Pin, Import and Rollback always need an explicit click, and
 // the server refuses every network action while offline mode is on.
-function catalogDiffLine(j) {
-  const n = (k) => (j && typeof j[k] === 'number' ? j[k] : 0);
-  return [
-    t('settings.catalog.diff_added', { n: n('added') }, n('added') + ' added'),
-    t('settings.catalog.diff_changed', { n: n('changed') }, n('changed') + ' changed'),
-    t('settings.catalog.diff_removed', { n: n('removed') }, n('removed') + ' removed'),
-    t('settings.catalog.diff_aliases', { n: n('aliases_retired') },
-      n('aliases_retired') + ' aliases retired'),
-    t('settings.catalog.diff_pricing', { n: n('pricing_changes') },
-      n('pricing_changes') + ' pricing updates'),
-  ].join(' \u00b7 ');
+function catalogDiffCount(j, key) {
+  if (!j) return 0;
+  const v = j[key];
+  if (Array.isArray(v)) return v.length;
+  if (typeof v === 'number') return v;
+  const c = j[key + '_count'];
+  return typeof c === 'number' ? c : 0;
+}
+
+function catalogPriceBrief(b) {
+  if (b && typeof b === 'object') {
+    if (typeof b.input === 'number' && typeof b.output === 'number') {
+      const fr = (x) => (x === 0 ? '$0'
+        : x >= 0.1 ? '$' + x.toFixed(2) : '$' + String(Number(x.toPrecision(4))));
+      return 'in ' + fr(b.input) + ' / out ' + fr(b.output) + ' /Mtok';
+    }
+    return Object.keys(b).slice(0, 6).map((k) => k + '=' + b[k]).join(' ');
+  }
+  return String(b == null ? '' : b);
+}
+
+function catalogDiffBox(CAT, render) {
+  const j = CAT.diff && CAT.diff.j;
+  if (!j) return null;
+  const kids = [
+    h('b', { text: t('settings.catalog.preview_title', null, 'Preview') }),
+    h('div', { class: 'small-text mono', style: 'margin-top:4px',
+      text: (j.from_revision == null ? '\u2014' : String(j.from_revision))
+        + ' \u2192 '
+        + (j.to_revision == null ? '\u2014' : String(j.to_revision)) }),
+    h('div', { class: 'small-text', style: 'margin-top:4px',
+      text: [
+        t('settings.catalog.diff_added', { n: catalogDiffCount(j, 'added') }, catalogDiffCount(j, 'added') + ' added'),
+        t('settings.catalog.diff_changed', { n: catalogDiffCount(j, 'changed') }, catalogDiffCount(j, 'changed') + ' changed'),
+        t('settings.catalog.diff_removed', { n: catalogDiffCount(j, 'removed') }, catalogDiffCount(j, 'removed') + ' removed'),
+        t('settings.catalog.diff_aliases', { n: catalogDiffCount(j, 'aliases_retired') }, catalogDiffCount(j, 'aliases_retired') + ' aliases retired'),
+        t('settings.catalog.diff_pricing', { n: catalogDiffCount(j, 'pricing_changes') }, catalogDiffCount(j, 'pricing_changes') + ' pricing updates'),
+      ].join(' \u00b7 ') }),
+  ];
+  [['added', 'diff_label_added'], ['changed', 'diff_label_changed'],
+   ['removed', 'diff_label_removed'],
+   ['aliases_retired', 'diff_label_aliases']].forEach((p) => {
+    const items = Array.isArray(j[p[0]]) ? j[p[0]] : [];
+    if (!items.length) return;
+    let text = items.slice(0, 12).map(String).join(', ');
+    if (items.length > 12) text += ', \u2026';
+    kids.push(h('div', { class: 'small-text mono', style: 'margin-top:2px;overflow-wrap:anywhere',
+      text: t('settings.catalog.diff_items', { label: t('settings.catalog.' + p[1], null, p[0]), items: text },
+        p[0] + ': ' + text) }));
+  });
+  (Array.isArray(j.pricing_changes) ? j.pricing_changes : []).forEach((c) => {
+    if (!c || typeof c !== 'object') return;
+    kids.push(h('div', { class: 'small-text mono', style: 'margin-top:2px;overflow-wrap:anywhere',
+      text: t('settings.catalog.pricing_change',
+        { key: String(c.key || '?'), old: catalogPriceBrief(c.old), new: catalogPriceBrief(c.new) },
+        String(c.key || '?') + ': ' + catalogPriceBrief(c.old) + ' -> ' + catalogPriceBrief(c.new)) }));
+  });
+  return h('div', { class: 'note-box', style: 'margin-top:10px' }, kids);
 }
 
 function catalogResultNote(action, j) {
-  const rev = (j && (j.to_revision || j.revision
+  const rev = (j && (j.active_revision || j.to_revision || j.revision
     || (j.active && j.active.revision))) || '';
+  if (action === 'check') {
+    if (j && (j.offline || j.skipped)) {
+      return t('settings.catalog.check_offline', null,
+        'Offline \u2014 no network call was made.');
+    }
+    if (j && j.update_available) {
+      return t('settings.catalog.check_available', { rev: j.to_revision || '?' },
+        'A newer catalog revision is available: ' + (j.to_revision || '?') + '.');
+    }
+    return t('settings.catalog.ok_check', null, 'Check finished.');
+  }
   if (action === 'preview') {
     return t('settings.catalog.ok_preview', null,
       'Preview ready \u2014 review the diff below before applying.');
   }
-  if (action === 'apply') {
-    return t('settings.catalog.ok_apply', { rev: rev || '?' },
-      'Catalog applied \u2014 now at revision ' + (rev || '?') + '.');
+  if (action === 'apply' || action === 'import') {
+    if (j && j.unchanged) {
+      return t('settings.catalog.ok_unchanged', { rev: rev || '?' },
+        'Signed catalog revision ' + (rev || '?') + ' is already active.');
+    }
+    if (j && j.applied) {
+      const key = action === 'import' ? 'ok_import' : 'ok_apply';
+      return t('settings.catalog.' + key, { rev: rev || '?' },
+        (action === 'import' ? 'Signed bundle imported \u2014 now at revision '
+          : 'Catalog applied \u2014 now at revision ') + (rev || '?') + '.');
+    }
+    return t('settings.catalog.ok_preview', null,
+      'Preview ready \u2014 review the diff below before applying.');
   }
   if (action === 'pin') {
     return t('settings.catalog.ok_pin', { rev: rev || '?' },
       'Pinned to revision ' + (rev || '?') + '.');
   }
-  if (action === 'import') {
-    return t('settings.catalog.ok_import', { rev: rev || '?' },
-      'Signed bundle imported \u2014 now at revision ' + (rev || '?') + '.');
-  }
   if (action === 'rollback') {
     return t('settings.catalog.ok_rollback', { rev: rev || '?' },
       'Rolled back to revision ' + (rev || '?') + '.');
-  }
-  if (action === 'check' && j && typeof j.detail === 'string' && j.detail) {
-    return j.detail;
   }
   return t('settings.catalog.ok_check', null, 'Check finished.');
 }
@@ -1980,6 +2041,11 @@ function loadCatalogStatus(CAT, render) {
   });
 }
 
+function catalogClearBundle(CAT) {
+  CAT.bundleText = '';
+  CAT.bundleName = '';
+}
+
 function catalogAction(CAT, action, extra, render) {
   if (CAT.busy) return;
   CAT.busy = action;
@@ -1988,21 +2054,34 @@ function catalogAction(CAT, action, extra, render) {
   const body = Object.assign({ action: action }, extra || {});
   PDC.api('/api/models/catalog', body).then((j) => {
     CAT.busy = '';
-    CAT.loaded = true;
     if (!j || j.ok === false) {
+      // The dispatcher answers HTTP 400 with a JSON body on refusal; PDC.api
+      // still hands us the parsed payload, so show the server's own words.
       CAT.err = (j && (j.error || j.detail))
         || t('settings.catalog.action_failed', null,
           'The catalog action failed.');
-    } else {
-      CAT.note = catalogResultNote(action, j);
-      CAT.preview = (action === 'preview') ? j : null;
+      catalogClearBundle(CAT);
+      render();
+      return;
+    }
+    CAT.note = catalogResultNote(action, j);
+    // Show the diff for preview and import results (and a check that found
+    // one); apply results only carry revisions, so the note suffices.
+    const hasDiff = j && (Array.isArray(j.added) || Array.isArray(j.pricing_changes)
+      || typeof j.added_count === 'number'
+      || j.from_revision !== undefined || j.to_revision !== undefined);
+    CAT.diff = (action === 'preview' || action === 'import' || action === 'check')
+      && hasDiff ? { action: action, j: j } : null;
+    if (action === 'apply' || action === 'import') {
+      // The stored bundle was consumed (or refused): forget it either way.
+      catalogClearBundle(CAT);
       // The active revision may have moved: re-read the local status.
       CAT.loaded = false;
     }
     render();
   }, () => {
     CAT.busy = '';
-    CAT.loaded = false;
+    catalogClearBundle(CAT);
     CAT.err = t('settings.catalog.server_silent', null,
       'The GUI server did not answer.');
     render();
@@ -2014,17 +2093,20 @@ function catalogActionBtn(CAT, action, render) {
   const label = busyHere
     ? t('settings.catalog.busy_' + action, null, 'Working\u2026')
     : t('settings.catalog.btn_' + action, null, action);
-  const go = () => { catalogAction(CAT, action, null, render); };
+  const go = (extra) => { catalogAction(CAT, action, extra || null, render); };
   if (action === 'apply') {
     return h('button', {
       class: 'small primary', text: label, disabled: !!CAT.busy,
       title: t('settings.catalog.btn_apply_title', null,
         'activate the checked catalog snapshot (preview first to see the diff)'),
       onclick: () => {
-        const rev = (CAT.preview && CAT.preview.to_revision) || '';
+        const rev = (CAT.diff && CAT.diff.j && CAT.diff.j.to_revision) || '';
         const msg = t('settings.catalog.confirm_apply', { rev: rev || '' },
           'Apply the checked catalog revision now? Preview first if you have not seen the diff.');
-        PDC.confirm(msg, label, true).then((ok) => { if (ok) go(); });
+        PDC.confirm(msg, label, true).then((ok) => {
+          if (!ok) return;
+          go(CAT.bundleText ? { bundle_text: CAT.bundleText } : null);
+        });
       },
     });
   }
@@ -2036,7 +2118,7 @@ function catalogActionBtn(CAT, action, render) {
       onclick: () => {
         const msg = t('settings.catalog.confirm_rollback', null,
           'Roll back to the last-known-good catalog snapshot?');
-        PDC.confirm(msg, label, true).then((ok) => { if (ok) go(); });
+        PDC.confirm(msg, label, true).then((ok) => { if (ok) go(null); });
       },
     });
   }
@@ -2070,7 +2152,7 @@ function catalogSection(CAT, render) {
         ? d.pinned : String(d.pinned.revision || ''));
     box.appendChild(h('div', { class: 'form', style: 'margin-top:10px' },
       h('label', { text: t('settings.catalog.revision', null, 'Revision') }),
-      h('div', { class: 'mono', text: active.revision || '\u2014' }),
+      h('div', { class: 'mono', text: active.revision == null ? '\u2014' : String(active.revision) }),
       h('label', { text: t('settings.catalog.effective', null, 'Effective') }),
       h('div', { class: 'mono', text: active.effective_date || '\u2014' }),
       h('label', { text: t('settings.catalog.verified', null, 'Verified') }),
@@ -2111,11 +2193,14 @@ function catalogSection(CAT, render) {
     autocomplete: 'off', spellcheck: false, style: 'min-width:14em',
   });
   pinInput.addEventListener('input', () => { CAT.pinRev = pinInput.value; });
+  // One hidden file picker for both Preview and Import: the mode recorded
+  // before the click decides what happens once the signed .json is read.
   const fileInput = h('input', {
     type: 'file', accept: '.json,application/json', style: 'display:none',
   });
   fileInput.addEventListener('change', () => {
     const f = fileInput.files && fileInput.files[0];
+    const mode = CAT.pickMode || 'import';
     fileInput.value = '';
     if (!f) return;
     const reader = new FileReader();
@@ -2124,18 +2209,36 @@ function catalogSection(CAT, render) {
       if (!txt.trim()) {
         CAT.err = t('settings.catalog.import_empty', null,
           'The selected file is empty.');
+        catalogClearBundle(CAT);
         render();
         return;
       }
-      catalogAction(CAT, 'import', { bundle_text: txt }, render);
+      CAT.bundleText = txt;
+      CAT.bundleName = f.name;
+      if (mode === 'preview') {
+        catalogAction(CAT, 'preview', { bundle_text: txt }, render);
+        return;
+      }
+      const msg = t('settings.catalog.confirm_import', { name: f.name },
+        'Import this signed catalog file (' + f.name + ') and activate it? The signature is verified before anything is written.');
+      PDC.confirm(msg, t('settings.catalog.btn_import', null, 'Import file\u2026'), true)
+        .then((ok) => {
+          if (!ok) { catalogClearBundle(CAT); render(); return; }
+          catalogAction(CAT, 'import', { bundle_text: txt, apply: true }, render);
+        });
     };
     reader.onerror = () => {
       CAT.err = t('settings.catalog.import_read_failed', null,
         'Could not read the selected file.');
+      catalogClearBundle(CAT);
       render();
     };
     reader.readAsText(f);
   });
+  const pickFile = (mode) => {
+    CAT.pickMode = mode;
+    try { fileInput.click(); } catch (e) {}
+  };
   const pinGo = () => {
     const rev = String(CAT.pinRev || '').trim();
     if (rev) catalogAction(CAT, 'pin', { revision: rev }, render);
@@ -2145,16 +2248,26 @@ function catalogSection(CAT, render) {
   });
   box.appendChild(h('div', { class: 'row', style: 'margin-top:12px;gap:6px;flex-wrap:wrap' },
     catalogActionBtn(CAT, 'check', render),
-    catalogActionBtn(CAT, 'preview', render),
+    h('button', {
+      class: 'small', disabled: !!CAT.busy,
+      text: CAT.busy === 'preview'
+        ? t('settings.catalog.busy_preview', null, 'Previewing\u2026')
+        : t('settings.catalog.btn_preview', null, 'Preview'),
+      title: t('settings.catalog.btn_preview_title', null,
+        'show what would change before applying'),
+      onclick: () => pickFile('preview'),
+    }),
     catalogActionBtn(CAT, 'apply', render),
     catalogActionBtn(CAT, 'rollback', render),
     fileInput,
     h('button', {
       class: 'small', disabled: !!CAT.busy,
-      text: t('settings.catalog.btn_import', null, 'Import file\u2026'),
+      text: CAT.busy === 'import'
+        ? t('settings.catalog.busy_import', null, 'Importing\u2026')
+        : t('settings.catalog.btn_import', null, 'Import file\u2026'),
       title: t('settings.catalog.btn_import_title', null,
         'read a signed .json bundle from disk (works offline)'),
-      onclick: () => { try { fileInput.click(); } catch (e) {} },
+      onclick: () => pickFile('import'),
     }),
     pinInput,
     h('button', {
@@ -2164,20 +2277,18 @@ function catalogSection(CAT, render) {
         'keep this revision even when a newer snapshot arrives'),
       onclick: pinGo,
     })));
-  if (CAT.preview) {
-    const p = CAT.preview;
-    box.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
-      h('b', { text: t('settings.catalog.preview_title', null, 'Preview') }),
-      h('div', { class: 'small-text mono', style: 'margin-top:4px',
-        text: (p.from_revision || '?') + ' \u2192 ' + (p.to_revision || '?') }),
-      h('div', { class: 'small-text', style: 'margin-top:4px',
-        text: catalogDiffLine(p) }),
-      typeof p.summary === 'string' && p.summary
-        ? h('pre', { class: 'mono small-text',
-            style: 'margin:6px 0 0;max-height:160px;overflow:auto',
-            text: p.summary })
-        : null));
+  if (CAT.busy === 'import') {
+    box.appendChild(h('div', { class: 'tip', style: 'margin-top:6px',
+      text: t('settings.catalog.busy_import', null, 'Importing\u2026') }));
   }
+  if (CAT.bundleName) {
+    box.appendChild(h('div', { class: 'muted small-text mono',
+      style: 'margin-top:6px;overflow-wrap:anywhere',
+      text: t('settings.catalog.bundle_file', { name: CAT.bundleName },
+        'Bundle: ' + CAT.bundleName) }));
+  }
+  const diffBox = catalogDiffBox(CAT, render);
+  if (diffBox) box.appendChild(diffBox);
   if (CAT.note) {
     box.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px',
       text: CAT.note }));

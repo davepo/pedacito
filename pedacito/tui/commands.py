@@ -171,46 +171,49 @@ def _rates_provenance_text(rates, tr) -> str:
     return " \u00b7 ".join(parts)
 
 
-# WP-9806B: `/models catalog` adapter names. The signed catalog core (Slice 5A)
-# exposes its lifecycle as `pedacito.model_catalog` library functions; the TUI
-# resolves them by the documented names first and stays a clean no-op with a
-# clear message when an older install predates the core.
+# WP-9806B: `/models catalog` adapter names, pinned to the real signed catalog
+# core (Slice 5A) `pedacito.model_catalog` API. `preview`/`apply` split by
+# source: `*_catalog_bundle` takes a local signed bundle text, the bare
+# `*_catalog_update`/`check_catalog_update` forms fetch the configured URL.
 _CATALOG_FN_CANDIDATES: dict[str, tuple[str, ...]] = {
-    "status": ("catalog_status", "catalog_get_status", "status"),
-    "check": ("catalog_check", "check_catalog", "check"),
-    "preview": ("catalog_preview", "preview_catalog", "preview"),
-    "apply": ("catalog_apply", "apply_catalog", "apply"),
-    "pin": ("catalog_pin", "pin_catalog", "pin"),
-    "import": ("catalog_import", "import_catalog", "import_bundle", "import"),
-    "rollback": ("catalog_rollback", "rollback_catalog", "rollback"),
+    "status": ("catalog_status",),
+    "check": ("check_catalog_update",),
+    "preview": ("preview_catalog_bundle",),
+    "preview_check": ("check_catalog_update",),
+    "apply": ("apply_catalog_update",),
+    "apply_bundle": ("apply_catalog_bundle",),
+    "import": ("import_catalog_bundle",),
+    "pin": ("pin_catalog_revision",),
+    "rollback": ("rollback_catalog",),
 }
 
 
-def _resolve_catalog_fn(mod, action: str):
-    """The first callable `pedacito.model_catalog` member named for `action`."""
-    for name in _CATALOG_FN_CANDIDATES.get(action, ()):
+def _resolve_catalog_fn(mod, names) -> object | None:
+    """The first callable `pedacito.model_catalog` member named in `names`."""
+    for name in names:
         fn = getattr(mod, name, None)
         if callable(fn):
             return fn
     return None
 
 
-def _call_catalog_fn(fn, *args):
+def _call_catalog_fn(fn, *args, **kwargs):
     """Call a catalog lifecycle function, tolerating either a `(cfg)`-only or a
     `(*args, cfg)`-style signature: the longest prefix of `args` that the
     signature accepts wins (inspect-verified, so a TypeError raised inside the
     callee is never mistaken for an arity mismatch)."""
+    import inspect
     try:
-        sig = __import__("inspect").signature(fn)
+        sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return fn(*args)
+        return fn(*args, **kwargs)
     for size in range(len(args), -1, -1):
         try:
-            sig.bind(*args[:size])
+            sig.bind(*args[:size], **kwargs)
         except TypeError:
             continue
-        return fn(*args[:size])
-    return fn(*args)
+        return fn(*args[:size], **kwargs)
+    return fn(*args, **kwargs)
 
 
 def _catalog_offline(cfg) -> bool:
@@ -224,6 +227,56 @@ def _catalog_offline(cfg) -> bool:
         return not model_catalog.catalog_enabled(cfg)
     except Exception:
         return False
+
+
+def _catalog_price_brief(brief) -> str:
+    """Compact `in $x / out $y /Mtok` text for a pricing brief dict (falls
+    back to a short stable dump for unexpected shapes)."""
+    if isinstance(brief, dict):
+        inp = brief.get("input")
+        out = brief.get("output")
+        if (_rate_num(inp) is not None and _rate_num(out) is not None):
+            return (f"in {_fmt_rate(inp)} / out {_fmt_rate(out)} /Mtok")
+        return json.dumps(brief, sort_keys=True, default=str)[:80]
+    return str(brief)[:80]
+
+
+def _catalog_diff_lines(res, tr) -> list[str]:
+    """Human-readable diff lines for a preview/apply/import result: counts,
+    changed model keys and per-model pricing moves (lists, not numbers, in the
+    Slice 5A core)."""
+    def count(key: str) -> int:
+        val = res.get(key)
+        if isinstance(val, list):
+            return len(val)
+        try:
+            return int(res.get(key + "_count")
+                       or (val if isinstance(val, (int, float)) else 0))
+        except (TypeError, ValueError):
+            return 0
+
+    lines = [tr("diff_line", added=count("added"), changed=count("changed"),
+                removed=count("removed"), aliases=count("aliases_retired"),
+                pricing=count("pricing_changes"))]
+    for key, label_key in (("added", "diff_label_added"),
+                           ("changed", "diff_label_changed"),
+                           ("removed", "diff_label_removed"),
+                           ("aliases_retired", "diff_label_aliases")):
+        items = res.get(key) or []
+        if not isinstance(items, list) or not items:
+            continue
+        text = ", ".join(str(x) for x in items[:12])
+        if len(items) > 12:
+            text += ", \u2026"
+        lines.append(tr("diff_items", label=tr(label_key), items=text))
+    for change in res.get("pricing_changes") or []:
+        if not isinstance(change, dict):
+            continue
+        lines.append(tr("pricing_change", key=str(change.get("key") or "?"),
+                        old=_catalog_price_brief(change.get("old")),
+                        new=_catalog_price_brief(change.get("new"))))
+    return lines
+
 
 
 HELP_TEXT = """\
@@ -4240,11 +4293,13 @@ class CommandsMixin:
         self._append("\n".join(lines), "system")
 
     def _models_catalog_command(self, arg: str) -> None:
-        """`/models catalog status|check|preview|apply|pin REV|import FILE|rollback`:
-        drive the signed out-of-band model catalog (WP-9806B) through the
-        `pedacito.model_catalog` library. Respect offline mode: `check` never
-        touches the network while PEDACITO_OFFLINE=1 or auto-refresh is off,
-        and every failure is reported as readable text, never raised."""
+        """`/models catalog status|check|preview [FILE]|apply [FILE]|pin REV|
+        import FILE|rollback`: drive the signed out-of-band model catalog
+        (WP-9806B) through the real `pedacito.model_catalog` API. Local file
+        arguments (preview FILE / apply FILE / import FILE) never touch the
+        network; check / preview without FILE / apply without FILE fetch the
+        configured bundle URL and are refused while offline. Every failure is
+        reported as readable text, never raised."""
         from .. import i18n as i18n_mod
         from .. import model_catalog
 
@@ -4272,15 +4327,8 @@ class CommandsMixin:
             self._append(tr("import_usage"), "error")
             return
 
-        fn = _resolve_catalog_fn(model_catalog, action)
-        if fn is None:
-            self._append(tr("unavailable"), "error")
-            return
-        if action == "check" and _catalog_offline(self.cfg):
-            self._append(tr("offline_check"), "system")
-            return
         bundle_text = ""
-        if action == "import":
+        if action in ("preview", "apply", "import") and rest:
             path = Path(" ".join(rest))
             try:
                 bundle_text = path.read_text(encoding="utf-8")
@@ -4292,15 +4340,51 @@ class CommandsMixin:
                 self._append(tr("import_empty"), "error")
                 return
 
-        args: tuple = ()
-        if action == "pin":
-            args = (rest[0], self.cfg)
-        elif action == "import":
-            args = (bundle_text, self.cfg)
-        elif action in ("check", "preview", "apply", "rollback", "status"):
-            args = (self.cfg,)
+        # Resolve the real Slice 5A API per source: a FILE argument stays
+        # local (bundle functions); without one, check/preview/apply go
+        # through the configured bundle URL and must respect offline mode.
+        # `cfg` always travels as a keyword, never positionally, so the
+        # kwarg-based call below can never collide with it.
+        if action == "preview" and bundle_text:
+            fn = _resolve_catalog_fn(model_catalog,
+                                     _CATALOG_FN_CANDIDATES["preview"])
+            args: tuple = (bundle_text,)
+        elif action == "preview":
+            fn = _resolve_catalog_fn(model_catalog,
+                                     _CATALOG_FN_CANDIDATES["preview_check"])
+            args = ()
+        elif action == "apply" and bundle_text:
+            fn = _resolve_catalog_fn(model_catalog,
+                                     _CATALOG_FN_CANDIDATES["apply_bundle"])
+            args = (bundle_text,)
+        elif action == "apply":
+            fn = _resolve_catalog_fn(model_catalog,
+                                     _CATALOG_FN_CANDIDATES["apply"])
+            args = ()
+        else:
+            fn = _resolve_catalog_fn(model_catalog,
+                                     _CATALOG_FN_CANDIDATES[action])
+            if action == "pin":
+                args = (rest[0],)
+            elif action == "import":
+                args = (bundle_text,)
+            else:  # status / check / rollback
+                args = ()
+        if fn is None:
+            self._append(tr("unavailable"), "error")
+            return
+        if action in ("check",) or (action in ("preview", "apply")
+                                    and not bundle_text):
+            if _catalog_offline(self.cfg):
+                self._append(tr("offline_check"), "system")
+                return
+        kwargs: dict = {"cfg": self.cfg}
+        if action == "import":
+            # `/models catalog import FILE` verifies AND activates; the bare
+            # library default only previews.
+            kwargs["apply"] = True
         try:
-            res = _call_catalog_fn(fn, *args)
+            res = _call_catalog_fn(fn, *args, **kwargs)
         except Exception as exc:  # never crash the transcript loop
             self._append(tr("failed", action=action,
                             detail=f"{type(exc).__name__}: {str(exc)[:200]}"),
@@ -4309,8 +4393,9 @@ class CommandsMixin:
         self._append(self._format_catalog_result(action, res, tr), "system")
 
     def _format_catalog_result(self, action: str, res, tr) -> str:
-        """Human-readable `/models catalog` output from a result mapping that
-        mirrors the GUI's `/api/models/catalog` JSON contract."""
+        """Human-readable `/models catalog` output from the real
+        `pedacito.model_catalog` result mappings (diff fields are lists of
+        model keys plus a `pricing_changes` list of {key, old, new})."""
         if res is None:
             return tr("unavailable")
         if isinstance(res, str):
@@ -4319,13 +4404,17 @@ class CommandsMixin:
             return tr("done")
 
         def err_text() -> str:
-            return (str(res.get("error") or res.get("detail") or "").strip()
-                    or tr("failed", action=action, detail="?"))
+            detail = (str(res.get("error") or res.get("detail") or "").strip()
+                      or tr("failed", action=action, detail="?"))
+            known = res.get("known_revisions")
+            if known:
+                detail += f" (known: {', '.join(str(k) for k in known)})"
+            return detail
 
         if res.get("ok") is False:
             return tr("failed", action=action, detail=err_text())
         active = res.get("active") if isinstance(res.get("active"), dict) else {}
-        rev = str(res.get("to_revision") or res.get("revision")
+        rev = str(res.get("active_revision") or res.get("to_revision")
                   or active.get("revision") or "").strip()
         if action == "status":
             lines = []
@@ -4345,6 +4434,8 @@ class CommandsMixin:
                 count = active.get("entry_count")
                 if count is not None:
                     lines.append(tr("status_entries", count=count))
+                if not active.get("signature_verified", True):
+                    lines.append(tr("status_unverified"))
             else:
                 lines.append(tr("status_none"))
             pinned = res.get("pinned")
@@ -4359,51 +4450,48 @@ class CommandsMixin:
                 val = str(res.get(key) or "").strip()
                 if val:
                     lines.append(tr(msg_key, path=val))
+            if res.get("offline"):
+                lines.append(tr("status_offline"))
             last_err = str(res.get("last_error") or "").strip()
             if last_err:
                 lines.append(tr("status_last_error", detail=last_err))
             return "\n".join(lines)
         if action == "check":
-            available = res.get("update_available")
-            latest = str(res.get("latest_revision") or rev or "").strip()
-            if available is True and latest:
-                return tr("check_available", revision=latest)
-            if available is False:
-                return tr("check_same",
-                          revision=str(res.get("from_revision")
-                                       or active.get("revision") or "?"))
-            detail = str(res.get("detail") or "").strip()
-            return detail or tr("done")
+            if res.get("offline") and not res.get("checked"):
+                return tr("offline_check")
+            if res.get("update_available"):
+                body = tr("check_available",
+                          revision=str(res.get("to_revision") or "?"))
+                return "\n".join([body] + _catalog_diff_lines(res, tr))
+            return tr("check_same", revision=rev or "?")
         if action == "preview":
             head = tr("preview_head",
                       from_rev=str(res.get("from_revision") or "?"),
                       to_rev=str(res.get("to_revision") or "?"))
-            return head + "\n" + tr(
-                "diff_line",
-                added=res.get("added", 0), changed=res.get("changed", 0),
-                removed=res.get("removed", 0),
-                aliases=res.get("aliases_retired", 0),
-                pricing=res.get("pricing_changes", 0))
-        if action == "apply":
-            body = tr("apply_done", revision=rev or "?")
-        elif action == "pin":
-            body = tr("pin_done", revision=rev or "?")
-        elif action == "import":
-            body = tr("import_done", revision=rev or "?")
-        elif action == "rollback":
-            body = tr("rollback_done", revision=rev or "?")
-        else:
-            body = tr("done")
-        if action in ("apply", "import") and any(
-                k in res for k in ("added", "changed", "removed",
-                                   "aliases_retired", "pricing_changes")):
-            body += "\n" + tr(
-                "diff_line",
-                added=res.get("added", 0), changed=res.get("changed", 0),
-                removed=res.get("removed", 0),
-                aliases=res.get("aliases_retired", 0),
-                pricing=res.get("pricing_changes", 0))
-        return body
+            return "\n".join([head] + _catalog_diff_lines(res, tr))
+        if action == "pin":
+            if res.get("pinned") is None:
+                return tr("pin_cleared")
+            body = tr("pin_done", revision=str(res.get("pinned") or rev or "?"))
+            if res.get("activated"):
+                body += " " + tr("pin_activated")
+            return body
+        if action == "rollback":
+            return tr("rollback_done", revision=rev or "?")
+        if action in ("apply", "import"):
+            if res.get("unchanged"):
+                return tr("apply_unchanged", revision=rev or "?")
+            if res.get("applied"):
+                label = tr("import_done" if action == "import" else "apply_done",
+                           revision=rev or "?")
+                return "\n".join([label] + _catalog_diff_lines(res, tr))
+            if res.get("previewed") or res.get("valid"):
+                head = tr("preview_head",
+                          from_rev=str(res.get("from_revision") or "?"),
+                          to_rev=str(res.get("to_revision") or "?"))
+                return "\n".join([head] + _catalog_diff_lines(res, tr))
+            return tr("done")
+        return tr("done")
 
     def _model(self, arg: str) -> None:
         if not arg:
