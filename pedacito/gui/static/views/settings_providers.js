@@ -2148,8 +2148,9 @@ function catalogSection(CAT, render) {
     const verified = String(active.verified_at || '').trim();
     const pinned = !d.pinned
       ? t('settings.catalog.not_pinned', null, 'not pinned')
-      : (typeof d.pinned === 'string'
-        ? d.pinned : String(d.pinned.revision || ''));
+      : (typeof d.pinned === 'string' || typeof d.pinned === 'number'
+        ? String(d.pinned)
+        : String((d.pinned && d.pinned.revision) || ''));
     box.appendChild(h('div', { class: 'form', style: 'margin-top:10px' },
       h('label', { text: t('settings.catalog.revision', null, 'Revision') }),
       h('div', { class: 'mono', text: active.revision == null ? '\u2014' : String(active.revision) }),
