@@ -292,11 +292,14 @@ def test_win_lock_sim_windows_branch_is_noop_injection(tmp_path, monkeypatch):
     src = tmp_path / "state.json.tmp"
     src.write_text("new", encoding="utf-8")
     real_replace, real_rename = os.replace, os.rename
+    real_os_name = os.name
     monkeypatch.setattr(os, "name", "nt")
-    # pathlib picks the WindowsPath/PosixPath flavor from os.name at call
-    # time (3.12+); pin the helper's Path to PosixPath so the Linux host can
-    # still open the tmp files while os.name claims "nt".
-    monkeypatch.setattr(_win_lock_sim, "Path", PosixPath)
+    if real_os_name != "nt":
+        # Simulating Windows on POSIX: pathlib picks the WindowsPath/PosixPath
+        # flavor from os.name at call time (3.12+), so pin the helper's Path
+        # to PosixPath -- a WindowsPath cannot be instantiated (or opened) on
+        # this host.  On real Windows the helper's Path must stay WindowsPath.
+        monkeypatch.setattr(_win_lock_sim, "Path", PosixPath)
     assert not is_simulated()
     with win_sharing_violation(monkeypatch) as sim:
         assert os.replace is real_replace, \
@@ -312,16 +315,29 @@ def test_win_lock_sim_windows_branch_is_noop_injection(tmp_path, monkeypatch):
 
 
 def test_win_lock_sim_never_leaks_the_fake_into_teardown(tmp_path, monkeypatch):
-    """Regression (Windows CI shard): the installer must register the fake via
-    monkeypatch such that the recorded undo value is the REAL os.replace.
-    Assigning the fake first and registering afterwards records the FAKE as
-    the old value, so monkeypatch teardown "restores" it and leaks the
-    simulation into later tests on the same worker."""
+    """Regression (Windows CI shard): on POSIX the installer must register
+    the fake via monkeypatch such that the recorded undo value is the REAL
+    os.replace -- assigning the fake first and registering afterwards records
+    the FAKE as the old value, so monkeypatch teardown "restores" it and
+    leaks the simulation into later tests on the same worker.  On real
+    Windows the installer is a documented no-op: nothing is patched, the
+    controller stays inert, and teardown must still leave the real functions
+    in place."""
     real_replace = os.replace
     real_rename = os.rename
-    with win_sharing_violation(monkeypatch):
-        assert os.replace is not real_replace
-        assert os.rename is not real_rename
+    with win_sharing_violation(monkeypatch) as sim:
+        if is_simulated():
+            assert os.replace is not real_replace, \
+                "POSIX simulation did not install the fake os.replace"
+            assert os.rename is not real_rename, \
+                "POSIX simulation did not install the fake os.rename"
+        else:
+            assert os.replace is real_replace, \
+                "Windows branch must not patch os.replace"
+            assert os.rename is real_rename, \
+                "Windows branch must not patch os.rename"
+            assert sim.blocked == 0 and not sim.fired, \
+                "Windows-branch controller must stay inert"
     assert os.replace is real_replace
     assert os.rename is real_rename
     # Simulate monkeypatch teardown (which runs after the test body): it must
