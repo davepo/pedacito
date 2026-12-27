@@ -865,10 +865,18 @@ def resolve_rates(
     # Apply long-context pricing. Explicit cfg threshold/multipliers win;
     # otherwise signed/catalog absolute long-context tiers are consulted, and
     # the historical hardcoded multiplier table is only the final fallback.
+    # Catalog-sourced tiers MUST NOT replace an explicit base price override
+    # (price_input_per_mtok/price_output_per_mtok): explicit cfg prices keep
+    # their own semantics (including the hardcoded Claude fallback), while an
+    # explicitly configured threshold + multiplier still applies normally.
     explicit_thr = int(getattr(cfg, "price_long_context_threshold", 0) or 0)
     explicit_in_mult = float(
         getattr(cfg, "price_long_context_input_multiplier", 0.0) or 0.0)
-    if not catalog_meta and not (explicit_thr > 0 and explicit_in_mult > 0.0):
+    explicit_base_prices = bool(exp_in or exp_out)
+    catalog_tier_meta: dict | None = (
+        None if explicit_base_prices else catalog_meta)
+    if catalog_tier_meta is not None and not catalog_meta \
+            and not (explicit_thr > 0 and explicit_in_mult > 0.0):
         try:
             from . import model_catalog
             meta = model_catalog.lookup_model_meta(
@@ -879,14 +887,16 @@ def resolve_rates(
             )
             if isinstance(meta, dict):
                 catalog_meta = meta
+                catalog_tier_meta = meta
         except Exception:
             catalog_meta = {}
+            catalog_tier_meta = None
     ctx_tier, thr, in_mult, out_mult = _long_context_tier(
-        cfg, model, prompt_tokens, catalog_meta,
+        cfg, model, prompt_tokens, catalog_tier_meta,
         base_input=p_in, base_output=p_out)
     if ctx_tier == "long_context":
         tier_abs, _lowest_thr = _select_catalog_long_context_tier(
-            catalog_meta, prompt_tokens)
+            catalog_tier_meta, prompt_tokens)
         if not (explicit_thr > 0 and explicit_in_mult > 0.0) \
                 and tier_abs is not None:
             if tier_abs.get("input") is not None:
