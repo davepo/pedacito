@@ -27,6 +27,11 @@ Plan 09 (WP-9805 Part B) defects guarded here:
   short viewports so tall narrow windows keep the single-row layout.
 * ``tests/_win_lock_sim.py`` (WinError 32 sharing-violation simulation) works
   as documented, including the ``fileio`` atomic-write retry integration.
+  Transient-hold injection (``fail_once``) is POSIX-only -- real Windows
+  enforces the lock in the kernel (WinError 5/32) until the handle closes --
+  so Windows coverage is the persistent hold/fail-closed case, the
+  release-after-close recovery, and a forced-``os.name`` guard that the
+  Windows installer branch stays a no-op.
 
 Network is never touched: every probe goes through monkeypatched seams
 (``urllib.request.urlopen``, ``socket.create_connection``,
@@ -45,7 +50,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -55,8 +60,10 @@ sys.path.insert(0, str(ROOT))
 # The helper lives beside this file (tests/ is not a package).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _win_lock_sim import (  # noqa: F401
+import _win_lock_sim  # noqa: E402  (module handle for the Windows-branch test)
+from _win_lock_sim import (  # noqa: F401,E402
     WINERROR_SHARING_VIOLATION,
+    WINDOWS_REPLACE_BLOCK_WINERRORS,
     held_paths,
     is_simulated,
     open_handle,
@@ -157,6 +164,33 @@ def _load_cfg(tmp_path: Path) -> object:
 
 # ============================================= tests/_win_lock_sim.py =====
 
+def _held_key_in(path: Path) -> bool:
+    return os.path.realpath(str(path)) in held_paths()
+
+
+def _assert_replace_blocked(excinfo) -> None:
+    """Assert a replace was blocked by the file lock, portably.
+
+    The POSIX injection raises exactly WinError 32; real Windows raises 5
+    (ERROR_ACCESS_DENIED) or 32 (ERROR_SHARING_VIOLATION) depending on how
+    the holder opened the file -- both are retryable by fileio.
+    """
+    winerror = getattr(excinfo.value, "winerror", None)
+    if is_simulated():
+        assert winerror == WINERROR_SHARING_VIOLATION
+    else:
+        assert winerror in WINDOWS_REPLACE_BLOCK_WINERRORS
+
+
+# Transient-hold simulations inject WinError 32 via a fake os.replace; on real
+# Windows the installer is intentionally a no-op and an OS handle stays held
+# until it is closed, so fail_once cannot model "cleared before the retry".
+_SIM_ONLY = pytest.mark.skipif(
+    not is_simulated(),
+    reason="POSIX-only WinError 32 injection; real Windows locks stay held "
+           "until the handle closes")
+
+
 def test_win_lock_sim_blocks_replace_while_destination_held(
         tmp_path, monkeypatch):
     dst = tmp_path / "state.json"
@@ -166,22 +200,20 @@ def test_win_lock_sim_blocks_replace_while_destination_held(
 
     with win_sharing_violation(monkeypatch):
         with open_handle(dst):
+            # Held bookkeeping is registered on every platform.
             assert _held_key_in(dst)
             with pytest.raises(PermissionError) as excinfo:
                 os.replace(src, dst)
-        assert getattr(excinfo.value, "winerror", None) == \
-            WINERROR_SHARING_VIOLATION
+        _assert_replace_blocked(excinfo)
         # Still blocked while the handle stays open.
         with open_handle(dst):
-            with pytest.raises(PermissionError):
+            with pytest.raises(PermissionError) as excinfo2:
                 os.replace(src, dst)
-    # The real os.replace is back in place after the context.
+        _assert_replace_blocked(excinfo2)
+    # The real os.replace is back in place after the context (POSIX: the fake
+    # is gone; Windows: it was never patched -- the closed handle released it).
     os.replace(src, dst)
     assert dst.read_text(encoding="utf-8") == "new"
-
-
-def _held_key_in(path: Path) -> bool:
-    return os.path.realpath(str(path)) in held_paths()
 
 
 def test_win_lock_sim_blocks_replace_while_source_held(tmp_path, monkeypatch):
@@ -193,12 +225,13 @@ def test_win_lock_sim_blocks_replace_while_source_held(tmp_path, monkeypatch):
         with open_handle(src):
             with pytest.raises(PermissionError) as excinfo:
                 os.replace(src, dst)
-        assert excinfo.value.winerror == WINERROR_SHARING_VIOLATION
+        _assert_replace_blocked(excinfo)
     # Unheld paths replace normally even inside the simulation.
     os.replace(src, dst)
     assert dst.read_text(encoding="utf-8") == "new"
 
 
+@_SIM_ONLY
 def test_win_lock_sim_fail_once_models_transient_hold(tmp_path, monkeypatch):
     dst = tmp_path / "state.json"
     dst.write_text("old", encoding="utf-8")
@@ -207,14 +240,18 @@ def test_win_lock_sim_fail_once_models_transient_hold(tmp_path, monkeypatch):
 
     with win_sharing_violation(monkeypatch, fail_once=True) as sim:
         with open_handle(dst):
-            with pytest.raises(PermissionError):
+            with pytest.raises(PermissionError) as excinfo:
                 os.replace(src, dst)          # first attempt: WinError 32
+            _assert_replace_blocked(excinfo)
             assert sim.blocked == 1 and sim.fired
             os.replace(src, dst)              # transient hold cleared
         assert dst.read_text(encoding="utf-8") == "new"
 
 
 def test_win_lock_sim_releases_when_handle_closed(tmp_path, monkeypatch):
+    # Cross-platform transient recovery: closing the handle releases the lock
+    # (on Windows this IS the transient case -- the OS handle cannot be
+    # "cleared" while it stays open).
     dst = tmp_path / "state.json"
     dst.write_text("old", encoding="utf-8")
     src = tmp_path / "state.json.tmp"
@@ -222,13 +259,15 @@ def test_win_lock_sim_releases_when_handle_closed(tmp_path, monkeypatch):
     with win_sharing_violation(monkeypatch):
         handle = open_handle(dst)
         handle.__enter__()
-        with pytest.raises(PermissionError):
+        with pytest.raises(PermissionError) as excinfo:
             os.replace(src, dst)
+        _assert_replace_blocked(excinfo)
         handle.__exit__(None, None, None)     # lock released mid-test
         os.replace(src, dst)
         assert dst.read_text(encoding="utf-8") == "new"
 
 
+@_SIM_ONLY
 def test_win_lock_sim_fixture_installs_simulator(tmp_path, win_lock_sim):  # noqa: F811
     dst = tmp_path / "state.json"
     dst.write_text("old", encoding="utf-8")
@@ -240,6 +279,58 @@ def test_win_lock_sim_fixture_installs_simulator(tmp_path, win_lock_sim):  # noq
                 os.replace(src, dst)
             os.replace(src, dst)
     assert dst.read_text(encoding="utf-8") == "new"
+
+
+def test_win_lock_sim_windows_branch_is_noop_injection(tmp_path, monkeypatch):
+    """Static-branch guard for the real Windows path, exercisable on Linux:
+    with ``os.name`` forced to 'nt' the installer must NOT patch
+    os.replace/os.rename (the kernel enforces the lock there), while
+    open_handle must still bookkeep held paths so the portable assertions in
+    the tests above hold on Windows too."""
+    dst = tmp_path / "state.json"
+    dst.write_text("old", encoding="utf-8")
+    src = tmp_path / "state.json.tmp"
+    src.write_text("new", encoding="utf-8")
+    real_replace, real_rename = os.replace, os.rename
+    monkeypatch.setattr(os, "name", "nt")
+    # pathlib picks the WindowsPath/PosixPath flavor from os.name at call
+    # time (3.12+); pin the helper's Path to PosixPath so the Linux host can
+    # still open the tmp files while os.name claims "nt".
+    monkeypatch.setattr(_win_lock_sim, "Path", PosixPath)
+    assert not is_simulated()
+    with win_sharing_violation(monkeypatch) as sim:
+        assert os.replace is real_replace, \
+            "Windows branch must not patch os.replace"
+        assert os.rename is real_rename, \
+            "Windows branch must not patch os.rename"
+        assert sim.blocked == 0 and not sim.fired
+        with open_handle(dst):
+            assert _held_key_in(dst), \
+                "held bookkeeping must happen on every platform"
+    assert os.replace is real_replace
+    assert os.rename is real_rename
+
+
+def test_win_lock_sim_never_leaks_the_fake_into_teardown(tmp_path, monkeypatch):
+    """Regression (Windows CI shard): the installer must register the fake via
+    monkeypatch such that the recorded undo value is the REAL os.replace.
+    Assigning the fake first and registering afterwards records the FAKE as
+    the old value, so monkeypatch teardown "restores" it and leaks the
+    simulation into later tests on the same worker."""
+    real_replace = os.replace
+    real_rename = os.rename
+    with win_sharing_violation(monkeypatch):
+        assert os.replace is not real_replace
+        assert os.rename is not real_rename
+    assert os.replace is real_replace
+    assert os.rename is real_rename
+    # Simulate monkeypatch teardown (which runs after the test body): it must
+    # restore the real functions, not the fake.
+    monkeypatch.undo()
+    assert os.replace is real_replace, \
+        "monkeypatch teardown restored the fake os.replace (leak)"
+    assert os.rename is real_rename, \
+        "monkeypatch teardown restored the fake os.rename (leak)"
 
 
 @pytest.mark.skipif(os.name == "nt",
@@ -257,10 +348,13 @@ def test_win_lock_sim_posix_divergence_without_sim(tmp_path):
     assert dst.read_text(encoding="utf-8") == "new"
 
 
+@_SIM_ONLY
 def test_win_lock_sim_fileio_atomic_write_retries_transient_violation(
         tmp_path, monkeypatch):
     # Integration: fileio.write_bytes (tmp + os.replace with a bounded
     # Windows retry) survives a one-shot WinError 32 on the destination.
+    # POSIX-only: on Windows the OS handle cannot be "cleared" mid-write, so
+    # the transient recovery there is the release-after-close case above.
     dst = tmp_path / "state.json"
     dst.write_text("old", encoding="utf-8")
     with win_sharing_violation(monkeypatch, fail_once=True):
@@ -272,14 +366,15 @@ def test_win_lock_sim_fileio_atomic_write_retries_transient_violation(
 def test_win_lock_sim_fileio_write_fails_when_hold_is_persistent(
         tmp_path, monkeypatch):
     # A persistent hold must NOT silently succeed: the bounded retry exhausts
-    # and the sharing violation propagates (fail-closed).
+    # and the sharing violation propagates (fail-closed).  Cross-platform:
+    # injected WinError 32 on POSIX, real WinError 5/32 on Windows.
     dst = tmp_path / "state.json"
     dst.write_text("old", encoding="utf-8")
     with win_sharing_violation(monkeypatch):
         with open_handle(dst):
             with pytest.raises(PermissionError) as excinfo:
                 fileio.write_bytes(dst, b"new")
-        assert excinfo.value.winerror == WINERROR_SHARING_VIOLATION
+        _assert_replace_blocked(excinfo)
     assert dst.read_bytes() == b"old"
 
 

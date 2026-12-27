@@ -42,11 +42,13 @@ the same installer bound to the test's ``monkeypatch``::
 
 Semantics:
 
-- :func:`open_handle` opens ``path`` and (on POSIX) registers its resolved
-  realpath as "held" for the duration of the context.  The fake consults that
-  registry at call time, so closing the handle mid-test releases the lock.
-  ``mode``/``create`` control the open (``create=True`` writes the file first
-  when it does not exist).
+- :func:`open_handle` opens ``path`` and registers its resolved realpath as
+  "held" for the duration of the context -- on EVERY platform, so held-state
+  assertions are portable.  On POSIX the fake ``os.replace`` consults that
+  registry at call time, so closing the handle mid-test releases the lock; on
+  real Windows nothing consults it (the kernel enforces the lock), it is pure
+  bookkeeping.  ``mode``/``create`` control the open (``create=True`` writes
+  the file first when it does not exist).
 - :func:`win_sharing_violation` patches ``os.replace`` and ``os.rename`` for
   the lifetime of the context (``monkeypatch`` is optional; when given it is
   also registered so the real functions are restored even if the context is
@@ -56,9 +58,23 @@ Semantics:
   paths without opening them.  The yielded controller exposes ``.blocked``
   (raising attempts so far), ``.fired`` (one-shot consumed) and manual
   ``.hold(path)`` / ``.release(path)``.
-- On real Windows (``os.name == "nt"``) the installer is a no-op: open handles
-  already produce the genuine WinError 32/5 failures there, and
-  :func:`open_handle` simply holds the file open.
+
+Platform behavior:
+
+- POSIX (Linux/macOS): the installer injects exactly ``winerror == 32``
+  against held paths, because POSIX would otherwise replace such files
+  without complaint.  ``fail_once=True`` models a transient antivirus/indexer
+  hold that clears before the bounded retry lands.
+- Real Windows (``os.name == "nt"``): the installer is a no-op -- the kernel
+  already enforces the lock.  There, ``os.replace`` against a file held by
+  another open handle raises ``PermissionError`` with ``winerror`` 5
+  (ERROR_ACCESS_DENIED) or 32 (ERROR_SHARING_VIOLATION), depending on how the
+  holder opened the file; ``fileio._is_transient_replace_error`` retries both
+  (see ``WINDOWS_REPLACE_BLOCK_WINERRORS``).  Because the OS handle stays
+  open until it is closed, a "transient" hold on Windows only clears by
+  closing the handle -- the ``fail_once`` injection is POSIX-only, so tests
+  that rely on it must skip on Windows; the release-after-close pattern covers
+  the Windows transient case.
 """
 
 from __future__ import annotations
@@ -72,10 +88,20 @@ import pytest
 WINERROR_SHARING_VIOLATION = 32
 WINERROR_ACCESS_DENIED = 5
 
+# Real Windows raises PermissionError with winerror 32 (ERROR_SHARING_VIOLATION)
+# or 5 (ERROR_ACCESS_DENIED) when os.replace/os.rename hits a file another
+# handle holds open -- which code appears depends on how the holder opened the
+# file, and fileio retries both.  Tests that must pass on real Windows assert
+# membership in this tuple; the POSIX injection always raises exactly 32.
+WINDOWS_REPLACE_BLOCK_WINERRORS = (WINERROR_SHARING_VIOLATION,
+                                   WINERROR_ACCESS_DENIED)
+
 _REAL_REPLACE = os.replace
 _REAL_RENAME = os.rename
 
-# Resolved realpaths currently held open (POSIX simulation registry).
+# Resolved realpaths currently held open.  Bookkeeping happens on every
+# platform; only the POSIX simulation consults it (Windows enforces the lock
+# in the kernel).
 _HELD: set[str] = set()
 
 
@@ -97,24 +123,23 @@ def held_paths() -> frozenset:
 def open_handle(path, mode: str = "r+b", create: bool = False):
     """Hold ``path`` open for the duration of the context.
 
-    On POSIX the resolved path joins the registry consulted by
-    :func:`win_sharing_violation`; on real Windows the open handle itself is
-    what makes ``os.replace`` fail with WinError 32/5, so no registry entry is
-    needed (and none is consulted).  Yields the open file object.
+    The resolved path joins the held registry on EVERY platform, so tests can
+    assert the held state portably.  On POSIX :func:`win_sharing_violation`'s
+    fake consults that registry; on real Windows the open handle itself is
+    what makes ``os.replace`` fail with WinError 5/32 (the registry is then
+    bookkeeping only).  Yields the open file object.
     """
     p = Path(path)
     if create and not p.exists():
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"")
     handle = p.open(mode)
-    if is_simulated():
-        _HELD.add(_held_key(p))
+    _HELD.add(_held_key(p))
     try:
         yield handle
     finally:
         handle.close()
-        if is_simulated():
-            _HELD.discard(_held_key(p))
+        _HELD.discard(_held_key(p))
 
 
 def _sharing_violation(src, dst) -> PermissionError:
@@ -147,12 +172,15 @@ def win_sharing_violation(monkeypatch=None, *, fail_once: bool = False,
                           extra_held=()):
     """Install the WinError 32 simulation over ``os.replace``/``os.rename``.
 
-    While the context is active, a replace/rename whose destination or source
-    is held (via :func:`open_handle`, ``extra_held`` or the controller's
-    ``hold()``) raises ``PermissionError`` with ``winerror == 32`` -- exactly
-    what Windows does and what ``fileio._is_transient_replace_error`` treats
-    as retryable.  Unheld paths fall through to the real ``os.replace``.
-    On real Windows nothing is patched (the OS already enforces the rule).
+    While the context is active (POSIX only), a replace/rename whose
+    destination or source is held (via :func:`open_handle`, ``extra_held`` or
+    the controller's ``hold()``) raises ``PermissionError`` with
+    ``winerror == 32`` -- the shape Windows produces and what
+    ``fileio._is_transient_replace_error`` treats as retryable.  Unheld paths
+    fall through to the real ``os.replace``.  On real Windows nothing is
+    patched: the kernel already fails such replaces with WinError 5/32, and a
+    ``fail_once`` hold cannot clear there until the OS handle is closed (the
+    yielded controller stays inert).
     """
     if not is_simulated():
         # Real Windows: open handles genuinely fail os.replace with WinError
@@ -183,13 +211,18 @@ def win_sharing_violation(monkeypatch=None, *, fail_once: bool = False,
         return _REAL_RENAME(src, dst, *args, **kwargs)
 
     saved = (os.replace, os.rename)
-    os.replace = fake_replace
-    os.rename = fake_rename
     if monkeypatch is not None:
-        # Belt and braces: pytest restores the real functions at teardown even
-        # if the context exits abnormally.
+        # Register through monkeypatch BEFORE touching os: it then records the
+        # REAL functions as its undo value, so teardown restores the real pair
+        # even if the fake somehow outlives the context.  (Assigning the fake
+        # first and registering afterwards would record the FAKE as the old
+        # value and "restore" it at teardown -- leaking the simulation into
+        # later tests on the same worker.)
         monkeypatch.setattr(os, "replace", fake_replace)
         monkeypatch.setattr(os, "rename", fake_rename)
+    else:
+        os.replace = fake_replace
+        os.rename = fake_rename
     try:
         yield controller
     finally:
