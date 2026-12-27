@@ -1899,10 +1899,18 @@ class _WorkspaceTools:
         return security.resolve_safe_path(self.project, rel)
 
     def _rel(self, path: Path) -> str:
+        # Compare resolved paths: on macOS temp dirs live under symlinked
+        # /var -> /private/var, and resolve_safe_path returns the resolved
+        # target while self.project may still carry the unresolved temp path.
         try:
-            return path.relative_to(self.project).as_posix()
-        except ValueError:
-            return path.name
+            base = Path(self.project).resolve()
+            target = Path(path).resolve()
+            return target.relative_to(base).as_posix()
+        except (ValueError, OSError):
+            try:
+                return Path(path).relative_to(self.project).as_posix()
+            except (ValueError, OSError):
+                return Path(path).name
 
     def list_files(self) -> str:
         files = _project_files(self.project)

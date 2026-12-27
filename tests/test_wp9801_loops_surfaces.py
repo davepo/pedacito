@@ -180,7 +180,11 @@ def _ask(project, cfg_file, monkeypatch, *extra, reply=None, lang=None):
             "--url", LOCAL_URL]
     if lang:
         argv = ["--lang", lang] + argv
-    return cli.main([*argv, *extra])
+    previous_lang = i18n.get_current_lang()
+    try:
+        return cli.main([*argv, *extra])
+    finally:
+        i18n.set_current_lang(previous_lang)
 
 
 def _one_object(out: str) -> dict:

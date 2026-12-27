@@ -1078,7 +1078,7 @@ def test_hosted_cap_skips_remaining_tasks_with_zero_calls():
     assert d["cost"]["cost_usd"] == pytest.approx(1.2)
 
 
-def test_hosted_solved_run_reconciles_ledger_cost():
+def test_hosted_solved_run_reconciles_ledger_cost(strict_grader):
     """A solved hosted run: USD per verified task reconciled from receipts."""
     paid = ScriptedClient(_solve_task2_script(), per_call_cost=0.20)
     result = bi.run_intelligence_benchmark(
@@ -1111,7 +1111,8 @@ def test_hosted_solved_run_reconciles_ledger_cost():
 # --------------------------------------------------------------------------- #
 
 
-def test_exports_redact_secrets_paths_and_profile_names(tmp_path):
+def test_exports_redact_secrets_paths_and_profile_names(tmp_path,
+                                                        strict_grader):
     """Secrets in model/profile/output fields never reach an export."""
     secret_summary = (f"Fixed it. token {FAKE_GITHUB_KEY}, {FAKE_API_LINE}, "
                       f"notes at {FAKE_HOME_PATH}")
@@ -1225,7 +1226,8 @@ def test_cli_rejects_positional_args_and_unknown_tasks(monkeypatch, tmp_path,
     assert "Unknown intelligence task" in capsys.readouterr().err
 
 
-def test_cli_run_json_export_and_strict(monkeypatch, tmp_path, capsys):
+def test_cli_run_json_export_and_strict(monkeypatch, tmp_path, capsys,
+                                        strict_grader):
     _write_user_profiles()
     work = tmp_path / "proj"
     work.mkdir()
@@ -1344,7 +1346,8 @@ def test_cli_hosted_refusal_exit2_zero_construction(monkeypatch, tmp_path,
     assert sink == []          # LLMClient never constructed in any case
 
 
-def test_cli_local_profile_needs_no_consent(monkeypatch, tmp_path, capsys):
+def test_cli_local_profile_needs_no_consent(monkeypatch, tmp_path, capsys,
+                                            strict_grader):
     """Loopback/local profiles run offline with no hosted flags."""
     _write_user_profiles()
     work = tmp_path / "proj"
@@ -1363,7 +1366,7 @@ def test_cli_local_profile_needs_no_consent(monkeypatch, tmp_path, capsys):
 
 
 def test_cli_url_override_rederives_local_vs_hosted_guard(
-        monkeypatch, tmp_path, capsys):
+        monkeypatch, tmp_path, capsys, strict_grader):
     """--url must win over profile metadata for guard + cold-load warmup.
 
     Regression: with a hosted default profile, --url loopback previously kept
