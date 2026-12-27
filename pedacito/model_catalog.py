@@ -1847,6 +1847,29 @@ def _choose_signed_active(*, now=None) -> dict:
             "error": "; ".join(errors)}
 
 
+def _replace_with_windows_sharing_retry(
+        tmp: str, dest: Path, *, attempts: int = 200,
+        delay: float = 0.005) -> None:
+    """Atomically replace ``dest``, retrying brief Windows sharing violations.
+
+    POSIX ``rename`` succeeds even while another thread/process has the target
+    open. Windows refuses the replace with WinError 5/32/33 while a concurrent
+    session reader holds the catalog open; the reader closes it microseconds
+    later, so bounded retries keep activation atomic without weakening the
+    fail-closed write path.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, dest)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if winerr in (5, 32, 33) and attempt + 1 < attempts:
+                time.sleep(delay)
+                continue
+            raise
+
+
 def _atomic_write_bytes(path: Path, data: bytes, *,
                         mode: int = 0o600) -> None:
     p = Path(path)
@@ -1865,7 +1888,7 @@ def _atomic_write_bytes(path: Path, data: bytes, *,
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, p)
+        _replace_with_windows_sharing_retry(tmp, p)
         try:
             dfd = os.open(str(p.parent), os.O_RDONLY)
             try:
