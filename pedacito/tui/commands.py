@@ -59,7 +59,10 @@ if "/habilidades" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/habilidades")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   "/ignore", "/bell", "/think-view", "/agents", "/cutover",
-                  "/control", "/hunks", "/revise-hunk", "/steer", "/pause"):
+                  "/control", "/hunks", "/revise-hunk", "/steer", "/pause",
+                  # WP-9805A: offline failure diagnosis and the redacted,
+                  # manually shared bug report (zero model calls by default).
+                  "/autopsy", "/debug-report"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -399,6 +402,8 @@ Pedacito TUI commands
   /security                 scan and show unacknowledged secrets / .env files
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
+  /autopsy [RUN_ID]         offline typed-event diagnosis (0 model calls)
+  /debug-report [json|recheck]  redacted local bug report
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
                             suite (offline summary; a live run needs --run and,
                             for hosted profiles, --allow-hosted --max-cost)
@@ -632,6 +637,8 @@ Comandos de Pedacito TUI
   /pin [list|add|remove|clear] fijar archivos o símbolos al contexto
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
+  /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
+  /debug-report [json|recheck]  informe local redactado de errores
   /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
                             tareas (resumen sin conexión; una ejecución real
                             necesita --run y, para perfiles alojados,
@@ -4060,6 +4067,12 @@ class CommandsMixin:
         if cmd == "security":
             self._security(arg)
             return
+        if cmd == "autopsy":
+            self._autopsy_command(arg)
+            return
+        if cmd == "debug-report":
+            self._debug_report_command(arg)
+            return
         if cmd == "bench":
             self._bench_command(arg)
             return
@@ -4961,6 +4974,190 @@ class CommandsMixin:
                 f"{row.name} [{row.scope}]: {row.tokens} tokens, "
                 f"{row.trigger_count} triggers, last {last}{warnings}",
                 "system")
+        self._dirty = True
+
+    # --- WP-9805A: structured failure diagnosis & redacted bug reports -------
+
+    @staticmethod
+    def _autopsy_truncate(text: str, max_lines: int = 40) -> str:
+        """Bound a multi-line report for the transcript pane."""
+        lines = str(text or "").splitlines()
+        if len(lines) <= max_lines:
+            return "\n".join(lines)
+        return "\n".join(lines[:max_lines]) + "\n… (+%d more lines)" % (
+            len(lines) - max_lines)
+
+    def _autopsy_command(self, arg: str) -> None:
+        """/autopsy [RUN_ID]: the shared WP-9805A structured diagnostic record.
+
+        Read-only, 100% offline: zero model calls and zero network calls.
+        Classification comes strictly from structured event/doctor fields,
+        never from model prose (WP-9805A structured-only invariant). Works
+        with no active project too: `root=None` yields the offline
+        unknown/healthy record instead of a refusal."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(f"tui.autopsy.{key}", lang=lang, **kw)  # noqa: E731
+        from .. import autopsy as autopsy_mod
+
+        tokens = str(arg or "").strip().split()
+        if len(tokens) > 1:
+            self._append(tr("usage"), "system")
+            return
+        run_id = tokens[0] if tokens else "last"
+        root = Path(self.root) if self.root else None
+        # --- shared structured diagnostic record (WP-9805A) ------------------
+        record: dict | None = None
+        builder = getattr(autopsy_mod, "build_diagnostic_record", None)
+        if builder is not None:
+            try:
+                record = dict(builder(root, run_id or "last", self.cfg,
+                                      include_doctor=self.cfg is not None,
+                                      timeline_limit=40))
+            except Exception:
+                record = None
+        if record is not None:
+            failure = str(record.get("failure_class") or "unknown")
+            label_key = f"diag.class.{failure}"
+            failure_label = i18n.t(label_key, lang=lang)
+            if failure_label == label_key:
+                failure_label = failure
+            healthy = bool(record.get("healthy"))
+            status_word = str(record.get("status") or "")
+            state = {"healthy": tr("healthy"),
+                     "failed": tr("status_failed"),
+                     "unknown": tr("status_unknown")}.get(
+                status_word, tr("not_healthy") if status_word
+                else (tr("healthy") if healthy else tr("status_unknown")))
+            lines = [tr("header", run=run_id or "last"),
+                     tr("failure_class", failure=failure_label),
+                     tr("status", state=state),
+                     tr("zero_calls")]
+            facts = [str(f) for f in (record.get("observed_facts") or ())]
+            for fact in facts[:8]:
+                lines.append("  - " + fact)
+            ids = [str(i) for i in (record.get("evidence_ids")
+                    or record.get("cited_evidence") or ())]
+            if ids:
+                lines.append(tr("evidence_ids", ids=", ".join(ids[:12])))
+            next_check = str(record.get("next_read_only_check") or "")
+            if not next_check:
+                checks = [str(c) for c in (record.get("next_read_only_checks")
+                                           or ())]
+                next_check = checks[0] if checks else ""
+            if next_check:
+                lines.append(tr("next_check", check=next_check))
+            timeline = list(record.get("timeline") or ())
+            if timeline:
+                lines.append(tr("timeline_summary",
+                                count=len(timeline)))
+                for item in timeline[:5]:
+                    if isinstance(item, dict):
+                        bits = [str(item.get("id") or ""),
+                                str(item.get("kind") or ""),
+                                str(item.get("failure_class") or "")]
+                        lines.append("  - " + " ".join(
+                            b for b in bits if b).strip())
+            recovery = [str(r) for r in (record.get("recovery") or ())]
+            if recovery:
+                lines.append(tr("recovery"))
+                for row in recovery[:6]:
+                    lines.append("  - " + row)
+        else:
+            lines = []
+        # --- legacy typed-event autopsy (kept for parity with the CLI) -------
+        if root is not None:
+            try:
+                result = autopsy_mod.autopsy(root, run_id or "last")
+                if not record:
+                    lines.append(tr("header", run=run_id or "last"))
+                lines.append(tr("category", category=i18n.t(
+                    f"autopsy.category.{result.category}", lang=lang)))
+                for item in result.evidence:
+                    lines.append("  " + autopsy_mod.render_evidence(item))
+                if result.incomplete:
+                    lines.append(tr("incomplete"))
+                lines.append(tr("next"))
+                for code in result.next_steps:
+                    lines.append("  - " + i18n.t(f"autopsy.next.{code}",
+                                                 lang=lang))
+            except Exception as exc:
+                if not record:
+                    self._append(tr("failed", error=str(exc)), "error")
+                    self._dirty = True
+                    return
+        elif not record:
+            # No project AND no structured-record builder: keep the old guard.
+            self._append(tr("no_project"), "system")
+            self._dirty = True
+            return
+        self._append(self._autopsy_truncate("\n".join(lines)), "system")
+        self._dirty = True
+
+    def _debug_report_command(self, arg: str) -> None:
+        """/debug-report [json|recheck]: the redacted, shareable bug report.
+
+        Local-first: the deterministic packet and Markdown are produced with
+        zero model calls and zero network calls (model synthesis is never used
+        from the TUI default path). `recheck` re-runs the full redaction
+        pipeline over the generated Markdown and reports every scrub, so a
+        manual edit that re-introduces a secret or private path is caught
+        before the report leaves the machine. Nothing is ever uploaded from
+        the TUI: you copy the text yourself."""
+        lang = self.lang
+        tr = lambda key, **kw: i18n.t(f"tui.debug_report.{key}", lang=lang, **kw)  # noqa: E731
+        from .. import autopsy as autopsy_mod
+
+        tokens = str(arg or "").strip().lower().split()
+        as_json = "json" in tokens
+        recheck = "recheck" in tokens
+        if any(tok not in ("json", "recheck") for tok in tokens):
+            self._append(tr("usage"), "system")
+            return
+        root = Path(self.root) if self.root else None
+        cfg = self.cfg
+        try:
+            report = autopsy_mod.generate_debug_report(
+                root, cfg, run_id="last", client=None, use_model=False)
+        except Exception as exc:
+            self._append(tr("failed", error=str(exc)), "error")
+            self._dirty = True
+            return
+        stats = dict(report.redaction_stats or {})
+        text = report.markdown
+        if recheck:
+            # Post-edit recheck analog: run the backend redaction gate over
+            # the finished Markdown. Any secret/path that survived (or a later
+            # edit re-introduced) is scrubbed here and counted.
+            gate = getattr(autopsy_mod, "recheck_redaction", None)
+            if gate is not None:
+                result = gate(report.markdown, root=root)
+                second_count = int(result.get("count") or 0)
+                cleaned = str(result.get("text") or "")
+                findings = [f"{f.get('kind', '?')}={f.get('count', '?')}"
+                            for f in (result.get("findings") or ())]
+            else:  # very old backend: fall back to the raw pipeline
+                second: dict[str, int] = {}
+                cleaned = autopsy_mod.redact_debug_text(
+                    report.markdown, root=root, stats=second)
+                second_count = sum(second.values())
+                findings = [f"{k}={v}" for k, v in sorted(second.items()) if v]
+            if second_count:
+                self._append(tr("recheck_scrubbed",
+                                counts=", ".join(findings) or "1"), "warn")
+                # Show the post-recheck text, not the leftover-bearing draft.
+                text = cleaned
+            else:
+                self._append(tr("recheck_clean"), "system")
+        if as_json:
+            payload = autopsy_mod.debug_report_payload(report)
+            payload["redaction_stats"] = stats
+            text = json.dumps(payload, ensure_ascii=False, indent=2,
+                              default=str)
+        header = tr("json_header") if as_json else tr(
+            "header", redacted=sum(stats.values()) if stats else 0)
+        self._append(header, "system")
+        self._append(self._autopsy_truncate(text, max_lines=120), "system")
+        self._append(tr("redacted_note"), "system")
         self._dirty = True
 
     def _models_command(self, arg: str) -> None:

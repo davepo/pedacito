@@ -651,7 +651,7 @@ def run_checks(cfg=None, *, rows=None, cards=None, scan=None, bodies=None,
         by_severity[finding["severity"]] = \
             by_severity.get(finding["severity"], 0) + 1
         by_check[finding["check"]] = by_check.get(finding["check"], 0) + 1
-    return {
+    report = {
         "version": REPORT_VERSION,
         "now": now,
         "checks": list(CHECK_IDS),
@@ -668,6 +668,36 @@ def run_checks(cfg=None, *, rows=None, cards=None, scan=None, bodies=None,
             "blocked": bool(advice.get("blocked")),
         },
     }
+    # WP-9805A: expose the shared structured diagnostic record alongside the
+    # existing report contract (version/checks/findings/summary unchanged).
+    try:
+        from . import autopsy as autopsy_mod
+        report["diagnostic_record"] = autopsy_mod.diagnostic_record_from_doctor(
+            findings, advice, now=now)
+    except Exception:
+        report["diagnostic_record"] = {}
+    return report
+
+
+def diagnostic_record(report=None, *, cfg=None, root=None, run_id: str = "last",
+                      now: float | None = None) -> dict:
+    """Return the shared structured diagnostic record for doctor/report.
+
+    Pure/local: no model calls and no network calls. When `report` is a
+    `run_checks` result its findings/advice are reused; otherwise a record is
+    built from the supplied cfg/root/run.
+    """
+    from . import autopsy as autopsy_mod
+    if isinstance(report, dict) and isinstance(
+            report.get("diagnostic_record"), dict) \
+            and report["diagnostic_record"].get("schema"):
+        return dict(report["diagnostic_record"])
+    if isinstance(report, dict):
+        return autopsy_mod.diagnostic_record_from_doctor(
+            report.get("findings") or [], report.get("advice") or {},
+            now=report.get("now") if now is None else now)
+    return autopsy_mod.build_diagnostic_record(
+        root, run_id, cfg, now=now, include_doctor=cfg is not None)
 
 
 def report_json(report) -> str:
@@ -678,3 +708,20 @@ def report_json(report) -> str:
     """
     return json.dumps(report, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=True)
+
+
+# WP-9805A: expose the shared diagnostic record type/taxonomy on the doctor
+# surface too, so CLI/GUI/TUI consumers share one contract.
+try:
+    from . import autopsy as _autopsy_shared
+    DiagnosticRecord = _autopsy_shared.DiagnosticRecord
+    FAILURE_CLASSES = _autopsy_shared.FAILURE_CLASSES
+    DIAGNOSTIC_SCHEMA = _autopsy_shared.DIAGNOSTIC_SCHEMA
+except Exception:  # pragma: no cover - defensive import guard
+    DiagnosticRecord = dict
+    FAILURE_CLASSES = (
+        "setup_hardware", "provider_network", "model_output",
+        "policy_refusal", "budget", "project_test_failure", "extension",
+        "suspected_pedacito_defect", "unknown",
+    )
+    DIAGNOSTIC_SCHEMA = "pedacito.diagnostic-record/1"

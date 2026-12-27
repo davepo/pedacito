@@ -107,6 +107,8 @@ class ExecutionTrace:
     cache_hit_measured: float | None = None
     cache_hit_source: str = "unknown"
     context_inspector: dict[str, Any] = field(default_factory=dict)
+    # WP-9805A: ONE shared structured diagnostic record (local-only, 0 calls).
+    diagnostic_record: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +147,30 @@ def _redact_payload(value: Any, depth: int = 0) -> Any:
             out[_redact_key(key)] = _redact_payload(value[key], depth + 1)
         return out
     return _redact(str(value))[:MAX_PAYLOAD_STR]
+
+
+def _redact_diagnostic_record(value: Any, depth: int = 0) -> Any:
+    """Redact/bound the shared diagnostic record without dropping its fields.
+
+    Unlike `_redact_payload` (capped at 20 dict keys for span payloads), the
+    diagnostic record keeps all its contract keys (timeline, facts, recovery).
+    """
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return _redact(value)[:MAX_SUMMARY]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_redact_diagnostic_record(v, depth + 1)
+                for v in list(value)[:60]]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key in list(value)[:160]:
+            out[_redact_key(key)] = _redact_diagnostic_record(
+                value[key], depth + 1)
+        return out
+    return _redact(str(value))[:MAX_SUMMARY]
 
 
 def _as_int(value: Any) -> int:
@@ -914,6 +940,14 @@ def build_execution_trace(root: Path, *, session_id: str = "",
     )
     cache_measured = getattr(result, "cache_hit_measured", None)
     cache_source = _redact(str(getattr(result, "cache_hit_source", "unknown") or "unknown"))[:20]
+    diagnostic_record: dict[str, Any] = {}
+    try:
+        builder = getattr(autopsy_mod, "build_diagnostic_record", None)
+        if builder is not None:
+            diagnostic_record = _redact_diagnostic_record(dict(builder(
+                root, str(run_id or "last"), cfg=None, timeline_limit=40)))
+    except Exception:
+        diagnostic_record = {}
 
     if not events:
         return ExecutionTrace(
@@ -936,6 +970,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             first_useful_action=first_useful,
             cache_hit_measured=cache_measured,
             cache_hit_source=cache_source,
+            diagnostic_record=diagnostic_record,
         )
 
     spans = _filter_spans(_build_spans(events, result, run_key, meta, routing),
@@ -972,6 +1007,7 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         cache_hit_measured=cache_measured,
         cache_hit_source=cache_source,
         context_inspector=_context_inspector_meta(events, diag, str(run_key or "")),
+        diagnostic_record=diagnostic_record,
     )
 
 
@@ -1139,4 +1175,6 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "cache_hit_measured": getattr(trace, "cache_hit_measured", None),
         "cache_hit_source": getattr(trace, "cache_hit_source", "unknown") or "unknown",
         "context_inspector": _safe_context_inspector(getattr(trace, "context_inspector", None)),
+        "diagnostic_record": dict(getattr(trace, "diagnostic_record", None) or {}),
+        "diagnostic": dict(getattr(trace, "diagnostic_record", None) or {}),
     }

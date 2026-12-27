@@ -301,15 +301,52 @@ function runSummary(d) {
     </div>`;
 }
 
+const autopsyLabel = (code, fallback) =>
+  PDC.t('autopsy.category.' + code, null, fallback || String(code || '').replace(/_/g, ' '));
+const nextLabel = (code) => PDC.t('autopsy.next.' + code, null, label(code));
+const classLabel = (fc) => PDC.t('diag.class.' + fc, null, String(fc || '').replace(/_/g, ' '));
+
+// WP-9805A: the shared structured diagnostic record, when the trace payload
+// carries one (Slice 8A). Read tolerantly; the plain autopsy verdict below
+// stays authoritative when no structured record is present.
+function diagnosticCard(d) {
+  const rec = d && (d.diagnostic || d.diagnostic_record)
+    && typeof (d.diagnostic || d.diagnostic_record) === 'object'
+    ? (d.diagnostic || d.diagnostic_record) : null;
+  if (!rec) return null;
+  const fc = String(rec.failure_class || rec.failure_category || rec.category || '').trim();
+  const facts = Array.isArray(rec.observed_facts || rec.facts) ? (rec.observed_facts || rec.facts) : [];
+  const nextCheck = typeof rec.next_check === 'object' && rec.next_check
+    ? label(rec.next_check) : (rec.next_check || rec.next_safe_check || '');
+  return html`
+    <section class="tr-card tr-diagnostic" aria-label=${tt('diagnostic', 'Failure diagnosis')}>
+      <h4>${tt('diagnostic', 'Failure diagnosis')}</h4>
+      <div class="tr-meta mono">
+        <span class="tr-badge">${tt('failure_class', 'failure class')}: <b>${fc ? classLabel(fc) : tt('class_unknown', 'unknown')}</b></span>
+        ${rec.incomplete ? html`<span class="tr-badge tr-tp-clamped">${tt('log_incomplete', 'log incomplete')}</span>` : null}
+      </div>
+      ${facts.length ? html`<div class="muted small-text">${tt('observed_facts', 'Observed facts')}</div>
+        <ul class="tr-list">${facts.slice(0, 6).map((f, i) => html`<li key=${i}>${label(f)}</li>`)}</ul>` : null}
+      ${nextCheck ? html`<div class="small-text"><span class="muted">${tt('next_check', 'Next safe check')}:</span> ${label(nextCheck)}</div>` : null}
+      <div class="tr-tools" style="margin-top:6px">
+        <button class="small" onClick=${() => {
+          if (PDC.openBugReport) PDC.openBugReport();
+          else if (PDC.openDebugReport) PDC.openDebugReport(); // delegates to the gated modal
+        }}>${tt('open_bug_report', 'Bug Report')}</button>
+      </div>
+    </section>`;
+}
+
 function autopsyCard(d) {
   if (!d.autopsy_category) return null;
+  const cat = String(d.autopsy_category);
   const steps = Array.isArray(d.autopsy_next_steps) ? d.autopsy_next_steps : [];
   return html`
     <section class="tr-card tr-autopsy" aria-label=${tt('autopsy', 'Autopsy verdict')}>
       <h4>${tt('autopsy', 'Autopsy verdict')}</h4>
-      <div class="tr-verdict"><b>${String(d.autopsy_category).replace(/_/g, ' ')}</b></div>
+      <div class="tr-verdict"><b>${autopsyLabel(cat)}</b></div>
       ${steps.length ? html`<div class="muted small-text">${tt('next_steps', 'Next steps')}</div>
-        <ol class="tr-steps">${steps.map((s, i) => html`<li key=${i}>${label(s)}</li>`)}</ol>` : null}
+        <ol class="tr-steps">${steps.map((s, i) => html`<li key=${i}>${nextLabel(s)}</li>`)}</ol>` : null}
     </section>`;
 }
 
@@ -510,9 +547,20 @@ function TraceView() {
                 title=${PDC.t('gui.popout.trace', null, 'Pop out Execution Trace')}
                 onClick=${() => PDC.popout('trace', tt('title', 'Execution Trace'))}>\u2B08</button>
         <span class="grow"></span>
+        <button class="small" id="traceDiagnose" disabled=${!S.status.root}
+                title=${tt('diagnose_title', 'why did this run fail? a structured, local-only diagnosis')}
+                onClick=${() => { if (PDC.openDiagnosis) PDC.openDiagnosis(); }}>
+          ${tt('diagnose', 'Why failed?')}</button>
         <button class="small" id="traceDebug" disabled=${!debugReady || !S.status.root}
                 title=${tt('debug_title', 'a redacted, shareable report you copy or save yourself; nothing is sent')}
-                onClick=${() => { if (PDC.openDebugReport) PDC.openDebugReport(); }}>${tt('debug_report', 'Debug Report')}</button>
+                onClick=${() => {
+                  // WP-9805A audit: every Debug Report entry point goes
+                  // through the gated modal (post-edit redaction recheck,
+                  // consent-gated hosted assist); the openDebugReport alias
+                  // delegates to the same gated modal.
+                  if (PDC.openBugReport) PDC.openBugReport();
+                  else if (PDC.openDebugReport) PDC.openDebugReport();
+                }}>${tt('debug_report', 'Debug Report')}</button>
       </div>
       <div class="tr-filters">
         <input type="search" class="tr-search" id="traceSearch" spellcheck="false" autocomplete="off"
@@ -534,6 +582,7 @@ function TraceView() {
           ${loopCard(loopInfo(d) || t.loop)}
           ${routingCard(d.routing)}
           ${thinkingPolicyCard(d.routing)}
+          ${diagnosticCard(d)}
           ${autopsyCard(d)}
           ${promptTable(promptRows)}
           ${schemaList(schema)}

@@ -1678,6 +1678,19 @@ def _dispatch_main(argv=None) -> int:
     if args.cmd == "config" and getattr(args, "upgrade", False):
         return _resolve_handler("config")(args, None)
 
+    # WP-9805A: `pdc doctor --json` is an offline structured diagnostic report;
+    # it must still answer when no config exists or the config is broken.
+    if (args.cmd == "config" and getattr(args, "doctor", False)
+            and getattr(args, "json", False)
+            and getattr(args, "bundle", None) is None
+            and not getattr(args, "fix", False)):
+        try:
+            cfg = _config(args)
+        except ConfigError as e:
+            args._config_error = str(e)
+            cfg = None
+        return _resolve_handler("config")(args, cfg)
+
     try:
         cfg = _config(args)
     except ConfigError as e:

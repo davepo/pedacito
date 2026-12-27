@@ -301,7 +301,9 @@ COMMAND_SPECS = [
         arg(("--dry-run",), action="store_true",
             help="with --fix: print the repair plan without changing anything"),
         arg(("--json",), action="store_true",
-            help="print the doctor-bundle metadata as JSON"),
+            help="print the offline structured doctor report (including the "
+                 "shared diagnostic record) as JSON; with --bundle prints "
+                 "the doctor-bundle metadata"),
     ]},
     {"name": "how", "help": t_("cli.cmd.how"), "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
@@ -948,10 +950,25 @@ COMMAND_SPECS = [
         arg(("--out", "-o"), dest="out", metavar="FILE", default=None,
             help=ot_("cli.debug_report.opt.out",
                      "write the report here (.md, or .json with --json)")),
+        arg(("--local-only",), dest="local_only", action="store_true",
+            help="offline deterministic report only (default; 0 model/network "
+                 "calls)"),
         arg(("--no-model",), dest="no_model", action="store_true",
             help=ot_("cli.debug_report.opt.no_model",
-                     "offline: collect and render deterministically, with "
-                     "no model server call")),
+                     "deprecated alias for --local-only: collect and render "
+                     "deterministically, with no model server call")),
+        arg(("--recheck-file", "--recheck-edited"), dest="recheck_file",
+            metavar="FILE", default=None,
+            help="re-run the redaction gate over a user-edited report file "
+                 "before printing or saving it"),
+        arg(("--hosted-preview",), dest="hosted_preview",
+            action="store_true",
+            help="print the exact redacted hosted-assist payload preview and "
+                 "one-use consent token (0 model/network calls)"),
+        arg(("--hosted-consent",), dest="hosted_consent", metavar="TOKEN",
+            default=None,
+            help="one-use consent token from --hosted-preview for one hosted "
+                 "diagnostic call (requires --max-cost)"),
         arg(("--json",), action="store_true",
             help=ot_("cli.debug_report.opt.json",
                      "print the packet and report as JSON")),

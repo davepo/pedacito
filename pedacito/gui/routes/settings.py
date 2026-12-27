@@ -33,24 +33,59 @@ def _autopsy(q, body=None):
 @post("/api/debug-report")
 def _debug_report(q, body=None):
     """The shareable Debug Report, the same redacted report `pdc debug-report`
-    writes. Local only: the Markdown is returned to this page and nothing is
-    uploaded; the user copies or saves it by hand."""
+    writes. Local only by default: the Markdown is returned to this page and
+    nothing is uploaded; the user copies or saves it by hand. Optional model
+    synthesis requires an explicit hosted consent preview token + cost cap, and
+    the returned Markdown/JSON always passes the post-edit redaction gate."""
     from .. import autopsy as autopsy_mod
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": i18n.t("gui.debug_report.no_project")}
-    run_id = str((body or {}).get("run") or "last").strip()[:200] or "last"
-    use_model = bool((body or {}).get("use_model", True))
-    client, cfg = _git_draft_client()
-    if not use_model:
-        client = None
-    if cfg is None:
+    body = body if isinstance(body, dict) else {}
+    run_id = str(body.get("run") or "last").strip()[:200] or "last"
+    use_model = bool(body.get("use_model", False))
+    preview_token = str(body.get("preview_token")
+                        or body.get("consent_token") or "").strip() or None
+    hosted_consent = (body.get("hosted_consent") is True
+                      or body.get("consent") is True)
+    has_max_cost = body.get("max_cost") is not None
+    try:
         cfg = _security_cfg()
-    report = autopsy_mod.generate_debug_report(
-        Path(root), cfg=cfg, run_id=run_id, client=client, use_model=use_model)
+    except Exception:
+        cfg = None
+    root_path = Path(root)
+    if (use_model and hosted_consent and preview_token and has_max_cost):
+        report = autopsy_mod.generate_debug_report(
+            root_path, cfg=cfg, run_id=run_id, client=None, use_model=True,
+            hosted_consent=True, preview_token=preview_token,
+            max_cost=body.get("max_cost"))
+    else:
+        report = autopsy_mod.generate_debug_report(
+            root_path, cfg=cfg, run_id=run_id, use_model=False)
+    payload = autopsy_mod.debug_report_payload(report)
+    markdown = str(payload.get("markdown") or "")
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2,
+                           default=str)
+    recheck_md = autopsy_mod.recheck_redaction(markdown, root=root_path)
+    recheck_json = autopsy_mod.recheck_redaction(json_text, root=root_path)
+    clean_md = str(recheck_md.get("text") or "")
+    clean_json = str(recheck_json.get("text") or "")
+    try:
+        clean_obj = json.loads(clean_json)
+        if not isinstance(clean_obj, dict):
+            clean_obj = dict(payload)
+    except ValueError:
+        clean_obj = dict(payload)
+    clean_obj["markdown"] = clean_md
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    return 200, {"ok": True, **autopsy_mod.debug_report_payload(report),
-                 "filename": f"pedacito-debug-report-{stamp}.md"}
+    return 200, {
+        "ok": True,
+        **clean_obj,
+        "filename": f"pedacito-debug-report-{stamp}.md",
+        "redaction_recheck": {"markdown": recheck_md, "json": recheck_json},
+        "changed": bool(recheck_md.get("changed")
+                        or recheck_json.get("changed")),
+    }
 
 def _run_id_ok(run_id: str) -> bool:
     """A run id that may address the trace store: `last` or a plain session /
@@ -175,12 +210,16 @@ def _trace(q, body=None):
     truncated = int(payload.get("truncated_count",
                                 payload.get("truncated_records", 0)) or 0)
     incomplete = bool(payload.get("incomplete") or malformed or truncated)
+    diagnostic = payload.get("diagnostic") \
+        or payload.get("diagnostic_record") or {}
     return 200, {"ok": True,
                  "run": run_val,
                  "model": model_val,
                  "provider": provider_val,
                  "started_at": started_val,
                  "trace": payload,
+                 "diagnostic": diagnostic,
+                 "diagnostic_record": diagnostic,
                  "debug_report_ready": True,
                  "malformed_records": malformed,
                  "malformed_count": malformed,
@@ -1105,15 +1144,157 @@ def _settings_reset(q, body):
 
 @post("/api/models/diagnostics")
 def _models_diagnostics(q, body):
+    from pedacito import autopsy as autopsy_mod
     from pedacito import calibration, discovery, doctor, profiles
     from urllib.parse import urlsplit
 
+    body = body if isinstance(body, dict) else {}
     action = body.get("action", "report")
     try:
         if action == "import":
             result = settings_api.portable_profiles(
                 body.get("payload"), apply=body.get("apply") is True)
             return 200, {"ok": True, "preview": result}
+        # WP-9805A: structured diagnostic record / redacted bug report /
+        # post-edit redaction recheck / gated hosted-assist preview + consent.
+        if action in ("autopsy", "diagnostic", "diagnostic_record",
+                      "diagnostic-record", "diagnostics",
+                      "get_diagnostic", "structured_diagnostic"):
+            root = _project_root()
+            root_path = Path(root) if root else None
+            run_id = str(body.get("run") or "last").strip()[:200] or "last"
+            try:
+                cfg_diag = _security_cfg()
+            except Exception:
+                cfg_diag = None
+            record = autopsy_mod.build_diagnostic_record(
+                root_path, run_id, cfg_diag,
+                include_doctor=cfg_diag is not None)
+            out = {"ok": True, "diagnostic": record, "record": record,
+                   **record}
+            out["ok"] = True
+            return 200, out
+        if action in ("debug_report", "debug-report", "bug_report",
+                      "generate_report", "report_redacted",
+                      "report_bug", "bug_report_markdown"):
+            root = _project_root()
+            root_path = Path(root) if root else None
+            run_id = str(body.get("run") or "last").strip()[:200] or "last"
+            try:
+                cfg_diag = _security_cfg()
+            except Exception:
+                cfg_diag = None
+            report = autopsy_mod.generate_debug_report(
+                root_path, cfg_diag, run_id=run_id, use_model=False)
+            payload = autopsy_mod.debug_report_payload(report)
+            markdown = str(payload.get("markdown") or "")
+            json_text = json.dumps(payload, ensure_ascii=False, indent=2,
+                                   default=str)
+            recheck_md = autopsy_mod.recheck_redaction(
+                markdown, root=root_path)
+            recheck_json = autopsy_mod.recheck_redaction(
+                json_text, root=root_path)
+            clean_md = str(recheck_md.get("text") or "")
+            clean_json = str(recheck_json.get("text") or "")
+            try:
+                json_obj = json.loads(clean_json)
+            except ValueError:
+                json_obj = payload
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            diag_record = payload.get("diagnostic_record") or {}
+            return 200, {
+                "ok": True,
+                "schema": payload.get("schema"),
+                "markdown": clean_md,
+                "markdown_text": clean_md,
+                "json": json_obj,
+                "json_text": clean_json,
+                "report": json_obj,
+                "packet": payload.get("packet"),
+                "findings": payload.get("findings") or [],
+                "diagnostic_record": diag_record,
+                "diagnostic": diag_record,
+                "redaction_stats": payload.get("redaction_stats") or {},
+                "model_used": payload.get("model_used", ""),
+                "model_status": payload.get("model_status", "skipped"),
+                "model_fallback_reason": payload.get(
+                    "model_fallback_reason", ""),
+                "local_only": True,
+                "model_calls": 0,
+                "network_calls": 0,
+                "redaction_recheck": {
+                    "markdown": recheck_md,
+                    "json": recheck_json,
+                },
+                "changed": bool(recheck_md.get("changed")
+                                or recheck_json.get("changed")),
+                "filename": f"pedacito-bug-report-{stamp}.md",
+                "filename_md": f"pedacito-bug-report-{stamp}.md",
+                "filename_json": f"pedacito-bug-report-{stamp}.json",
+            }
+        if action in ("recheck_redaction", "recheck", "redaction_recheck"):
+            text = body.get("text")
+            if not isinstance(text, str):
+                text = body.get("edited_text")
+            if not isinstance(text, str):
+                text = body.get("markdown")
+            if not isinstance(text, str):
+                return 400, {"ok": False,
+                             "detail": "text must be a string"}
+            root = _project_root()
+            root_path = Path(root) if root else None
+            result = autopsy_mod.recheck_redaction(text, root=root_path)
+            return 200, {
+                "ok": True,
+                "safe": True,
+                "clean": bool(result.get("ok")),
+                "changed": bool(result.get("changed")),
+                "blocked": False,
+                "text": result.get("text", ""),
+                "clean_text": result.get("clean_text", ""),
+                "redacted_text": result.get("text", ""),
+                "redacted": result.get("text", ""),
+                "scrubbed": int(result.get("count", 0) or 0),
+                "count": int(result.get("count", 0) or 0),
+                "findings": result.get("findings") or [],
+                "violations": result.get("violations") or [],
+                "recheck": result,
+            }
+        if action in ("hosted_preview", "hosted_assist_preview",
+                      "preview_hosted_assist", "hosted_preview_payload"):
+            root = _project_root()
+            root_path = Path(root) if root else None
+            run_id = str(body.get("run") or "last").strip()[:200] or "last"
+            try:
+                cfg_diag = _security_cfg()
+            except Exception:
+                cfg_diag = None
+            record = autopsy_mod.build_diagnostic_record(
+                root_path, run_id, cfg_diag,
+                include_doctor=cfg_diag is not None)
+            preview = autopsy_mod.preview_hosted_assist(
+                record, root=root_path, max_cost=body.get("max_cost"))
+            return 200, {"ok": True, **preview, "preview": preview}
+        if action in ("hosted_assist", "hosted_consent",
+                      "run_hosted_assist", "hosted_consent_run"):
+            root = _project_root()
+            root_path = Path(root) if root else None
+            run_id = str(body.get("run") or "last").strip()[:200] or "last"
+            try:
+                cfg_diag = _security_cfg()
+            except Exception:
+                cfg_diag = None
+            record = autopsy_mod.build_diagnostic_record(
+                root_path, run_id, cfg_diag,
+                include_doctor=cfg_diag is not None)
+            token = body.get("preview_token") or body.get("consent_token")
+            result = autopsy_mod.run_hosted_assist(
+                record, consent=body.get("consent") is True,
+                preview_token=token, max_cost=body.get("max_cost"),
+                root=root_path, cfg=cfg_diag)
+            status = 200 if result.get("ok") else 403
+            return status, {**result, "live_calls": 0 if not result.get("ok")
+                            else int(result.get("live_calls", 1) or 0)}
         name = str(body.get("profile") or "") if action == "trial" else ""
         cfg = config_mod.load(root=_project_root(), profile=name or None,
                               require_hardware=False, warn_budgets=False,

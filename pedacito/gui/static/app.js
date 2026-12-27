@@ -2494,62 +2494,65 @@ function autopsyDialog() {
   ], { wide: true });
 }
 
+// WP-9805A: every Debug Report entry point opens the gated modal in
+// views/diagnostics.js (local-first, post-edit recheck, consent-gated hosted
+// assist). Legacy body = hardened module-load-failure fallback: model
+// synthesis defaults OFF; copy/save run a local redaction recheck.
 function debugReportDialog() {
-  if (!_needRoot()) return;
-  let markdown = '';
-  let filename = 'pedacito-debug-report.md';
-  let seq = 0;
-  const useModel = h('input', { type: 'checkbox', checked: true });
-  const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
-  const out = h('pre', { class: 'diffwrap', style: 'max-height:52vh;overflow:auto;margin:8px 0 0' });
-  function generate() {
-    const mine = ++seq;
-    status.textContent = PDC.t('gui.debug_report.generating', null, 'Generating\u2026');
-    PDC.api('/api/debug-report', { use_model: useModel.checked }).then((j) => {
-      if (mine !== seq) return;
-      if (!j.ok) { status.textContent = j.detail || PDC.t('gui.debug_report.failed', null, 'The debug report could not be generated.'); return; }
-      markdown = j.markdown || '';
-      filename = j.filename || filename;
-      out.textContent = markdown;
-      const st = j.redaction_stats || {};
-      status.textContent = PDC.t('gui.debug_report.status', {
-        model: j.model_status || 'skipped',
-        redacted: st.redacted || 0,
-        masked: st.masked || 0,
-        home_paths: st.home_paths || 0,
-        usernames: st.usernames || 0,
-        headers: st.headers || 0,
-      }, 'model: {model}');
-    }, () => { if (mine === seq) status.textContent = PDC.t('gui.debug_report.no_server', null, 'The GUI server did not answer.'); });
-  }
-  function copy() {
-    if (!markdown) return false;
-    copyText(markdown);
-    return false;
-  }
-  function save() {
-    if (!markdown) return false;
-    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
-    const link = h('a', { href: url, download: filename, style: 'display:none' });
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return false;
-  }
-  const body = h('div', {},
-    h('div', { class: 'note-box small-text', text: PDC.t('gui.debug_report.privacy', null, 'Redacted locally. Nothing is sent automatically: review the report, then share it yourself.') }),
-    h('div', { class: 'row', style: 'margin:8px 0;gap:10px;flex-wrap:wrap;align-items:center' },
-      h('label', { class: 'small-text', style: 'display:flex;gap:6px;align-items:center' }, useModel,
-        h('span', { text: PDC.t('gui.debug_report.include_model', null, 'Include model diagnosis (uses active model)') })),
-      h('button', { class: 'small', text: PDC.t('gui.debug_report.regenerate', null, 'Regenerate'), onclick: generate })),
-    status, out);
-  PDC.modal(PDC.t('gui.debug_report.title', null, 'Debug Report'), body, [
-    { label: PDC.t('gui.debug_report.copy', null, 'Copy Markdown'), stay: true, onclick: copy },
-    { label: PDC.t('gui.debug_report.save', null, 'Save .md'), stay: true, onclick: save },
-    { label: PDC.t('gui.debug_report.close', null, 'Close') },
-  ], { wide: true });
-  generate();
+  if (PDC.openBugReport) { PDC.openBugReport(); return; }
+  import('./views/diagnostics.js').then((m) => { PDC.openBugReport = m.openBugReport; m.openBugReport(); }, () => {
+    if (!_needRoot()) return;
+    let markdown = ''; let filename = 'pedacito-debug-report.md'; let seq = 0;
+    const useModel = h('input', { type: 'checkbox', checked: false }),
+      status = h('div', { class: 'muted small-text', style: 'margin-top:6px' }), out = h('pre', { class: 'diffwrap', style: 'max-height:52vh;overflow:auto;margin:8px 0 0' });
+    function generate() {
+      const mine = ++seq;
+      status.textContent = PDC.t('gui.debug_report.generating', null, 'Generating\u2026');
+      PDC.api('/api/debug-report', { use_model: useModel.checked }).then((j) => {
+        if (mine !== seq) return;
+        if (!j.ok) { status.textContent = j.detail || PDC.t('gui.debug_report.failed', null, 'The debug report could not be generated.'); return; }
+        markdown = j.markdown || ''; filename = j.filename || filename;
+        out.textContent = markdown;
+        const st = j.redaction_stats || {};
+        status.textContent = PDC.t('gui.debug_report.status', { model: j.model_status || 'skipped', redacted: st.redacted || 0, masked: st.masked || 0, home_paths: st.home_paths || 0, usernames: st.usernames || 0, headers: st.headers || 0 }, 'model: {model}');
+      }, () => { if (mine === seq) status.textContent = PDC.t('gui.debug_report.no_server', null, 'The GUI server did not answer.'); });
+    }
+    function fallbackRecheck(text) {  // post-edit local recheck (backend gate unreachable here)
+      const root = (S.status && S.status.root) || ''; let cleaned = String(text || ''); let count = 0;
+      const pats = [ /\bsk-[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/g,
+        /(?:\/(?:home|Users|mnt)\/[^\s"',;()<>]+|\/root\/[^\s"',;()<>]*)/g,
+        /[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s"',;()<>]*/g ];
+      if (root) pats.push(new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[^\\s"\',;()<>]*', 'g'));
+      for (const re2 of pats) cleaned = cleaned.replace(re2, () => { count += 1; return '[REDACTED]'; });
+      return { text: cleaned, count: count };
+    }
+    async function gate() {
+      const r = fallbackRecheck(markdown);
+      if (r.count) { markdown = r.text; out.textContent = markdown; status.textContent = PDC.t('gui.diag.report.recheck_scrubbed', { n: String(r.count), source: PDC.t('gui.diag.recheck_local', null, 'local recheck') }, '{n} scrubbed before export ({source}).'); }
+      return markdown;
+    }
+    async function copy() { if (!markdown) return false; await gate(); copyText(markdown); return false; }
+    async function save() {
+      if (!markdown) return false;
+      await gate();
+      const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown;charset=utf-8' }));
+      const link = h('a', { href: url, download: filename, style: 'display:none' });
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000); return false;
+    }
+    const body = h('div', {},
+      h('div', { class: 'note-box small-text', text: PDC.t('gui.debug_report.privacy', null, 'Redacted locally. Nothing is sent automatically: review the report, then share it yourself.') }),
+      h('div', { class: 'row', style: 'margin:8px 0;gap:10px;flex-wrap:wrap;align-items:center' },
+        h('label', { class: 'small-text', style: 'display:flex;gap:6px;align-items:center' }, useModel,
+          h('span', { text: PDC.t('gui.debug_report.include_model', null, 'Include model diagnosis (uses active model)') })),
+        h('button', { class: 'small', text: PDC.t('gui.debug_report.regenerate', null, 'Regenerate'), onclick: generate })),
+      status, out);
+    PDC.modal(PDC.t('gui.debug_report.title', null, 'Debug Report'), body, [
+      { label: PDC.t('gui.debug_report.copy', null, 'Copy Markdown'), stay: true, onclick: copy }, { label: PDC.t('gui.debug_report.save', null, 'Save .md'), stay: true, onclick: save },
+      { label: PDC.t('gui.debug_report.close', null, 'Close') },
+    ], { wide: true });
+    generate();
+  });
 }
 PDC.openDebugReport = debugReportDialog;
 

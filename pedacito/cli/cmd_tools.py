@@ -10,19 +10,21 @@ globals().update({key: value for key, value in vars(_common).items()
 
 def _cmd_autopsy(args) -> int:
     """`pedacito autopsy --last`: classify the last run from its typed events
-    (read-only, no model call)."""
+    (read-only, no model call, no network call)."""
     from .. import autopsy as autopsy_mod
 
     root = _root(args)
     run_id = str(getattr(args, "run", None) or "last")
     result = autopsy_mod.autopsy(root, run_id)
+    record = autopsy_mod.build_diagnostic_record(
+        root, run_id, None, timeline_limit=40)
     if getattr(args, "json", False):
-        print(json.dumps(autopsy_mod.payload(result), ensure_ascii=False,
-                         indent=2))
+        print(json.dumps(record, ensure_ascii=False, indent=2, default=str))
         return 0
     print(i18n.t("cli.autopsy.header", run=run_id))
     print(i18n.t("cli.autopsy.category",
                  category=i18n.t(f"autopsy.category.{result.category}")))
+    print("failure class: " + str(record.get("failure_class", "unknown")))
     for item in result.evidence:
         print("  " + autopsy_mod.render_evidence(item))
     if result.incomplete:
@@ -30,16 +32,27 @@ def _cmd_autopsy(args) -> int:
     print(i18n.t("cli.autopsy.next"))
     for code in result.next_steps:
         print("  - " + i18n.t(f"autopsy.next.{code}"))
+    facts = record.get("observed_facts") or []
+    if facts:
+        print("observed:")
+        for fact in facts[:8]:
+            print("  - " + str(fact))
+    next_check = record.get("next_read_only_check")
+    if next_check:
+        print("next read-only check: " + str(next_check))
     return 0
 
 
 def _cmd_debug_report(args) -> int:
     """`pedacito debug-report`: a local, redacted, manually shared report.
 
-    The deterministic packet is always produced offline. Model synthesis is
-    attempted unless `--no-model`; any model failure falls back to the
-    deterministic diagnosis. `--out` is contained for relative paths and
-    always passes the sensitive-write gate before an atomic write.
+    Local-only by default: 0 model calls and 0 network calls. `--no-model` is
+    kept as a deprecated alias for `--local-only`. Hosted model assistance
+    requires an explicit preview + one-use consent token + finite max-cost cap.
+    `--out` is contained for relative paths and always passes the
+    sensitive-write gate before an atomic write. Every report text (including
+    a user-edited file via `--recheck-file`) passes `recheck_redaction` before
+    print/save/export.
     """
     from .. import autopsy as autopsy_mod
     from .. import fileio, security
@@ -50,10 +63,104 @@ def _cmd_debug_report(args) -> int:
         cfg = _light_config(args)
     except ConfigError:
         cfg = None
-    use_model = not bool(getattr(args, "no_model", False))
-    report = autopsy_mod.generate_debug_report(
-        root, cfg, run_id=run_id, use_model=use_model)
     as_json = bool(getattr(args, "json", False))
+    recheck_file = (getattr(args, "recheck_file", None)
+                    or getattr(args, "recheck_edited", None))
+
+    if recheck_file:
+        raw = Path(str(recheck_file)).expanduser()
+        try:
+            if raw.is_absolute():
+                source = raw.resolve()
+            else:
+                source = security.resolve_safe_path(root, raw)
+            text = fileio.read_text(source)
+        except (security.SecurityError, OSError, ValueError) as exc:
+            print(i18n.t("cli.debug_report.refused", error=str(exc)),
+                  file=sys.stderr)
+            return 2
+        recheck = autopsy_mod.recheck_redaction(text, root=root)
+        if recheck.get("changed"):
+            print("debug-report: redaction recheck scrubbed newly introduced "
+                  "secret/private path material before export",
+                  file=sys.stderr)
+        cleaned = str(recheck.get("text") or "")
+        out = getattr(args, "out", None)
+        if out:
+            wanted_suffix = ".json" if as_json else ".md"
+            raw_out = Path(str(out)).expanduser()
+            try:
+                if raw_out.is_absolute():
+                    target = raw_out.resolve()
+                else:
+                    target = security.resolve_safe_path(root, raw_out)
+            except (security.SecurityError, OSError, ValueError) as exc:
+                print(i18n.t("cli.debug_report.refused", error=str(exc)),
+                      file=sys.stderr)
+                return 2
+            if target.suffix.lower() != wanted_suffix:
+                print(i18n.t("cli.debug_report.bad_suffix",
+                             suffix=wanted_suffix, path=str(target)),
+                      file=sys.stderr)
+                return 2
+            try:
+                root_resolved = Path(root).resolve()
+                rel = (target.relative_to(root_resolved).as_posix()
+                       if target.is_relative_to(root_resolved)
+                       else str(target))
+            except (OSError, ValueError):
+                rel = str(target)
+            allowed, message = security.check_sensitive_write(
+                root, rel, action="write")
+            if not allowed:
+                print(message, file=sys.stderr)
+                return 2
+            if target.is_dir():
+                print(i18n.t("cli.debug_report.out_is_dir",
+                             path=str(target)), file=sys.stderr)
+                return 2
+            try:
+                fileio.write(target, cleaned, fileio.TextStyle())
+            except OSError as exc:
+                print(i18n.t("cli.debug_report.write_error",
+                             path=str(target), error=str(exc)),
+                      file=sys.stderr)
+                return 1
+            print(i18n.t("cli.debug_report.written", path=str(target)),
+                  file=sys.stderr)
+        else:
+            print(cleaned, end="")
+        return 0
+
+    if getattr(args, "hosted_preview", False):
+        record = autopsy_mod.build_diagnostic_record(
+            root, run_id, cfg, include_doctor=cfg is not None)
+        preview = autopsy_mod.preview_hosted_assist(
+            record, root=root, max_cost=getattr(args, "max_cost", None))
+        print(json.dumps(preview, ensure_ascii=False, indent=2, default=str))
+        return 0
+    consent_token = getattr(args, "hosted_consent", None)
+    if consent_token:
+        if isinstance(consent_token, bool):
+            consent_token = ""
+        record = autopsy_mod.build_diagnostic_record(
+            root, run_id, cfg, include_doctor=cfg is not None)
+        result = autopsy_mod.run_hosted_assist(
+            record, consent=True, preview_token=consent_token,
+            max_cost=getattr(args, "max_cost", None), root=root, cfg=cfg)
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0 if result.get("ok") else 2
+
+    use_model = False
+    if getattr(args, "use_model", False) and not getattr(args, "local_only",
+                                                         False) \
+            and not getattr(args, "no_model", False) \
+            and consent_token:
+        use_model = True
+    report = autopsy_mod.generate_debug_report(
+        root, cfg, run_id=run_id, use_model=use_model,
+        hosted_consent=bool(consent_token), preview_token=consent_token,
+        max_cost=getattr(args, "max_cost", None))
     out = getattr(args, "out", None)
     if out:
         wanted_suffix = ".json" if as_json else ".md"
@@ -92,6 +199,12 @@ def _cmd_debug_report(args) -> int:
                               ensure_ascii=False, indent=2, default=str) + "\n"
         else:
             text = report.markdown
+        recheck = autopsy_mod.recheck_redaction(text, root=root)
+        if recheck.get("changed"):
+            print("debug-report: redaction recheck scrubbed newly introduced "
+                  "secret/private path material before export",
+                  file=sys.stderr)
+        text = str(recheck.get("text") or "")
         try:
             fileio.write(target, text, fileio.TextStyle())
         except OSError as exc:
@@ -102,10 +215,14 @@ def _cmd_debug_report(args) -> int:
               file=sys.stderr)
         return 0
     if as_json:
-        print(json.dumps(autopsy_mod.debug_report_payload(report),
-                         ensure_ascii=False, indent=2, default=str))
+        payload = autopsy_mod.debug_report_payload(report)
+        text = json.dumps(payload, ensure_ascii=False, indent=2,
+                          default=str) + "\n"
+        recheck = autopsy_mod.recheck_redaction(text, root=root)
+        print(str(recheck.get("text") or ""), end="")
     else:
-        print(report.markdown, end="")
+        recheck = autopsy_mod.recheck_redaction(report.markdown, root=root)
+        print(str(recheck.get("text") or ""), end="")
     return 0
 
 
@@ -4195,6 +4312,49 @@ def _cmd_config(args, cfg) -> int:
         return _cmd_doctor_bundle(args, cfg)
     if getattr(args, "fix", False):
         return _cmd_doctor_fix(args, cfg)
+    if getattr(args, "doctor", False) and getattr(args, "json", False):
+        # WP-9805A: `pdc doctor --json` emits the offline structured report
+        # (including the shared diagnostic record) without connecting.
+        from .. import doctor as doctor_mod
+        try:
+            report = doctor_mod.run_checks(cfg)
+        except Exception as exc:
+            print(json.dumps({
+                "ok": False,
+                "diagnostic_record": {
+                    "schema": "pedacito.diagnostic-record/1",
+                    "failure_class": "unknown",
+                    "healthy": False,
+                    "local_only": True,
+                    "model_calls": 0,
+                    "network_calls": 0,
+                    "missing_info": [f"doctor check failed: "
+                                     f"{type(exc).__name__}"],
+                },
+            }, ensure_ascii=False, indent=2))
+            return 1
+        config_error = getattr(args, "_config_error", "")
+        if config_error:
+            from .. import safety
+            clean_error = safety.scrub(str(config_error))[:240]
+            report["config_error"] = clean_error
+            rec = report.get("diagnostic_record")
+            if isinstance(rec, dict):
+                rec["healthy"] = False
+                rec["status"] = "unknown"
+                rec["failure_class"] = rec.get("failure_class") or "unknown"
+                rec["summary"] = ("unknown: config could not be loaded "
+                                  "offline")
+                missing = list(rec.get("missing_info") or [])
+                missing.append("config could not be loaded; doctor ran "
+                               "offline with an empty config")
+                rec["missing_info"] = missing
+            summary = report.get("summary")
+            if isinstance(summary, dict):
+                summary["healthy"] = False
+        print(json.dumps(report, ensure_ascii=False, indent=2,
+                         default=str))
+        return 0
     if getattr(args, "upgrade", False):
         target = (Path(args.path) if getattr(args, "path", None)
                   else Path(args.config) if getattr(args, "config", None)
@@ -4424,6 +4584,18 @@ def _cmd_config(args, cfg) -> int:
         print("\n" + _environment_report(root, cfg))
         _print_arch_library_status()
         _print_model_drift(root, cfg, card)
+        try:
+            from .. import doctor as doctor_mod
+            diag_report = doctor_mod.run_checks(cfg)
+            diag = doctor_mod.diagnostic_record(diag_report)
+            print("\nStructured diagnostic record:")
+            print("  failure class: "
+                  + str(diag.get("failure_class", "unknown")))
+            print("  healthy: " + ("yes" if diag.get("healthy") else "no"))
+            print("  next read-only check: "
+                  + str(diag.get("next_read_only_check") or ""))
+        except Exception:
+            pass
 
     # WP-8106: security-hygiene lint -- flag plaintext inline api_key values
     # and recommend api_key_env / keyring so a secret never sits in the file.
