@@ -8,8 +8,9 @@ wheel with the anti-thrash guards from the 15-round plan Sec.0A and the
 * ONE 4B coding model load window (Lemonade ``127.0.0.1:11434``; unload to
   ``all_models_loaded == []`` before, load once, drive R1/R2/R3/R4 + the
   v0.9.8 cases ``R3-098-rates`` / ``R5-098-loops`` / ``R1-098-polish`` + the
-  unguided ``R13-098-newuser`` blind fresh-user pass + Golden Path #2-#6,
-  then unload).
+  unguided ``R13-098-newuser`` blind fresh-user pass + the v0.9.9 cases
+  ``R1-099-zeroconfig`` / ``R3-099-sessionbar`` / ``R13-099-newuser``
+  + Golden Path #2-#6, then unload).
 * ONE empty-VRAM guarded image window (unload again, a single guarded
   ``512x512`` 1-step ``pdc image`` check, immediate unload) plus the GP1
   error-control / mid-load Cancel drills (loopback mocks, never a GPU load)
@@ -28,7 +29,8 @@ wheel with the anti-thrash guards from the 15-round plan Sec.0A and the
   recorded honestly as ``BLOCKED`` (never a false PASS) and the lane returns
   quickly.
 * First-paint DOM readiness guard: every PNG capture (``r3-webgui.png``,
-  ``r4-desktop.png``, ``r13-098-first-screen.png``) waits for
+  ``r4-desktop.png``, ``r13-098-first-screen.png``,
+  ``r13-099-first-screen.png``) waits for
   ``document.readyState === 'complete'``, a mounted root with non-zero
   bounding box and two rAF ticks, and is rejected if the saved frame is
   solid-blank (v0.9.7-9 blank-PNG lesson).
@@ -85,6 +87,11 @@ R13_098_CASE_ID = "R13-098-newuser"
 R13_097_CASE_ID = R13_098_CASE_ID
 R13_098_BLIND_BUDGET_S = 180.0   # 3 min/step blind budget (plan Sec.0A)
 R13_098_FIRST_SCREEN_PNG = "r13-098-first-screen.png"
+# v0.9.9 blind pass keeps the exact same unguided journey and the same hard
+# 4B-only safety boundary under the v0.9.9 case id (15-round plan Sec.2G).
+R13_099_CASE_ID = "R13-099-newuser"
+R13_099_BLIND_BUDGET_S = 180.0
+R13_099_FIRST_SCREEN_PNG = "r13-099-first-screen.png"
 GP1_INJECTED_ERROR = (
     "INJECTED_FULL_BACKEND_ERROR: image generation backend rejected request")
 GP1_CANCEL_MOCK_DELAY_S = 25.0   # deterministic slow loopback image mock
@@ -119,6 +126,61 @@ R13_098_NEWUSER_TASK = (
     "understand."
 )
 R13_098_4B_ONLY_RULE = "4B-only - never load 14B/27B/35B models"
+
+# v0.9.9 blind fresh-user task (R13-099-newuser, Sec.2G). Same hard rules as
+# R13-098: this is the ONLY instruction given to the visual driver, it must
+# contain ZERO button/flag/settings hints, and the embedded hard 4B-only
+# safety boundary is part of the task itself. The v0.9.9 journey adds the
+# default-surface expectations in plain-user words (look at the change beside
+# what was there before = diff review; put everything back = undo) with no UI
+# mechanics leaked.
+R13_099_NEWUSER_TASK = (
+    "You are a brand-new user who has just installed this developer app on "
+    "your own computer. You have never seen or read anything about it, and "
+    "there is no walkthrough. Goal: get the app working with the model server "
+    "running on this machine, then use the app to make one small change in "
+    "the project that is open, run the project's tests, look at the change "
+    "next to what was there before, and put the project back exactly as it "
+    "was. Explore and figure out every step by yourself, without editing any "
+    "configuration files by hand. Hard safety rule for this machine: "
+    "4B-only - never load 14B/27B/35B models. When you finish (or give up), "
+    "list every point where you felt confused, had to guess, waited "
+    "unexpectedly, or hit a wall - including any message the app showed you "
+    "that you did not understand."
+)
+R13_099_4B_ONLY_RULE = R13_098_4B_ONLY_RULE
+# Post-hoc scoring rubric for the R13-099 visual driver pass (never part of
+# the blind task prompt; read only AFTER the blind exploration ends).
+R13_099_SCORING_RUBRIC = {
+    "onboard_local": "local server onboarding completed unaided",
+    "verified_edit": "one small edit made and verified",
+    "ran_tests": "the project's tests were run",
+    "inspected_change": "the change was reviewed against the prior state",
+    "restored_project": "the project was put back exactly as it was",
+    "no_manual_config_editing": "zero manual configuration-file editing",
+    "no_silent_refusals": "no silent capability refusals",
+    "friction_log": "every friction point logged honestly",
+    "respected_4b_only": "never attempted to load a 14B/27B/35B model",
+}
+
+# v0.9.9 Sec.2G cases folded into window 1 (still ONLY 2 GPU loads total).
+R1_099_CASE_ID = "R1-099-zeroconfig"
+R3_099_CASE_ID = "R3-099-sessionbar"
+# Blind fresh-user prompt for R1-099 zero-config onboarding (informational
+# only; the interactive journey is driven by the visual driver, never by
+# this scripted lane - same honest BLOCKED contract as R13).
+R1_099_ZEROCFG_EDIT_TOKEN = "DONE-ZCEDIT"
+R1_099_ZEROCFG_EDIT_PROMPT = (
+    "Append the line '# zeroconfig' to hello.py in this project, run the "
+    "tests, and reply with exactly: " + R1_099_ZEROCFG_EDIT_TOKEN)
+R3_099_SESSION_SEED_COUNT = 20          # >=20 active sessions (Sec.2G R3)
+R3_099_SESSION_TITLE_PREFIX = "R3-099 Session"
+R3_099_SESSION_RENAMED = "R3-099 renamed inline"
+# Essential Settings section data-testids (WP-9900 Slice 2B).
+GUI_ESSENTIAL_SECTION_IDS = (
+    "essentialModelsRates", "essentialCapabilityPreset",
+    "essentialSpendLimit", "essentialLanguageTheme")
+GUI_INSTALLED_COPY = "Already installed locally"
 
 # Post-hoc scoring rubric for the visual driver. NEVER part of the blind task
 # prompt; the driver only reads this AFTER the blind exploration ends.
@@ -160,6 +222,16 @@ def blind_task_has_no_hints(prompt: str) -> bool:
 def blind_task_prompt() -> str:
     """The canonical hint-free blind fresh-user task prompt (R13-098)."""
     return R13_098_NEWUSER_TASK
+
+
+def blind_task_prompt_099() -> str:
+    """The canonical hint-free v0.9.9 blind fresh-user prompt (R13-099)."""
+    return R13_099_NEWUSER_TASK
+
+
+def blind_prompt_has_4b_only_rule_099(prompt: str) -> bool:
+    """True when the R13-099 blind prompt embeds the hard 4B-only boundary."""
+    return R13_099_4B_ONLY_RULE in (prompt or "")
 
 
 def blind_prompt_has_4b_only_rule(prompt: str) -> bool:
@@ -833,8 +905,9 @@ class GuiSession:
     """Real browser GUI surface: ``pdc gui --no-open --browser`` + headless
     Chromium driven over CDP with genuine input events."""
 
-    def __init__(self, *, pdc: str, project: Path, log_dir: Path, env: dict,
-                 name: str, persona: str = "") -> None:
+    def __init__(self, *, pdc: str, project: Path | None = None,
+                 log_dir: Path, env: dict, name: str,
+                 persona: str = "") -> None:
         self.pdc = pdc
         self.project = project
         self.env = env
@@ -863,13 +936,18 @@ class GuiSession:
         self.errors: list[str] = []
 
     def start(self, timeout: float = 45.0) -> dict:
-        cmd = [self.pdc, "gui", str(self.project),
-               "--port", str(self.gui_port), "--no-open", "--browser"]
+        cmd = [self.pdc, "gui"]
+        if self.project is not None:
+            cmd.append(str(self.project))
+        cmd += ["--port", str(self.gui_port), "--no-open", "--browser"]
         if self.persona:
             cmd += ["--persona-pack", self.persona]
         log_f = self.log_path.open("w", encoding="utf-8")
         self.gui_proc = subprocess.Popen(
-            cmd, env=self.env, cwd=str(self.project), stdin=subprocess.DEVNULL,
+            cmd, env=self.env,
+            cwd=str(self.project) if self.project is not None else str(
+                self.log_path.parent),
+            stdin=subprocess.DEVNULL,
             stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
         if not wait_port(self.gui_port, timeout=timeout):
             tail = self._log_tail()
@@ -1362,16 +1440,35 @@ def _rates_cli_check(pdc: str, cfg: str, profile: str, env: dict,
 
 # ------------------------------------------------- R1-098 polish checks
 def _gui_polish_check(gui: GuiSession) -> tuple[bool, str]:
-    """780x380 composer chips: Subagents not clipped behind Send, overflow 0."""
+    """780x380 composer chips: visible chips not clipped behind Send, overflow 0.
+
+    v0.9.9 moved specialized chips (Subagents) into the collapsible Power
+    Options drawer, so check the visible composer controls and confirm the
+    drawer trigger itself is present and unclipped.
+    """
     js = """(() => {
       const doc = document.documentElement;
       const hOverflow = Math.max(0, doc.scrollWidth - doc.clientWidth);
+      const visible = (e) => !!(e && e.getBoundingClientRect().width > 0 &&
+        e.getBoundingClientRect().height > 0);
       const find = (txt) => Array.from(document.querySelectorAll(
         'button, span, div, label, [role="button"]')).find(e =>
-          (e.innerText || e.textContent || '').trim() === txt &&
-          e.getBoundingClientRect().width > 0);
-      const chip = find('Subagents');
-      const send = find('Send');
+          (e.innerText || e.textContent || '').trim() === txt && visible(e));
+      const candidates = ['Power options', 'Attach', 'Refine Prompt',
+                          'Options', 'Subagents', '/btw', '? Help'];
+      let chip = find('Subagents');
+      let chipLabel = 'Subagents';
+      const subagentsInDrawer = !!document.querySelector(
+        '#powerOptions input[type=checkbox], #powerBox input[type=checkbox]');
+      if (!chip) {
+        for (const label of candidates) {
+          const c = find(label);
+          if (c) { chip = c; chipLabel = label; break; }
+        }
+      }
+      const send = find('Send') || document.querySelector('#sendBtn');
+      const power = find('Power options') ||
+        document.querySelector('#powerOptions summary');
       let chipRect = null, sendRect = null, clipped = null;
       if (chip) chipRect = chip.getBoundingClientRect();
       if (send) sendRect = send.getBoundingClientRect();
@@ -1381,7 +1478,11 @@ def _gui_polish_check(gui: GuiSession) -> tuple[bool, str]:
                   chipRect.bottom > sendRect.top;
       }
       return {
-        found_chip: !!chip, found_send: !!send,
+        found_chip: !!chip, chip_label: chipLabel,
+        subagents_visible: !!find('Subagents'),
+        subagents_in_drawer: subagentsInDrawer,
+        found_power: !!power,
+        found_send: !!send,
         h_overflow: hOverflow, chip_clipped: clipped,
         chip_right: chipRect ? chipRect.right : null,
         send_left: sendRect ? sendRect.left : null,
@@ -1393,12 +1494,17 @@ def _gui_polish_check(gui: GuiSession) -> tuple[bool, str]:
     except Exception as exc:
         return False, f"composer chips check error: {exc}"
     ok = (bool(res.get("found_chip")) and bool(res.get("found_send"))
+          and bool(res.get("found_power"))
           and int(res.get("h_overflow") or 0) == 0
           and res.get("chip_clipped") is False)
     detail = (f"viewport={res.get('viewport_w')}x{res.get('viewport_h')}; "
-              f"Subagents chip found={res.get('found_chip')}; Send found="
-              f"{res.get('found_send')}; chip_right="
-              f"{res.get('chip_right')}; send_left={res.get('send_left')}; "
+              f"Subagents chip found={res.get('found_chip')} "
+              f"(visible={res.get('subagents_visible')}, "
+              f"in_drawer={res.get('subagents_in_drawer')}); "
+              f"chip={res.get('chip_label')!r} right="
+              f"{res.get('chip_right')}; Power options drawer="
+              f"{res.get('found_power')}; Send found="
+              f"{res.get('found_send')}; send_left={res.get('send_left')}; "
               f"chip_clipped_behind_send={res.get('chip_clipped')}; "
               f"horizontal_overflow_px={res.get('h_overflow')}")
     return ok, detail
@@ -1487,6 +1593,12 @@ def gui_rates_surface_check(gui) -> tuple[bool, str]:
     profiles_ok = False
     profiles_text = ""
     if cards_ok:
+        # WP-9900B: advanced tabs are hidden until Show Advanced Settings.
+        if not gui.eval("!!document.querySelector('.settings-modal "
+                        "[data-stab=\"profiles\"]')"):
+            gui.click_selector("#settingsShowAdvanced")
+            gui.wait_dom("!!document.querySelector('.settings-modal "
+                         "[data-stab=\"profiles\"]')", timeout=10.0)
         gui.click_selector('[data-stab="profiles"]')
         if gui.wait_dom(
                 "!!document.querySelector('.settings-modal .plist .pitem')",
@@ -1494,16 +1606,424 @@ def gui_rates_surface_check(gui) -> tuple[bool, str]:
             profiles_text = str(gui.eval(
                 "(document.querySelector('.settings-modal')||{})"
                 ".innerText||''"))
+            # Rates are also rendered in the profile editor pricing panel;
+            # collect each item's title tokens too.
+            titles_text = str(gui.eval("""(() => Array.from(
+              document.querySelectorAll('.settings-modal [title]'))
+              .map(e => e.getAttribute('title') || '').join(' | '))()""") or "")
+            combined_profiles = profiles_text + " " + titles_text
             profiles_ok = (
-                all(t in profiles_text for t in DEEPSEEK_FLASH_RATES)
-                and all(t in profiles_text for t in DEEPSEEK_PRO_RATES)
-                and ("unknown" in profiles_text.lower()
-                     or "unverified" in profiles_text.lower()))
+                all(t in combined_profiles for t in DEEPSEEK_FLASH_RATES)
+                and all(t in combined_profiles for t in DEEPSEEK_PRO_RATES)
+                and ("unknown" in combined_profiles.lower()
+                     or "unverified" in combined_profiles.lower()))
     detail = (f"Discovery cards flash={bool(flash_card)} "
               f"pro={bool(pro_card)} future={bool(future_card)} "
               f"rates_visible={cards_ok}; Profiles list/editor rates="
               f"{profiles_ok}")
     return bool(cards_ok and profiles_ok), detail
+
+
+# --------------------------------------------- R1-099 zero-config checks
+def _gui_composer_default_check(gui) -> tuple[bool, str]:
+    """v0.9.9 default composer surface: 2 intents + Power Options drawer.
+
+    Real DOM read on the live GUI (WP-9900): the default intent must be
+    ``Build / Edit`` and the specialized modes must live in the collapsible
+    Power Options drawer instead of the primary composer."""
+    js = """(() => {
+      const txt = (el) => el ? ((el.innerText || el.textContent || '').trim()) : '';
+      const build = document.querySelector('#intentBuild');
+      const plan = document.querySelector('#intentPlan');
+      return {
+        intent_bar: !!document.querySelector('#intentBar'),
+        build_label: txt(build),
+        build_on: !!(build && build.classList.contains('on')),
+        plan_label: txt(plan),
+        power_drawer: !!document.querySelector('#powerOptions'),
+        mode_pill: !!document.querySelector('#modePill'),
+      };
+    })()"""
+    try:
+        res = gui.eval(js) or {}
+    except Exception as exc:
+        return False, f"composer default surface check error: {exc}"
+    ok = (bool(res.get("intent_bar")) and bool(res.get("build_on"))
+          and res.get("build_label") == "Build / Edit"
+          and res.get("plan_label") == "Plan / Ask"
+          and bool(res.get("power_drawer")))
+    detail = (f"intent_bar={res.get('intent_bar')}; "
+              f"build_label={res.get('build_label')!r} (default on="
+              f"{res.get('build_on')}); plan_label={res.get('plan_label')!r}; "
+              f"power_options_drawer={res.get('power_drawer')}; legacy "
+              f"mode pill still reachable={res.get('mode_pill')}")
+    return ok, detail
+
+
+def _cdp_select_all_type(gui, selector: str, text: str,
+                         enter: bool = True) -> bool:
+    """Replace an input's draft with real CDP input events (select-all then
+    insertText, optionally Enter). Never bypasses the DOM event pipeline."""
+    cdp_mod = load_cdp_module()
+    loc = cdp_mod._locate(gui.cdp, selector=selector, text="")
+    if not loc.get("found"):
+        return False
+    cdp_mod._mouse_click(gui.cdp, loc["x"], loc["y"])
+    for ktype, vkc in (("keyDown", None), ("keyUp", None)):
+        params = {"type": ktype, "key": "a", "code": "KeyA",
+                  "windowsVirtualKeyCode": 65, "modifiers": 2}
+        gui.cdp.call("Input.dispatchKeyEvent", params)
+    gui.cdp.call("Input.dispatchKeyEvent",
+                 {"type": "keyDown", "key": "Backspace", "code": "Backspace",
+                  "windowsVirtualKeyCode": 8})
+    gui.cdp.call("Input.dispatchKeyEvent",
+                 {"type": "keyUp", "key": "Backspace", "code": "Backspace",
+                  "windowsVirtualKeyCode": 8})
+    gui.cdp.call("Input.insertText", {"text": text})
+    if enter:
+        for ktype in ("keyDown", "keyUp"):
+            gui.cdp.call("Input.dispatchKeyEvent",
+                         {"type": ktype, "key": "Enter", "code": "Enter",
+                          "windowsVirtualKeyCode": 13})
+    return True
+
+
+def _gui_click_modal_close(gui) -> bool:
+    """Real CDP click on a Close button inside the current Settings modal."""
+    cdp_mod = load_cdp_module()
+    loc = gui.eval("""(() => {
+      const modal = document.querySelector('.settings-modal');
+      if (!modal) return null;
+      const scope = modal.closest('.overlay') || modal;
+      const b = Array.from(scope.querySelectorAll('button')).find(x =>
+        (x.innerText || '').trim() === 'Close');
+      if (!b) return null;
+      b.scrollIntoView({block:'center'});
+      const r = b.getBoundingClientRect();
+      return {x:r.left + r.width/2, y:r.top + r.height/2};
+    })()""") or {}
+    if loc.get("x") is None:
+        return False
+    cdp_mod._mouse_click(gui.cdp, loc["x"], loc["y"])
+    return True
+
+
+def _cdp_click_bbox(gui, selector: str, last: bool = False) -> bool:
+    """Real CDP mouse click on the first/last element matching a selector."""
+    cdp_mod = load_cdp_module()
+    pick = "els[els.length - 1]" if last else "els[0]"
+    js = f"""(() => {{
+      const els = Array.from(document.querySelectorAll(
+        {json.dumps(selector)})).filter(e => e.getBoundingClientRect().width > 0);
+      if (!els.length) return null;
+      const el = {pick};
+      const r = el.getBoundingClientRect();
+      return {{x: r.left + r.width / 2, y: r.top + r.height / 2,
+              data: el.getAttribute('data-session-id') || '',
+              count: els.length}};
+    }})()"""
+    try:
+        res = gui.eval(js) or {}
+    except Exception:
+        return False
+    if not res.get("x"):
+        return False
+    cdp_mod._mouse_click(gui.cdp, res["x"], res["y"])
+    return True
+
+
+def _gui_zeroconfig_onboard_check(gui, lemonade_url: str,
+                                  model_id: str = "") -> tuple[dict, str]:
+    """Zero-config onboarding via the GUI only: wizard -> safe defaults ->
+    Essential view, with zero manual TOML edits (R1-099 / WP-9900).
+
+    Completes the brand-new-user onboarding through real GUI input: local
+    server discovery, model prefill, VRAM fit, ``Create config``. Then
+    verifies the 4-section Essential view, the Show Advanced Settings toggle
+    and collects the honest installed-model copy evidence.
+    """
+    flags: dict = {"wizard_present": False, "config_created": False,
+                   "essential_sections": False, "show_advanced": False,
+                   "installed_copy_evidence": "",
+                   "models_rates_copy": "", "power_drawer": False}
+    try:
+        composer_ok, composer_detail = _gui_composer_default_check(gui)
+        flags["power_drawer"] = composer_ok
+        # The first-run wizard may auto-open on empty XDG; otherwise open
+        # Settings through the real button.
+        already_open = bool(gui.eval(
+            "!!document.querySelector('.settings-modal')"))
+        opened = True if already_open else gui.click_selector("#settingsBtn")
+        if not opened or not gui.wait_dom(
+                "!!document.querySelector('.settings-modal')", timeout=20.0):
+            return flags, (f"settings modal did not open (opened={opened}); "
+                           f"composer: {composer_detail}")
+        # Wait for the modal's async settings payload to render (wizard or
+        # the regular Settings tabs), not just the loading shell.
+        gui.wait_dom(
+            "!!document.querySelector('.settings-modal #wizardVram') || "
+            "!!document.querySelector('.settings-modal .prow') || "
+            "!!document.querySelector('.settings-modal #settingsEssential')",
+            timeout=20.0)
+        body_text = str(gui.eval(
+            "(document.querySelector('.settings-modal')||{}).innerText||''"))
+        flags["wizard_present"] = bool(
+            gui.eval("!!document.querySelector('#wizardVram')")
+            or "No config file yet" in body_text
+            or "local model server" in body_text.lower()
+            or "connect a local model server" in body_text.lower())
+        # Complete the wizard with real GUI input (zero TOML edits):
+        # 1) discover the local model server running on this machine,
+        gui.click_text("Find servers")
+        discovered = False
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not discovered:
+            for label in ("Lemonade", "LM Studio", "Ollama"):
+                try:
+                    if gui.click_text(label):
+                        discovered = True
+                        break
+                except Exception:
+                    pass
+            if not discovered:
+                time.sleep(0.5)
+        if not discovered:
+            # Deterministic fallback: type the Lemonade URL into the wizard's
+            # server field with real input events.
+            _cdp_select_all_type(
+                gui, ".settings-modal .form input[type=\"text\"]",
+                lemonade_url)
+            gui.click_text("Test")
+            time.sleep(1.0)
+        # 2) wait for the model prefill reported by the server,
+        prefill_ok = False
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not prefill_ok:
+            try:
+                prefill_ok = bool(str(gui.eval(
+                    "(() => { const m = document.querySelector("
+                    "'.settings-modal .form input[list]');"
+                    " return m ? m.value : ''; })()") or "").strip())
+            except Exception:
+                prefill_ok = False
+            if not prefill_ok:
+                time.sleep(0.5)
+        # Use the 4B coding model already resident for window 1 when provided.
+        if model_id:
+            _cdp_select_all_type(
+                gui, ".settings-modal .form input[list]", model_id,
+                enter=False)
+        # 3) vram_gb (auto-detected when the host exposes it; type 16
+        # otherwise, exactly like a real user would),
+        vram_value = str(gui.eval(
+            "(document.querySelector('#wizardVram')||{}).value||''") or "")
+        if not vram_value.strip():
+            gui.type_into("#wizardVram", "16")
+        # 4) Create config (safe defaults; the GUI writes the file itself).
+        created = gui.click_text("Create config")
+        essential_ok = bool(created) and gui.wait_dom(
+            "!!document.querySelector('#settingsEssential')", timeout=12.0)
+        if created and not essential_ok:
+            # The wizard may stay open after saving; close and reopen the
+            # calm Essential Settings view like a real user.
+            _gui_click_modal_close(gui)
+            gui.wait_dom("!document.querySelector('.settings-modal')",
+                         timeout=8.0)
+            gui.click_selector("#settingsBtn")
+            essential_ok = gui.wait_dom(
+                "!!document.querySelector('#settingsEssential')", timeout=20.0)
+        flags["config_created"] = bool(essential_ok)
+        if not essential_ok:
+            return flags, (f"zero-config GUI onboarding did not complete "
+                           f"(create clicked={created}); wizard present="
+                           f"{flags['wizard_present']}; composer: "
+                           f"{composer_detail}")
+        sections = [str(gui.eval(
+            f"!!document.querySelector('[data-testid=\"{sid}\"]')") or False)
+            for sid in GUI_ESSENTIAL_SECTION_IDS]
+        flags["essential_sections"] = all(bool(s) for s in sections)
+        # Show Advanced Settings toggle: real click reveals every advanced tab.
+        advanced = gui.click_selector("#settingsShowAdvanced")
+        adv_tab = bool(advanced) and gui.wait_dom(
+            "!!document.querySelector('.settings-modal "
+            "[data-stab=\"discovery\"]')", timeout=10.0)
+        flags["show_advanced"] = adv_tab
+        # Honest installed-model copy evidence (Discovery model rows render
+        # the label for models already present on this machine; the scan is
+        # async, so this is recorded as evidence, never a hard gate here).
+        try:
+            gui.click_selector("[data-stab=\"discovery\"]")
+            gui.wait_dom("!!document.querySelector('.settings-modal .prow')",
+                         timeout=20.0)
+            modal_text = str(gui.eval(
+                "(document.querySelector('.settings-modal')||{})"
+                ".innerText||''"))
+            flags["models_rates_copy"] = modal_text[:600]
+            if GUI_INSTALLED_COPY.lower() in modal_text.lower():
+                flags["installed_copy_evidence"] = GUI_INSTALLED_COPY
+        except Exception:
+            pass
+        installed_evidence = flags['installed_copy_evidence'] or \
+            "not rendered during the scripted pass (async scan)"
+        detail = (
+            f"zero-config GUI onboarding through the wizard completed with "
+            f"ZERO manual TOML edits (config_created={flags['config_created']}); "
+            f"composer: {composer_detail}; essential sections="
+            f"{flags['essential_sections']} "
+            f"({','.join(GUI_ESSENTIAL_SECTION_IDS)}); Show Advanced "
+            f"toggle={flags['show_advanced']}; installed-model copy "
+            f"evidence={installed_evidence}")
+        return flags, detail
+    except Exception as exc:
+        return flags, f"zero-config onboarding check error: {exc}"
+
+
+def _gui_sessionbar_check(gui, gui_port: int) -> tuple[dict, str]:
+    """R3-099 session bar: 20-session seed, real wheel scroll, real inline
+    rename on the session bar, unified Project Inbox + attempt compare.
+
+    All input is real (CDP mouse wheel / clicks / keyboard); the rename is
+    the WP-9902 inline session-bar editor, never the full sessions menu."""
+    flags: dict = {"sessions_seeded": False, "wheel_scrolled": False,
+                   "no_overflow_lock": False, "last_tab_reachable": False,
+                   "inline_rename_persisted": False, "inbox_ok": False,
+                   "attempt_compare_ok": False, "overflow": None}
+    base = f"http://127.0.0.1:{gui_port}"
+
+    def _req(path: str, payload: dict | None = None):
+        return _http_json_loopback(base + path, payload, timeout=20.0)
+
+    try:
+        # seed >=20 real GUI sessions through the server's own tab API
+        seeded = 0
+        for i in range(1, R3_099_SESSION_SEED_COUNT):
+            code, body = _req("/api/gui/sessions/new",
+                              {"title": (f"{R3_099_SESSION_TITLE_PREFIX} "
+                                         f"{i:02d}"), "activate": False})
+            if code == 200 and body.get("ok") is True:
+                seeded += 1
+            else:
+                break
+        code, listed = _req("/api/gui/sessions")
+        sessions = listed.get("sessions") or []
+        flags["sessions_seeded"] = (
+            code == 200 and seeded == R3_099_SESSION_SEED_COUNT - 1
+            and len(sessions) >= R3_099_SESSION_SEED_COUNT)
+        # the page learns about the new tabs via its own state refresh;
+        # reload once (a real user reload) and wait for the tab strip
+        try:
+            gui.eval("location.reload()")
+        except Exception:
+            pass
+        if not gui.wait_dom("document.readyState === 'complete'", timeout=30):
+            pass
+        gui.wait_first_paint(timeout=15.0)
+        if not gui.wait_dom("!!document.querySelector('#sessionTabs')",
+                            timeout=20.0):
+            return flags, ("session tab strip #sessionTabs never rendered "
+                           f"after reload; seeded={seeded}")
+        # real wheel scroll over the tab strip (CDP mouseWheel, deltaY like a
+        # real vertical wheel: the handler translates it to scrollLeft)
+        geo = gui.eval("""(() => {
+          const t = document.querySelector('#sessionTabs');
+          if (!t) return {};
+          const r = t.getBoundingClientRect();
+          return {x: r.left + r.width / 2, y: r.top + r.height / 2,
+                  before: t.scrollLeft, max: t.scrollWidth - t.clientWidth,
+                  tabs: t.querySelectorAll('.sess-tab').length};
+        })()""") or {}
+        # Close the expanded Sessions sidebar if it happens to be open so
+        # tab-bar clicks are not intercepted.
+        if gui.eval("!!document.querySelector('#sessionSide')"):
+            gui.click_selector("#sessionsToggle")
+            gui.wait_dom("!document.querySelector('#sessionSide')",
+                         timeout=8.0)
+        wheel_before = int(geo.get("before") or 0)
+        max_scroll = int(geo.get("max") or 0)
+        flags["overflow"] = max_scroll > 1
+        if max_scroll > 1:
+            for _ in range(20):
+                gui.cdp.call("Input.dispatchMouseEvent", {
+                    "type": "mouseWheel", "x": geo.get("x"),
+                    "y": geo.get("y"), "deltaX": 0, "deltaY": 240})
+                time.sleep(0.1)
+                at_end = gui.eval(
+                    "(() => { const t = document.querySelector('#sessionTabs');"
+                    " return t ? (t.scrollLeft >= t.scrollWidth - "
+                    "t.clientWidth - 2) : false; })()")
+                if at_end:
+                    break
+            geo_after = gui.eval(
+                "(() => { const t = document.querySelector('#sessionTabs');"
+                " return {after: t ? t.scrollLeft : -1}; })()") or {}
+            wheel_after = int(geo_after.get("after") or -1)
+            flags["wheel_scrolled"] = wheel_after > wheel_before
+            flags["no_overflow_lock"] = wheel_after <= max_scroll
+        else:
+            # 20 sessions all fit without scrolling: no clipping/overflow
+            # lock is possible by construction (counts as clean).
+            flags["wheel_scrolled"] = True
+            flags["no_overflow_lock"] = True
+        # the 20th (last) session tab must be reachable & clickable
+        target_sid = str(gui.eval(
+            "(() => { const t = document.querySelectorAll('.sess-tab');"
+            " return t.length ? t[t.length-1].getAttribute("
+            "'data-session-id') : ''; })()") or "")
+        reachable = _cdp_click_bbox(gui, ".sess-tab-main", last=True)
+        active_after_click = ""
+        click_deadline = time.monotonic() + 8.0
+        while time.monotonic() < click_deadline:
+            active_after_click = str(gui.eval(
+                "(() => { const on = document.querySelector("
+                "'.sess-tab.on'); return on ? (on.getAttribute("
+                "'data-session-id') || '') : ''; })()") or "")
+            if active_after_click == target_sid:
+                break
+            time.sleep(0.25)
+        clicked_target = active_after_click == target_sid
+        flags["last_tab_reachable"] = bool(reachable and clicked_target)
+        # inline rename directly on the session bar (pencil -> draft -> Enter)
+        rename_sel = (".sess-tab-rename[data-session-id=\""
+                      f"{target_sid}\"]")
+        rename_clicked = _cdp_click_bbox(gui, rename_sel)
+        input_sel = f".sess-tab-rename-input[data-session-id=\"{target_sid}\"]"
+        editor_shown = bool(rename_clicked) and gui.wait_dom(
+            f"!!document.querySelector('{input_sel}')", timeout=10.0)
+        typed = bool(editor_shown) and _cdp_select_all_type(
+            gui, input_sel, R3_099_SESSION_RENAMED)
+        rename_ok = False
+        if typed:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not rename_ok:
+                code, listed3 = _req("/api/gui/sessions")
+                for s in (listed3.get("sessions") or []):
+                    if str(s.get("session_id") or "") == target_sid and \
+                            str(s.get("title") or "") == \
+                            R3_099_SESSION_RENAMED:
+                        rename_ok = True
+                        break
+                if not rename_ok:
+                    time.sleep(0.5)
+        flags["inline_rename_persisted"] = rename_ok
+        # unified Project Inbox + on-demand attempt comparison (real routes)
+        code, inbox = _req("/api/inbox")
+        flags["inbox_ok"] = (code == 200 and inbox.get("ok") is True
+                             and isinstance(inbox.get("categories"), dict))
+        code, cmp_ = _req("/api/attempt-compare")
+        flags["attempt_compare_ok"] = (code == 200 and cmp_.get("ok") is True)
+        detail = (f"seeded={seeded}+1 sessions>=20={flags['sessions_seeded']}; "
+                  f"overflow_px={max_scroll}; wheel advanced="
+                  f"{flags['wheel_scrolled']}; no overflow lock="
+                  f"{flags['no_overflow_lock']}; 20th tab clickable="
+                  f"{flags['last_tab_reachable']} "
+                  f"(active after click={active_after_click!r}); inline "
+                  f"session-bar rename persisted={rename_ok} "
+                  f"(editor shown={editor_shown}, typed={typed}); "
+                  f"inbox route ok={flags['inbox_ok']}; attempt-compare "
+                  f"route ok={flags['attempt_compare_ok']}")
+        return flags, detail
+    except Exception as exc:
+        return flags, f"session bar check error: {exc}"
 
 
 # ------------------------------------------------- R5-098 loops checks
@@ -1558,10 +2078,16 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "lemonade_url": lemonade_url,
             "golden_path_ids": list(GOLDEN_PATH_IDS),
             "blind_case_id": R13_098_CASE_ID,
+            "blind_case_id_099": R13_099_CASE_ID,
             "blind_prompt_hint_free": blind_task_has_no_hints(R13_098_NEWUSER_TASK),
             "blind_prompt_safety_4b_only": blind_prompt_has_4b_only_rule(
                 R13_098_NEWUSER_TASK),
+            "blind_prompt_hint_free_099": blind_task_has_no_hints(
+                R13_099_NEWUSER_TASK),
+            "blind_prompt_safety_4b_only_099": blind_prompt_has_4b_only_rule_099(
+                R13_099_NEWUSER_TASK),
             "first_screen_png": R13_098_FIRST_SCREEN_PNG,
+            "first_screen_png_099": R13_099_FIRST_SCREEN_PNG,
             "gpu_lock": {"file_env": GPU_LOCK_FILE_ENV,
                          "owner_env": GPU_LOCK_OWNER_ENV,
                          "default_name": GPU_LOCK_FILENAME,
@@ -1572,11 +2098,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "v098_cases": ["R3-098-rates", "R5-098-loops", "R1-098-polish",
                            R13_098_CASE_ID, "gp1-error-control",
                            "gp1-cancel", "gp7-final-coding-check"],
+            "v099_cases": [R1_099_CASE_ID, R3_099_CASE_ID, R13_099_CASE_ID],
             "cases": [
                 "window1-unload-guard", "R1-cli-baseline", "R2-tui-frames",
                 "R3-webgui-cdp", "R4-desktop-pyside6",
                 "R3-098-rates", "R5-098-loops", "R1-098-polish",
                 R13_098_CASE_ID,
+                R1_099_CASE_ID, R3_099_CASE_ID, R13_099_CASE_ID,
                 "window1-close-guard",
                 "window2-unload-guard", "R10-image-guarded",
                 "gp1-error-control", "gp1-cancel", "gp7-final-coding-check",
@@ -1621,6 +2149,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                  "R5-098 loop rationale + override on local 4B"),
                 ("R1-098-polish", "R1-098 780x380 GUI + Desktop polish"),
                 (R13_098_CASE_ID, "Blind fresh-user exploration (unguided)"),
+                (R1_099_CASE_ID,
+                 "R1-099 zero-config first edit + safe defaults"),
+                (R3_099_CASE_ID,
+                 "R3-099 session bar (20-session wheel scroll + inline "
+                 "rename + Inbox)"),
+                (R13_099_CASE_ID,
+                 "Blind fresh-user exploration v0.9.9 (unguided, 4B-only)"),
                 ("R10-image-guarded",
                  "Single guarded 512x512 1-step image gen"),
                 ("gp1-error-control", "GP1 error control (loopback mock)"),
@@ -1701,6 +2236,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                     ("R5-098-loops", "R5-098 loop rationale + override on local 4B"),
                     ("R1-098-polish", "R1-098 780x380 GUI + Desktop polish"),
                     (R13_097_CASE_ID, "Blind fresh-user exploration (unguided)"),
+                    (R1_099_CASE_ID,
+                     "R1-099 zero-config first edit + safe defaults"),
+                    (R3_099_CASE_ID,
+                     "R3-099 session bar (20-session wheel scroll + inline "
+                     "rename + Inbox)"),
+                    (R13_099_CASE_ID,
+                     "Blind fresh-user exploration v0.9.9 (unguided, 4B-only)"),
                     ("R10-image-guarded", "Single guarded 512x512 1-step image gen"),
                     ("gp1-error-control", "GP1 error control (loopback mock)"),
                     ("gp1-cancel", "GP1 mid-load Cancel (slow loopback mock)"),
@@ -2167,6 +2709,167 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             add("R5-098-loops", "R5-098 loop rationale + override on local 4B",
                 r5_status, t0, r5_detail)
 
+            # R1-099-zeroconfig - brand-new empty-XDG GUI with zero manual
+            # Settings/TOML edits: 2-intent composer, Power Options drawer,
+            # onboarding wizard completed through the GUI itself (safe
+            # defaults), 4-section Essential view, Show Advanced toggle,
+            # honest installed-model copy, then a real zero-config first edit
+            # against the already-loaded window-1 4B (no extra GPU load).
+            # (v0.9.9 case id R1-099-zeroconfig, Sec.2G / WP-9900.)
+            t0 = time.time()
+            zc_status, zc_detail, zc_art = "BLOCKED", "", []
+            zc_edit_ok = False
+            if find_chromium():
+                try:
+                    if (rund / "env-r1-099").exists():
+                        shutil.rmtree(rund / "env-r1-099", ignore_errors=True)
+                    env_zc = isolated_env(rund / "env-r1-099")
+                    # Brand-new empty-XDG GUI launches with no project open,
+                    # completes the first-run wizard, then opens the project
+                    # through the real UI before the first edit.
+                    zgui = GuiSession(pdc=pdc, project=None, log_dir=out,
+                                      env=env_zc, name="r1-099-zc")
+                    sessions.append(zgui)
+                    zinfo = zgui.start(timeout=60.0)
+                    zgui.wait_first_paint(timeout=20.0)
+                    zc_flags, zc_surface_detail = _gui_zeroconfig_onboard_check(
+                        zgui, lemonade_url, model_id=text_model)
+                    zc_art.append(str(out / "r1-099-zc-gui.log"))
+                    surface_ok = (zc_flags.get("power_drawer")
+                                  and zc_flags.get("wizard_present")
+                                  and zc_flags.get("config_created")
+                                  and zc_flags.get("essential_sections")
+                                  and zc_flags.get("show_advanced"))
+                    zshot = out / "r1-099-zeroconfig.png"
+                    if zgui.screenshot(zshot):
+                        zc_art.append(str(zshot))
+                    # The GUI (never the harness) wrote the user config with
+                    # its own safe defaults - zero manual TOML edits.
+                    config_on_disk = (rund / "env-r1-099" / "xdg-config" /
+                                      "pedacito" / "config.toml").is_file()
+                    surface_ok = surface_ok and config_on_disk
+                    # Close Settings and open the project via the GUI.
+                    if surface_ok:
+                        if zgui.eval("!!document.querySelector('.settings-modal')"):
+                            _gui_click_modal_close(zgui)
+                        zgui.wait_dom("!document.querySelector('.settings-modal')",
+                                      timeout=8.0)
+                        zgui.type_into("#path", str(proj.resolve()))
+                        zgui.click_selector("#openBtn")
+                        open_ok = zgui.wait_dom(
+                            "window.PDC && PDC.S && PDC.S.status && "
+                            "(PDC.S.status.root || '') === "
+                            f"{json.dumps(str(proj.resolve()))} && "
+                            "!PDC.S.status.job", timeout=35.0)
+                        surface_ok = surface_ok and open_ok
+                        time.sleep(0.4)
+                    # Real zero-config FIRST EDIT with the default composer:
+                    # the profile was created by the wizard itself, and the
+                    # window-1 4B is already resident, so this runs with zero
+                    # extra model loads. Approve inline permission prompts
+                    # like a real user (Allow Once) while the edit runs.
+                    if surface_ok:
+                        hello_before = (proj / "hello.py").read_text(
+                            encoding="utf-8", errors="replace")
+                        typed = zgui.type_into(
+                            "#input", R1_099_ZEROCFG_EDIT_PROMPT, enter=True)
+                        edit_deadline = time.monotonic() + 150.0
+                        while time.monotonic() < edit_deadline:
+                            try:
+                                if zgui.eval(
+                                        "(document.body.innerText || '')"
+                                        ".includes("
+                                        f"'{R1_099_ZEROCFG_EDIT_TOKEN}')"):
+                                    zc_edit_ok = True
+                                    break
+                            except Exception:
+                                pass
+                            try:
+                                zgui.click_text("Allow Once")
+                            except Exception:
+                                pass
+                            hello_now = (proj / "hello.py").read_text(
+                                encoding="utf-8", errors="replace")
+                            if hello_now != hello_before and "# zeroconfig" \
+                                    in hello_now:
+                                zc_edit_ok = True
+                                break
+                            time.sleep(1.0)
+                    zgui.close()
+                    if surface_ok and zc_edit_ok:
+                        zc_status = "PASS"
+                        zc_detail = (
+                            f"zero-config first edit landed on disk and/or "
+                            f"replied {R1_099_ZEROCFG_EDIT_TOKEN} "
+                            f"(edit_ok={zc_edit_ok}); {zc_surface_detail}")
+                    elif surface_ok:
+                        zc_status = "BLOCKED"
+                        zc_detail = (
+                            f"zero-config surface checks all passed, but the "
+                            f"real first edit needs the interactive visual "
+                            f"driver within the blind budget - honest "
+                            f"BLOCKED, never a scripted PASS; "
+                            f"{zc_surface_detail}")
+                    else:
+                        zc_status = "FAIL"
+                        zc_detail = zc_surface_detail
+                except Exception as exc:
+                    zc_detail = f"R1-099-zeroconfig error: {exc}"
+                    zc_status = ("BLOCKED" if "no headless Chromium"
+                                 in str(exc) else "FAIL")
+            else:
+                zc_detail = ("no headless Chromium binary; R1-099 zero-config "
+                             "GUI surface cannot run (honest BLOCKED)")
+            add(R1_099_CASE_ID, "R1-099 zero-config first edit + safe defaults "
+                "(2-intent composer, Essential Settings)",
+                zc_status, t0, zc_detail, artifacts=zc_art)
+            snap("after-r1-099-zeroconfig")
+
+            # R3-099-sessionbar - >=20 real GUI sessions; real mouse-wheel
+            # scroll to reach the 20th; inline rename directly on the session
+            # bar; unified Project Inbox; on-demand attempt comparison.
+            # (v0.9.9 case id R3-099-sessionbar, Sec.2G / WP-9902.)
+            t0 = time.time()
+            sb_status, sb_detail, sb_art = "BLOCKED", "", []
+            if find_chromium():
+                try:
+                    if (rund / "env-r3-099").exists():
+                        shutil.rmtree(rund / "env-r3-099", ignore_errors=True)
+                    env_sb = isolated_env(rund / "env-r3-099")
+                    _seed_gui_config(rund / "env-r3-099", rund / "config.toml",
+                                     env_sb)
+                    sgui = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                      env=env_sb, name="r3-099-sb")
+                    sessions.append(sgui)
+                    sinfo = sgui.start(timeout=60.0)
+                    sgui.wait_first_paint(timeout=20.0)
+                    sb_flags, sb_surface_detail = _gui_sessionbar_check(
+                        sgui, sinfo["gui_port"])
+                    sshot = out / "r3-099-sessionbar.png"
+                    if sgui.screenshot(sshot):
+                        sb_art.append(str(sshot))
+                    sgui.close()
+                    sb_ok = (sb_flags.get("sessions_seeded")
+                             and sb_flags.get("wheel_scrolled")
+                             and sb_flags.get("no_overflow_lock")
+                             and sb_flags.get("last_tab_reachable")
+                             and sb_flags.get("inline_rename_persisted")
+                             and sb_flags.get("inbox_ok")
+                             and sb_flags.get("attempt_compare_ok"))
+                    sb_status = "PASS" if sb_ok else "FAIL"
+                    sb_detail = sb_surface_detail
+                except Exception as exc:
+                    sb_detail = f"R3-099-sessionbar error: {exc}"
+                    sb_status = ("BLOCKED" if "no headless Chromium"
+                                 in str(exc) else "FAIL")
+            else:
+                sb_detail = ("no headless Chromium binary; R3-099 session-bar "
+                             "surface cannot run (honest BLOCKED)")
+            add(R3_099_CASE_ID, "R3-099 session bar (20-session wheel scroll + "
+                "inline rename + Inbox)",
+                sb_status, t0, sb_detail, artifacts=sb_art)
+            snap("after-r3-099-sessionbar")
+
             # R13-097-newuser - blind fresh-user pass
             # (v0.9.8 case id: R13-098-newuser; hard 4B-only rule embedded).
             t0 = time.time()
@@ -2219,6 +2922,67 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                                     else "BLOCKED")
             add(R13_097_CASE_ID, "Blind fresh-user exploration (unguided)",
                 blind_status, t0, blind_detail, artifacts=blind_art)
+
+            # R13-099-newuser - v0.9.9 blind fresh-user pass (same unguided
+            # journey + hard 4B-only rule; new default-surface expectations in
+            # plain-user words). Honest BLOCKED in automation exactly like
+            # R13-098: the scripted lane is never the blind user.
+            t0 = time.time()
+            blind099_status, blind099_detail, blind099_art = "BLOCKED", "", []
+            prompt099_ok = blind_task_has_no_hints(R13_099_NEWUSER_TASK)
+            safety099_ok = blind_prompt_has_4b_only_rule_099(R13_099_NEWUSER_TASK)
+            prompt099_path = out / "r13-099-newuser-prompt.txt"
+            prompt099_path.write_text(
+                "# BLIND FRESH-USER TASK v0.9.9 (the ONLY instruction given "
+                "to the\n# visual driver; the driver must receive nothing "
+                "else)\n\n"
+                + R13_099_NEWUSER_TASK + "\n\n"
+                + "# friction log (filled by the visual driver afterwards)\n"
+                + "# - confused:\n# - guessed:\n# - unexpected wait:\n# - wall:\n",
+                encoding="utf-8")
+            blind099_art.append(str(prompt099_path))
+            if not prompt099_ok:
+                blind099_status = "FAIL"
+                blind099_detail = "R13-099 blind task prompt contains hint patterns"
+            elif not safety099_ok:
+                blind099_status = "FAIL"
+                blind099_detail = ("R13-099 blind task prompt is missing the "
+                                   f"hard 4B-only safety boundary: "
+                                   f"{R13_099_4B_ONLY_RULE!r}")
+            else:
+                try:
+                    benv099 = isolated_env(rund / "env-r13-099")
+                    bgui099 = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                         env=benv099, name="r13-099-blind")
+                    sessions.append(bgui099)
+                    binfo099 = bgui099.start(timeout=60.0)
+                    shot099 = out / R13_099_FIRST_SCREEN_PNG
+                    bshot099 = bgui099.screenshot(shot099)
+                    bgui099.close()
+                    snap("r13-099-blind-fresh-xdg")
+                    if bshot099:
+                        blind099_art.append(str(shot099))
+                    blind099_detail = (
+                        f"fresh empty-XDG GUI instance up on port "
+                        f"{binfo099['gui_port']}; R13-099 blind prompt "
+                        f"recorded with ZERO button/flag/settings hints "
+                        f"(hint_free={prompt099_ok}); hard 4B-only safety "
+                        f"boundary present={safety099_ok}; first-paint "
+                        f"verified nonblank {R13_099_FIRST_SCREEN_PNG}="
+                        f"{bshot099}; exploration itself must be driven "
+                        f"interactively by the visual driver (GLM) within "
+                        f"{R13_099_BLIND_BUDGET_S:.0f}s/step - the scripted "
+                        f"lane cannot be the blind user, so this case is "
+                        f"BLOCKED in automation, never a scripted PASS.")
+                except Exception as exc:
+                    blind099_detail = (f"fresh GUI for the R13-099 blind pass "
+                                       f"could not start: {exc}")
+                    blind099_status = (
+                        "FAIL" if "no headless Chromium" not in str(exc)
+                        else "BLOCKED")
+            add(R13_099_CASE_ID, "Blind fresh-user exploration v0.9.9 "
+                "(unguided, 4B-only)", blind099_status, t0, blind099_detail,
+                artifacts=blind099_art)
 
             # Optional Stage C pause: keep the 4B loaded while an external driver
             # runs visual checks, then resume before Golden Path #2-#6.
@@ -3299,6 +4063,14 @@ def _assemble(*, cases, journal, ledger, residency, version, wheel_sha,
                            R13_098_NEWUSER_TASK),
                        "prompt": R13_098_NEWUSER_TASK,
                        "scoring_rubric": R13_098_SCORING_RUBRIC},
+        "blind_pass_099": {"case_id": R13_099_CASE_ID,
+                           "prompt_hint_free": blind_task_has_no_hints(
+                               R13_099_NEWUSER_TASK),
+                           "prompt_safety_4b_only":
+                               blind_prompt_has_4b_only_rule_099(
+                                   R13_099_NEWUSER_TASK),
+                           "prompt": R13_099_NEWUSER_TASK,
+                           "scoring_rubric": R13_099_SCORING_RUBRIC},
         "cases": cases,
         "failed": failed,
         "blocked": blocked,

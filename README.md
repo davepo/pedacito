@@ -66,6 +66,21 @@ Client Protocol for editors and agent hosts.
 Read-only usage and cost evidence lives in `pedacito usage`, and the
 owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 
+## What's new in 0.9.9
+
+- **Effortless default workflows (WP-9900A/B):** The default composer now offers two clear intents — **Build / Edit** (smart default) and **Plan / Ask** (strictly read-only) — with specialized modes tucked into a collapsible **Power Options** drawer. Fresh interactive setups use safe prompted `workspace-write` defaults instead of silent dead-ends, auto-detect the project's test runner, fast local checks, Git status and loopback inference servers, and ship onboarding fixes (`Already installed locally`, VRAM/RAM fit badges, live calibration progress, clean `pdc doctor` handling of a `401` on `:1234`). Settings presents four calm **Essential** sections (**Models & Rates**, **Capability Preset**, **Spend Limit**, **Language & Theme**) plus a single **Show Advanced Settings** toggle and Raw TOML that preserve every granular key.
+- **Hosted orchestration, plan repair & issue-to-PR (WP-9901A/B):** Hosted output budgets honor real catalog output tokens (default ≥ 8192, never the legacy 3,000 clamp) and recover cleanly from `finish_reason="length"` truncation. Hosted parents can delegate write-capable `general` subagents across distinct configured profiles (`profile`, `provider/model#variant` alias) under strict spend caps, while `Auto` `plan check` warns instead of blocking on non-repo runtime paths like `~/.config/pedacito/model_catalog.pin.json` and runs one bounded self-repair pass for fixable plan errors. Adds the revision-bound Issue-to-PR workflow (offline brief/patch/checks plus mocked online draft PR, queue-vs-code CI triage, stale-approval rejection, explicit remote authority) and an opt-in bounded read-only **Independent Critic** pass.
+- **Live telemetry, event hygiene & project supervision (WP-9902A/B):** Live mid-run token and USD telemetry shows own plus inclusive subagent spend and strict-cap headroom in GUI/Desktop/TUI; local `.pedacito/events/*.jsonl` preserves literal workspace/reference paths while scrubbing secrets; per-child `BillingLedger` receipts and `sessions.db` turns carry real attribution, tokens and cost; session-bar scrolling and inline rename work across browser and Desktop; and the unified **Project Inbox** adds **Silence-by-Default** notifications, default **Observe Mode** with zero side effects until promotion, **Chain of Recall** lazy pointers and side-by-side isolated model attempt comparison with combined max-spend preview.
+- **Rationale memory, sensors & safe imports (WP-9904):** Versioned project recipes record `problem → fix → verification` rationale, model tier/version tags, scope, source revision and rollback metadata, quietly suggest only relevant active recipes, and flag stale guidance after repo drift or model upgrades. Recurring rules can be promoted into deterministic fail-closed pytest/ruff/typecheck sensors, and `pdc import` previews `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, custom prompts and MCP definitions with conflict previews, credential/grant refusal and offline rollback.
+- **Platform confidence & brokered external operations (WP-9906A/B):** `--protect-config` exports a Landlock-allowlisted `TMPDIR`/`TEMP`/`TMP` under a bare environment and falls back to `--browser` with a clear diagnostic instead of crashing QtWebEngine; the surrogate credential proxy keeps raw API keys out of subprocesses while injecting them only for approved destinations; long foreground commands auto-background after 5 seconds with live tail and cancel/steer; fast local sensors (`ty`, `ruff`, `tsgo`/`tsc`, `mypy`/`pyright`) are auto-detected with zero downloads; and two-step Python-brokered `external_move`/`external_delete` adds a blocked-by-default interstitial, one-shot delete approval, a hard denylist with zero override, `external_backups/` `/undo` reversal and untouched shell sandboxes. Also includes W024 Git LFS handling, submodules, commit signing, DCO sign-off, pinned packages, Apple unified-memory telemetry and fast-tier `dev/*` CI splitting.
+- **Fast-Track dogfooding harness hardening (WP-9900):** §2G v0.9.9 Gate 0, non-GPU, GPU/visual and SH-Interactive cases plus the new Stage 1.5 **SH-Orchestrated** runner (`O01`–`O05`) on three loopback hosted mocks with `$0` spend, bare-env `--protect-config` launch and strict spend caps.
+- **Prerelease status:** This is a prerelease candidate; Plan 11 full dogfooding qualification (Gate 0, Lanes B1–B3, Stage C GPU/Visual, Stage D SH-Interactive and Stage 1.5 SH-Orchestrated) and owner approval are pending. See the changelog for complete notes and known limits.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.8)</summary>
+
 ## What's new in 0.9.8
 
 - **Execution loops & auto-selector (WP-9801):** `direct`, `micro_step` and `deep_refactor` loops, deterministic `execution_mode="auto"` selection with visible rationale, explicit `--loop` / `/loop` / GUI overrides, and a 4B edit-safety ratchet with dry-run/auto-fit messaging.
@@ -79,9 +94,6 @@ owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 - **Prerelease status:** This is a prerelease candidate; Plan 11 dogfooding qualification and owner approval are pending. See the changelog for complete notes and known limits.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.7)</summary>
 
 ## What's new in 0.9.7
 

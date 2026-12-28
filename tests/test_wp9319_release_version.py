@@ -1,15 +1,15 @@
 """WP-9319: focused release-version and release-metadata guards.
 
 Complements the generic drift guards (test_release_hygiene.py,
-test_doc_sync.py) with the canonical v0.9.8 candidate expectations:
+test_doc_sync.py) with the canonical v0.9.9 candidate expectations:
 
 * the two-file version contract agrees on the release version;
-* CHANGELOG.md carries the dated v0.9.8 prerelease heading, names the
-  v0.9.8 work packages and states the pending qualification explicitly (no
+* CHANGELOG.md carries the dated v0.9.9 prerelease heading, names the
+  v0.9.9 work packages and states the pending qualification explicitly (no
   false final-release claims inside the candidate section);
-* README.md / README.es.md carry the matching 0.9.8 "What's new" sections,
-  keep the previous-release details range in sync, and preserve the v0.9.7
-  and v0.9.6 history sections;
+* README.md / README.es.md carry the matching 0.9.9 "What's new" sections,
+  keep the previous-release details range in sync, and preserve the v0.9.8
+  and v0.9.7 history sections;
 * the offline-shell service worker cache version tracks the package version.
 
 Hermetic: only repository file reads.
@@ -27,9 +27,9 @@ from pedacito import __version__  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
-RELEASE_VERSION = "0.9.8"
-RELEASE_TAG = "v0.9.8"
-RELEASE_DATE = "2026-12-27"
+RELEASE_VERSION = "0.9.9"
+RELEASE_TAG = "v0.9.9"
+RELEASE_DATE = "2026-12-28"
 
 
 def _read(rel: str) -> str:
@@ -57,25 +57,25 @@ def test_two_file_version_contract_is_the_release_version():
     assert __version__ == RELEASE_VERSION
 
 
-def test_changelog_v098_heading_is_dated_and_marked_prerelease():
+def test_changelog_v099_heading_is_dated_and_marked_prerelease():
     changelog = _read("CHANGELOG.md")
     heading = re.search(
         rf"^## {re.escape(RELEASE_TAG)} — {RELEASE_DATE} \(Prerelease\)$",
         changelog, re.M)
     assert heading, (
-        "CHANGELOG.md needs the exact '## v0.9.8 — 2026-12-27 (Prerelease)' "
+        "CHANGELOG.md needs the exact '## v0.9.9 — 2026-12-28 (Prerelease)' "
         "heading for the candidate.")
 
 
-def test_changelog_v098_states_the_pending_qualification():
+def test_changelog_v099_states_the_pending_qualification():
     section = _changelog_section(RELEASE_VERSION)
-    # The v0.9.8 work packages and qualification surfaces are named
+    # The v0.9.9 work packages and qualification surfaces are named
     # explicitly, never faked as delivered: Plan 11 dogfooding qualification
     # and owner approval remain pending.
-    for required in ("WP-9800", "WP-9801", "WP-9802", "WP-9803",
-                     "WP-9804", "WP-9805", "WP-9806", "Gate 0",
-                     "SH-Interactive", "prerelease candidate", "pending"):
-        assert required in section, f"v0.9.8 section is missing {required!r}"
+    for required in ("WP-9900", "WP-9901", "WP-9902", "WP-9904",
+                     "WP-9906", "Gate 0", "SH-Interactive",
+                     "SH-Orchestrated", "prerelease candidate", "pending"):
+        assert required in section, f"v0.9.9 section is missing {required!r}"
     # The candidate section frames itself as prerelease and makes no
     # final-release or publication claims.
     assert "prerelease candidate" in section
@@ -86,16 +86,16 @@ def test_changelog_v098_states_the_pending_qualification():
 def test_readme_whats_new_sections_track_the_release():
     en = _read("README.md")
     es = _read("README.es.md")
+    assert "## What's new in 0.9.9" in en
+    assert "## Novedades en 0.9.9" in es
+    # The previous-release details range covers everything up to v0.9.8.
+    assert "<summary>Previous releases (v0.3.0 – v0.9.8)</summary>" in en
+    assert "<summary>Versiones anteriores (v0.3.0 – v0.9.8)</summary>" in es
+    # The v0.9.8 and v0.9.7 history sections are preserved (inside details).
     assert "## What's new in 0.9.8" in en
     assert "## Novedades en 0.9.8" in es
-    # The previous-release details range covers everything up to v0.9.7.
-    assert "<summary>Previous releases (v0.3.0 – v0.9.7)</summary>" in en
-    assert "<summary>Versiones anteriores (v0.3.0 – v0.9.7)</summary>" in es
-    # The v0.9.7 and v0.9.6 history sections are preserved (inside details).
     assert "## What's new in 0.9.7" in en
     assert "## Novedades en 0.9.7" in es
-    assert "## What's new in 0.9.6" in en
-    assert "## Novedades en 0.9.6" in es
 
 
 def test_service_worker_cache_version_tracks_the_release():

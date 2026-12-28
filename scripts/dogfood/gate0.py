@@ -989,6 +989,11 @@ class LoopbackMock:
                             "time": time.time(),
                         })
                     reply = parent._reply_text(body)
+                    try:
+                        if "GATE0_LIVE_TEL" in json.dumps(body):
+                            time.sleep(2.0)
+                    except Exception:
+                        pass
                     if body.get("stream"):
                         self._sse(reply, model, body)
                         return
@@ -1803,21 +1808,42 @@ class Gate0Runner:
         return bool(self.browser.eval(
             "!!document.querySelector('.settings-modal')"))
 
-    def _open_settings(self, tab: str = "discovery") -> None:
+    def _open_essential_settings(self) -> None:
+        """Open Settings on the default Essential view (WP-9900B)."""
         if self._settings_open():
-            # If the modal exists but has no tabs yet (still loading), wait.
-            try:
-                self.browser.wait(
-                    "!!document.querySelector('.settings-modal [data-stab=\"discovery\"]')",
-                    timeout=3, desc="settings tabs")
-            except GateFailure:
+            if not self.browser.eval(
+                    "!!document.querySelector('#settingsEssential, "
+                    "#essentialModelsRates, [data-stab=\"essential\"]')"):
                 self._close_settings()
         for attempt in range(3):
             if not self._settings_open():
                 self.browser.click("#settingsBtn")
             try:
                 self.browser.wait(
-                    "!!document.querySelector('.settings-modal [data-stab=\"discovery\"]')",
+                    "!!document.querySelector('#settingsEssential, "
+                    "#essentialModelsRates, [data-stab=\"essential\"]')",
+                    timeout=5 if attempt < 2 else 10,
+                    desc="settings essential view loaded")
+                return
+            except GateFailure:
+                if self._settings_open():
+                    self._close_settings()
+                if attempt == 2:
+                    raise
+                time.sleep(0.4)
+
+    def _open_settings(self, tab: str = "discovery") -> None:
+        if self._settings_open():
+            if not self.browser.eval(
+                    "!!document.querySelector('.settings-modal [data-stab=\"essential\"], "
+                    ".settings-modal [data-stab=\"discovery\"]')"):
+                self._close_settings()
+        for attempt in range(3):
+            if not self._settings_open():
+                self.browser.click("#settingsBtn")
+            try:
+                self.browser.wait(
+                    "!!document.querySelector('.settings-modal')",
                     timeout=5 if attempt < 2 else 10,
                     desc="settings modal loaded")
                 break
@@ -1833,6 +1859,23 @@ class Gate0Runner:
                     raise GateFailure(
                         f"settings modal did not open after 3 attempts: {diag}")
                 time.sleep(0.4)
+        if tab not in ("essential", "raw"):
+            # WP-9900B: advanced tabs are hidden until Show Advanced Settings.
+            tab_sel = json.dumps(f'.settings-modal [data-stab="{tab}"]')
+            if not self.browser.eval(
+                    f"!!document.querySelector({tab_sel})"):
+                toggle = self.browser.eval(
+                    "!!document.querySelector('#settingsShowAdvanced')")
+                if toggle:
+                    on = self.browser.eval(
+                        "(document.querySelector('#settingsShowAdvanced')||{})"
+                        ".getAttribute('aria-checked') === 'true'")
+                    if not on:
+                        self.browser.click("#settingsShowAdvanced")
+                        time.sleep(0.15)
+                self.browser.wait(
+                    f"!!document.querySelector({tab_sel})",
+                    timeout=8, desc=f"settings advanced tab {tab}")
         self.browser.click(f'[data-stab="{tab}"]')
         time.sleep(0.12)
 
@@ -2176,31 +2219,21 @@ class Gate0Runner:
                 raise GateFailure("model_policy_mode select not found in All settings")
             if sel_info.get("noEmpty"):
                 raise GateFailure(f"no '(none)' option: {sel_info}")
-            # Select the empty option with a real click + keyboard.
+            # Focus the select, then select the empty "(none)" option via the
+            # native DOM value setter + real change event.  Do NOT press
+            # Escape here: when a native dropdown did not open, Escape bubbles
+            # to the Settings modal and closes it, losing #savePending.
             self.browser._mouse_click(float(sel_info["x"]), float(sel_info["y"]))
             time.sleep(0.08)
-            self.browser.key("Escape")
-            self.browser.key("Home")
-            self.browser.key("Enter")
-            time.sleep(0.1)
-            # Read control value; if keyboard did not select, use native DOM
-            # setter + real change event, then save.
-            val = self.browser.eval("""(() => {
+            self.browser.eval("""(() => {
               const rows = Array.from(document.querySelectorAll('.settings-modal .set-row'));
               const row = rows.find(r => (r.innerText||'').includes('model_policy_mode'));
               const sel = row && row.querySelector('select');
-              return sel ? sel.value : null;
+              if (!sel) return;
+              sel.focus(); sel.value = '';
+              sel.dispatchEvent(new Event('change', {bubbles:true}));
             })()""")
-            if val != "":
-                self.browser.eval("""(() => {
-                  const rows = Array.from(document.querySelectorAll('.settings-modal .set-row'));
-                  const row = rows.find(r => (r.innerText||'').includes('model_policy_mode'));
-                  const sel = row && row.querySelector('select');
-                  if (!sel) return;
-                  sel.focus(); sel.value = '';
-                  sel.dispatchEvent(new Event('change', {bubbles:true}));
-                })()""")
-                time.sleep(0.1)
+            time.sleep(0.1)
             self.browser.click("#savePending")
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -2371,6 +2404,79 @@ class Gate0Runner:
                     f"{st.get('job')} error={st.get('error')!r}")
             self._wait_job_idle(timeout=min(120.0, self._remaining()),
                                 desc="prompt job idle")
+
+    def _send_prompt_with_live_sample(self, text: str, *,
+                                      timeout: float = 40.0
+                                      ) -> tuple[dict, dict | None]:
+        """Send a prompt and sample live telemetry DOM/state while running."""
+        before = self._state()
+        before_len = len(before.get("messages") or [])
+        before_error = str(before.get("error") or "")
+        self._type_prompt(text)
+        self.browser.click("#sendBtn")
+        deadline = time.monotonic() + min(timeout, self._remaining())
+        sample: dict | None = None
+        last_running: dict | None = None
+        retried = False
+        while time.monotonic() < deadline:
+            st = self._state()
+            lt = st.get("live_telemetry") if isinstance(st, dict) else None
+            if isinstance(lt, dict) and lt.get("running"):
+                tokens = lt.get("tokens") or {}
+                tok_total = 0
+                if isinstance(tokens, dict):
+                    try:
+                        tok_total = int(tokens.get("total") or 0) or (
+                            int(tokens.get("input") or 0)
+                            + int(tokens.get("output") or 0))
+                    except (TypeError, ValueError):
+                        tok_total = 0
+                try:
+                    cost = float(lt.get("inclusive_cost_usd")
+                                 or lt.get("cost_usd") or 0.0)
+                except (TypeError, ValueError):
+                    cost = 0.0
+                if tok_total > 0:
+                    dom = self.browser.eval("""(() => {
+                      const el = document.querySelector('#liveUsageLine')
+                        || document.querySelector('#liveTelemetryStrip');
+                      if (!el) return null;
+                      return {
+                        running: el.getAttribute('data-live-running'),
+                        tokens: el.getAttribute('data-live-tokens'),
+                        cost: el.getAttribute('data-live-cost'),
+                        text: (el.innerText || '').slice(0, 240),
+                      };
+                    })()""")
+                    last_running = {
+                        "tokens": tok_total, "cost_usd": cost,
+                        "inclusive_cost_usd": float(
+                            lt.get("inclusive_cost_usd") or cost),
+                        "running": True, "dom": dom}
+                    if (isinstance(dom, dict)
+                            and "$" in str(dom.get("text") or "")):
+                        sample = last_running
+            job = st.get("job")
+            if not job:
+                new_msgs = len(st.get("messages") or []) > before_len
+                cur_error = str(st.get("error") or "")
+                if new_msgs or (cur_error and cur_error != before_error):
+                    if sample is None:
+                        # Keep the last running snapshot (even without a
+                        # painted DOM strip) so failures stay diagnostic;
+                        # it is never promoted to a mid-run PASS unless the
+                        # live DOM strip itself was observed.
+                        sample = last_running
+                    return st, sample
+                if (not retried and time.monotonic() > deadline - 25.0):
+                    btn = str(self.browser.eval(
+                        "((document.querySelector('#sendBtn')||{}).innerText||'')"
+                    ) or "").strip().lower()
+                    if "stop" not in btn and "detener" not in btn:
+                        retried = True
+                        self.browser.click("#sendBtn")
+            time.sleep(0.1)
+        raise GateFailure("live telemetry prompt did not finish/dispatch")
 
     def _handle_permission_if_any(self, *, click: bool = True,
                                  timeout: float = 6.0) -> dict | None:
@@ -2626,6 +2732,69 @@ class Gate0Runner:
                 f"{self._cfg_val(data, 'model_policy_mode')!r}")
         self.profile_first = prof
 
+        # WP-9900A: default 2-intent composer (Build / Edit default,
+        # Plan / Ask read-only) with collapsible Power Options drawer.
+        # Run after the first-run wizard closes so real clicks reach the
+        # composer rather than the auto-opened settings overlay.
+        if self._settings_open():
+            self._close_settings()
+        try:
+            intent = b.eval("""(() => ({
+              bar: !!document.querySelector('#intentBar'),
+              buildOn: !!document.querySelector('#intentBuild.on'),
+              build: (document.querySelector('#intentBuild')||{}).innerText || '',
+              plan: (document.querySelector('#intentPlan')||{}).innerText || '',
+              power: !!document.querySelector('#powerOptions'),
+            }))()""") or {}
+            if not (intent.get("bar") and intent.get("buildOn")
+                    and "build" in str(intent.get("build")).lower()
+                    and "plan" in str(intent.get("plan")).lower()
+                    and intent.get("power")):
+                raise GateFailure(
+                    f"default 2-intent composer missing: {intent}")
+            b.click("#intentPlan")
+            b.wait("!!document.querySelector('#intentPlan.on')", timeout=5,
+                   desc="Plan / Ask intent selected")
+            b.click("#intentBuild")
+            b.wait("!!document.querySelector('#intentBuild.on')", timeout=5,
+                   desc="Build / Edit intent selected")
+        except GateFailure as exc:
+            raise GateFailure(f"2-intent composer check failed: {exc.detail}")
+
+        # WP-9900B: default Settings is the four-section Essential view with
+        # a single Show Advanced Settings toggle preserving every power key.
+        self._open_essential_settings()
+        ess = b.eval("""(() => ({
+          sections: ['essentialModelsRates','essentialCapabilityPreset',
+                     'essentialSpendLimit','essentialLanguageTheme']
+            .map(id => !!document.getElementById(id)),
+          toggle: !!document.querySelector('#settingsShowAdvanced'),
+          toggleOn: (document.querySelector('#settingsShowAdvanced')||{})
+            .getAttribute('aria-checked'),
+        }))()""") or {}
+        if not (all(ess.get("sections") or []) and ess.get("toggle")
+                and ess.get("toggleOn") == "false"):
+            raise GateFailure(f"Essential Settings view wrong: {ess}")
+        # Show Advanced Settings toggle exposes every advanced tab and
+        # round-trips back to the calm Essential view with all keys kept.
+        b.click("#settingsShowAdvanced")
+        b.wait("(document.querySelector('#settingsShowAdvanced')||{})"
+               ".getAttribute('aria-checked') === 'true'", timeout=8,
+               desc="advanced settings shown")
+        adv_tabs = b.eval("""Array.from(document.querySelectorAll(
+          '.modal.settings-modal .stabs button')).map(x =>
+          x.getAttribute('data-stab'))""") or []
+        if not all(t in adv_tabs for t in ("essential", "discovery",
+                                           "profiles", "all", "autotune",
+                                           "raw")):
+            raise GateFailure(
+                f"Show Advanced Settings missing granular tabs: {adv_tabs}")
+        b.click("#settingsShowAdvanced")
+        b.wait("(document.querySelector('#settingsShowAdvanced')||{})"
+               ".getAttribute('aria-checked') === 'false'", timeout=8,
+               desc="advanced settings hidden")
+        b.wait("!!document.getElementById('essentialCapabilityPreset')",
+               timeout=8, desc="essential sections preserved after toggle")
         # Curious new user Settings pass: Auto-Tune preview.
         self._open_settings("discovery")
         b.click('[data-stab="autotune"]')
@@ -2679,6 +2848,26 @@ class Gate0Runner:
         rows = self._scan_rows()
         if not any(TEXT_MODEL_2 in r["text"] for r in rows):
             raise GateFailure(f"scanned table missing {TEXT_MODEL_2}: {rows}")
+        # WP-9900A onboarding copy: installed local rows say "Already
+        # installed locally" (never a misleading download size) and show a
+        # VRAM/RAM fit badge.
+        mock_rows = [r for r in rows
+                     if (TEXT_MODEL_1 in r["text"] or TEXT_MODEL_2 in r["text"])]
+        if not any("already installed locally" in r["text"].lower()
+                   for r in mock_rows):
+            raise GateFailure(
+                "scan table lacks 'Already installed locally' copy for "
+                f"installed local models: {[r['text'][:160] for r in mock_rows]}")
+        fit_words = ("fits vram", "tight", "too large for vram")
+        if not any(any(w in r["text"].lower() for w in fit_words)
+                   for r in mock_rows):
+            raise GateFailure(
+                "scan table lacks VRAM/RAM fit badge: "
+                f"{[r['text'][:160] for r in mock_rows]}")
+        if any("download ~" in r["text"].lower() for r in mock_rows):
+            raise GateFailure(
+                "scan table shows misleading download copy for installed "
+                f"models: {[r['text'][:160] for r in mock_rows]}")
         self._select_mock_scan_rows([TEXT_MODEL_2])
         # Keep current default checked (radio name importdefault).
         keep = b.eval("""(() => {
@@ -3067,11 +3256,25 @@ class Gate0Runner:
                 "intentional failure control did not surface full backend "
                 "error in GUI chat")
         row = self._find_row(self.profile_image, ".settings-modal .prow")
-        # Ensure settings closed then reopen fresh to read failure card.
-        if not row.get("found"):
-            self._open_settings("discovery")
-            time.sleep(0.2)
-            row = self._find_row(self.profile_image, ".settings-modal .prow")
+        # The profile card may briefly show the pre-failure snapshot while the
+        # browser's status poll settles; force a close/reopen + refresh retry.
+        if not row.get("found") or IMAGE_FAIL_MARKER not in row.get("text", ""):
+            deadline_card = time.monotonic() + min(10.0, self._remaining())
+            while time.monotonic() < deadline_card:
+                if self._settings_open():
+                    self._close_settings()
+                try:
+                    b.eval("window.PDC && PDC.refreshState && PDC.refreshState()")
+                except Exception:
+                    pass
+                time.sleep(0.35)
+                self._open_settings("discovery")
+                time.sleep(0.25)
+                row = self._find_row(self.profile_image,
+                                     ".settings-modal .prow")
+                if row.get("found") and IMAGE_FAIL_MARKER in row.get("text", ""):
+                    break
+                time.sleep(0.25)
         if not row.get("found") or IMAGE_FAIL_MARKER not in row.get("text", ""):
             raise GateFailure(
                 "intentional failure control did not surface full backend "
@@ -3512,9 +3715,22 @@ class Gate0Runner:
         before_base = self._state()
         before_base_len = len(before_base.get("messages") or [])
         before_base_error = str(before_base.get("error") or "")
-        self._send_prompt("What does hello.py do? GATE0_REPLY_TOKEN=stall_base",
-                          wait_done=True)
-        base_state = self._state()
+        # WP-9902A: sample the additive live telemetry contract while this run
+        # is active (GATE0_LIVE_TEL makes the mock delay each call slightly).
+        base_state, live_sample = self._send_prompt_with_live_sample(
+            "What does hello.py do? GATE0_LIVE_TEL "
+            "GATE0_REPLY_TOKEN=stall_base")
+        live_dom = (live_sample or {}).get("dom") if isinstance(
+            live_sample, dict) else None
+        if (not isinstance(live_sample, dict)
+                or int(live_sample.get("tokens") or 0) <= 0
+                or float(live_sample.get("cost_usd") or 0.0) < 0.0
+                or not isinstance(live_dom, dict)
+                or not str(live_dom.get("text") or "").strip()
+                or "$" not in str(live_dom.get("text") or "")):
+            raise GateFailure(
+                "live mid-run GUI telemetry did not show non-zero running "
+                f"tokens and a $USD DOM strip: {live_sample!r}")
         base_new = (base_state.get("messages") or [])[before_base_len:]
         if not base_new:
             self._fail(
@@ -3723,6 +3939,40 @@ class Gate0Runner:
                     recs.append(json.loads(line))
                 except Exception:
                     continue
+        # WP-9902A: local events/*.jsonl preserve literal paths while still
+        # scrubbing secret canaries (shareable debug-report masks both).
+        # Inspect decoded string values (not JSON-encoded escapes) so a
+        # legitimate redacted secret (`api_key=[REDACTED]`) is never mistaken
+        # for a `[REDACTED]` path corruption.
+        def _event_strings(obj: Any) -> list[str]:
+            if isinstance(obj, str):
+                return [obj]
+            if isinstance(obj, dict):
+                out: list[str] = []
+                for k, v in obj.items():
+                    out.append(str(k))
+                    out.extend(_event_strings(v))
+                return out
+            if isinstance(obj, (list, tuple)):
+                out = []
+                for item in obj:
+                    out.extend(_event_strings(item))
+                return out
+            return []
+
+        ev_blob = "\n".join(
+            s for r in recs for s in _event_strings(r))
+        if SECRET_CANARY in ev_blob:
+            raise GateFailure("local events/*.jsonl leaked secret canary")
+        import re as _re
+        path_corrupt = _re.search(
+            r"(?:\[REDACTED\]\s*[/\\]|[/\\]\s*\[REDACTED\]|"
+            r"\b(?:cat|ls|cd|rm|mv|cp|git\s+-C)\b[^\"\n]{0,80}\[REDACTED\])",
+            ev_blob)
+        if path_corrupt:
+            raise GateFailure(
+                "local events/*.jsonl has [REDACTED] path corruption: "
+                f"{path_corrupt.group(0)[:160]!r}")
         starts = [r for r in recs if r.get("kind") == "run_start"]
         finishes = [r for r in recs if r.get("kind") == "finish"]
         if not starts:
@@ -3749,6 +3999,10 @@ class Gate0Runner:
         return (
             f"permission_wait={elapsed_wait:.1f}s false_stall=0 "
             f"run_pairs={len(starts)} turns={len(rows)} "
+            f"live_tokens={int(live_sample.get('tokens') or 0)} "
+            f"live_usd={float(live_sample.get('cost_usd') or 0.0):.4f} "
+            f"live_dom_usd={'$' in str(live_dom.get('text') or '')} "
+            "events_local_paths_preserved=true "
             "path_preserved=true secret_redacted=true debug_report_redacted=true")
 
     # ---- G0.5 helpers
@@ -4163,6 +4417,12 @@ class Gate0Runner:
         except GateFailure:
             pass
         b.key("Escape")
+        # Close the expanded Sessions sidebar so the composer/mode pill is
+        # reachable for the real edit phase below.
+        if b.eval("!!(window.PDC && PDC.S && PDC.S.ui && PDC.S.ui.sessionsOpen)"):
+            b.click("#sessionsToggle")
+            b.wait("!document.querySelector('#sessionSide')", timeout=10,
+                   desc="sessions sidebar closed")
 
         # Real multi-step edit + diff review + targeted pytest + Undo/Restore.
         todo_path = clone / "pedacito" / "todo.py"

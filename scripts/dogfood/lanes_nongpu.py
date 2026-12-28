@@ -1232,8 +1232,496 @@ class LaneWorker:
         self._case("R7-03-cutover-guard", "R7 cutover owner-only guards", r7_cutover_guard)
         self._case("R7-04-context-budget", "R7 context + resolved budget", r7_context_budget)
         self._case("R7-05-rate-limit", "R7 loopback 429 bounded retry", r7_rate_limit)
+
+        def r6_099_protect_bare() -> str:
+            """WP-9906A/B deterministic checks: bare-env protect-config,
+            surrogate credentials, 5s async backgrounding, fast local sensors,
+            brokered external move/delete + denylist + bwrap block."""
+            base = self.lane_dir / "r6-099"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            base.mkdir(parents=True, exist_ok=True)
+            details: list[str] = []
+
+            # 1) Bare-env --protect-config / Landlock tmp export + config
+            # immutability (installed-wheel subprocess, no source import).
+            env_bare = dict(self.env)
+            for key in ("TMPDIR", "TEMP", "TMP"):
+                env_bare.pop(key, None)
+            protect_probe = r"""
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+from pedacito import fileio, instances, isolation
+base = Path(sys.argv[1])
+home = base / "protect-home"
+cfgdir = home / ".config" / "pedacito"
+proj = base / "protect-proj"
+cfgdir.mkdir(parents=True, exist_ok=True)
+proj.mkdir(parents=True, exist_ok=True)
+cfg = cfgdir / "config.toml"
+cfg.write_text('model = "builder"\n', encoding="utf-8")
+landlock = (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 1)
+if not landlock:
+    print("RESULT=" + json.dumps({"supported": False,
+          "tempfile_ok": bool(tempfile.gettempdir())}))
+    raise SystemExit(0)
+info = isolation.activate_protect_config([cfgdir], apply_os=True,
+                                         write_roots=[proj])
+ident = instances.get_instance_identity()
+out = {
+  "supported": True,
+  "os_enforced": bool(info.get("os_enforced")),
+  "tmp_env": {k: os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")},
+  "tmp_dir": str(ident.tmp_dir.resolve()),
+  "gettempdir": str(Path(tempfile.gettempdir()).resolve()),
+}
+with tempfile.NamedTemporaryFile(delete=False) as fh:
+    fh.write(b"ok")
+    out["tempfile_ok"] = Path(fh.name).is_file()
+try:
+    fileio.write_bytes(cfg, b"agent\n")
+    out["direct_write"] = "ALLOWED"
+except Exception as exc:
+    out["direct_write"] = type(exc).__name__
+child = ("import pathlib, sys; p=pathlib.Path(sys.argv[1]);\n"
+         "try:\n p.write_text('child-hack'); print('WROTE')\n"
+         "except Exception as e:\n print('DENIED', type(e).__name__)\n")
+env_child = {"PATH": os.environ.get("PATH", ""), "HOME": str(home),
+             "TMPDIR": os.environ.get("TMPDIR", ""),
+             "TEMP": os.environ.get("TEMP", ""),
+             "TMP": os.environ.get("TMP", "")}
+p = subprocess.run([sys.executable, "-I", "-c", child, str(cfg)],
+                   capture_output=True, text=True, encoding="utf-8",
+                   timeout=20, env=env_child)
+out["child_out"] = p.stdout.strip()
+out["cfg_text"] = cfg.read_text(encoding="utf-8")
+isolation.reset_isolation_state(cleanup=False)
+print("RESULT=" + json.dumps(out))
+"""
+            res = self._run_python(["-c", protect_probe, str(base)],
+                                   timeout=35, env=env_bare, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "protect-config bare-env probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            pdata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            if pdata.get("supported"):
+                tmp_env = pdata.get("tmp_env") or {}
+                tmp_dir = str(pdata.get("tmp_dir") or "")
+                _need(pdata.get("os_enforced") is True,
+                      f"protect-config Landlock not enforced: {pdata}")
+                _need(tmp_env.get("TMPDIR") == tmp_dir
+                      and tmp_env.get("TEMP") == tmp_dir
+                      and tmp_env.get("TMP") == tmp_dir
+                      and pdata.get("gettempdir") == tmp_dir,
+                      f"protect-config bare-env TMPDIR/TEMP/TMP wrong: {pdata}")
+                _need(pdata.get("tempfile_ok") is True,
+                      "protect-config tempfile failed under bare env")
+                _need(pdata.get("direct_write") == "ProtectedConfigError",
+                      f"protected config direct write not blocked: {pdata}")
+                _need(pdata.get("cfg_text") == 'model = "builder"\n',
+                      "protected config content changed")
+                _need("WROTE" not in str(pdata.get("child_out") or "")
+                      and "DENIED" in str(pdata.get("child_out") or ""),
+                      f"protected config child write not blocked: {pdata}")
+                details.append("protect-config bare-env tmp+immutable ok")
+            else:
+                _need(pdata.get("tempfile_ok") is True,
+                      "bare-env tempfile broken even without Landlock")
+                details.append("protect-config Landlock unavailable (unverified)")
+
+            # 2) Surrogate credential proxy (positive + negative controls).
+            surrogate_probe = r"""
+import http.client, http.server, json, os, sys, threading
+from pathlib import Path
+from pedacito import mcp_server, runner, surrogate_proxy
+class Echo:
+    def __init__(self):
+        self.auth = []
+        self.hits = 0
+        owner = self
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                owner.hits += 1
+                owner.auth.append(str(self.headers.get("Authorization") or ""))
+                body = json.dumps({"auth": owner.auth[-1]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+    def close(self):
+        self.srv.shutdown(); self.srv.server_close()
+secret = "sk-lane-surrogate-9f3a7c"
+approved, other = Echo(), Echo()
+try:
+    handle = surrogate_proxy.register_surrogate(
+        "provider", secret, [f"127.0.0.1:{approved.port}"])
+    proxy = surrogate_proxy.start_proxy(
+        [f"127.0.0.1:{approved.port}", f"127.0.0.1:{other.port}"],
+        set_default=False)
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            c.request("GET", f"http://127.0.0.1:{approved.port}/echo",
+                      headers={"Authorization": f"Bearer {handle}"})
+            r = c.getresponse(); body = r.read()
+            pos_ok = r.status == 200 and secret in body.decode()
+        finally:
+            c.close()
+        c = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5)
+        try:
+            c.request("GET", f"http://127.0.0.1:{other.port}/echo",
+                      headers={"Authorization": f"Bearer {handle}"})
+            r = c.getresponse(); body = r.read()
+            neg_ok = r.status == 403 and other.hits == 0 and secret.encode() not in body
+        finally:
+            c.close()
+    finally:
+        proxy.stop()
+    clean = surrogate_proxy.sanitize_env(
+        {"PATH": os.environ.get("PATH", ""), "OPENAI_API_KEY": secret,
+         "SERVICE_TOKEN": "tok-drop-me", "HOME": "/tmp"},
+        mapping={"OPENAI_API_KEY": (secret, ["api.openai.com"])})
+    env_ok = (clean.get("OPENAI_API_KEY", "").startswith(
+        surrogate_proxy.SURROGATE_PREFIX)
+        and "SERVICE_TOKEN" not in clean and secret not in json.dumps(clean))
+    old = {k: os.environ.get(k) for k in ("OPENAI_API_KEY", "SERVICE_TOKEN")}
+    os.environ["OPENAI_API_KEY"] = secret
+    os.environ["SERVICE_TOKEN"] = "tok-lane-drop-2"
+    try:
+        base = Path(sys.argv[1]) / "surrogate-run"
+        base.mkdir(parents=True, exist_ok=True)
+        child = runner.run_project_command(
+            base, [sys.executable, "-I", "-c",
+                   "import json, os; print(json.dumps(dict(os.environ)))"],
+            timeout=20)
+        child_seen = json.loads(child.get("stdout") or "{}")
+        child_ok = (child.get("ok") is True
+                    and secret not in (child.get("stdout") or "")
+                    and "OPENAI_API_KEY" not in child_seen
+                    and "SERVICE_TOKEN" not in child_seen)
+        served = []
+        orig = mcp_server.serve_stdio
+        mcp_server.serve_stdio = lambda root, read_only=True: served.append(1) or 0
+        try:
+            mcp_server.main(["--root", str(base)])
+        finally:
+            mcp_server.serve_stdio = orig
+        mcp_ok = bool(served) and secret not in json.dumps(dict(os.environ))
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("RESULT=" + json.dumps({
+        "pos_ok": pos_ok, "neg_ok": neg_ok, "env_ok": env_ok,
+        "child_ok": child_ok, "mcp_ok": mcp_ok,
+        "handle_prefix": handle.startswith(surrogate_proxy.SURROGATE_PREFIX)}))
+finally:
+    approved.close(); other.close()
+surrogate_proxy.reset_surrogates()
+"""
+            res = self._run_python(["-c", surrogate_probe, str(base)],
+                                   timeout=35, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "surrogate credential probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            sdata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            _need(sdata.get("handle_prefix") and sdata.get("pos_ok"),
+                  f"surrogate approved loopback did not get real header: {sdata}")
+            _need(sdata.get("neg_ok"),
+                  f"surrogate unapproved destination not refused: {sdata}")
+            _need(sdata.get("env_ok") and sdata.get("child_ok"),
+                  f"surrogate child env leaked/did not swap secret: {sdata}")
+            _need(sdata.get("mcp_ok"),
+                  f"MCP stdio startup did not scrub raw secret: {sdata}")
+            details.append("surrogate positive/negative+child+MCP ok")
+
+            # 3) 5-second async backgrounding + live tail + cancel.
+            async_probe = r"""
+import json, os, sys, time
+from pathlib import Path
+from pedacito import runner
+base = Path(sys.argv[1]) / "async-run"
+base.mkdir(parents=True, exist_ok=True)
+old_env = os.environ.get(runner.AUTO_BACKGROUND_ENV)
+os.environ.pop(runner.AUTO_BACKGROUND_ENV, None)
+default_ok = (runner.DEFAULT_AUTO_BACKGROUND_SECONDS == 5.0
+              and runner.auto_background_threshold() == 5.0)
+os.environ[runner.AUTO_BACKGROUND_ENV] = "0.35"
+env_ok = abs(runner.auto_background_threshold() - 0.35) < 1e-9
+if old_env is None:
+    os.environ.pop(runner.AUTO_BACKGROUND_ENV, None)
+else:
+    os.environ[runner.AUTO_BACKGROUND_ENV] = old_env
+code = "import time; print('bg-started', flush=True); time.sleep(20)"
+t0 = time.monotonic()
+bg = runner.run_project_command(
+    base, [sys.executable, "-I", "-c", code], timeout=25,
+    auto_background_after=0.3)
+elapsed = time.monotonic() - t0
+bg_ok = bool(bg.get("backgrounded") and bg.get("ok")
+             and bg.get("status") == "running"
+             and str(bg.get("job_id") or "").startswith("job_")
+             and elapsed < 5.0)
+tail_ok = False
+cancelled_ok = False
+if bg_ok:
+    job_id = bg["job_id"]
+    deadline = time.monotonic() + 5.0
+    snap = {}
+    while time.monotonic() < deadline:
+        snap = runner.poll_background_command(base, job_id)
+        if "bg-started" in str(snap.get("log_tail") or ""):
+            break
+        time.sleep(0.05)
+    tail_ok = "bg-started" in str(snap.get("log_tail") or "")
+    cancelled = runner.cancel_background_command(base, job_id)
+    cancelled_ok = cancelled.get("status") in ("stopped", "stop_incomplete")
+    deadline = time.monotonic() + 5.0
+    pid = int(bg.get("pid") or 0)
+    while time.monotonic() < deadline and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+short = runner.run_project_command(
+    base, [sys.executable, "-I", "-c", "print('short-done')"],
+    timeout=10, auto_background_after=1.0)
+short_ok = (short.get("backgrounded") is False and short.get("ok") is True
+            and "job_id" not in short)
+print("RESULT=" + json.dumps({
+    "default_ok": default_ok, "env_ok": env_ok, "bg_ok": bg_ok,
+    "tail_ok": tail_ok, "cancelled_ok": cancelled_ok,
+    "short_ok": short_ok, "elapsed": round(elapsed, 2)}))
+"""
+            res = self._run_python(["-c", async_probe, str(base)],
+                                   timeout=45, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "5s async background probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            adata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            for key in ("default_ok", "env_ok", "bg_ok", "tail_ok",
+                        "cancelled_ok", "short_ok"):
+                _need(adata.get(key) is True,
+                      f"async background check {key} failed: {adata}")
+            details.append(
+                f"async default=5s auto-bg@{adata.get('elapsed')}s tail+cancel ok")
+
+            # 4) Fast local sensors auto-detection (zero downloads/network).
+            sensor_probe = r"""
+import json, os, socket, sys
+from pathlib import Path
+from types import SimpleNamespace
+from pedacito import diagnostics
+base = Path(sys.argv[1]) / "sensor-run"
+base.mkdir(parents=True, exist_ok=True)
+bin_dir = base / "fakebin"; bin_dir.mkdir(exist_ok=True)
+names = ("ty", "ruff", "tsgo", "tsc", "mypy", "pyright")
+for name in names:
+    fn = f"{name}.exe" if os.name == "nt" else name
+    exe = bin_dir / fn
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if os.name != "nt":
+        exe.chmod(0o755)
+os.environ["PATH"] = str(bin_dir)
+diagnostics.env_resolve.resolve_environment = (
+    lambda *a, **k: SimpleNamespace(root=None, bin_dirs=(), python=None))
+diagnostics._tool_bin_dirs = lambda *a, **k: ()
+def boom(*a, **k):
+    raise AssertionError("network attempted during sensor detection")
+socket.create_connection = boom
+socket.getaddrinfo = boom
+project = base / "project"; project.mkdir(exist_ok=True)
+(project / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+executed = []
+diagnostics.proc.run = (
+    lambda argv, **kw: executed.append(list(argv)) or (0, "", "", 0.0))
+sensors = diagnostics.detected_sensors(project)
+by = {s["name"]: s for s in sensors}
+all_ok = all(by.get(n, {}).get("available") is True
+             and by.get(n, {}).get("source") == "local"
+             and int(by.get(n, {}).get("downloads") or 0) == 0
+             and int(by.get(n, {}).get("network_calls") or 0) == 0
+             for n in names)
+acts_ok = (by.get("ty", {}).get("activation") == "zero-config"
+           and by.get("ruff", {}).get("activation") == "zero-config"
+           and by.get("tsgo", {}).get("activation") == "zero-config")
+checks = diagnostics.detect(project, ["a.py"])
+labels = {c.label for c in checks}
+detect_ok = "ruff" in labels and "ty" in labels
+for p in list(bin_dir.iterdir()):
+    if p.stem == "ty":
+        p.unlink()
+by2 = {s["name"]: s for s in diagnostics.detected_sensors(project)}
+absent_ok = (by2.get("ty", {}).get("available") is False
+             and by2.get("ruff", {}).get("available") is True)
+print("RESULT=" + json.dumps({
+    "all_ok": all_ok, "acts_ok": acts_ok, "detect_ok": detect_ok,
+    "absent_ok": absent_ok, "executed": len(executed)}))
+"""
+            res = self._run_python(["-c", sensor_probe, str(base)],
+                                   timeout=30, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "fast sensor probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            sens = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            for key in ("all_ok", "acts_ok", "detect_ok", "absent_ok"):
+                _need(sens.get(key) is True,
+                      f"fast local sensor check {key} failed: {sens}")
+            _need(int(sens.get("executed") or 0) == 0,
+                  "sensor detection executed a binary")
+            details.append("fast sensors ty/ruff/tsgo/tsc/mypy/pyright local 0 downloads")
+
+            # 5) Brokered external move/delete + hard denylist + bwrap block.
+            broker_probe = r"""
+import contextvars, json, os, shutil, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+from pedacito import (config as config_mod, external_backups, index as index_mod,
+                      sandbox, security, session_ctx, tools)
+from pedacito.config import Config
+base = Path(sys.argv[1]) / "broker-run"
+base.mkdir(parents=True, exist_ok=True)
+config_mod.USER_STATE_DIR = base / "user-state"
+proj = base / "proj"; proj.mkdir()
+(proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+ext = base / "external"; ext.mkdir()
+def _index():
+    return index_mod.build([str(proj)], Config(), client=None,
+                           summarise=False, root=proj, verbose=False)
+def _run_brokered(call, decision="allow_once"):
+    idx = _index(); cfg = Config()
+    broker = security.SessionPermissionBroker("s", interactive=True,
+                                              timeout_s=4.0)
+    ctx = session_ctx.SessionContext(session_id="s", root=proj,
+                                     permission_broker=broker)
+    out = {}
+    def run():
+        with session_ctx.use_session(ctx):
+            out["res"] = call(idx, cfg)
+    t = threading.Thread(target=run); t.start()
+    deadline = time.monotonic() + 6.0
+    while not broker.pending() and time.monotonic() < deadline:
+        time.sleep(0.01)
+        if not t.is_alive():
+            break
+    pending = list(broker.pending())
+    if pending:
+        broker.decide("s", pending[0]["id"], decision)
+    t.join(6.0)
+    return out.get("res"), pending, broker
+src = ext / "a.txt"; src.write_bytes(b"payload-123")
+dst = base / "moved" / "moved.txt"
+res, pending, broker = _run_brokered(
+    lambda idx, cfg: tools._external_move_run(idx, cfg, str(src), str(dst)))
+payload = pending[0] if pending else {}
+move_ok = (bool(res and res.get("ok")) and not src.exists()
+           and dst.is_file() and dst.read_bytes() == b"payload-123"
+           and payload.get("two_step") is True
+           and payload.get("one_shot") is True
+           and payload.get("operation") == "move"
+           and payload.get("override_allowed") is True
+           and not broker._run_grants and not broker._session_grants)
+undo = external_backups.undo_last_external_write(proj)
+undo_ok = (bool(undo.get("ok")) and src.is_file()
+           and src.read_bytes() == b"payload-123")
+# Small external delete reversible + undo.
+victim = ext / "del.txt"; victim.write_bytes(b"exact-bytes")
+dres, dpending, _db = _run_brokered(
+    lambda idx, cfg: tools._external_delete_run(idx, cfg, str(victim)))
+del_ok = (bool(dres and dres.get("ok")) and not victim.exists()
+          and bool(dpending) and dpending[0].get("operation") == "delete"
+          and dpending[0].get("one_shot") is True)
+dundo = external_backups.undo_last_external_write(proj)
+del_undo_ok = bool(dundo.get("ok")) and victim.read_bytes() == b"exact-bytes"
+# Hard denylist: ~/.ssh and ~/.config/pedacito refuse with zero override.
+proj2 = base / "proj2"; proj2.mkdir()
+idx2 = index_mod.build([str(proj2)], Config(), client=None,
+                       summarise=False, root=proj2, verbose=False)
+home = base / "home"; home.mkdir()
+os.environ["HOME"] = str(home)
+os.environ["USERPROFILE"] = str(home)
+ssh_cfg = home / ".ssh" / "config"
+ssh_cfg.parent.mkdir(parents=True, exist_ok=True)
+ssh_cfg.write_text("Host x\n", encoding="utf-8")
+deny_ssh = tools._external_move_run(idx2, Config(), str(ssh_cfg),
+                                    str(ext / "stolen"))
+# ~/.config/pedacito target (space under a temp HOME):
+target_cfg = home / ".config" / "pedacito" / "config.toml"
+target_cfg.parent.mkdir(parents=True, exist_ok=True)
+target_cfg.write_text("secret = true\n", encoding="utf-8")
+deny_builder = tools._external_delete_run(idx2, Config(), str(target_cfg))
+deny_ok = all(
+    isinstance(r, dict) and r.get("ok") is False
+    and r.get("hard_denied") is True and r.get("zero_override") is True
+    and r.get("override_allowed") is False
+    for r in (deny_ssh, deny_builder)) and target_cfg.is_file()
+# bwrap: workspace-write binds only root and blocks out-of-tree rm/mv.
+bwrap_ok = None
+if (os.name != "nt" and shutil.which("bwrap")
+        and os.access("/var/tmp", os.W_OK)):
+    bwrap_base = Path(tempfile.mkdtemp(prefix="lane-bwrap-", dir="/var/tmp"))
+    try:
+        root_b = bwrap_base / "proj"; root_b.mkdir()
+        target_b = bwrap_base / "keep.txt"
+        target_b.write_text("keep\n", encoding="utf-8")
+        args = sandbox._bwrap_args(root_b, False, [], mode="workspace-write")
+        try:
+            probe = subprocess.run(args + ["/bin/true"], capture_output=True,
+                                   timeout=20)
+            if probe.returncode == 0:
+                rm = subprocess.run(args + ["sh", "-c", f"rm -f {target_b}"],
+                                    capture_output=True, timeout=30)
+                mv = subprocess.run(
+                    args + ["sh", "-c", f"mv {target_b} {root_b / 'stolen.txt'}"],
+                    capture_output=True, timeout=30)
+                bwrap_ok = (rm.returncode != 0 and mv.returncode != 0
+                            and target_b.exists())
+            else:
+                bwrap_ok = None
+        except Exception:
+            bwrap_ok = None
+    finally:
+        shutil.rmtree(bwrap_base, ignore_errors=True)
+print("RESULT=" + json.dumps({
+    "move_ok": move_ok, "undo_ok": undo_ok, "del_ok": del_ok,
+    "del_undo_ok": del_undo_ok, "deny_ok": deny_ok,
+    "bwrap_ok": bwrap_ok}))
+"""
+            res = self._run_python(["-c", broker_probe, str(base)],
+                                   timeout=45, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "external broker probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            bdata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            for key in ("move_ok", "undo_ok", "del_ok", "del_undo_ok",
+                        "deny_ok"):
+                _need(bdata.get(key) is True,
+                      f"external broker check {key} failed: {bdata}")
+            if bdata.get("bwrap_ok") is False:
+                raise CaseFailure("shell bwrap failed to block out-of-tree rm/mv")
+            if bdata.get("bwrap_ok") is True:
+                details.append("external move/delete+undo+denylist 0-override; bwrap block ok")
+            else:
+                details.append("external move/delete+undo+denylist 0-override; bwrap unavailable (unverified)")
+            return "; ".join(details)
+
         self._case("R6-098-diagnose", "R6-098 structured failure diagnosis + prose control + redacted debug-report", r6_diagnose)
         self._case("R7-098-cost-bench", "R7-098 real-world cost benchmark fixtures + Decimal reconciliation + exports", r7_cost_bench)
+        self._case("R6-099-protect-bare", "R6-099 bare-env protect-config, surrogate creds, 5s async, fast sensors, brokered external move/delete", r6_099_protect_bare)
 
     # ------------------------------------------------------------------ B2
     def _http_get(self, url: str, token: str = "", timeout: float = 3.0
@@ -2725,6 +3213,362 @@ print(json.dumps({"version": md.version("pedacito"), "license": lic_expr,
                     f"offline 0 egress; overrides+receipt intact; wheel "
                     f"readonly={readonly} unchanged={files_after} files")
 
+
+        def r8_099_supervise() -> str:
+            """WP-9901/9902/9904 deterministic checks: issue-to-PR, read-only
+            Critic, Observe Mode, Silence-by-Default, SIM rationale recipes,
+            Rule-to-Sensor promotion and dry-run imports with rollback."""
+            base = self.lane_dir / "r8-099"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            base.mkdir(parents=True, exist_ok=True)
+            details: list[str] = []
+
+            # 1) Issue-to-PR offline workflow + stale approval + CI classify.
+            issue_proj = base / "issue-proj"
+            issue_proj.mkdir(parents=True)
+            for args in (["init", "-q"], ["config", "user.email", "a@b.c"],
+                         ["config", "user.name", "lane"]):
+                g = self._run_exec(["git", "-C", str(issue_proj)] + args,
+                                   cwd=base, timeout=15)
+                _need(g.get("rc") == 0, f"git {args} failed: {_compact(g.get('stderr'))}")
+            _write_text(issue_proj / "app.py",
+                        "def parse(value):\n    return value\n")
+            _write_text(issue_proj / "valid.py",
+                        "def valid(v):\n    return v is not None\n")
+            _write_text(issue_proj / "brief.md",
+                        "# Parser accepts stale input\n\n"
+                        "The parser must reject stale approval.\n")
+            _write_text(issue_proj / "patch.diff",
+                        "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n"
+                        " def parse(value):\n-    return value\n"
+                        "+    if not valid(value):\n"
+                        "+        raise ValueError(\"stale\")\n"
+                        "+    return value\n")
+            _write_text(issue_proj / "ok_check.py",
+                        "print('all tests passed')\n")
+            for args in (["add", "-A"], ["commit", "-qm", "init"]):
+                g = self._run_exec(["git", "-C", str(issue_proj)] + args,
+                                   cwd=issue_proj, timeout=15)
+                _need(g.get("rc") == 0, f"git {args} failed: {_compact(g.get('stderr'))}")
+            issue = self._run_pdc(
+                ["issue", "--offline", "--apply", "--brief", "brief.md",
+                 "--patch", "patch.diff", "--check",
+                 f"{self.python} -I ok_check.py", "--json"],
+                cwd=issue_proj, timeout=45)
+            _need(issue.get("rc") == 0,
+                  f"issue offline failed rc={issue.get('rc')}: "
+                  f"{_compact(issue.get('stderr') or issue.get('stdout'))}")
+            idata = json.loads(issue.get("stdout") or "{}")
+            _need(idata.get("ok") is True and idata.get("status") == "verified"
+                  and idata.get("offline") is True
+                  and (idata.get("pr_draft") or {}).get("local_only") is True,
+                  f"issue offline payload wrong: {_compact(idata)}")
+            tid = str(idata.get("task_id") or "")
+            rev = int(idata.get("revision") or 0)
+            _need(tid and rev > 0 and "stale" in (
+                issue_proj / "app.py").read_text(encoding="utf-8"),
+                "issue offline did not apply patch / record task")
+            stale = self._run_pdc(
+                ["issue", "--approve", str(rev - 1), "--head-sha",
+                 str(idata.get("head_sha") or ""), "--authorize",
+                 "--task-id", tid, "--json"],
+                cwd=issue_proj, timeout=30)
+            stale_blob = (stale.get("stdout") or "") + (stale.get("stderr") or "")
+            try:
+                stale_payload = json.loads(stale.get("stdout") or
+                                           stale.get("stderr") or "{}")
+            except Exception:
+                stale_payload = {}
+            _need(stale.get("rc") != 0
+                  and stale_payload.get("stale") is True,
+                  f"stale approval not rejected: rc={stale.get('rc')} "
+                  f"{_compact(stale_blob)}")
+            push_no_auth = self._run_pdc(
+                ["issue", "--push", "--task-id", tid, "--json"],
+                cwd=issue_proj, timeout=30)
+            _need(push_no_auth.get("rc") != 0,
+                  "issue --push without --authorize was not refused")
+            q = self._run_pdc(
+                ["issue", "--classify-ci", "queued: waiting for runner",
+                 "--json"], cwd=issue_proj, timeout=20)
+            f = self._run_pdc(
+                ["issue", "--classify-ci", "FAILED tests/test_a.py\n1 failed",
+                 "--json"], cwd=issue_proj, timeout=20)
+            qd = json.loads(q.get("stdout") or "{}")
+            fd = json.loads(f.get("stdout") or "{}")
+            _need(qd.get("classification") == "queued_capacity_delay"
+                  and fd.get("classification") == "code_failure",
+                  f"CI triage classification wrong: {qd} / {fd}")
+            details.append("issue-to-PR offline verified + stale/unauth refused + queue/code triage")
+
+            # 2) Read-only Independent Critic catches a planted requirement gap.
+            critic_probe = r"""
+import json, os, sys
+from pathlib import Path
+from pedacito import critic
+from pedacito.config import Config
+root = Path(sys.argv[1]) / "critic-proj"
+root.mkdir(parents=True, exist_ok=True)
+(root / "app.py").write_text("def parse(value):\n    return value\n",
+                             encoding="utf-8")
+sentinel = root / "sentinel.txt"
+sentinel.write_text("keep-me", encoding="utf-8")
+def snap():
+    out = {}
+    for p in root.rglob("*"):
+        if p.is_file() and ".pedacito" not in p.parts:
+            out[str(p.relative_to(root))] = p.read_bytes()
+    return out
+before = snap()
+diff = ("--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n"
+        " def parse(value):\n-    return value\n+    return value\n")
+res = critic.run_critic(
+    root=root, cfg=Config(), task="parser fix",
+    requirements=["must reject stale approval"], diff=diff,
+    emit_receipt=True)
+after = snap()
+out = {
+  "verdict": res.get("verdict"), "gaps": len(res.get("gaps") or []),
+  "read_only": res.get("read_only"), "file_writes": res.get("file_writes"),
+  "allow_write": res.get("allow_write"), "allow_shell": res.get("allow_shell"),
+  "mutating": res.get("mutating_tools"), "receipt": bool(res.get("receipt_path")),
+  "unchanged": before == after,
+}
+print("RESULT=" + json.dumps(out))
+"""
+            res = self._run_python(["-c", critic_probe, str(base)],
+                                   timeout=30, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "critic probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            cdata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            _need(cdata.get("verdict") == "fail" and int(cdata.get("gaps") or 0) >= 1
+                  and cdata.get("read_only") is True
+                  and int(cdata.get("file_writes") or 0) == 0
+                  and cdata.get("allow_write") is False
+                  and cdata.get("allow_shell") is False
+                  and not (cdata.get("mutating") or [])
+                  and cdata.get("unchanged") is True,
+                  f"read-only critic check failed: {cdata}")
+            details.append("critic caught planted gap with 0 writes/read-only tools")
+
+            # 3) Silence-by-Default + Observe Mode (zero side effects).
+            obs_probe = r"""
+import json, sys
+from pathlib import Path
+from pedacito import notify, supervision, watcher
+from pedacito.config import Config
+base = Path(sys.argv[1]) / "observe-run"
+root = base / "proj"; root.mkdir(parents=True, exist_ok=True)
+(root / "a.py").write_text("x = 1\n", encoding="utf-8")
+def fp():
+    out = {}
+    for p in root.rglob("*"):
+        if p.is_file():
+            out[str(p.relative_to(root))] = p.read_bytes()
+    return out
+before = fp()
+cfg = Config()
+cfg.log_events = False; cfg.log_sessions = False
+cfg.notify_gui = True; cfg.notify_desktop = False
+cfg.notify_bell = False; cfg.notify_webhook_url = ""
+silence_ok = (supervision.should_notify("progress") is False
+              and supervision.should_notify("observed") is False
+              and supervision.should_notify("status") is False
+              and supervision.should_notify("done") is True
+              and supervision.should_notify("permission") is True
+              and supervision.should_notify("failed") is True)
+seen = []
+out = notify.dispatch(cfg, notify.make_notification("progress", "chatter"),
+                      gui_sink=lambda p: seen.append(p))
+dispatch_ok = set(out.values()) == {"skipped"} and not seen
+seen.clear()
+out2 = notify.dispatch(cfg, notify.make_notification("done", "ready"),
+                       gui_sink=lambda p: seen.append(p))
+notify_ok = out2.get("gui") == "sent" and len(seen) == 1
+calls = []
+def runner(*a, **k):
+    calls.append(1)
+    raise AssertionError("observe mode ran the task")
+rule = watcher.WatchRule("w", str(root), ("*.py",), (), "run tests")
+seq = iter([{"a.py": (1, 1)}, {"a.py": (2, 2)}])
+w = watcher.watch_once(rule, cfg, runner=runner, _sleep=lambda s: None,
+                       _snapshot=lambda *a, **k: next(seq))
+observe_ok = (w.get("fired") is True
+              and w.get("mode") == supervision.OBSERVE_MODE
+              and (w.get("outcome") or {}).get("side_effects") == 0
+              and not calls and fp() == before
+              and not (root / ".pedacito").exists())
+status = supervision.supervision_status(root=root)
+status_ok = (status.get("default_mode") == supervision.OBSERVE_MODE
+             and status.get("side_effects") == 0
+             and status.get("silence_by_default") is True)
+print("RESULT=" + json.dumps({
+  "silence_ok": silence_ok, "dispatch_ok": dispatch_ok,
+  "notify_ok": notify_ok, "observe_ok": observe_ok,
+  "status_ok": status_ok}))
+"""
+            res = self._run_python(["-c", obs_probe, str(base)],
+                                   timeout=30, cwd=base)
+            if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+                raise CaseFailure(
+                    "observe/silence probe failed: "
+                    f"{_compact(res.get('stderr') or res.get('stdout'))}")
+            odata = json.loads(res["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+            for key in ("silence_ok", "dispatch_ok", "notify_ok",
+                        "observe_ok", "status_ok"):
+                _need(odata.get(key) is True,
+                      f"supervision/Silence-by-Default check {key} failed: {odata}")
+            details.append("Silence-by-Default + Observe Mode 0 side effects")
+
+            # 4) SIM rationale recipes + drift stale + verify retire.
+            rec_proj = base / "recipe-proj"
+            (rec_proj / "src").mkdir(parents=True)
+            target = rec_proj / "src" / "app.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+            promote = self._run_pdc(
+                ["recipes", "promote", "--problem", "encoding crash",
+                 "--fix", "utf-8 env", "--verification-rationale",
+                 "green twice", "--recipe-id", "enc-fix",
+                 "--model-tier", "small", "--model-version", "1.0",
+                 "--target-file", "src/app.py", "--root", str(rec_proj),
+                 "--json"], cwd=base, timeout=25)
+            _need(promote.get("rc") == 0,
+                  f"recipes promote failed: {_compact(promote.get('stderr'))}")
+            pdata = json.loads(promote.get("stdout") or "{}")
+            _need(pdata.get("ok") is True and pdata.get("version") == 1
+                  and pdata.get("status") == "active",
+                  f"recipe promote payload wrong: {_compact(pdata)}")
+            sugg = self._run_pdc(
+                ["recipes", "suggest", "--task", "encoding crash",
+                 "--root", str(rec_proj), "--json"], cwd=base, timeout=20)
+            sdata = json.loads(sugg.get("stdout") or "{}")
+            _need(sdata.get("ok") is True and sdata.get("selected")
+                  and "PROJECT RECIPES FOR THIS TASK" in str(sdata.get("rendered")),
+                  f"recipe suggest failed: {_compact(sdata)}")
+            target.write_text("x = 2\n", encoding="utf-8")
+            lst = self._run_pdc(
+                ["recipes", "list", "--root", str(rec_proj), "--json"],
+                cwd=base, timeout=20)
+            ldata = json.loads(lst.get("stdout") or "{}")
+            rows = ldata.get("recipes") or ldata.get("all") or []
+            _need(ldata.get("ok") is True and ldata.get("stale") == 1
+                  and any(str(r.get("status")) == "stale"
+                          for r in rows if isinstance(r, dict)),
+                  f"recipe stale detection failed: {_compact(ldata)}")
+            verify = self._run_pdc(
+                ["recipes", "verify", "enc-fix", "--root", str(rec_proj),
+                 "--json"], cwd=base, timeout=20)
+            vdata = json.loads(verify.get("stdout") or "{}")
+            _need(vdata.get("ok") is True and vdata.get("status") == "active"
+                  and int(vdata.get("version") or 0) >= 2,
+                  f"recipe verify reactivation failed: {_compact(vdata)}")
+            retire = self._run_pdc(
+                ["recipes", "retire", "enc-fix", "--reason", "contradicted",
+                 "--root", str(rec_proj), "--json"], cwd=base, timeout=20)
+            rdata = json.loads(retire.get("stdout") or "{}")
+            _need(rdata.get("ok") is True and rdata.get("status") == "retired",
+                  f"recipe retire failed: {_compact(rdata)}")
+            details.append("SIM rationale recipe promote/suggest/stale/verify/retire")
+
+            # 5) Rule-to-Sensor promotion (fail-closed deterministic pytest).
+            rule_proj = base / "rule-proj"
+            (rule_proj / ".pedacito").mkdir(parents=True)
+            (rule_proj / "src").mkdir()
+            (rule_proj / "src" / "a.py").write_text(
+                "def f():\n    try:\n        pass\n"
+                "    except Exception:\n        pass\n", encoding="utf-8")
+            (rule_proj / ".pedacito" / "rules.md").write_text(
+                "- Never use bare except: handlers\n", encoding="utf-8")
+            rl = self._run_pdc(
+                ["rules", "list", "--root", str(rule_proj), "--json"],
+                cwd=base, timeout=20)
+            rld = json.loads(rl.get("stdout") or "{}")
+            _need(rl.get("rc") == 0 and rld.get("candidates"),
+                  f"rules list failed: {_compact(rld or rl.get('stderr'))}")
+            prom = self._run_pdc(
+                ["rules", "promote-sensor", "Never use bare except: handlers",
+                 "--kind", "pytest", "--scope", "src",
+                 "--root", str(rule_proj), "--json"], cwd=base, timeout=25)
+            pd = json.loads(prom.get("stdout") or "{}")
+            _need(prom.get("rc") == 0 and pd.get("ok") is True
+                  and pd.get("kind") == "pytest",
+                  f"rules promote-sensor failed: {_compact(prom.get('stderr') or pd)}")
+            sid = str(pd.get("id") or "")
+            _need(sid, "promoted sensor id missing")
+            run_ok = self._run_pdc(
+                ["rules", "run", sid, "--root", str(rule_proj), "--json"],
+                cwd=base, timeout=45)
+            rok = json.loads(run_ok.get("stdout") or "{}")
+            _need(run_ok.get("rc") == 0 and rok.get("passed") is True,
+                  f"promoted sensor did not pass compliant code: {_compact(rok)}")
+            _write_text(rule_proj / "src" / "bad.py",
+                        "def g():\n    try:\n        pass\n"
+                        "    except:\n        pass\n")
+            run_bad = self._run_pdc(
+                ["rules", "run", sid, "--root", str(rule_proj), "--json"],
+                cwd=base, timeout=45)
+            rbad = json.loads(run_bad.get("stdout") or "{}")
+            _need(run_bad.get("rc") != 0 and rbad.get("passed") is False,
+                  f"promoted sensor did not fail closed: {_compact(rbad)}")
+            details.append("Rule-to-Sensor pytest deterministic pass/fail-closed")
+
+            # 6) Dry-run imports (preview, credential/grant refusal, rollback).
+            imp_proj = base / "import-proj"
+            imp_proj.mkdir()
+            src_dir = base / "import-src"
+            src_dir.mkdir()
+            secret = "sk-test-DOES-NOT-LEAK-12345"
+            (src_dir / "CLAUDE.md").write_text(
+                "# imported\n- rule one\n- api_key = " + secret +
+                "\nallow_shell = true\n", encoding="utf-8")
+            (src_dir / "mcp.json").write_text(json.dumps({
+                "mcpServers": {"github": {
+                    "command": "npx", "args": ["-y", "server-github"]}}}),
+                encoding="utf-8")
+            dry = self._run_pdc(
+                ["import", str(src_dir / "CLAUDE.md"), str(imp_proj),
+                 "--dry-run", "--json"], cwd=base, timeout=25)
+            dd = json.loads(dry.get("stdout") or "{}")
+            _need(dry.get("rc") == 0 and dd.get("dry_run") is True
+                  and bool(dd.get("refused_grants") or [])
+                  and not (imp_proj / ".pedacito" / "instructions.md").exists(),
+                  f"dry-run import preview wrong: {_compact(dd or dry.get('stderr'))}")
+            mcp_dry = self._run_pdc(
+                ["import", str(src_dir / "mcp.json"), str(imp_proj),
+                 "--dry-run", "--json"], cwd=base, timeout=25)
+            md = json.loads(mcp_dry.get("stdout") or "{}")
+            _need(mcp_dry.get("rc") == 0 and md.get("dry_run") is True
+                  and any(i.get("kind") == "mcp" for i in (md.get("items") or [])),
+                  f"MCP dry-run preview missing: {_compact(md)}")
+            apply = self._run_pdc(
+                ["import", str(src_dir / "CLAUDE.md"), str(imp_proj),
+                 "--apply", "--json"], cwd=base, timeout=25)
+            ad = json.loads(apply.get("stdout") or "{}")
+            _need(apply.get("rc") == 0 and ad.get("ok") is True
+                  and ad.get("rollback_id"),
+                  f"import apply failed: {_compact(ad or apply.get('stderr'))}")
+            imported_file = imp_proj / ".pedacito" / "instructions.md"
+            _need(imported_file.is_file(), "import apply wrote no instructions")
+            text = imported_file.read_text(encoding="utf-8")
+            _need(secret not in text and "allow_shell" not in text
+                  and "rule one" in text,
+                  "import apply leaked secret/grant or dropped content")
+            rb = self._run_pdc(
+                ["import", "--rollback", "--root", str(imp_proj), "--json"],
+                cwd=base, timeout=25)
+            rbd = json.loads(rb.get("stdout") or "{}")
+            _need(rb.get("rc") == 0 and rbd.get("ok") is True
+                  and not imported_file.exists(),
+                  f"import rollback failed: {_compact(rbd or rb.get('stderr'))}")
+            for p in imp_proj.rglob("*"):
+                if p.is_file() and secret.encode() in p.read_bytes():
+                    raise CaseFailure("import left secret bytes under project root")
+            details.append("dry-run import preview + grant/secret refusal + rollback")
+            return "; ".join(details)
+
         self._case("R12-01-eval-list", "R12 eval fixture listing", r12_eval_list)
         self._case("R12-02-config-upgrade", "R12 config --upgrade preserves unknown keys", r12_config_upgrade)
         self._case("R12-03-bundle", "R12 offline bundle create/verify+tamper", r12_bundle)
@@ -2740,6 +3584,7 @@ print(json.dumps({"version": md.version("pedacito"), "license": lic_expr,
         self._case("R5-098-loops", "R5-098 deterministic auto loop selection + visible rationale + override", r5_loops)
         self._case("R12-098-intel-bench", "R12-098 intelligence benchmark loopback fixture + consent/cap guard + sanitized exports", r12_intel_bench)
         self._case("R12-098-catalog", "R12-098 signed schema-v2 catalog lifecycle/adverse controls on read-only venv", r12_catalog)
+        self._case("R8-099-supervise", "R8-099 issue-to-PR, read-only Critic, Observe/Silence, SIM recipes, Rule-to-Sensor, dry-run imports", r8_099_supervise)
 
     def run(self) -> dict:
         try:

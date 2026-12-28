@@ -1860,3 +1860,10 @@ shipped.
   evidence, not visual judgement.
 - Narrow, localized tasks are where small models work best. Start there, then
   widen the scope as your model size and hardware allow.
+
+## v0.9.9 architecture additions
+
+- **Composer and Settings surfaces:** The browser GUI, PySide6 Desktop and TUI share the two-intent composer model (`Build / Edit` vs. `Plan / Ask`) and a collapsible Power Options drawer; Settings layers four Essential sections over the existing granular controls with a single Advanced toggle, while capability presets synchronize five permission booleans through the CAS-protected settings API.
+- **Hosted orchestration:** Hosted output budgets resolve from model catalog limits with bounded `finish_reason="length"` continuation; hosted parent delegation validates explicit `profile`/alias targets across configured profiles, enforces strict `BillingLedger`/RunBudget caps, and deduplicates subagent lifecycle events while attributing receipts per child and role.
+- **Telemetry and supervision:** Live running token/USD snapshots stream over the GUI state and SSE bus; local event logs keep paths and scrub secrets; supervision classifies notifications into routine-progress (silent) versus actionable/blocking/hard-stop categories, records observe-mode proposals outside the project, and serves Chain of Recall detail lazily. Attempt comparison isolates each attempt in a disposable workspace with a combined max-spend gate.
+- **Project learning and brokered operations:** Rationale recipes and deterministic sensors live under `.pedacito/` with drift hashes and explicit retirement; `external_move`/`external_delete` extend the existing external-write broker rather than shell confinement. Surrogate credentials are resolved inside a host-side loopback proxy, and the async runner promotes long foreground commands to managed background jobs with live tailing.

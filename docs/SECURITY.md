@@ -1432,3 +1432,11 @@ Please open a private security advisory on the GitHub repository, or email
 contact@pedacito.dev, rather than a public issue. Include the Pedacito version
 (`pip show pedacito`), your platform, the steps to reproduce, and whether the
 sandbox was active (`pedacito config --doctor`).
+
+## v0.9.9 trust boundaries
+
+- **Bare-env `--protect-config`:** Under Linux Landlock with `shared_tmp = false`, activation exports writable `TMPDIR`/`TEMP`/`TMP` pointing at the instance temp directory and keeps protected config immutable to direct and child writes. `pdc --protect-config gui` refuses the native QtWebEngine shell with an explicit diagnostic and falls back to the browser rather than crashing.
+- **Surrogate credentials:** Raw hosted API keys and service tokens are injected only inside a host-side loopback surrogate proxy for approved destinations; child environments and tool payloads receive opaque handles, unknown handles and unapproved hosts/redirects fail closed, and MCP stdio startup scrubs ambient secret environment variables.
+- **Brokered external move/delete:** `external_move` and `external_delete` are Python-only broker operations with a blocked-by-default two-step gate, one-shot delete approval (never "Allow Always"), refusal in unattended and taint-quarantine modes, a hard denylist (`~/.ssh`, `~/.gnupg`, `~/.bashrc`, `~/.config/pedacito`, `/etc`, `/usr`, `/`, symlink escapes, managed-policy denials) with zero override, and recorded `external_backups/` snapshots for `/undo` reversal of moves and small reversible deletes. Large recursive deletes warn `Permanent delete - cannot be undone with /undo`. Shell `bwrap`/Landlock confinement is unchanged and still blocks out-of-tree `rm`/`mv`.
+- **Local event logs vs. shareable reports:** `.pedacito/events/*.jsonl` preserves literal local workspace/reference paths while still scrubbing secrets; shareable `debug-report` and `--recheck-file` outputs redact both paths and secrets.
+- **Read-only Independent Critic:** The opt-in critic turn runs in a fresh context with `allow_write = false`, `allow_shell = false` and zero mutating tools exposed; findings and gaps are recorded without modifying project files.

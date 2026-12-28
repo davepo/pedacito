@@ -710,15 +710,18 @@ def install_stage_spies(fr_mod, monkeypatch, log: list, outcomes: dict, rc_map: 
         "lanes": ("run_lanes",),
         "gpu": ("run_gpu", "run_lane_gpu", "run_lane_gpu_visual"),
         "sh": ("run_sh", "run_sh_interactive"),
+        "sh_orchestrated": ("run_sh_orchestrated",),
     }
     module_func_names = {
         "gate0": ("run_gate0",),
         "lanes_nongpu": ("run_lanes",),
         "lane_gpu_visual": ("run",),
         "sh_interactive": ("run",),
+        "sh_orchestrated": ("run",),
     }
     module_names = {"gate0": "gate0", "lanes_nongpu": "lanes",
-                    "lane_gpu_visual": "gpu", "sh_interactive": "sh"}
+                    "lane_gpu_visual": "gpu", "sh_interactive": "sh",
+                    "sh_orchestrated": "sh_orchestrated"}
 
     for fname, stages in direct_names.items():
         for candidate in stages:
@@ -744,6 +747,7 @@ def install_stage_spies(fr_mod, monkeypatch, log: list, outcomes: dict, rc_map: 
         "lanes_nongpu": (("run_lanes", "lanes"),),
         "lane_gpu_visual": (("run", "gpu"),),
         "sh_interactive": (("run", "sh"),),
+        "sh_orchestrated": (("run", "sh_orchestrated"),),
     }
     for mod_name, entries in stub_attrs.items():
         existing = sys.modules.get(mod_name)
@@ -761,7 +765,8 @@ def install_stage_spies(fr_mod, monkeypatch, log: list, outcomes: dict, rc_map: 
     def _stage_from_args(args):
         text = _argv_text(args)
         for script, stage in (("gate0.py", "gate0"), ("lanes_nongpu.py", "lanes"),
-                              ("lane_gpu_visual.py", "gpu"), ("sh_interactive.py", "sh")):
+                              ("lane_gpu_visual.py", "gpu"), ("sh_interactive.py", "sh"),
+                              ("sh_orchestrated.py", "sh_orchestrated")):
             if script in text:
                 return stage
         return None
@@ -1405,9 +1410,11 @@ def test_pipeline_stage_order_and_results_contract(
         "lanes": _lane_payload("lanes"),
         "gpu": _lane_payload("gpu"),
         "sh": _lane_payload("sh"),
+        "sh_orchestrated": _lane_payload("sh_orchestrated"),
     }
     install_stage_spies(fr, monkeypatch, log, outcomes,
-                        rc_map={"gate0": 0, "lanes": 0, "gpu": 0, "sh": 0})
+                        rc_map={"gate0": 0, "lanes": 0, "gpu": 0, "sh": 0,
+                                "sh_orchestrated": 0})
 
     # --stage all with a passing Gate 0: B, then C, then D
     run_dir = Path(tempfile.mkdtemp(prefix="pipe-all-", dir=str(disk_scratch))) / "run"
@@ -1420,7 +1427,7 @@ def test_pipeline_stage_order_and_results_contract(
         "--no-evidence", "--json",
     ])
     assert rc == 0, f"passing pipeline exited {rc}"
-    assert log == ["gate0", "lanes", "gpu", "sh"], (
+    assert log == ["gate0", "lanes", "gpu", "sh", "sh_orchestrated"], (
         f"stage order/selection wrong on passing run: {log}")
     gate0_files = find_stage_payloads(run_dir, "gate0")
     assert gate0_files, (

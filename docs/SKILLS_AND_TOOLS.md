@@ -412,3 +412,10 @@ built-in guidance, so keep the format instructions the engine relies on. See
 under `.pedacito/skills/` or `.pedacito/prompts/` from recorded trajectories. It
 only ever proposes prompt text — never `.py` or any runtime code — and writes
 nothing without an explicit `--apply`.
+
+## v0.9.9 project recipes, sensors and imports
+
+- **Rationale-preserving project recipes:** `pdc recipes promote --problem ... --fix ... --verification-rationale ...` stores an inspectable, versioned recipe carrying model tier/version tags, scope, prerequisites, source revision, rollback reference and target-file hashes under `.pedacito/project-recipes/`. `select`/`suggest` surface only active recipes relevant to the task (zero tokens when gated or stale), and repo drift or model upgrades mark recipes stale until `pdc recipes verify ID` re-snapshots them. `pdc recipes retire ID --reason ...` retires contradicted guidance permanently.
+- **Rule-to-sensor promotion:** `pdc rules list` reads recurring rules from `.pedacito/rules.md`, `AGENTS.md` and project memory. `pdc rules promote-sensor "RULE" --kind pytest|ruff|typecheck` writes a deterministic fail-closed sensor under `.pedacito/sensors/` (never silently rewriting `AGENTS.md`), and `pdc rules run [ID]` executes it. Missing test files, configs or tools fail closed instead of passing.
+- **Dry-run imports with offline rollback:** `pdc import PATH --dry-run` previews `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, custom prompts, commands and MCP definitions, showing conflicts and unsupported settings without writing. `--apply` creates an offline snapshot first; `pdc import --rollback` restores it. Embedded credentials and execution grants (`allow_shell`, `allow_write`, `auto_route_allow_hosted`) are refused or stripped and never imported silently.
+- **Surrogate credential proxy for MCP/tools:** Approved hosted/tool/MCP egress receives real credentials only inside the host-side loopback proxy; sandboxed children see opaque surrogate handles instead of raw secrets, and unapproved hosts, redirects or unknown handles fail closed.

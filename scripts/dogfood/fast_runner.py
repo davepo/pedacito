@@ -32,7 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-STAGES = ("preflight", "gate0", "lanes", "gpu", "sh", "all")
+STAGES = ("preflight", "gate0", "lanes", "gpu", "sh",
+          "sh_orchestrated", "sh-orchestrated", "all")
 DEFAULT_MIN_FREE_GB = 15.0
 MAX_LANES_TIMEOUT_S = 1080.0
 EVIDENCE_STORE = Path(
@@ -1503,6 +1504,16 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
             print(_summary_table(res))
         return (0 if res.get("ok") else 1), res
 
+    if stage in ("sh_orchestrated", "sh-orchestrated"):
+        res = _run_helper("sh_orchestrated", "run",
+                          "results-sh-orchestrated.json")
+        _write_json(run_dir / "results.json", res)
+        if args.json:
+            print(json.dumps(res, sort_keys=True, indent=2))
+        else:
+            print(_summary_table(res))
+        return (0 if res.get("ok") else 1), res
+
     # stage == "all"
     all_result: dict[str, Any] = {
         "ok": False,
@@ -1562,17 +1573,24 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         sh_res = _run_helper("sh_interactive", "run", "results-sh.json",
                              stage_key="sh")
     all_result["stages"].append(sh_res)
+    # Stage 1.5 SH-Orchestrated runs loopback-only ($0 hosted mocks, no GPU)
+    # after Stage D; it does not need the GPU lock/empty-VRAM gate.
+    orch_res = _run_helper("sh_orchestrated", "run",
+                           "results-sh-orchestrated.json")
+    all_result["stages"].append(orch_res)
     all_cases = list(all_result["cases"])
     for c in gpu_res.get("cases") or []:
         all_cases.append(c)
     for c in sh_res.get("cases") or []:
         all_cases.append(c)
+    for c in orch_res.get("cases") or []:
+        all_cases.append(c)
     all_result["cases"] = all_cases
     all_result["ok"] = bool(
         gate_res.get("ok") and lanes_res.get("ok")
-        and gpu_res.get("ok") and sh_res.get("ok"))
+        and gpu_res.get("ok") and sh_res.get("ok") and orch_res.get("ok"))
     if not all_result["ok"]:
-        for res in (lanes_res, gpu_res, sh_res):
+        for res in (lanes_res, gpu_res, sh_res, orch_res):
             if not res.get("ok"):
                 all_result["first_failure"] = res.get("first_failure") or {
                     "id": res.get("stage", "stage"),

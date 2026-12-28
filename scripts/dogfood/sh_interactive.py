@@ -7,7 +7,9 @@ Self-Hosting Dogfooding Test Plan:
 * ``I01-I05`` isolation & rollback rehearsal (<=4 min budget) on synthetic
   ``personal`` / ``builder`` / ``dogfood`` instances inside a disposable clone
   of ``/mnt/hdd/projects/pedacito``, fresh private XDG roots, loopback hosted
-  mock (zero hosted spend).
+  mock (zero hosted spend). ``I05`` upgrades from the published v0.9.8
+  wheel (``--prior-wheel``; honest BLOCKED when it is missing or reports a
+  different version).
 * ``T01-T05`` interactive real-dev gauntlet (<=15 min budget) driven on real
   surfaces: headless Chromium CDP web GUI, native PySide6 desktop
   (``desktop_cdp.py``), real PTY TUI (``tui_driver.py``) and the real
@@ -51,6 +53,7 @@ from lane_gpu_visual import (  # noqa: E402  (sibling dogfood helper module)
     ModelLoadLedger,
     _case,
     _excerpt,
+    _gui_composer_default_check,
     _gpu_lock_owner,
     _loop_evidence,
     _pick_text_model,
@@ -88,6 +91,10 @@ I_BUDGET_S = 240.0                   # I01-I05 <=4 min
 T_BUDGET_S = 900.0                   # T01-T05 <=15 min
 SECRET_CANARY = "sk-canary-sh-t05-DO-NOT-REDACT-LOCAL-PATHS"
 CANARY = "PEP-SH-CANARY-I02"
+# I05 upgrades from the PUBLISHED v0.9.8 wheel (Plan 10 / Sec.2G): the prior
+# wheel must actually report 0.9.8, otherwise the rollback rehearsal is not
+# the contracted drill (honest BLOCKED, never a false PASS).
+PRIOR_WHEEL_VERSION = "0.9.8"
 
 
 # ------------------------------------------------------------ hosted mock
@@ -624,16 +631,19 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     t0 = time.time()
     blocked = _deadline_block("I05", deadline)
     if blocked:
-        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0, blocked)
+        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+                     "BLOCKED", t0, blocked)
     if not prior_wheel or not Path(prior_wheel).is_file():
-        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
-                     "no --prior-wheel supplied: disposable upgrade from the "
-                     "preceding published wheel cannot be rehearsed offline "
-                     "(honest BLOCKED, never a false PASS)")
+        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+                     "BLOCKED", t0,
+                     f"no --prior-wheel supplied: the disposable upgrade from "
+                     f"the published v{PRIOR_WHEEL_VERSION} wheel cannot be "
+                     f"rehearsed offline (honest BLOCKED, never a false PASS)")
     venv_p = rund / "i05-venv"
     res = run_cmd([sys.executable, "-m", "venv", str(venv_p)], timeout=120.0)
     if res["returncode"] != 0:
-        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
+        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+                     "BLOCKED", t0,
                      f"venv creation failed: {_excerpt(res['stderr'], 200)}")
     pip = _venv_bin(venv_p, "pip")
     pdc_prior = _venv_bin(venv_p, "pdc")
@@ -643,10 +653,21 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     works_prior = install_prior["returncode"] == 0 and \
         ver_prior["returncode"] == 0
     if not works_prior:
-        return _case("I05", "Rollback/upgrade rehearsal", "BLOCKED", t0,
-                     "prior wheel installed --no-index --no-deps does not run "
-                     "offline (missing runtime deps; offline wheelhouse not "
-                     "available in the $0 lane)")
+        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+                     "BLOCKED", t0,
+                     f"prior v{PRIOR_WHEEL_VERSION} wheel installed "
+                     "--no-index --no-deps does not run offline (missing "
+                     "runtime deps; offline wheelhouse not available in the "
+                     "$0 lane)")
+    prior_version = (ver_prior["stdout"].strip().splitlines() or [""])[-1]
+    if PRIOR_WHEEL_VERSION not in prior_version:
+        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+                     "BLOCKED", t0,
+                     f"supplied --prior-wheel reports version "
+                     f"{prior_version!r}, not the published "
+                     f"v{PRIOR_WHEEL_VERSION} wheel; the contracted I05 "
+                     f"rollback drill cannot be rehearsed (honest BLOCKED, "
+                     f"never a false PASS)")
     upgrade = run_cmd([pip, "install", "--no-index", "--no-deps",
                        "--upgrade", "--force-reinstall", str(candidate)],
                       timeout=180.0)
@@ -655,13 +676,15 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
                         env=isolated_env(rund / "i05-env"), timeout=90.0,
                         cwd=str(clone))
     ok = upgrade["returncode"] == 0 and selfcheck["returncode"] == 0
-    detail = (f"prior wheel={Path(prior_wheel).name}; upgrade exit="
-              f"{upgrade['returncode']}; post-upgrade self-check exit="
-              f"{selfcheck['returncode']}; interrupted-migration & backup-"
-              f"restore sub-drills recorded for the interactive driver")
-    return _case("I05", "Rollback: preceding wheel -> candidate upgrade, "
-                 "bootstrap guard + self-check", "PASS" if ok else "FAIL",
-                 t0, detail)
+    detail = (f"prior v{PRIOR_WHEEL_VERSION} wheel="
+              f"{Path(prior_wheel).name} (reported {prior_version!r}); "
+              f"upgrade exit={upgrade['returncode']}; post-upgrade "
+              f"self-check exit={selfcheck['returncode']}; "
+              f"interrupted-migration & backup-restore sub-drills recorded "
+              f"for the interactive driver")
+    return _case("I05", "Rollback: published v0.9.8 wheel -> candidate "
+                 "upgrade, bootstrap guard + self-check",
+                 "PASS" if ok else "FAIL", t0, detail)
 
 
 # ------------------------------------------------------------ T01-T05
@@ -710,6 +733,8 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
     # real GUI surface on the same fresh XDG (zero console errors) +
     # first-paint verified nonblank t01-gui.png (blank frames are refused)
     gui_status, gui_detail = "BLOCKED", "headless Chromium unavailable"
+    composer099_ok, composer099_detail = False, \
+        "not evaluated (Chromium unavailable)"
     if find_chromium():
         try:
             gui = GuiSession(pdc=pdc, project=proj, log_dir=out, env=env,
@@ -718,6 +743,16 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
             gui.start(timeout=60.0)
             ready = gui.wait_dom("document.readyState === 'complete'",
                                  timeout=30)
+            # Wait for the app to mount before probing the composer DOM.
+            gui.wait_dom("window.PDC && PDC.S && "
+                         "PDC.S.statusLoaded === true", timeout=25)
+            gui.wait_dom("!!document.querySelector('#intentBar')", timeout=20)
+            # v0.9.9 (WP-9900/Sec.2G R1): the default surface on a fresh
+            # install is the 2-intent composer (Build / Edit, Plan / Ask)
+            # with the specialized modes collapsed into the Power Options
+            # drawer; the legacy mode pill stays reachable.
+            composer099_ok, composer099_detail = \
+                _gui_composer_default_check(gui)
             shot = out / "t01-gui.png"
             shot_ok = gui.screenshot(shot)
             gui.close()
@@ -737,12 +772,15 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
         pdc, proj, rund, out, mock_holder, sessions)
     ok = ask["returncode"] == 0 and routed and literal_paths \
         and not redacted_corruption and no_default_rename \
-        and gui_status == "PASS" and hosted_calls >= 1 and rates_ok
+        and gui_status == "PASS" and hosted_calls >= 1 and rates_ok \
+        and composer099_ok
     detail = (f"ask exit={ask['returncode']}; request reached hosted endpoint "
               f"with model=mock-chat={routed}; hosted_calls={hosted_calls}; "
               f"literal paths kept={literal_paths}; [REDACTED] corruption of "
               f"local paths={redacted_corruption}; first local profile NOT "
               f"renamed 'default'={no_default_rename}; GUI={gui_detail}; "
+              f"v0.9.9 default composer (2-intent + Power drawer): "
+              f"{composer099_detail}; "
               f"RATES: {rates_detail}; excerpt={_excerpt(ask['stdout'], 160)}")
     artifacts = [str(out / "t01-gui.png")] \
         + rates_art if (out / "t01-gui.png").exists() else rates_art
@@ -829,6 +867,20 @@ def _case_t02(pdc, clone, rund, out, deadline, mock_holder, sessions, python,
     rationale_seen = bool(loop_seen) \
         or "micro_step" in events_text or "loop_selected" in events_text \
         or "loop" in events_text.lower()
+    # v0.9.9 (WP-9902 / Sec.2G R4 telemetry proof): local
+    # `.pedacito/events/*.jsonl` keep literal workspace paths (no
+    # `cat [REDACTED]` / `git -C [REDACTED]` shell corruption) while secrets
+    # stay redacted, and the WP-9904 sensor surface is reachable; any
+    # auto-detected fast sensor names are recorded as evidence only.
+    events_corrupted = bool(re.search(
+        r"(?im)\b(cat|git)\b[^\n]{0,40}\[REDACTED\]", events_text))
+    sensors = run_cmd([pdc, "rules", "sensors", "--json", "--root", str(proj),
+                       "--config", str(cfg["config"])],
+                      env=env, timeout=60.0, cwd=str(proj))
+    sensors_ok = sensors["returncode"] == 0
+    detected_sensors = ", ".join(sorted(set(re.findall(
+        r"(?i)\b(ruff|ty|mypy|pyright|tsc|tsgo)\b",
+        sensors["stdout"] + sensors["stderr"])))) or "none auto-detected"
     skills = run_cmd([pdc, "skills", "list", "--json", "--root", str(proj),
                       "--config", str(cfg["config"])],
                      env=env, timeout=60.0, cwd=str(proj))
@@ -839,14 +891,18 @@ def _case_t02(pdc, clone, rund, out, deadline, mock_holder, sessions, python,
     # protocol tail (or a single stalled attempt retried above) must not mask
     # a real applied fix (WP-9801 deterministic-verdict contract).
     ok = hosted_calls == 0 and pytest_ok and applied \
-        and rationale_seen and skills_ok and not ask["timed_out"]
+        and rationale_seen and skills_ok and not ask["timed_out"] \
+        and not events_corrupted and sensors_ok
     detail = (f"local 4B task exit={ask['returncode']} attempts={attempts}; "
               f"hosted_calls={hosted_calls} (must be 0); independent check "
               f"passes={pytest_ok}; patch applied without duplication="
               f"{applied}; loop rationale visible={rationale_seen} "
               f"(mode={loop_mode!r}, why={_excerpt(loop_why, 60)!r}); "
               f"Tier-1 skills list ok={skills_ok} tier gating exposed="
-              f"{tier_gating}; diff review selective-accept interaction "
+              f"{tier_gating}; v0.9.9 events/*.jsonl local-path corruption="
+              f"{events_corrupted} (must be False); v0.9.9 sensors surface "
+              f"ok={sensors_ok} (fast sensors: {detected_sensors}); "
+              f"diff review selective-accept interaction "
               f"recorded for the interactive driver; excerpt="
               f"{_excerpt(ask['stdout'], 160)}")
     return _case("T02", "Local bug fix, diff review & targeted pytest",
@@ -1032,15 +1088,28 @@ def _case_t03(pdc, clone, rund, out, deadline, mock_holder, sessions,
     s_list = run_cmd([pdc, "sessions", "list", "--json", "--all"], env=env,
                      timeout=60.0, cwd=str(proj))
     cols_ok = _sessions_db_columns(db_path, timeout=15.0)
+    # v0.9.9 (WP-9902 / Sec.2G R3/R4): unified Project Inbox and on-demand
+    # side-by-side attempt comparison with a combined max spend preview must
+    # answer on the real installed-wheel CLI (loopback only, $0).
+    inbox = run_cmd([pdc, "inbox", "list", "--json", "--root", str(proj)],
+                    env=env, timeout=60.0, cwd=str(proj))
+    inbox_ok = inbox["returncode"] == 0
+    compare = run_cmd([pdc, "compare", "status", "--json", "--root", str(proj)],
+                      env=env, timeout=60.0, cwd=str(proj))
+    compare_ok = compare["returncode"] == 0
     undo_ok = undo_reverted if text_model else True
     ok = (tui_ok and undo_ok and readme_intact
-          and s_list["returncode"] == 0 and cols_ok and loop_override_ok)
+          and s_list["returncode"] == 0 and cols_ok and loop_override_ok
+          and inbox_ok and compare_ok)
     detail = (f"{refactor_detail}; --loop direct override honored="
               f"{loop_override_ok} (observed mode={loop_mode!r}, "
               f"rationale={_excerpt(loop_why, 60)!r}); unrelated dirty "
               f"README byte-preserved={readme_intact}; sessions list exit="
               f"{s_list['returncode']}; sessions.db turns carry "
-              f"model/profile columns={cols_ok}")
+              f"model/profile columns={cols_ok}; v0.9.9 unified Project "
+              f"Inbox list exit={inbox['returncode']}; v0.9.9 attempt "
+              f"comparison status exit={compare['returncode']} (combined "
+              f"max spend preview: {_excerpt(compare['stdout'], 120)})")
     return _case("T03", "Multi-file refactor, selective undo & organized "
                  "sessions", "PASS" if ok else "FAIL", t0, detail)
 
@@ -1265,6 +1334,19 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                          "pty-tui", "cli", "loopback-hosted-mock"],
             "disposable_clone_of": str(REPO_SOURCE),
             "prior_wheel": str(prior_wheel or ""),
+            "prior_wheel_version": PRIOR_WHEEL_VERSION,
+            "prior_wheel_note": ("I05 upgrades from the published v"
+                                 f"{PRIOR_WHEEL_VERSION} wheel; missing or "
+                                 "wrong-version prior wheel is an honest "
+                                 "BLOCKED, never a false PASS"),
+            "v099_assertions": {
+                "T01": "rates/pricing + default 2-intent composer & Power "
+                       "Options drawer on the fresh install",
+                "T02": "events/*.jsonl local-path preservation + WP-9904 "
+                       "sensor surface reachable",
+                "T03": "unified Project Inbox + on-demand attempt "
+                       "comparison (combined max spend preview)",
+            },
             "cleanup_all_owned_processes": True,
             "gpu_lock": {"file_env": "PEDACITO_GPU_LOCK_FILE",
                          "owner_env": "PEDACITO_GPU_LOCK_OWNER",
@@ -1433,7 +1515,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--python", required=True, help="path to $SHARED_V/bin/python")
     ap.add_argument("--wheel", required=True, help="candidate wheel path")
     ap.add_argument("--prior-wheel", default="",
-                    help="preceding published wheel for the I05 upgrade drill")
+                    help="published v0.9.8 wheel for the I05 upgrade drill "
+                         "(must report version 0.9.8; honest BLOCKED when "
+                         "missing)")
     ap.add_argument("--scratch-root", required=True)
     ap.add_argument("--out", default="", help="output dir (default <scratch>/stage-d)")
     ap.add_argument("--run-dir", default="")
