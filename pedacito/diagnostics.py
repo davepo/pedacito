@@ -19,9 +19,17 @@ so only problems the edits introduced are reported back.
 Detection (first match per language):
 
     Python   ruff check --output-format concise [files|.]; pyflakes, flake8;
-             plus mypy or pyright when the project configures one
+             plus mypy or pyright when the project configures one, plus the
+             zero-config `ty check` whenever the local binary exists
     JS/TS    package.json "lint" script, else tsc --noEmit when tsconfig
-             exists, else eslint on the given files
+             exists (preferring a local `tsgo`/`tsc` binary over npx), else
+             eslint on the given files
+
+WP-9906: every sensor is resolved from a LOCAL binary (project venv,
+sibling-interpreter dir, node_modules/.bin or PATH). Detection never invokes
+npx and never downloads: `tsgo` (the native TypeScript compiler, a drop-in
+`tsc` alias) runs directly from its own binary. `detected_sensors` returns
+the structured inventory of what was found.
     Rust     cargo check --message-format short
     Go       go vet ./...
     Ruby     rubocop (only when a Gemfile/.rubocop.yml is present)
@@ -367,15 +375,24 @@ def detect(root, files: list[str] | None = None, *,
         elif targets and _py_typechecker_configured(root, "pyright") \
                 and _which_in("pyright", environment):
             checks.append(Check("pyright", ["pyright", *targets]))
+        # WP-9906: `ty` needs no project config -- when its local binary
+        # exists it always runs as a deterministic post-edit type check.
+        if targets and _which_in("ty", environment):
+            checks.append(Check("ty", ["ty", "check", *targets]))
 
     if _has(root, "package.json"):
         scripts = _package_scripts(root)
         if scripts.get("lint") and _which_in("npm", environment):
             checks.append(Check("npm lint", ["npm", "run", "lint", "--silent"]))
-        elif _has(root, "tsconfig.json") \
-                and _which_in("npx", environment):
-            checks.append(Check("tsc", ["npx", "--no-install", "tsc",
-                                        "--noEmit"]))
+        elif _has(root, "tsconfig.json"):
+            tsgo = _which_in("tsgo", environment)
+            if tsgo:
+                # WP-9906: a local tsgo (the native tsc alias) runs directly
+                # from its own binary -- never via npx, never a download.
+                checks.append(Check("tsgo", ["tsgo", "--noEmit"]))
+            elif _which_in("npx", environment):
+                checks.append(Check("tsc", ["npx", "--no-install", "tsc",
+                                            "--noEmit"]))
         elif _js_files(files) and _which_in("npx", environment) \
                 and _eslint_available(root, environment):
             checks.append(Check("eslint", ["npx", "--no-install", "eslint",
@@ -390,6 +407,63 @@ def detect(root, files: list[str] | None = None, *,
             and _which("rubocop", environment=environment):
         checks.append(Check("rubocop", ["rubocop", "--format", "simple"]))
     return checks
+
+
+# WP-9906: the local verification sensors, with their structured kind and
+# activation mode. `configured-only` sensors (mypy/pyright) still run only
+# when the project configures them; every entry is resolved from a local
+# binary (project venv, sibling interpreter dir or PATH) and never downloaded.
+_SENSOR_SPECS = (
+    ("ty", "type_checker", "zero-config"),
+    ("ruff", "linter", "zero-config"),
+    ("mypy", "type_checker", "configured-only"),
+    ("pyright", "type_checker", "configured-only"),
+    ("tsgo", "type_checker", "zero-config"),
+    ("tsc", "type_checker", "zero-config"),
+)
+
+
+def detected_sensors(root, *, environment=None) -> list[dict]:
+    """Structured, zero-download inventory of locally installed sensors.
+
+    Returns one dict per known sensor (WP-9906)::
+
+        {"name": "ty", "kind": "type_checker", "activation": "zero-config",
+         "path": "/…/.venv/bin/ty", "available": True, "source": "local",
+         "downloads": 0, "network_calls": 0}
+
+    Resolution reuses `_which` (project venv helpers + PATH); detection never
+    invokes npx, never probes the network and never downloads anything. An
+    entry with `available: False` simply names an uninstalled sensor.
+    """
+    root = Path(root)
+    if environment is None:
+        try:
+            environment = env_resolve.resolve_environment(root)
+        except Exception:
+            environment = None
+    env_root = getattr(environment, "root", None)
+    out: list[dict] = []
+    for name, kind, activation in _SENSOR_SPECS:
+        try:
+            path = _which(name, environment=environment, root=env_root)
+        except TypeError:
+            # 1-argument `_which` stubs (tests/legacy)
+            try:
+                path = _which(name)
+            except Exception:
+                path = ""
+        out.append({
+            "name": name,
+            "kind": kind,
+            "activation": activation,
+            "path": str(path or ""),
+            "available": bool(path),
+            "source": "local",
+            "downloads": 0,
+            "network_calls": 0,
+        })
+    return out
 
 
 def run(root, cfg=None, files: list[str] | None = None, *,
@@ -408,8 +482,8 @@ def run(root, cfg=None, files: list[str] | None = None, *,
     missing = _missing_lang_tools(root, files, environment=environment)
     if not checks and not missing:
         return True, ("No linter/type checker detected (looked for ruff, "
-                      "pyflakes, flake8, mypy, pyright, npm lint, tsc, cargo, go vet, "
-                      "rubocop).")
+                      "pyflakes, flake8, mypy, pyright, ty, npm lint, tsc, "
+                      "tsgo, cargo, go vet, rubocop).")
     timeout = int(getattr(cfg, "diagnostics_timeout", 90) or 90)
     cap = int(getattr(cfg, "max_diagnostics_chars", 8000) or 8000)
     child_env = _with_tool_path(
@@ -567,7 +641,10 @@ def _missing_lang_tools(root: Path, files: list[str] | None, *,
     suffixes = {Path(f).suffix.lower() for f in changed}
     wanted: list[str] = []
     if suffixes & set(_JS_EXTS):
-        if (root / "tsconfig.json").is_file():
+        # a local tsgo is the tsc alias: when it is installed the structured
+        # tsc gate is superseded and must not be reported missing (WP-9906)
+        if (root / "tsconfig.json").is_file() \
+                and not _which_in("tsgo", environment):
             wanted.append("tsc")
         if (root / "biome.json").is_file() or (root / "biome.jsonc").is_file():
             wanted.append("biome")

@@ -474,6 +474,17 @@ def child_env(cfg=None, base: dict | None = None, extra: dict | None = None
                PYTHONDONTWRITEBYTECODE="1")
     if extra:
         env.update(extra)
+    # Never hand a configured hosted API key to a child process raw: replace it
+    # with an opaque surrogate handle approved only for the configured endpoint
+    # host. The real credential is injected host-side at the outbound boundary.
+    if cfg is not None and getattr(cfg, "scrub_env", True):
+        try:
+            from . import secrets_store
+            for name, handle in secrets_store.surrogate_env_for_config(cfg).items():
+                if handle:
+                    env[name] = handle
+        except Exception:
+            pass
     # Propagate the active/frozen instance identity to child processes, fail
     # closed on a conflicting selection. Personal identity clears stale vars.
     from . import instance_paths as _instance_paths

@@ -2281,7 +2281,8 @@ def _broker_loop(sock: socket.socket, token: str,
                         fh.write(data)
                     if os.name != "nt":
                         os.chmod(tmp, perm)
-                    os.replace(tmp, resolved)
+                    from . import fileio as _fileio
+                    _fileio._os_replace(tmp, resolved)
                 except BaseException:
                     try:
                         os.unlink(tmp)
@@ -2345,7 +2346,8 @@ def _write_bytes_direct(p: Path, data: bytes, *, mode: int | None = None) -> Non
             fh.write(data)
         if os.name != "nt":
             os.chmod(tmp, perm)
-        os.replace(tmp, p)
+        from . import fileio as _fileio
+        _fileio._os_replace(tmp, p)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -2487,6 +2489,51 @@ def _harden_protected_settings(paths: tuple[Path, ...]) -> None:
             continue
 
 
+def _protect_config_tmp_dir(protected: tuple[Path, ...]) -> Path | None:
+    """The active instance's writable tmp dir for Landlock protect-config.
+
+    Landlock is applied with ``shared_tmp=False``, so the host ``/tmp`` is not
+    writable after activation.  Exporting TMPDIR/TEMP/TMP to an allow-listed
+    per-instance directory keeps ``tempfile.gettempdir()`` and any tool that
+    creates temporary files working even under a bare environment without a
+    pre-set TMPDIR/TEMP/TMP.  Returns ``None`` when the directory overlaps a
+    protected path (never widen a protected boundary) or cannot be created.
+    """
+    try:
+        ident = instances.frozen_identity()
+        if ident is None:
+            ident = instances.get_instance_identity()
+        tmp = _real(ident.tmp_dir)
+    except Exception:
+        return None
+    if any(_within(protected, tmp) or _within(tmp, protected)
+           for protected in protected):
+        return None
+    try:
+        if not tmp.exists():
+            tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not tmp.is_dir():
+            return None
+        if os.name != "nt":
+            os.chmod(tmp, 0o700)
+    except OSError:
+        return None
+    return tmp
+
+
+def _export_protect_config_tmp_env(tmp_dir: Path) -> None:
+    """Point the process temp-dir env at the Landlock-allowlisted tmp dir."""
+    value = str(tmp_dir)
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        os.environ[name] = value
+    # `tempfile` caches the first resolved directory; clear it so a process
+    # that called gettempdir() before activation picks up the writable path.
+    try:
+        tempfile.tempdir = None
+    except Exception:
+        pass
+
+
 def activate_protect_config(paths, *, apply_os: bool = False,
                             write_roots=(),
                             backend: str | None = None) -> dict:
@@ -2496,6 +2543,11 @@ def activate_protect_config(paths, *, apply_os: bool = False,
     authenticated owner broker (used by the CLI).  In-process library callers
     may leave it False so the irreversible kernel boundary is only applied by
     the owning process.
+
+    When Landlock protect-config activates (``shared_tmp=False``), the active
+    instance's ``tmp_dir`` is created/added to the writable allowlist and
+    ``TMPDIR``/``TEMP``/``TMP`` are exported to it so temp files keep working
+    without ever making the protected configuration writable.
     """
     global _OWNER_BROKER
     protected = configure_protect_config(paths)
@@ -2510,7 +2562,11 @@ def activate_protect_config(paths, *, apply_os: bool = False,
     if not apply_os:
         return info
     if caps.backend == "landlock":
-        roots = _filter_write_roots(write_roots or (Path.cwd(),), protected)
+        protect_tmp = _protect_config_tmp_dir(protected)
+        raw_roots = list(write_roots or (Path.cwd(),))
+        if protect_tmp is not None:
+            raw_roots.append(protect_tmp)
+        roots = _filter_write_roots(raw_roots, protected)
         if not roots:
             raise IsolationUnsupportedError(
                 "no writable root remains outside the protected configuration")
@@ -2521,6 +2577,9 @@ def activate_protect_config(paths, *, apply_os: bool = False,
             broker.close()
             _OWNER_BROKER = None
             raise
+        if protect_tmp is not None and protect_tmp in roots:
+            _export_protect_config_tmp_env(protect_tmp)
+            info["tmp_dir"] = str(protect_tmp)
         info["os_enforced"] = True
     elif caps.backend == "bwrap":
         # Parent write denial is applied by wrapping children and by the

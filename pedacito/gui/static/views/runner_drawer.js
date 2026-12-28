@@ -83,6 +83,11 @@ const EMPTY_RUN = {
   id: '', root: '', running: false, command: '', timeout: 60, output: '',
   truncatedChars: 0, offset: 0, exitCode: null, timedOut: false,
   cancelled: false, durationMs: 0, error: '', procs: [],
+  // WP-9906 5s async backgrounding (Slice 8A): defensively surfaced fields.
+  // backgrounded flags an auto-promoted managed background task; jobId is its
+  // job/task handle; jobStatus mirrors the backend task status; thresholdMs
+  // is the auto-promotion threshold the server applied.
+  backgrounded: false, jobId: '', jobStatus: '', thresholdMs: 0,
 };
 
 function workspaceState(rootArg) {
@@ -134,8 +139,56 @@ function stopPolling(run) {
   }
 }
 
-function pollStream(run) {
-  if (!run || !run.id) return;
+// WP-9906 5s async: live tail for an auto-backgrounded job. Polls the
+// backend job snapshot endpoint (`/api/runner/job` -> {backgrounded,
+// job_id, command, status, pid, exit_code, log_tail, started_at}) and
+// renders the log tail as the live output until the job stops running.
+function pollJobTail(run) {
+  if (!run || !run.jobId) return;
+  stopPolling(run);
+  const jobId = run.jobId;
+  if (!run.id) run.id = jobId;
+  const ws = workspaceState(run.root);
+  ws.runs.set(run.id, run);
+  const owns = () => ws.runs.get(run.id) === run && run.jobId === jobId;
+  PDC.api('/api/runner/job?id=' + encodeURIComponent(jobId) + '&tail=400').then((j) => {
+    if (!owns()) return;
+    if (!j || j._status === 404) {
+      run.running = false;
+      run.jobStatus = run.jobStatus || 'unknown';
+      stopPolling(run);
+      notifyWorkspace(run.root);
+      return;
+    }
+    const tail = typeof j.log_tail === 'string' ? j.log_tail : '';
+    if (tail) {
+      run.output = tail.length > MAX_OUT_CHARS
+        ? (run.truncatedChars += tail.length - MAX_OUT_CHARS, tail.slice(-MAX_OUT_CHARS))
+        : tail;
+    }
+    run.command = run.command || j.command || '';
+    run.jobStatus = String(j.status || run.jobStatus || '');
+    const stillRunning = run.jobStatus === 'running' && j.backgrounded !== false;
+    run.running = stillRunning;
+    run.backgrounded = j.backgrounded !== false;
+    if (j.started_at > 0) {
+      run.durationMs = Math.max(0, Math.round((Date.now() / 1000 - j.started_at) * 1000));
+    }
+    if (!stillRunning) run.exitCode = (j.exit_code == null ? run.exitCode : j.exit_code);
+    notifyWorkspace(run.root);
+    if (stillRunning) {
+      run.timer = setTimeout(() => pollJobTail(run), 250);
+    } else {
+      stopPolling(run);
+    }
+  }, () => {
+    if (owns() && run.running) {
+      run.timer = setTimeout(() => pollJobTail(run), 500);
+    }
+  });
+}
+
+function pollStream(run) {  if (!run || !run.id) return;
   stopPolling(run);
   const runId = run.id;
   const ws = workspaceState(run.root);
@@ -143,8 +196,14 @@ function pollStream(run) {
   PDC.api('/api/runner/stream?id=' + encodeURIComponent(runId) + '&offset=' + run.offset).then((j) => {
     if (run.id !== runId || !owns()) return;
     if (!j || j._status === 404) {
-      run.running = false;
       stopPolling(run);
+      if (run.backgrounded && run.jobId) {
+        // The foreground stream record is gone but the job itself keeps
+        // running: switch to job-snapshot live-tail polling.
+        pollJobTail(run);
+        return;
+      }
+      run.running = false;
       notifyWorkspace(run.root);
       return;
     }
@@ -164,12 +223,40 @@ function pollStream(run) {
     run.timedOut = !!j.timed_out;
     run.cancelled = !!j.cancelled;
     run.durationMs = Number(j.duration_ms || 0);
+    // WP-9906 5s async: defensively consume the auto-backgrounding fields
+    // Slice 8A may expose on /api/runner/stream. Accepted spellings:
+    //   backgrounded / auto_backgrounded (bool), async_job {job_id|id,
+    //   backgrounded, status}, job_id / task_id (string), status / state,
+    //   background_threshold_ms / threshold_ms.
+    // When the backend streams a replacement `tail` snapshot instead of an
+    // incremental `chunk` (typical for a backgrounded task), the snapshot
+    // replaces the shown output so the live tail keeps one source of truth.
+    const bgJob = (j.async_job && typeof j.async_job === 'object')
+      ? j.async_job : null;
+    run.backgrounded = !!(j.backgrounded || j.auto_backgrounded
+      || j.job_id || j.task_id
+      || (bgJob && (bgJob.backgrounded || bgJob.job_id || bgJob.id)));
+    run.jobId = String(j.job_id || j.task_id
+      || (bgJob && (bgJob.job_id || bgJob.id)) || run.jobId || '');
+    run.jobStatus = String(j.status || j.state
+      || (bgJob && bgJob.status) || run.jobStatus || '');
+    run.thresholdMs = Number(j.background_threshold_ms || j.threshold_ms
+      || (bgJob && bgJob.threshold_ms) || run.thresholdMs || 0);
+    if (!j.chunk && typeof j.tail === 'string' && j.tail) {
+      run.output = j.tail;
+      if (run.output.length > MAX_OUT_CHARS) {
+        run.truncatedChars += run.output.length - MAX_OUT_CHARS;
+        run.output = run.output.slice(-MAX_OUT_CHARS);
+      }
+    }
     if (Array.isArray(j.processes)) {
       run.procs = j.processes;
       ws.procs = j.processes;
     }
     notifyWorkspace(run.root);
-    if (run.running && run.id === runId) {
+    if ((run.running || run.backgrounded) && run.id === runId) {
+      // A backgrounded task keeps its live tail streaming even when the
+      // backend no longer reports it as the blocking foreground stream.
       run.timer = setTimeout(() => pollStream(run), 180);
     } else {
       stopPolling(run);
@@ -229,6 +316,10 @@ function startRunnerCommand(cmd, timeoutSec) {
     durationMs: 0,
     error: '',
     procs: (ws.procs || []).slice(),
+    backgrounded: false,
+    jobId: '',
+    jobStatus: '',
+    thresholdMs: 0,
     timer: 0,
   };
   ws.pending = run;
@@ -245,6 +336,31 @@ function startRunnerCommand(cmd, timeoutSec) {
       return;
     }
     pushHistory(effective, startRoot);
+    // WP-9906 5s async: the backend auto-promoted this command to a managed
+    // background job. Accept the job handle defensively (backgrounded flag,
+    // job_id/task_id, or an async_job object): with a job id the drawer
+    // switches to job-snapshot live-tail polling (/api/runner/job); without
+    // one it keeps polling the stream, whose payload may itself carry the
+    // backgrounding fields (handled in pollStream).
+    const bgJob = (j.async_job && typeof j.async_job === 'object') ? j.async_job : null;
+    const bgId = String(j.job_id || j.task_id
+      || (bgJob && (bgJob.job_id || bgJob.id)) || '');
+    if (j.backgrounded || j.job_id || j.task_id || (bgJob && bgJob.backgrounded)) {
+      run.backgrounded = true;
+      run.jobStatus = String(j.status || (bgJob && bgJob.status) || 'running');
+      run.thresholdMs = Number(j.background_threshold_ms || j.threshold_ms
+        || (bgJob && bgJob.threshold_ms) || 0);
+      run.command = j.command || run.command;
+    }
+    if (bgId && (j.backgrounded || !j.id)) {
+      run.jobId = bgId;
+      ws.runs.set(run.id || run.jobId, run);
+      ws.activeId = run.id || run.jobId;
+      ws.pending = null;
+      notifyWorkspace(startRoot);
+      pollJobTail(run);
+      return;
+    }
     run.id = j.id;
     run.command = j.command || effective;
     ws.runs.set(run.id, run);
@@ -277,6 +393,26 @@ function stopRunnerCommand() {
   const run = activeRun(root);
   if (!run || (!run.id && !run.running)) return;
   if (run.root !== root) return;
+  // WP-9906 5s async: a promoted background task cancels through the job
+  // endpoint (its descendant tree), not the foreground runner stop.
+  if (run.backgrounded && run.jobId) {
+    const jobId = run.jobId;
+    PDC.api('/api/runner/job/cancel', { id: jobId }).then((j) => {
+      run.running = false;
+      run.cancelled = true;
+      run.jobStatus = (j && j.status) || 'cancelled';
+      if (j && j.exit_code != null) run.exitCode = j.exit_code;
+      stopPolling(run);
+      notifyWorkspace(run.root);
+      pollJobTail(run);        // one final tail read
+    }, () => {
+      run.cancelled = true;
+      notifyWorkspace(run.root);
+      PDC.toast(PDC.t('gui.runner.cancel_failed', null,
+        'Could not cancel the background job.'), true);
+    });
+    return;
+  }
   const runId = run.id;
   if (!runId) {
     run.running = false;
@@ -329,6 +465,10 @@ function reattachRunnerRun(runId, rootArg) {
       durationMs: 0,
       error: '',
       procs: (ws.procs || []).slice(),
+      backgrounded: false,
+      jobId: '',
+      jobStatus: '',
+      thresholdMs: 0,
       timer: 0,
     };
     ws.runs.set(id, run);
@@ -406,6 +546,33 @@ function fixRunnerCrash() {
   parts.push('', 'Reproduce the failing command, find the cause, and fix it. Re-run the command afterwards and report the result.');
   setPromptDraft(parts.join('\n'), 'task');
   PDC.toast('Crash context put in the Task composer.');
+}
+
+// WP-9906 5s async: steering for an auto-backgrounded task. Puts the live
+// tail plus the job handle into the Task composer so the agent can inspect
+// or take over the still-running command without blocking the turn.
+function steerBackgroundRun() {
+  const root = String((S.status && S.status.root) || '');
+  const run = activeRun(root);
+  if (!run || !run.command) return;
+  if (run.root !== root) return;
+  const safeCommand = redactCommandForHandoff(run.command);
+  const parts = [
+    PDC.t('gui.runner.bg_steer_intro', null,
+      'A foreground command was auto-backgrounded and is still running.'), '',
+    'Command: ' + safeCommand,
+  ];
+  if (run.jobId) parts.push(PDC.t('gui.runner.bg_job', null, 'Background job') + ': ' + run.jobId);
+  if (run.thresholdMs > 0) {
+    parts.push(PDC.t('gui.runner.bg_after', null, 'Auto-backgrounded after')
+      + ' ' + Math.round(run.thresholdMs / 1000) + 's');
+  }
+  if (run.output) parts.push('', PDC.t('gui.runner.bg_tail', null, 'Recent output:'), run.output.slice(-4000));
+  parts.push('', PDC.t('gui.runner.bg_steer_ask', null,
+    'Check the output so far, then either wait for completion or stop the background task if it is stuck.'));
+  setPromptDraft(parts.filter(Boolean).join('\n'), 'task');
+  PDC.toast(PDC.t('gui.runner.bg_steer_toast', null,
+    'Background task context put in the Task composer.'));
 }
 
 function RunnerConsole({ compact }) {
@@ -506,6 +673,12 @@ function RunnerConsole({ compact }) {
                 : statusOk ? 'OK \u00B7 exit 0'
                 : ('FAILED' + (run.exitCode != null ? ' \u00B7 exit ' + run.exitCode : ''))}
             </b>
+            ${run.backgrounded ? html`
+              <span class="tag act" title=${PDC.t('gui.runner.bg_title', null,
+                'Auto-promoted to a managed background task; the live tail keeps streaming')}>
+                ${'\u23F9 ' + PDC.t('gui.runner.backgrounded', null, 'AUTO-BACKGROUNDED')}
+                ${run.jobId ? ' \u00B7 ' + run.jobId : ''}
+              </span>` : null}
             <span class="muted small-text ellip">${run.command}${run.durationMs ? ' \u00B7 ' + PDC.fmtInt(run.durationMs) + ' ms' : ''}</span>
             <span class="grow"></span>
             ${run.output ? html`
@@ -522,6 +695,10 @@ function RunnerConsole({ compact }) {
                 current.output = ''; current.truncatedChars = 0; current.error = '';
                 notifyWorkspace(root);
               }}>${PDC.t('gui.clear', null, 'Clear')}</button>` : null}
+            ${run.backgrounded ? html`
+              <button type="button" class="ghost small" onClick=${steerBackgroundRun}>
+                ${'\u270B ' + PDC.t('gui.runner.steer', null, 'Steer')}
+              </button>` : null}
             ${!run.running && !statusOk && run.exitCode !== null ? html`
               <button type="button" class="small danger" onClick=${fixRunnerCrash}>\u2691 ${PDC.t('gui.runner.fix', null, 'Fix This Crash')}</button>` : null}
           </div>
@@ -620,4 +797,4 @@ function openRunnerDrawer() {
   }, 30);
 }
 
-export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash, reattachRunnerRun, isSensitiveCommand, redactCommandForHandoff };
+export { RunnerTabView, openRunnerDrawer, loadRunnerTargets, runnerSrc, fixRunnerCrash, steerBackgroundRun, reattachRunnerRun, isSensitiveCommand, redactCommandForHandoff };

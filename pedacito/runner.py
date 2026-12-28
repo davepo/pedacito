@@ -26,11 +26,15 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from . import proc, safety
+from . import proc, safety, surrogate_proxy
 
 MAX_OUTPUT = 200_000
 MAX_TRACEBACK = 16_000
 DEFAULT_TIMEOUT = 15
+#: Foreground shell commands still running after this many seconds are
+#: automatically promoted to managed background jobs (live tail + cancel).
+DEFAULT_AUTO_BACKGROUND_SECONDS = 5.0
+AUTO_BACKGROUND_ENV = "PEDACITO_AUTO_BACKGROUND_SECONDS"
 
 WEB_ENTRYPOINTS = ("index.html", "public/index.html", "dist/index.html")
 PYTHON_ENTRYPOINTS = ("main.py", "app.py", "cli.py", "calculator.py", "game.py")
@@ -362,7 +366,51 @@ def _child_env(root=None) -> dict:
         env.setdefault("PEDACITO_NO_BROWSER", "1")
         env.setdefault("BROWSER", "true")
         env.setdefault("MPLBACKEND", "Agg")
-    return env
+    # Defense in depth: even if an ambient variable slipped past the
+    # allow-list scrub, known raw secrets become opaque surrogate handles and
+    # unknown credential-shaped variables are dropped.
+    return surrogate_proxy.sanitize_env(env)
+
+
+def auto_background_threshold() -> float:
+    """Configured foreground auto-background threshold in seconds (default 5).
+
+    The ``PEDACITO_AUTO_BACKGROUND_SECONDS`` environment variable overrides the
+    default; ``0`` (or negative) disables automatic backgrounding.
+    """
+    raw = str(os.environ.get(AUTO_BACKGROUND_ENV, "") or "").strip()
+    if not raw:
+        return float(DEFAULT_AUTO_BACKGROUND_SECONDS)
+    try:
+        val = float(raw)
+    except ValueError:
+        return float(DEFAULT_AUTO_BACKGROUND_SECONDS)
+    return val
+
+
+def _background_info_dict(info) -> dict:
+    return {
+        "job_id": str(getattr(info, "job_id", "") or ""),
+        "command": str(getattr(info, "command", "") or ""),
+        "status": str(getattr(info, "status", "") or ""),
+        "pid": int(getattr(info, "pid", 0) or 0),
+        "started_at": float(getattr(info, "started_at", 0.0) or 0.0),
+        "exit_code": getattr(info, "exit_code", None),
+        "log_tail": str(getattr(info, "log_tail", "") or ""),
+    }
+
+
+def poll_background_command(root, job_id: str, *, tail_lines: int = 40) -> dict:
+    """Live snapshot (status + redacted log tail) for a backgrounded command."""
+    from . import processes
+    return _background_info_dict(
+        processes.poll_async_job(root, job_id, tail_lines=tail_lines))
+
+
+def cancel_background_command(root, job_id: str) -> dict:
+    """Cancel a promoted/background command and its descendant tree."""
+    from . import processes
+    return _background_info_dict(processes.cancel_async_job(root, job_id))
 
 
 def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -491,19 +539,29 @@ def run_project_command(
     max_wall_seconds: float | None = None,
     expected_silent: bool = False,
     cancel_event: threading.Event | None = None,
+    auto_background_after: float | None = None,
 ) -> dict:
     """Run one project command from `root` without a shell.
 
     Returns ``{ok, exit_code, stdout, stderr, traceback_summary, command,
     argv, duration_ms, elapsed_seconds, timed_out, cancelled, stopped,
-    expected_silent}``. ``cmd`` may be a command string, an argv list,
-    a detected target dict, or None (the first detected command is used).
+    expected_silent, backgrounded}``. ``cmd`` may be a command string, an
+    argv list, a detected target dict, or None (the first detected command is
+    used).
 
     `timeout` / `max_wall_seconds` enforce a finite wall-clock ceiling
     (defaulting to `DEFAULT_TIMEOUT` when neither is provided); `idle_timeout`
     stops silent hangs after that many seconds without output unless
     `expected_silent=True`, which disables idle killing while preserving
     the bounded finite wall deadline and `cancel_event`.
+
+    ``auto_background_after`` (default: :func:`auto_background_threshold`,
+    5.0s) promotes a still-running foreground command to a managed background
+    job. The returned result then has ``backgrounded=True``, ``job_id``,
+    ``pid``, ``status="running"``, ``stopped="backgrounded"`` and
+    ``log_tail``; use :func:`poll_background_command` for live output and
+    :func:`cancel_background_command` for immediate cancellation. Short
+    commands keep the normal synchronous result shape and behaviour.
     """
     root = _project_root(root)
     if not root.is_dir():
@@ -541,49 +599,128 @@ def run_project_command(
     except (TypeError, ValueError):
         idle_s = 0.0
     silent = bool(expected_silent)
+    if auto_background_after is None:
+        background_after = auto_background_threshold()
+    else:
+        try:
+            background_after = float(auto_background_after)
+        except (TypeError, ValueError):
+            background_after = float(DEFAULT_AUTO_BACKGROUND_SECONDS)
+    child_env = _child_env(root)
 
     started = time.monotonic()
-    # `proc.run` reaps the whole process group on timeout/idle/cancel and bounds
-    # output (the head and tail), unlike subprocess.run(capture_output=True).
-    rc, out, stopped, run_elapsed = proc.run(
-        argv, cwd=str(root), timeout=wall_s, idle_timeout=idle_s,
-        max_wall_seconds=wall_s, expected_silent=silent,
-        max_output=MAX_OUTPUT, env=_child_env(root),
-        cancel_event=cancel_event)
+    # Use the managed auto-background path only when promotion can happen
+    # before the wall/idle deadline; shorter explicit deadlines keep the exact
+    # existing proc.run path (and its guarded-path reap behaviour).
+    use_managed = bool(
+        background_after > 0
+        and (wall_s <= 0 or wall_s > background_after)
+    )
+    promoted_info: dict | None = None
+    if use_managed:
+        from . import processes, sandbox
+        # The managed path keeps its streaming log under `.pedacito/procs/
+        # async/`; create that harness-owned directory BEFORE the guarded-path
+        # snapshot so it is never mistaken for a path planted by the command.
+        try:
+            processes._async_dir(root).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        missing_before = sandbox.snapshot_missing_guarded(root)
+        managed = processes.run_with_auto_background(
+            root, argv, env=child_env, timeout_s=wall_s,
+            idle_timeout=idle_s, expected_silent=silent,
+            cancel_event=cancel_event, threshold_s=background_after,
+            command_text=display)
+        elapsed_s = float(managed.get("elapsed") or 0.0)
+        elapsed = int(elapsed_s * 1000)
+        if managed.get("promoted"):
+            promoted_info = managed
+        else:
+            rc = managed.get("rc")
+            out = str(managed.get("output") or "")
+            stopped = str(managed.get("stopped") or "")
+            out = proc._guarded_reap_notice(
+                root, missing_before, proc._is_git_command(argv), out)
+    else:
+        # `proc.run` reaps the whole process group on timeout/idle/cancel and
+        # bounds output (head and tail), unlike subprocess.run(capture_output).
+        rc, out, stopped, run_elapsed = proc.run(
+            argv, cwd=str(root), timeout=wall_s, idle_timeout=idle_s,
+            max_wall_seconds=wall_s, expected_silent=silent,
+            max_output=MAX_OUTPUT, env=child_env,
+            cancel_event=cancel_event)
+        elapsed_s = float(run_elapsed if run_elapsed is not None
+                          else (time.monotonic() - started))
+        elapsed = int(elapsed_s * 1000)
 
-    elapsed_s = float(run_elapsed if run_elapsed is not None
-                      else (time.monotonic() - started))
-    elapsed = int(elapsed_s * 1000)
+    if promoted_info is not None:
+        info = promoted_info
+        result = {
+            "ok": True,
+            "exit_code": None,
+            "stdout": "",
+            "stderr": "",
+            "traceback_summary": "",
+            "command": display,
+            "argv": argv,
+            "duration_ms": elapsed,
+            "elapsed_seconds": round(elapsed_s, 6),
+            "timed_out": False,
+            "cancelled": False,
+            "stopped": "backgrounded",
+            "expected_silent": silent,
+            "backgrounded": True,
+            "auto_backgrounded": True,
+            "job_id": str(info.get("job_id") or ""),
+            "pid": int(info.get("pid") or 0),
+            "status": str(info.get("status") or "running"),
+            "log_tail": str(info.get("log_tail") or ""),
+            "auto_background_after": background_after,
+        }
+        result.update(_execution_fields(root, argv))
+        return result
+
     if stopped == "error":
-        return _failure_result(
+        result = _failure_result(
             display, argv, exit_code=127,
             detail=f"Could not run {argv[0]!r}: {out}",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
             stopped="error", expected_silent=silent, root=root)
+        result["backgrounded"] = False
+        return result
     if stopped == "timeout":
-        return _failure_result(
+        result = _failure_result(
             display, argv, exit_code=124, stdout=out,
             detail=f"Command timed out after {wall_s:g}s (wall limit).",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
             timed_out=True, stopped="timeout", expected_silent=silent, root=root)
+        result["backgrounded"] = False
+        return result
     if stopped == "idle":
-        return _failure_result(
+        result = _failure_result(
             display, argv, exit_code=124, stdout=out,
             detail=f"Command timed out after {idle_s:g}s with no output (idle limit).",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
             timed_out=True, stopped="idle", expected_silent=silent, root=root)
+        result["backgrounded"] = False
+        return result
     if stopped == "cancelled":
-        return _failure_result(
+        result = _failure_result(
             display, argv, exit_code=130, stdout=out,
             detail="Command cancelled.",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
             cancelled=True, stopped="cancelled", expected_silent=silent, root=root)
+        result["backgrounded"] = False
+        return result
     if stopped == "unreaped":
-        return _failure_result(
+        result = _failure_result(
             display, argv, exit_code=1, stdout=out,
             detail="Command did not exit cleanly after termination.",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
             stopped="unreaped", expected_silent=silent, root=root)
+        result["backgrounded"] = False
+        return result
 
     stdout = out
     stderr = ""
@@ -602,6 +739,7 @@ def run_project_command(
         "cancelled": False,
         "stopped": "",
         "expected_silent": silent,
+        "backgrounded": False,
     }
     result.update(_execution_fields(root, argv))
     return result

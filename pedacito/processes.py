@@ -1766,6 +1766,271 @@ def stop_async_job(root, job_id) -> AsyncJobInfo:
                         log_tail=_async_log_tail(root, job_id))
 
 
+def _promote_child_to_async(root: Path, p, *, job_id: str,
+                            log_path: Path, command_text: str,
+                            started_at: float, timeout_s: float,
+                            born: float, job: str, job_note: str,
+                            born_ft: int = 0,
+                            win_desc: list | None = None) -> AsyncJobInfo:
+    """Persist a still-running foreground child as a managed async job.
+
+    The child was spawned with stdout/stderr already redirected to
+    ``log_path``, so promotion is seamless: the caller switches to
+    ``poll_async_job`` for live tail streaming and ``stop_async_job`` (or
+    ``cancel_async_job``) for immediate cancellation.
+    """
+    rec = {
+        "job_id": job_id, "command": command_text, "pid": int(p.pid),
+        "cwd": str(root), "log": str(log_path), "job": job,
+        "job_note": job_note, "born": float(born or 0.0),
+        "born_ft": int(born_ft or 0),
+        "started": float(started_at), "started_at": float(started_at),
+        "timeout_s": max(0, int(timeout_s or 0)), "status": "running",
+        "exit_code": None, "session_id": _current_session_id(),
+    }
+    if win_desc:
+        rec["descendants"] = win_desc
+    _write_async_record(root, rec)
+    resource_id = _register_async_job(root, job_id)
+    if resource_id:
+        rec["resource_id"] = resource_id
+        _write_async_record(root, rec)
+    return AsyncJobInfo(
+        job_id=job_id, command=command_text, status="running",
+        pid=int(p.pid), started_at=float(started_at), exit_code=None,
+        log_tail=_async_log_tail(root, job_id))
+
+
+def run_with_auto_background(root, argv, *, env: dict | None = None,
+                             timeout_s: float = 15.0,
+                             idle_timeout: float = 0.0,
+                             expected_silent: bool = False,
+                             cancel_event: threading.Event | None = None,
+                             threshold_s: float = 5.0,
+                             command_text: str = "") -> dict:
+    """Run ``argv`` in the foreground but promote it to an async job after
+    ``threshold_s`` seconds.
+
+    Returns a JSON-safe dict:
+
+    * not promoted: ``{promoted: False, rc, output, stopped, elapsed,
+      log_path, job_id: "", pid}`` where ``output`` is combined
+      stdout+stderr and ``stopped`` matches :func:`pedacito.proc.run`
+      (``""``, ``"timeout"``, ``"idle"``, ``"cancelled"``, ``"error"``,
+      ``"unreaped"``).
+    * promoted: ``{promoted: True, job_id, pid, rc: None,
+      stopped: "backgrounded", elapsed, log_path, log_tail}``. The child keeps
+      running as a normal ``AsyncJobInfo`` record and is observed/cancelled via
+      ``poll_async_job`` / ``stop_async_job`` / ``cancel_async_job``.
+
+    The child always receives the caller's scrubbed environment (runner passes
+    ``safety.child_env``); no raw credential is added here.
+    """
+    root = Path(root).resolve()
+    command_text = str(command_text or "").strip() or (
+        proc.join_command(list(argv)) if argv else "")
+    try:
+        wall_s = float(timeout_s or 0.0)
+    except (TypeError, ValueError):
+        wall_s = 0.0
+    try:
+        idle_s = 0.0 if expected_silent else max(0.0, float(idle_timeout or 0.0))
+    except (TypeError, ValueError):
+        idle_s = 0.0
+    try:
+        threshold = float(threshold_s if threshold_s is not None else 5.0)
+    except (TypeError, ValueError):
+        threshold = 5.0
+    started_at_wall = time.time()
+    started = time.monotonic()
+    if proc._cancel_requested_proc(cancel_event):
+        return {"promoted": False, "job_id": "", "pid": 0, "rc": None,
+                "output": "", "stopped": "cancelled", "elapsed": 0.0,
+                "log_path": "", "log_tail": ""}
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    log_path = _async_log_path(root, job_id)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    p = None
+    fh = None
+    try:
+        fh = log_path.open("wb")
+        p = proc.spawn(
+            list(argv), cwd=root, env=env, stdout=fh,
+            stderr=subprocess.STDOUT, suspended=(os.name == "nt"))
+    except (OSError, ValueError) as exc:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"promoted": False, "job_id": "", "pid": 0, "rc": None,
+                "output": str(exc), "stopped": "error",
+                "elapsed": time.monotonic() - started,
+                "log_path": "", "log_tail": ""}
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+    resource_id = proc._register_subprocess(p, argv)
+    born = 0.0
+    born_ft = 0
+    job = job_note = ""
+    win_desc: list = []
+    if os.name == "nt":
+        k = _kernel32()
+        if k is not None:
+            ft = _process_created(k, p.pid)
+            if ft:
+                born_ft = ft
+                born = _ft_to_unix(ft)
+    elif sys.platform == "linux":
+        born = _linux_proc_start_ticks(p.pid)
+    with _CHILDREN_LOCK:
+        _CHILDREN[p.pid] = p
+    job, job_note = _job_wrap(p.pid, f"async-{job_id}")
+    if not _resume_child(p):
+        # Windows suspended spawn could not be resumed: fall back to a plain
+        # foreground spawn, mirroring start_async_job.
+        _forget_child(p.pid)
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            with log_path.open("ab") as fh2:
+                p = proc.spawn(list(argv), cwd=root, env=env,
+                               stdout=fh2, stderr=subprocess.STDOUT)
+            with _CHILDREN_LOCK:
+                _CHILDREN[p.pid] = p
+            if os.name == "nt":
+                k = _kernel32()
+                if k is not None:
+                    ft = _process_created(k, p.pid)
+                    if ft:
+                        born_ft = ft
+                        born = _ft_to_unix(ft)
+            elif sys.platform == "linux":
+                born = _linux_proc_start_ticks(p.pid)
+            job, job_note = _job_wrap(p.pid, f"async-{job_id}")
+            win_desc = _merge_descendants([], p.pid, born_ft)
+        except (OSError, ValueError) as exc:
+            _forget_child(p.pid)
+            proc._unregister_subprocess(resource_id)
+            try:
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"promoted": False, "job_id": "", "pid": 0, "rc": None,
+                    "output": str(exc), "stopped": "error",
+                    "elapsed": time.monotonic() - started,
+                    "log_path": "", "log_tail": ""}
+    if os.name == "nt":
+        win_desc = _merge_descendants(win_desc, p.pid, born_ft)
+    elif born:
+        win_desc = []
+
+    stopped = ""
+    promoted = False
+    rc = None
+    last_output = time.monotonic()
+    last_size = 0
+    try:
+        while True:
+            if proc._cancel_requested_proc(cancel_event):
+                stopped = "cancelled"
+                proc.terminate(p)
+                break
+            rc = p.poll()
+            if rc is not None:
+                break
+            now = time.monotonic()
+            try:
+                st = log_path.stat()
+                if st.st_size != last_size:
+                    last_size = st.st_size
+                    last_output = now
+            except OSError:
+                pass
+            elapsed = now - started
+            if wall_s and elapsed >= wall_s:
+                stopped = "timeout"
+                proc.terminate(p)
+                break
+            if idle_s and now - last_output >= idle_s:
+                stopped = "idle"
+                proc.terminate(p)
+                break
+            if threshold > 0 and elapsed >= threshold and not stopped:
+                info = _promote_child_to_async(
+                    root, p, job_id=job_id, log_path=log_path,
+                    command_text=command_text, started_at=started_at_wall,
+                    timeout_s=wall_s, born=born, job=job, job_note=job_note,
+                    born_ft=born_ft, win_desc=win_desc)
+                promoted = True
+                proc._unregister_subprocess(resource_id)
+                return {
+                    "promoted": True, "job_id": info.job_id,
+                    "pid": info.pid, "rc": None,
+                    "stopped": "backgrounded",
+                    "elapsed": time.monotonic() - started,
+                    "log_path": str(log_path),
+                    "log_tail": info.log_tail,
+                    "status": info.status,
+                }
+            if cancel_event is not None:
+                cancel_event.wait(0.02)
+            else:
+                time.sleep(0.02)
+        if not stopped and proc._cancel_requested_proc(cancel_event):
+            stopped = "cancelled"
+            proc.terminate(p)
+        try:
+            rc = p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate(p)
+            try:
+                rc = p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rc = None
+                stopped = "unreaped"
+    finally:
+        if not promoted:
+            proc._unregister_subprocess(resource_id)
+            _forget_child(p.pid)
+    try:
+        raw = log_path.read_bytes()
+    except OSError:
+        raw = b""
+    # Bound foreground output; runner applies its own MAX_OUTPUT clip too.
+    if len(raw) > 2 * 1024 * 1024:
+        raw = raw[:1024 * 1024] + b"\n[... output truncated ...]\n" + \
+            raw[-1024 * 1024:]
+    output = raw.decode("utf-8", "replace")
+    elapsed = time.monotonic() - started
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {
+        "promoted": False, "job_id": "", "pid": int(p.pid),
+        "rc": rc, "output": output, "stopped": stopped,
+        "elapsed": elapsed, "log_path": "", "log_tail": "",
+        "status": "exited" if not stopped else stopped,
+    }
+
+
+def cancel_async_job(root, job_id) -> AsyncJobInfo:
+    """Cancel a running async/promoted job and its descendant process tree."""
+    return stop_async_job(root, job_id)
+
+
 _BASE_SUFFIX_RE = re.compile(r"-\d+$")
 
 

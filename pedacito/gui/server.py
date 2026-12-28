@@ -487,6 +487,63 @@ if "/api/deps/cancel" not in POST_ROUTES:
     post("/api/deps/cancel")(_jobs_routes._deps_cancel)
 
 
+# --- auto-backgrounded foreground command endpoints (WP-9906A) -------------
+# `/api/runner/exec` returns the normal legacy result for short commands; a
+# command still running past the threshold (default 5s) returns
+# `{backgrounded: true, job_id, pid, status: "running", log_tail, ...}`.
+# The GUI/TUI polls the live tail here and cancels the managed async job.
+def _runner_job_root():
+    root = getattr(STATE, "root", None)
+    return Path(str(root)).resolve() if root else None
+
+
+def _runner_job_snapshot(q, body=None):
+    from .. import runner as _runner_mod
+    root = _runner_job_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    raw = (q.get("id") or q.get("job_id") or [""])
+    job_id = str((raw[0] if isinstance(raw, (list, tuple)) else raw) or "").strip()
+    if not job_id:
+        return 400, {"ok": False, "detail": "id is required."}
+    try:
+        tail_raw = (q.get("tail") or q.get("tail_lines") or ["40"])
+        tail = int((tail_raw[0] if isinstance(tail_raw, (list, tuple))
+                    else tail_raw) or 40)
+    except (TypeError, ValueError):
+        tail = 40
+    tail = max(1, min(400, tail))
+    info = _runner_mod.poll_background_command(root, job_id, tail_lines=tail)
+    if info.get("status") == "unknown":
+        return 404, {"ok": False, "detail": info.get("log_tail") or "No such job."}
+    return 200, {"ok": True, "backgrounded": True, **info}
+
+
+def _runner_job_cancel(q, body):
+    from .. import runner as _runner_mod
+    root = _runner_job_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
+    job_id = str(body.get("id") or body.get("job_id") or "").strip()
+    if not job_id:
+        return 400, {"ok": False, "detail": "id is required."}
+    info = _runner_mod.cancel_background_command(root, job_id)
+    if info.get("status") == "unknown":
+        return 404, {"ok": False, "detail": info.get("log_tail") or "No such job."}
+    return 200, {"ok": True, "backgrounded": True, "stopped": True, **info}
+
+
+if "/api/runner/job" not in GET_ROUTES:
+    get("/api/runner/job")(_runner_job_snapshot)
+if "/api/runner/background" not in GET_ROUTES:
+    get("/api/runner/background")(_runner_job_snapshot)
+if "/api/runner/job/cancel" not in POST_ROUTES:
+    post("/api/runner/job/cancel")(_runner_job_cancel)
+if "/api/runner/background/cancel" not in POST_ROUTES:
+    post("/api/runner/background/cancel")(_runner_job_cancel)
+
+
 # --- the handler ------------------------------------------------------------------
 
 _CLIENT_DISCONNECT = (

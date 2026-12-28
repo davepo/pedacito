@@ -2540,11 +2540,15 @@ PROJECT_DETECT_INFERENCE_PORTS = (1234, 11434, 8000, 8080)
 
 # Fast, read-only local checks (zero downloads): reported only when the binary
 # is actually present locally (project venv / node_modules/.bin / PATH).
+# WP-9906 adds pyright and the tsgo tsc alias; tsgo runs from its own local
+# binary -- never via npx and never a download.
 _FAST_CHECK_SPECS = (
     ("ruff", "linter", "ruff check ."),
     ("mypy", "type_checker", "mypy ."),
+    ("pyright", "type_checker", "pyright ."),
     ("ty", "type_checker", "ty check ."),
     ("tsc", "type_checker", "npx --no-install tsc --noEmit"),
+    ("tsgo", "type_checker", "tsgo --noEmit"),
     ("eslint", "linter", "npx --no-install eslint ."),
 )
 
@@ -2553,7 +2557,7 @@ def _local_check_binary(root: Path, name: str) -> str:
     """Path string for a locally present checker binary, else "" (no installs)."""
     import shutil
     candidates = []
-    if name == "tsc" or name == "eslint":
+    if name in ("tsc", "eslint", "tsgo"):
         candidates += [root / "node_modules" / ".bin" / name,
                        root / "node_modules" / ".bin" / f"{name}.cmd"]
     for base in (root / ".venv", root / "venv"):
@@ -2577,7 +2581,8 @@ def _detect_project_checks(root: Path) -> list[dict]:
             continue
         # tsc/eslint via npx --no-install only when the project-local package
         # is present; a bare PATH npx is not enough to avoid surprise
-        # resolution/download attempts.
+        # resolution/download attempts. tsgo (the native tsc alias) is exempt:
+        # it always runs directly from its own local binary, never via npx.
         if name in ("tsc", "eslint") and not (
                 root / "node_modules" / ".bin" / name).is_file() and not (
                 root / "node_modules" / ".bin" / f"{name}.cmd").is_file():
@@ -2779,6 +2784,8 @@ def detect_project_environment(root: Path | str | None) -> dict:
         {
           "root", "test_runner": {name, command, detected, source},
           "linter", "type_checker", "checks", "linters", "type_checkers",
+          "sensors": [{name, kind, activation, path, available, source,
+                       downloads, network_calls}],
           "git": {is_repo, root, branch, dirty, clean, ahead, behind, ...},
           "servers": [{label, base_url, models}],
           "inference_servers": same as servers,
@@ -2795,6 +2802,7 @@ def detect_project_environment(root: Path | str | None) -> dict:
         "checks": [],
         "linters": [],
         "type_checkers": [],
+        "sensors": [],
         "git": {
             "is_repo": False, "root": "", "branch": "", "detached": False,
             "head": "", "dirty": False, "clean": True, "dirty_files": [],
@@ -2817,6 +2825,11 @@ def detect_project_environment(root: Path | str | None) -> dict:
         checks = _detect_project_checks(root_path)
         linters = [c for c in checks if c["kind"] == "linter"]
         type_checkers = [c for c in checks if c["kind"] == "type_checker"]
+        try:
+            from . import diagnostics as _diagnostics
+            sensors = _diagnostics.detected_sensors(root_path)
+        except Exception:
+            sensors = []
         git = _detect_git_state(root_path)
         servers = _detect_local_inference_servers()
         return {
@@ -2829,6 +2842,7 @@ def detect_project_environment(root: Path | str | None) -> dict:
             "checks": checks,
             "linters": linters,
             "type_checkers": type_checkers,
+            "sensors": sensors,
             "git": git,
             "servers": servers,
             "inference_servers": list(servers),

@@ -421,7 +421,8 @@ Pedacito TUI commands
                             task through the pinned-context block; /pin
                             remove skill:NAME or /pin clear unpins it
   /memory [list|add FACT|forget TEXT]
-  /procs [list|logs NAME|stop NAME]
+  /procs [list|logs NAME|follow NAME|stop NAME]
+                            manage background tasks (follow = bounded live tail)
   /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
                             inspect, cancel, retry or continue child subagents
   /campaign [ID|list]       live campaign DAG: status, leases, spend and time burn
@@ -703,7 +704,8 @@ Comandos de Pedacito TUI
   /skill-doctor             auditar coste, activaciones y uso de habilidades
   /skill NOMBRE             cargar la lista de verificación de una habilidad
   /memory [list|add|forget] consultar o actualizar la memoria del proyecto
-  /procs [list|logs|stop]   administrar procesos en segundo plano
+  /procs [list|logs|follow|stop]  administrar procesos en segundo plano
+                            (follow = ver la salida en vivo)
   /agents [list|inspect ID|cancel ID|all|retry ID|followup ID MSG]
                             inspeccionar, cancelar, reintentar o continuar subagentes
   /campaign [ID|list]       DAG de la campaña: estado, leases, gasto y tiempo
@@ -998,6 +1000,107 @@ def _image_card_failure_details(card, meta=None) -> list[str]:
         for note in notes:
             add(note)
     return found
+
+
+# --- WP-9906 5s async backgrounding: TUI surfacing (Slice 8B) ---------------
+# Slice 8A owns the runner/processes backend. These helpers consume its
+# result payloads DEFENSIVELY: every accepted field spelling below is
+# optional, so a result dict from a build without the feature behaves exactly
+# as before. Accepted shapes (first match wins):
+#   backgrounded / auto_backgrounded          -> bool flag on the result
+#   async_job / job / task                    -> dict {job_id|id|name, status, tail}
+#   job_id / task_id / background_job / name  -> string handle
+#   background_threshold_ms / threshold_ms    -> number (the 5s default)
+#   tail / output_preview / log_tail          -> str (initial live-tail text)
+_BG_JOB_KEYS = ("async_job", "job", "task", "background_job")
+_BG_ID_KEYS = ("job_id", "task_id", "background_job_id")
+_BG_TAIL_KEYS = ("tail", "output_preview", "log_tail", "log")
+_BG_THRESHOLD_KEYS = ("background_threshold_ms", "threshold_ms",
+                      "background_after_ms")
+
+
+def _backgrounded_job(result) -> dict | None:
+    """Extract the auto-backgrounded-task handle from a /run result dict.
+
+    Returns a normalized ``{"job_id", "name", "status", "tail",
+    "threshold_ms"}`` dict, or None when the result does not signal
+    auto-backgrounding. Never raises: an unexpected payload shape degrades to
+    "not backgrounded"."""
+    if not isinstance(result, dict):
+        return None
+    flagged = any(bool(result.get(k)) for k in
+                  ("backgrounded", "auto_backgrounded", "is_background"))
+    job = next((result.get(k) for k in _BG_JOB_KEYS
+                if isinstance(result.get(k), dict)), None)
+    job_id = ""
+    if isinstance(job, dict):
+        job_id = next((str(job[k]) for k in
+                       ("job_id", "task_id", "background_job_id", "id")
+                       if job.get(k)), "") or job_id
+    job_id = next((str(result[k]) for k in _BG_ID_KEYS
+                   if result.get(k)), "") or job_id
+    name = str((job or {}).get("name") or result.get("background_name")
+               or result.get("proc_name") or "")
+    if not flagged and not job_id and not job and not name:
+        return None
+    tail = next((str(result[k]) for k in _BG_TAIL_KEYS
+                 if isinstance(result.get(k), str) and result.get(k)), "") \
+        or str((job or {}).get("tail") or "")
+    threshold_ms = 0.0
+    for source in (result, job):
+        if isinstance(source, dict):
+            for key in _BG_THRESHOLD_KEYS:
+                value = source.get(key)
+                if isinstance(value, (int, float)) and value > 0:
+                    threshold_ms = float(value)
+                    break
+            if threshold_ms:
+                break
+    status = str((job or {}).get("status") or result.get("status") or "")
+    return {
+        "job_id": job_id or name,
+        "name": name or job_id,
+        "status": status,
+        "tail": tail,
+        "threshold_ms": threshold_ms,
+    }
+
+
+def _follow_background_log(root, name: str, *, max_seconds: float = 30.0,
+                           poll: float = 1.0, should_stop=None,
+                           list_procs=None, logs=None) -> str:
+    """Bounded live tail for an auto-backgrounded task (``/procs follow``).
+
+    Polls the managed process log until the task exits, the caller's
+    ``should_stop`` fires (Esc/Ctrl+C on the worker), or `max_seconds`
+    elapses, then returns the accumulated tail. All backend access goes
+    through :mod:`pedacito.processes` (read-only); injectable `list_procs` /
+    `logs` keep the helper unit-testable without spawning anything."""
+    if list_procs is None:
+        def list_procs(root_arg):
+            return processes.list_procs(root_arg)
+    if logs is None:
+        def logs(root_arg, name_arg, tail=4000):
+            return processes.logs(root_arg, name_arg, tail=tail)
+    waited = 0.0
+    while waited < max_seconds:
+        if should_stop is not None and should_stop():
+            break
+        try:
+            procs = list_procs(root)
+        except Exception:
+            procs = []
+        alive = any(str(p.get("name") or "") == name
+                    and str(p.get("status") or "") == "running"
+                    for p in procs)
+        if not alive:
+            break
+        time.sleep(poll)
+        waited += poll
+    try:
+        return str(logs(root, name) or "")
+    except Exception as exc:
+        return f"procs follow: {exc}"
 
 
 class CommandsMixin:
@@ -8558,6 +8661,46 @@ class CommandsMixin:
             except Exception as exc:
                 self._append(f"could not list processes: {exc}", "error")
             return
+        if action == "follow":
+            # WP-9906 5s async: bounded live tail of an auto-backgrounded
+            # task. Runs on the cancellable worker so the UI stays live;
+            # Esc/Ctrl+C stops following (the task itself keeps running).
+            if not rest:
+                self._append("Usage: /procs follow <name>", "error")
+                return
+            name = rest.split()[0]
+            self._append(f"following {name} (Esc/Ctrl+C stops following; "
+                         "the task keeps running in the background)",
+                         "system")
+
+            def work():
+                cancel_ev = getattr(self, "_cancel_event", None)
+                return _follow_background_log(
+                    self.root, name, should_stop=(cancel_ev.is_set
+                                                  if cancel_ev is not None
+                                                  else None))
+
+            def on_done(holder):
+                error = holder.get("error")
+                if error is not None:
+                    cancelled = (isinstance(error, KeyboardInterrupt)
+                                 or (isinstance(error, llm_mod.LLMError)
+                                     and getattr(error, "kind", "")
+                                     == "cancelled"))
+                    if cancelled:
+                        self._append(
+                            f"follow stopped; the task keeps running "
+                            f"(/procs logs {name} re-reads the tail)",
+                            "system")
+                    else:
+                        self._append(f"procs follow: {error}", "error")
+                    return
+                out = str(holder.get("result") or "").strip()
+                self._append(out or f"no output recorded for {name}",
+                             "system")
+
+            self._dispatch_task(work, on_done)
+            return
         if action in ("logs", "stop"):
             if not rest:
                 self._append(f"Usage: /procs {action} <name>", "error")
@@ -8570,7 +8713,8 @@ class CommandsMixin:
             except Exception as exc:
                 self._append(f"procs {action}: {exc}", "error")
             return
-        self._append("Usage: /procs [list|logs NAME|stop NAME]", "error")
+        self._append("Usage: /procs [list|logs NAME|follow NAME|stop NAME]",
+                     "error")
 
     def _campaign(self, arg: str) -> None:
         """`/campaign` cockpit: status and operator actions, shared with the GUI."""
@@ -10286,6 +10430,13 @@ class CommandsMixin:
                 self._append(f"run failed: {text}", "error")
                 return
             result = holder.get("result") or {}
+            # WP-9906 5s async: the runner auto-promoted this foreground
+            # command to a managed background task. Surface the job handle
+            # and the live-tail controls instead of a final exit report.
+            job = _backgrounded_job(result)
+            if job is not None:
+                self._backgrounded_run_notice(shown, job)
+                return
             for line in str(result.get("stdout") or "").splitlines():
                 self._append(line, "system")
             for line in str(result.get("stderr") or "").splitlines():
@@ -10311,6 +10462,27 @@ class CommandsMixin:
                 "failure into a repair task", "error")
 
         self._dispatch_task(work, on_done)
+
+    def _backgrounded_run_notice(self, command: str, job: dict) -> None:
+        """Transcript notice for a command the runner auto-backgrounded
+        (WP-9906 5s async). Points at the existing `/procs` live-tail and
+        cancel controls so the user keeps steering without blocking."""
+        name = str(job.get("name") or job.get("job_id") or "")
+        threshold = float(job.get("threshold_ms") or 0.0)
+        after = (f" after {threshold / 1000:.1f}s" if threshold > 0 else "")
+        self._append(
+            f"run: auto-backgrounded{after} (job {name or 'unnamed'})"
+            f" \u00b7 {command}", "system")
+        self._append(
+            "live tail: /procs follow " + name
+            + " (or /procs logs " + name + ") \u00b7 cancel: /procs stop "
+            + name, "receipt")
+        tail = str(job.get("tail") or "").strip()
+        if tail:
+            for line in tail.splitlines()[-20:]:
+                self._append(line, "system")
+        self._dirty = True
+        self._redraw(force=True)
 
     def _fix_last_crash(self) -> None:
         failure = self.last_run_failure

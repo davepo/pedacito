@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import __version__
 from . import index as index_mod
-from . import security
+from . import security, surrogate_proxy
 
 PROTOCOL_VERSION = "2025-03-26"
 _ACCEPTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -223,6 +223,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=".")
     parser.add_argument("--read-only", action="store_true", default=True)
     args = parser.parse_args(argv)
+    # The read-only stdio server never needs ambient API keys or service
+    # tokens. Scrub raw credential variables before serving so a tool payload
+    # or server process can never expose a real secret; any known registered
+    # value is replaced by its opaque pdc-surrogate handle.
+    surrogate_proxy.sanitize_process_env()
     return serve_stdio(args.root, read_only=args.read_only)
 
 

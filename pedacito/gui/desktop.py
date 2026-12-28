@@ -1936,6 +1936,28 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     return "started"
 
 
+def protect_config_native_desktop_refusal() -> str:
+    """Non-empty diagnostic when --protect-config is active in this process.
+
+    QtWebEngine's Chromium sandbox cannot initialise under an already-applied
+    Landlock write boundary and aborts with SIGTRAP.  The native GUI shell is
+    therefore deliberately skipped and the caller falls back to the system
+    browser, which runs outside this confined process.
+    """
+    try:
+        from .. import isolation
+        active = bool(isolation.protected_config_paths())
+    except Exception:
+        active = False
+    if not active:
+        return ""
+    return (
+        "--protect-config: native desktop window unavailable under Landlock "
+        "(QtWebEngine sandbox would abort with SIGTRAP); falling back to "
+        "browser mode"
+    )
+
+
 def launch(server: Any, url: str, *, project: str | None = None,
            profile: str | None = None, debug: bool = False) -> str:
     """Run the native Tier-1 PySide6 desktop shell for the already-bound `server`.
@@ -1946,6 +1968,10 @@ def launch(server: Any, url: str, *, project: str | None = None,
     """
     global _LAST_LAUNCH_ERROR
     _LAST_LAUNCH_ERROR = ""
+    refusal = protect_config_native_desktop_refusal()
+    if refusal:
+        _LAST_LAUNCH_ERROR = refusal
+        return "failed"
     icon_path = _desktop_icon_path()
     _prepare_desktop_app_identity(icon_path)
     return _run_native_shell(server, url, debug=debug, icon_path=icon_path)
@@ -1968,6 +1994,11 @@ def launch_desktop(server: Any, url: str, *, project: str | None = None,
     """
     detail = ""
     if not browser_only:
+        refusal = protect_config_native_desktop_refusal()
+        if refusal:
+            return {"tier": 2, "native": False, "opened": False,
+                    "blocking": False, "reason": refusal,
+                    "diagnostic": refusal}
         available, reason = desktop_available()
         if available:
             result = launch(server, url, project=project, profile=profile,

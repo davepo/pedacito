@@ -154,18 +154,46 @@ def _isolate_instance_identity():
 
 @pytest.fixture(autouse=True)
 def _isolate_i18n_language():
-    """Restore the process-global i18n language after each test.
+    """Reset the process-global i18n language around every test.
 
     ``i18n.set_current_lang`` mutates module-global state used by CLI/TUI/GUI
     formatting. A test that switches to e.g. ``es`` must not leak that language
-    into later tests on the same xdist worker.
+    into later tests on the same xdist worker. Two directions are guarded
+    (WP-9906 Slice 8B):
+
+    * BEFORE the test the language is reset to ``i18n.DEFAULT_LANGUAGE``, so a
+      test that crashed before its own restore (or leaked through a non-
+      monkeypatched global write) cannot poison the next test in the shard;
+      every test therefore starts from the pristine default.
+    * AFTER the test the pre-test language is restored, so fixtures/utilities
+      that pinned a language outside ``monkeypatch`` keep their observed
+      behavior across the boundary.
+
+    The per-language catalog cache (``i18n._catalogs``) is snapshotted too: a
+    test that swaps or mutates a cached catalog (a stubbed locale) must not
+    leak its mutation into later tests in the same process. TUI/GUI sessions
+    keep their own per-instance ``lang`` attribute; the process-global that
+    ``i18n.t()`` resolves against is the one reset here (per-session copies
+    die with their session object, and the GUI config ``language`` key is
+    covered by the ``USER_CONFIG`` isolation in ``_isolate_environment``).
     """
     from pedacito import i18n
     previous = i18n.get_current_lang()
+    catalogs = dict(getattr(i18n, "_catalogs", {}))
+    i18n.set_current_lang(i18n.DEFAULT_LANGUAGE)
     try:
         yield
     finally:
         i18n.set_current_lang(previous)
+        cache = getattr(i18n, "_catalogs", None)
+        if cache is not None and cache != catalogs:
+            try:
+                with i18n._catalog_lock:
+                    cache.clear()
+                    cache.update(catalogs)
+            except Exception:
+                # Never let cache restoration mask the test's own outcome.
+                pass
 
 
 @pytest.fixture(autouse=True)

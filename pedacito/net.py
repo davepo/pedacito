@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-from . import security
+from . import security, surrogate_proxy
 from ._lazy import LazyModule
 
 # `requests` is deferred to first use so importing this module never loads it.
@@ -141,13 +141,46 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(factory, req)
 
 
+class SurrogateHeaderHandler(urllib.request.BaseHandler):
+    """Resolve opaque surrogate credential handles at the outbound boundary.
+
+    The real secret is injected only when the request host is explicitly
+    approved for that handle; unapproved/unknown handles fail closed by
+    raising :class:`surrogate_proxy.SurrogateDeniedError`.
+    """
+
+    handler_order = 100
+
+    def _process(self, req):
+        items = {str(k): str(v) for k, v in req.header_items()}
+        if not items:
+            return req
+        resolved = surrogate_proxy.apply_headers(req.full_url, items)
+        for key in list(req.headers):
+            if key not in resolved:
+                try:
+                    req.remove_header(key)
+                except Exception:
+                    pass
+        for key, value in resolved.items():
+            if req.get_header(key) != value:
+                req.add_unredirected_header(key, value)
+                req.add_header(key, value)
+        return req
+
+    http_request = _process
+    https_request = _process
+
+
 def urllib_opener(host: str, ip: str, host_header: str, *,
                   redirect: bool = False):
     """A stdlib opener pinned to `ip` with the original name kept in `Host`
     and TLS SNI. Direct connections only (ambient proxies are ignored, they
     would resolve the name again on their own); redirects are refused unless
-    `redirect` is True."""
-    handlers: list = [urllib.request.ProxyHandler({})]
+    `redirect` is True. Surrogate credential handles in request headers are
+    resolved host-side only for approved destination hosts."""
+    handlers: list = [urllib.request.ProxyHandler({}),
+                      SurrogateHeaderHandler()]
     if not redirect:
         handlers.append(_NoAutoRedirect)
     handlers += [PinnedHTTPHandler(ip, host_header),
@@ -190,6 +223,15 @@ def pinned_adapter_class():
                 name = f"[{name}]"
             if u.port:
                 name = f"{name}:{u.port}"
+            # Surrogate credential handles become real headers ONLY here,
+            # inside the host process, for an approved destination host.
+            resolved = surrogate_proxy.apply_headers(
+                request.url, dict(request.headers))
+            for key in list(request.headers):
+                if key not in resolved:
+                    request.headers.pop(key, None)
+            for key, value in resolved.items():
+                request.headers[key] = value
             request.headers["Host"] = name
             return super().send(request, **kwargs)
 
@@ -226,20 +268,27 @@ def pinned_get(url: str, host: str, ip: str, *, timeout: float = 15,
     adapter = pinned_adapter_class()(host, ip)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
+    request_headers = surrogate_proxy.apply_headers(
+        url, {"User-Agent": "pedacito-fetch/1.0", **(headers or {})})
     try:
         return session.get(url, timeout=timeout, stream=stream,
                            allow_redirects=False,
-                           headers={"User-Agent": "pedacito-fetch/1.0",
-                                    **(headers or {})})
+                           headers=request_headers)
     finally:
         session.close()
 
 
 def pinned_request(method: str, url: str, allowed_hosts=(), *,
-                   json_body=None, headers=None, timeout: float = 30):
+                   json_body=None, data=None, headers=None,
+                   timeout: float = 30):
     """Resolve `url`'s host once via `security.resolve_checked` and run one
     pinned request with `trust_env=False` and `allow_redirects=False`. The
-    caller must close the returned response."""
+    caller must close the returned response.
+
+    `data` is an optional raw request body (bytes/str). Surrogate credential
+    handles in `headers` are resolved host-side strictly for approved hosts;
+    the SSRF pinning remains unchanged.
+    """
     host = (urlparse(url).hostname or "").strip().rstrip(".").lower()
     if not host:
         raise ValueError(f"URL has no hostname: {url!r}")
@@ -248,6 +297,8 @@ def pinned_request(method: str, url: str, allowed_hosts=(), *,
     err, ips = security.resolve_checked(host, named)
     if err:
         raise ValueError(err)
+    request_headers = surrogate_proxy.apply_headers(
+        url, {"User-Agent": "pedacito/1.0", **(headers or {})})
     session = requests.Session()
     session.trust_env = False
     adapter = pinned_adapter_class()(host, ips[0])
@@ -255,9 +306,11 @@ def pinned_request(method: str, url: str, allowed_hosts=(), *,
     session.mount("https://", adapter)
     try:
         kwargs = {"timeout": timeout, "allow_redirects": False,
-                  "headers": {"User-Agent": "pedacito/1.0", **(headers or {})}}
+                  "headers": request_headers}
         if json_body is not None:
             kwargs["json"] = json_body
+        if data is not None:
+            kwargs["data"] = data
         return session.request(method, url, **kwargs)
     finally:
         session.close()

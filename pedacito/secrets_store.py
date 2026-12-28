@@ -267,21 +267,11 @@ def resolve_keyring_ref(ref: str, *, allow_bare: bool = False) -> str:
     return get_secret(service, account)
 
 
-def resolve_api_key(
+def _resolve_api_key_raw(
     api_key: str = "",
     api_key_env: str = "",
     api_key_keyring: str = "",
 ) -> str:
-    """Resolve an API key from ``api_key_env``, ``api_key_keyring``, or
-    ``api_key`` (including ``keyring:<service>/<account>``).
-
-    Precedence:
-      1. ``api_key_env`` (when set and non-empty in ``os.environ``; if
-         ``api_key_env`` is set by itself without keyring/inline fallback,
-         matches legacy ``os.environ.get(env, "")``).
-      2. ``api_key_keyring``
-      3. ``api_key`` (resolving ``keyring:...`` if present, else literal)
-    """
     env = str(api_key_env or "").strip()
     if env:
         val = os.environ.get(env, "")
@@ -294,6 +284,92 @@ def resolve_api_key(
     if is_keyring_ref(raw_key):
         return resolve_keyring_ref(raw_key, allow_bare=False)
     return raw_key
+
+
+def resolve_api_key(
+    api_key: str = "",
+    api_key_env: str = "",
+    api_key_keyring: str = "",
+    *,
+    surrogate: bool = False,
+    approved_hosts=(),
+    name: str = "",
+) -> str:
+    """Resolve an API key from ``api_key_env``, ``api_key_keyring``, or
+    ``api_key`` (including ``keyring:<service>/<account>``).
+
+    Precedence:
+      1. ``api_key_env`` (when set and non-empty in ``os.environ``; if
+         ``api_key_env`` is set by itself without keyring/inline fallback,
+         matches legacy ``os.environ.get(env, "")``).
+      2. ``api_key_keyring``
+      3. ``api_key`` (resolving ``keyring:...`` if present, else literal)
+
+    With ``surrogate=True`` the raw value is registered host-side and only an
+    opaque ``pdc-surrogate-...`` handle is returned, so callers that expose a
+    credential to a model/tool/child payload never hold the real secret.
+    """
+    value = _resolve_api_key_raw(api_key, api_key_env, api_key_keyring)
+    if not surrogate or not value:
+        return value
+    return credential_surrogate_handle(
+        value, name=name or str(api_key_env or "api_key"),
+        approved_hosts=approved_hosts)
+
+
+def credential_surrogate_handle(secret: str, *, name: str = "",
+                                approved_hosts=()) -> str:
+    """Register ``secret`` host-side and return only its opaque handle."""
+    from . import surrogate_proxy
+    return surrogate_proxy.derive_surrogate(
+        secret, name=name, approved_hosts=approved_hosts)
+
+
+def resolve_api_key_surrogate(
+    api_key: str = "",
+    api_key_env: str = "",
+    api_key_keyring: str = "",
+    *,
+    approved_hosts=(),
+    name: str = "",
+) -> str:
+    """Resolve a configured API key to an opaque surrogate handle only."""
+    return resolve_api_key(
+        api_key=api_key, api_key_env=api_key_env,
+        api_key_keyring=api_key_keyring, surrogate=True,
+        approved_hosts=approved_hosts, name=name)
+
+
+def surrogate_env_for_config(cfg, *, approved_hosts=(), name: str = "") -> dict:
+    """Return ``{env_var: surrogate_handle}`` for a config's hosted API key.
+
+    The destination host is derived from ``cfg.base_url`` (when present) and
+    merged with any explicit ``approved_hosts``.  Raw secrets never leave the
+    host process: only opaque handles are returned for child/tool environments.
+    """
+    if cfg is None:
+        return {}
+    env_name = str(getattr(cfg, "api_key_env", "") or "").strip()
+    if not env_name:
+        return {}
+    hosts = list(approved_hosts or ())
+    base_url = str(getattr(cfg, "base_url", "") or "").strip()
+    if base_url:
+        try:
+            from urllib.parse import urlsplit
+            host = (urlsplit(base_url).hostname or "").strip().lower()
+            if host and host not in hosts:
+                hosts.append(host)
+        except ValueError:
+            pass
+    handle = resolve_api_key_surrogate(
+        api_key=str(getattr(cfg, "api_key", "") or ""),
+        api_key_env=env_name,
+        api_key_keyring=str(getattr(cfg, "api_key_keyring", "") or ""),
+        approved_hosts=tuple(hosts),
+        name=name or env_name,
+    )
+    return {env_name: handle} if handle else {}
 
 
 # ---------------------------------------------------------------- named slots

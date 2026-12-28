@@ -454,14 +454,28 @@ def test_worker_bounds_stop_oversized_and_slow_workers_before_patchback(tmp_path
     assert (root_b / "b.py").read_text(encoding="utf-8") == "B = 1\n"
     assert not any(f.get("ok") for f in _patchbacks(events_b))
 
-    # Elapsed-time bound
+    # Elapsed-time bound.
+    # WP-9906 Slice 8B (Py 3.14 flake root cause): the runner used to park on
+    # a test-owned release event, so the only proof that the scheduler stopped
+    # the worker promptly was the bare wall-clock `elapsed < 3.0` guard -- a
+    # scheduling stall on a loaded Py 3.14 CI runner could trip it with no
+    # scheduler defect. The runner now parks on the scheduler's OWN
+    # cancel_event fence: fence arrival is the synchronization point and the
+    # timing semantics are asserted deterministically (fenced after the 0.15s
+    # bound, never before it; the run returns without waiting out the
+    # runner's own 10s park).
     root_c = _repo(tmp_path, {"c.py": "C = 1\n"}, name="slow")
     parent_c, events_c = _parent(root_c, _cfg())
-    release = threading.Event()
+    fenced = threading.Event()
+    fenced_at: list[float] = []
 
     def slow_runner(ctx, spec, evidence=None):
         _write(ctx.root, "c.py", "C = 2\n")
-        release.wait(timeout=10)
+        cancel_ev = getattr(ctx, "cancel_event", None)
+        if cancel_ev is not None:
+            cancel_ev.wait(timeout=10)
+        fenced_at.append(time.monotonic())
+        fenced.set()
         return subagent.SubagentOutcome("general", ctx.session_id, True,
                                         "late", [])
 
@@ -472,8 +486,15 @@ def test_worker_bounds_stop_oversized_and_slow_workers_before_patchback(tmp_path
                                max_seconds=0.15)],
         runner=slow_runner)[0]
     elapsed = time.monotonic() - t0
-    release.set()
-    assert elapsed < 3.0
+    # Causally guaranteed by the elapsed-bound path (it sets the child's
+    # cancel_event before the scheduler returns); the wait only tolerates a
+    # lagging worker-thread wake-up on a stalled runner.
+    assert fenced.wait(timeout=5), \
+        "the elapsed-bound fence never reached the runner"
+    assert fenced_at[0] - t0 >= 0.15     # the bound is respected, never early
+    # Hang-guard only (the semantics live in the fence assertions above):
+    # the run must return far inside the runner's own 10s park.
+    assert elapsed < 9.5
     assert not out_c.ok and out_c.status == "failed"
     assert "time" in out_c.error.lower() or "elapsed" in out_c.error.lower()
     assert (root_c / "c.py").read_text(encoding="utf-8") == "C = 1\n"
