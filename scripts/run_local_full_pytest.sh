@@ -69,14 +69,17 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-mkdir -p "$TMP_ROOT/home" "$TMP_ROOT/config" "$TMP_ROOT/state" \
-  "$TMP_ROOT/cache" "$TMP_ROOT/data" "$TMP_ROOT/runtime" "$TMP_ROOT/tmp"
+mkdir -p "$TMP_ROOT/bin" "$TMP_ROOT/home" "$TMP_ROOT/config" \
+  "$TMP_ROOT/state" "$TMP_ROOT/cache" "$TMP_ROOT/data" \
+  "$TMP_ROOT/runtime" "$TMP_ROOT/tmp"
 chmod 700 "$TMP_ROOT/home" "$TMP_ROOT/runtime" 2>/dev/null || true
 
-# Clean PATH: fixed system dirs plus the resolved Python's directory when it
-# lives elsewhere (so child `python` invocations resolve the same interpreter).
-# Arbitrary ambient PATH entries and user-local tool shadows are dropped.
-CLEAN_PATH="/usr/local/bin:/usr/bin:/bin"
+# Clean PATH: a private temp bin dir (only resolved ruff/pytest are linked
+# there below), fixed system dirs, plus the resolved Python's directory when
+# it lives elsewhere (so child `python` invocations resolve the same
+# interpreter). Arbitrary ambient PATH entries and user-local tool shadows are
+# dropped.
+CLEAN_PATH="$TMP_ROOT/bin:/usr/local/bin:/usr/bin:/bin"
 PYTHON_DIR="$(dirname "$PYTHON_BIN")"
 if [[ -n "$PYTHON_DIR" && -d "$PYTHON_DIR" ]]; then
   case ":$CLEAN_PATH:" in
@@ -155,6 +158,28 @@ elif "$PY_RUN" -m ruff --version >/dev/null 2>&1; then
 else
   RUFF_CMD=()
 fi
+
+# Expose only the resolved tools the hermetic suite needs to child processes
+# (bare `ruff`/`pytest` lookups in tests and hidden graders). The temp bin dir
+# keeps ambient user-local tool shadows off PATH.
+TOOL_BIN="$TMP_ROOT/bin"
+if [[ -n "$RUFF_BIN" && -x "$RUFF_BIN" ]]; then
+  cp -L "$RUFF_BIN" "$TOOL_BIN/ruff" 2>/dev/null || true
+  chmod +x "$TOOL_BIN/ruff" 2>/dev/null || true
+  # `python -m ruff` resolves its binary beside sys.executable; expose it in
+  # the temporary venv too (its dir is mounted read-only inside bwrap).
+  PY_RUN_DIR="$(dirname "$PY_RUN")"
+  if [[ -w "$PY_RUN_DIR" && -f "$TOOL_BIN/ruff" && ! -e "$PY_RUN_DIR/ruff" ]]; then
+    cp "$TOOL_BIN/ruff" "$PY_RUN_DIR/ruff" 2>/dev/null || true
+    chmod +x "$PY_RUN_DIR/ruff" 2>/dev/null || true
+  fi
+elif [[ ${#RUFF_CMD[@]} -gt 0 ]]; then
+  printf '#!/bin/sh\nexec "%s" -m ruff "$@"\n' "$PY_RUN" > "$TOOL_BIN/ruff"
+  chmod +x "$TOOL_BIN/ruff"
+fi
+printf '#!/bin/sh\nexec "%s" -m pytest "$@"\n' "$PY_RUN" > "$TOOL_BIN/pytest"
+chmod +x "$TOOL_BIN/pytest"
+export PATH="$TOOL_BIN:$CLEAN_PATH"
 
 # Normal mode: forward every argument to pytest.
 if [[ "$MODE" == "pytest" ]]; then

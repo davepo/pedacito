@@ -764,6 +764,8 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 .power-file { display: flex; flex-direction: column; gap: 3px; min-width: 180px;
   max-width: 100%; }
 .power-file input { width: 100%; box-sizing: border-box; }
+/* WP-9901B: the critic reviewer-profile select matches the plan-file input. */
+.power-file select { width: 100%; box-sizing: border-box; }
 .power-loop-field .f { display: flex; flex-direction: column; gap: 3px; }
 @media (max-width: 540px) {
   .power-grid { flex-direction: column; gap: 8px; }
@@ -1136,4 +1138,29 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
     overflow-x: hidden; overflow-y: auto; }
   #chatPanel #modeHint, #chatPanel #composer > .composer-resizer { display: none; }
 }
+
+/* ---- WP-9901B Slice 4B: Issue-to-PR revision panel (Git dialog only) -------
+   Collapsible section under the PR row; same tokens as the rest of the
+   dialog so no theme needs its own rules. */
+.issue-pr-panel { margin-top: 12px; border: 1px solid var(--line, var(--divider, var(--border)));
+  border-radius: 8px; background: var(--panel2, var(--panel)); }
+.issue-pr-panel > summary { cursor: pointer; padding: 8px 10px; display: flex;
+  align-items: center; gap: 6px; user-select: none; list-style: none; }
+.issue-pr-panel > summary::-webkit-details-marker { display: none; }
+.issue-pr-caret { display: inline-block; transition: transform .12s ease; color: var(--muted); }
+.issue-pr-panel[open] > summary .issue-pr-caret { transform: rotate(90deg); }
+.issue-pr-body { padding: 2px 10px 10px; display: flex; flex-direction: column; gap: 4px; }
+.issue-pr-row { gap: 6px; align-items: center; min-width: 0; }
+.issue-pr-row .issue-pr-input, .issue-pr-row .issue-pr-task-select { flex: 1 1 130px;
+  min-width: 0; }
+.issue-pr-actions { flex-wrap: wrap; row-gap: 4px; }
+.issue-pr-actions .issue-pr-input { flex: 1 1 100%; }
+.issue-pr-meta { overflow-wrap: anywhere; }
+.issue-pr-issue { max-width: 320px; }
+.tag.issue-stage { color: var(--accent); border-color: var(--accent); }
+.tag.issue-ci.ci-passed { color: var(--ok); border-color: var(--ok); }
+.tag.issue-ci.ci-code_failure { color: var(--err, var(--danger)); border-color: var(--err, var(--danger)); }
+.tag.issue-ci.ci-queued_capacity_delay { color: var(--warn, var(--warning)); border-color: var(--warn, var(--warning)); }
+.issue-pr-authority { color: var(--warn, var(--warning)); }
+.issue-pr-approve { margin-top: 2px; }
 

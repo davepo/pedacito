@@ -150,6 +150,13 @@ def _add_common(p, paths_nargs="+", dest="paths", include_no_think: bool = True)
                         "designer persona, warmer answer sampling, an >=8192 "
                         "token reply budget and whole-file HTML/CSS rewrites "
                         "(design tasks are auto-detected even without it)")
+    p.add_argument("--critic", dest="critic", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help="opt in to one bounded read-only Independent Critic "
+                        "pass after a non-trivial task (off by default)")
+    p.add_argument("--critic-profile", dest="critic_profile", metavar="NAME",
+                   default=argparse.SUPPRESS,
+                   help="optional [profiles.NAME] used for the critic pass")
     p.add_argument("--record", action="store_true",
                    help="save this run's model responses to "
                         ".pedacito/replay/<stamp>.jsonl")

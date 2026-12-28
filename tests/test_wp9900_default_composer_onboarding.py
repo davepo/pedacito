@@ -84,7 +84,6 @@ NEW_KEYS = [
     "gui.power.plan_file_ph",
     "gui.power.creative",
     "gui.power.critic",
-    "gui.power.critic_soon",
     "gui.power.critic_title",
     "gui.power.delegation",
     "gui.power.loop",
@@ -363,10 +362,12 @@ def test_chat_js_power_options_drawer_holds_specialized_controls():
     # Creative keeps the existing toggle + state
     assert 'id="powerCreative"' in js and "creativeBtn" in js
     assert "toggleCreative" in js and "S.creative" in js
-    # Critic Pass is a reserved, disabled slot (WP-9901B) - no fake action
+    # Critic Pass became a real opt-in toggle in the Power Options grid
+    # (WP-9901B Slice 4B): the disabled "coming soon" slot is gone.
     assert 'id="powerCritic"' in js
-    assert "<input type=\"checkbox\" disabled />" in js
-    assert "gui.power.critic_soon" in js and "gui.power.critic_title" in js
+    assert "setCriticPass" in js and "setCriticProfile" in js
+    assert "gui.power.critic_toggle" in js and "gui.power.critic_title" in js
+    assert "gui.power.critic_soon" not in js
     # Delegation & verification: auto-delegate, subagents, post-edit verify
     assert 'id="powerRouting"' in js
     assert "autoRouteChip" in js and "setAutoRoute" in js

@@ -307,6 +307,13 @@ def _config(args) -> Config:
     if getattr(args, "creative", False):
         cfg.creative_mode = True
         cfg.sources["creative_mode"] = "--creative"
+    if getattr(args, "critic", False):
+        cfg.critic_pass = True
+        cfg.sources["critic_pass"] = "--critic"
+    critic_profile = getattr(args, "critic_profile", None)
+    if critic_profile:
+        cfg.critic_profile = str(critic_profile).strip()
+        cfg.sources["critic_profile"] = "--critic-profile"
     if getattr(args, "ext", None):
         cfg.extra_extensions = tuple(args.ext)
     if getattr(args, "url", None):

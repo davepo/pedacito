@@ -113,7 +113,7 @@ _SLASH_COMMANDS = [
     "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model", "/models",
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/loop", "/bucle",
-    "/creative", "/servers", "/unload", "/voice",
+    "/creative", "/critic", "/issue", "/servers", "/unload", "/voice",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
     "/procs", "/campaign", "/security", "/bench",
     "/theme", "/lang", "/persona", "/picard", "/image", "/attach",

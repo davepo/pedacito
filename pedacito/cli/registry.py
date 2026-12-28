@@ -102,7 +102,7 @@ COMMAND_HANDLERS = {
     "campaign": ("cmd_campaign", "_cmd_campaign"),
     "watch": ("cmd_ops", "_cmd_watch"),
     "pr": ("cmd_ops", "_cmd_pr"),
-    "issue": ("cmd_ops", "_cmd_issue"),
+    "issue": ("cmd_issue", "_cmd_issue"),
     "review": ("cmd_ops", "_cmd_review"),
     "fix-ci": ("cmd_ops", "_cmd_fix_ci"),
     "tune": ("cmd_models", "_cmd_tune"),

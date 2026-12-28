@@ -6219,6 +6219,10 @@ class State:
                                            if cfg else False),
                 "allow_subagents": (bool(getattr(cfg, "allow_subagents", False))
                                     if cfg else False),
+                "critic_pass": (bool(getattr(cfg, "critic_pass", False))
+                                if cfg else False),
+                "critic_profile": (str(getattr(cfg, "critic_profile", "") or "")
+                                   if cfg else ""),
                 # Post-edit verify: auto_verify is a COMMAND string, so the
                 # topbar checkbox is on exactly when it is non-empty. The
                 # detected command feeds the tooltip and the enable-assist.

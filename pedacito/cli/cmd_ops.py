@@ -844,32 +844,10 @@ def _print_ci_result(result: dict, *, json_out: bool) -> None:
     print(str(result))
 
 
-def _cmd_issue(args) -> int:
-    """`pedacito issue`: turn an issue into a bounded local implementation."""
-    from .. import ci_workflows
-    json_out = bool(getattr(args, "json", False))
-    runner = None
-    if getattr(args, "no_model", False):
-        def runner(*_a, **_kw):  # noqa: ANN001 - local sentinel
-            return {"ok": True, "skipped": True}
-    writes = (bool(getattr(args, "apply", False))
-              and not bool(getattr(args, "dry_run", False))
-              and not bool(getattr(args, "no_model", False)))
-    if writes and not _ci_sandbox_gate(args, writes=True):
-        return 2
-    try:
-        result = ci_workflows.run_issue_to_pr(
-            _ci_root(args), args.ref,
-            apply=bool(getattr(args, "apply", False)),
-            branch=getattr(args, "branch", None),
-            draft=bool(getattr(args, "draft", False)),
-            dry_run=bool(getattr(args, "dry_run", False)),
-            json_out=json_out, runner=runner)
-    except ci_workflows.CiError as exc:
-        print(f"issue: {exc}", file=sys.stderr)
-        return 1
-    _print_ci_result(result, json_out=json_out)
-    return 0 if result.get("ok") else 1
+# WP-9901B: the issue workflow CLI lives in cmd_issue; keep the historical
+# cmd_ops._cmd_issue export as an exact alias so existing imports and the
+# declarative registry stay truthful.
+from .cmd_issue import _cmd_issue as _cmd_issue
 
 
 def _cmd_review(args) -> int:

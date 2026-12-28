@@ -1364,6 +1364,14 @@ class Config:
     # `task` action: a child agent with a fresh window and read-only tools
     # researches a question and returns a short digest.
     allow_subagents: bool = False
+    # Opt-in bounded read-only Independent Critic pass (WP-9901B): after a
+    # non-trivial task finishes, one fresh-context read-only reviewer turn
+    # audits the diff against the stated requirements and test/lint evidence.
+    # Off by default; CLI --critic or the GUI toggle enables it per run.
+    critic_pass: bool = False
+    # Optional [profiles.*] name for the critic pass; empty reuses the worker
+    # model (or roles.critic / roles.reviewer when configured).
+    critic_profile: str = ""
     # Read-only fork-subagents (`task` / `explore` children) enabled by default.
     # Unlike `allow_subagents` (which also unlocks writing `general` workers),
     # this only ever spawns READ-ONLY helpers; `safe_mode` forces it False.

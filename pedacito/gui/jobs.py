@@ -4120,6 +4120,8 @@ def switch_profile(profile: str) -> dict:
             "profiles": sorted(cfg.profiles or {}),
             "auto_route_specialties": bool(cfg.auto_route_specialties),
             "allow_subagents": bool(getattr(cfg, "allow_subagents", False)),
+            "critic_pass": bool(getattr(cfg, "critic_pass", False)),
+            "critic_profile": str(getattr(cfg, "critic_profile", "") or ""),
             **thinking_status_fields(cfg)}
 
 

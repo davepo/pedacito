@@ -895,6 +895,286 @@ function branchFromCheckpoint(cp, onBranched) {
 }
 
 
+// ---- WP-9901B Slice 4B: revision-bound Issue-to-PR workflow panel -----------
+// A compact collapsible section inside the Git dialog (never the default chat
+// screen). Talks to the /api/issue/workflow* routes and stays defensive while
+// the backend slice lands: a missing route renders an honest note instead of
+// breaking the Git dialog. Module-level `issuePanelState` survives the
+// dialog's re-renders (render() clears the body on every reload).
+const issuePanelState = {
+  open: false, loaded: false, unavailable: false, tasks: [], id: '',
+  task: null, notice: '', stale: '',
+};
+
+function issuePanelField(obj, ...names) {
+  for (let i = 0; i < names.length; i += 1) {
+    const v = obj ? obj[names[i]] : undefined;
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return '';
+}
+
+function issuePanelCi(task) {
+  const ci = (task && task.ci && typeof task.ci === 'object') ? task.ci : {};
+  const kind = String(issuePanelField(task, 'ci_state', 'ci_classification', 'ci_status')
+    || issuePanelField(ci, 'state', 'classification', 'kind') || '').toLowerCase();
+  if (kind.indexOf('queued') >= 0 || kind.indexOf('capacity') >= 0) return 'queued_capacity_delay';
+  if (kind.indexOf('code') >= 0 || kind.indexOf('fail') >= 0) return 'code_failure';
+  if (kind.indexOf('pass') >= 0 || kind === 'ok' || kind.indexOf('green') >= 0) return 'passed';
+  return kind;
+}
+
+function issuePanelElapsed(sec) {
+  const n = Number(sec || 0);
+  if (!n || n < 0) return '';
+  if (n < 60) return Math.round(n) + 's';
+  if (n < 3600) return Math.floor(n / 60) + 'm ' + Math.round(n % 60) + 's';
+  return (n / 3600).toFixed(1) + 'h';
+}
+
+function issueToPrPanel() {
+  const t = (key, fallback) => PDC.t(key, null, fallback);
+  const box = h('details', { class: 'issue-pr-panel' });
+  box.open = !!issuePanelState.open;
+  box.addEventListener('toggle', () => {
+    issuePanelState.open = box.open;
+    if (box.open && !issuePanelState.loaded) refresh();
+  });
+  box.appendChild(h('summary', { class: 'issue-pr-summary' },
+    h('span', { class: 'issue-pr-caret', 'aria-hidden': 'true', text: '\u25B8' }),
+    h('b', { text: t('gui.issue.panel_title', 'Issue-to-PR workflow') }),
+    h('span', { class: 'muted small-text', text: issuePanelState.id ? '(' + issuePanelState.id + ')' : '' })));
+  const inner = h('div', { class: 'issue-pr-body' });
+  box.appendChild(inner);
+
+  const paint = () => {
+    clear(inner);
+    if (issuePanelState.stale) {
+      inner.appendChild(h('div', { class: 'note-box err issue-pr-stale', role: 'alert',
+        text: issuePanelState.stale }));
+    }
+    if (issuePanelState.notice) {
+      inner.appendChild(h('div', { class: 'note-box small-text issue-pr-notice', text: issuePanelState.notice }));
+    }
+    if (issuePanelState.unavailable) {
+      inner.appendChild(h('div', { class: 'muted small-text', text: t('gui.issue.unavailable',
+        'Issue-to-PR backend is not available in this build yet (routes missing).') }));
+      return;
+    }
+    // Task picker
+    const tasks = issuePanelState.tasks || [];
+    const sel = h('select', { class: 'issue-pr-task-select', 'aria-label': t('gui.issue.pick', 'Saved workflow tasks') });
+    sel.appendChild(h('option', { value: '', text: t('gui.issue.pick_ph', 'saved tasks\u2026') }));
+    tasks.forEach((task) => {
+      const tid = String(issuePanelField(task, 'id', 'task_id') || '');
+      sel.appendChild(h('option', {
+        value: tid,
+        text: tid + ' \u00B7 ' + String(issuePanelField(task, 'issue_ref', 'issue') || '')
+          + ' \u00B7 ' + String(issuePanelField(task, 'status', 'stage') || ''),
+        selected: tid === issuePanelState.id,
+      }));
+    });
+    inner.appendChild(h('div', { class: 'row issue-pr-row' },
+      sel,
+      h('button', { class: 'small', text: t('gui.issue.load_btn', 'Open'),
+        onclick: () => { issuePanelState.id = sel.value; issuePanelState.stale = ''; load(); } }),
+      h('button', { class: 'ghost small', text: '\u21BB', title: t('gui.issue.refresh_title', 'Refresh task list'),
+        onclick: () => refresh() })));
+    if (!tasks.length) {
+      inner.appendChild(h('div', { class: 'muted small-text',
+        text: t('gui.issue.empty', 'No issue workflow tasks yet.') }));
+    }
+    // Start form
+    const issueRef = h('input', { type: 'text', class: 'issue-pr-input grow',
+      placeholder: t('gui.issue.issue_ref_ph', 'issue ref (#123, URL or ID)'), spellcheck: 'false' });
+    const briefPath = h('input', { type: 'text', class: 'issue-pr-input grow',
+      placeholder: t('gui.issue.brief_ph', 'brief file (optional)'), spellcheck: 'false' });
+    const offline = h('input', { type: 'checkbox' });
+    inner.appendChild(h('div', { class: 'issue-pr-start' },
+      h('div', { class: 'row issue-pr-row' }, issueRef, briefPath),
+      h('div', { class: 'row issue-pr-row' },
+        h('label', { class: 'chk' }, offline, ' ' + t('gui.issue.offline', 'offline')),
+        h('button', { class: 'small primary issue-pr-start-btn', text: t('gui.issue.start_btn', 'Start workflow'),
+          onclick: () => {
+            const ref = String(issueRef.value || '').trim();
+            if (!ref) { PDC.toast(t('gui.issue.need_ref', 'Give an issue ref first.'), true); return; }
+            issuePanelState.stale = '';
+            act(null, '/api/issue/workflow/start', {
+              issue_ref: ref, offline: !!offline.checked,
+              brief: String(briefPath.value || '').trim() || undefined,
+            });
+          } }))));
+    // Loaded task
+    const task = issuePanelState.task;
+    if (!task) {
+      inner.appendChild(h('div', { class: 'muted small-text',
+        text: t('gui.issue.none_loaded',
+          'No task open \u2014 pick one above or start a new workflow.') }));
+      return;
+    }
+    const tid = String(issuePanelField(task, 'id', 'task_id') || issuePanelState.id);
+    const ci = issuePanelCi(task);
+    const meta = [];
+    const status = String(issuePanelField(task, 'status', 'stage', 'state') || '');
+    const revision = String(issuePanelField(task, 'revision', 'rev') || '');
+    const headSha = String(issuePanelField(task, 'head_sha', 'head', 'sha') || '');
+    const elapsed = issuePanelElapsed(issuePanelField(task, 'elapsed_to_verified_sec', 'elapsed_to_verified'));
+    const interventions = issuePanelField(task, 'human_interventions', 'interventions');
+    meta.push(t('gui.issue.stage', 'Stage') + ': ' + (status || '?'));
+    if (revision) meta.push(t('gui.issue.revision', 'Revision') + ': ' + revision);
+    if (headSha) meta.push(t('gui.issue.head_sha', 'Head SHA') + ': ' + headSha.slice(0, 12));
+    if (elapsed) meta.push(t('gui.issue.elapsed', 'Elapsed to verified') + ': ' + elapsed);
+    if (interventions !== '') meta.push(t('gui.issue.interventions', 'Human interventions') + ': ' + String(interventions));
+    inner.appendChild(h('div', { class: 'issue-pr-task' },
+      h('div', { class: 'row issue-pr-row' },
+        h('b', { class: 'mono', text: '#' + tid }),
+        h('span', { class: 'issue-pr-issue mono ellip',
+          text: String(issuePanelField(task, 'issue_ref', 'issue') || '') }),
+        h('span', { class: 'tag issue-stage', text: status || '?' }),
+        h('span', { class: 'tag issue-ci ci-' + (ci || 'unknown'),
+          title: t('gui.issue.ci_badge', 'CI classification'),
+          text: (ci ? ci : t('gui.issue.ci_unknown', 'CI unknown')) }))));
+    inner.appendChild(h('div', { class: 'muted small-text issue-pr-meta', text: meta.join(' \u00B7 ') }));
+    // Stage actions
+    const note = h('input', { type: 'text', class: 'issue-pr-input grow',
+      placeholder: t('gui.issue.note_ph', 'feedback / note (optional)'), spellcheck: 'false' });
+    const actionBtn = (action, label) => h('button', { class: 'small', text: label,
+      onclick: () => act(tid, '/api/issue/workflow/action',
+        { id: tid, action, note: String(note.value || '').trim() || undefined }) });
+    inner.appendChild(h('div', { class: 'small-text muted', style: 'margin:6px 0 3px',
+      text: t('gui.issue.actions_title', 'Stage actions') }));
+    inner.appendChild(h('div', { class: 'row wrap issue-pr-actions' },
+      actionBtn('reproduce', t('gui.issue.reproduce', 'Reproduce')),
+      actionBtn('implement', t('gui.issue.implement', 'Implement')),
+      actionBtn('review_hunk', t('gui.issue.review_hunk', 'Review hunk')),
+      actionBtn('triage_ci', t('gui.issue.triage_ci', 'Triage CI')),
+      actionBtn('review_feedback', t('gui.issue.review_feedback', 'Review feedback')),
+      actionBtn('draft_pr', t('gui.issue.draft_pr', 'Draft PR')),
+      actionBtn('interrupt', t('gui.issue.interrupt', 'Interrupt')),
+      actionBtn('resume', t('gui.issue.resume', 'Resume')),
+      note));
+    // Approval: revision + head SHA + explicit authority checkbox
+    const revInput = h('input', { type: 'text', class: 'issue-pr-input', value: revision,
+      placeholder: t('gui.issue.revision', 'Revision'), spellcheck: 'false' });
+    const shaInput = h('input', { type: 'text', class: 'issue-pr-input', value: headSha,
+      placeholder: t('gui.issue.head_sha', 'Head SHA'), spellcheck: 'false' });
+    const authority = h('input', { type: 'checkbox' });
+    inner.appendChild(h('div', { class: 'issue-pr-approve' },
+      h('div', { class: 'row wrap issue-pr-row' }, revInput, shaInput),
+      h('div', { class: 'row issue-pr-row' },
+        h('label', { class: 'chk issue-pr-authority' },
+          authority, ' ' + t('gui.issue.authorize', 'I authorize remote mutation')),
+        h('button', { class: 'small primary', text: t('gui.issue.approve', 'Approve'),
+          title: t('gui.issue.approve_hint',
+            'Approval is bound to the displayed revision + head SHA; a stale approval is refused.'),
+          onclick: () => {
+            if (!authority.checked) {
+              PDC.toast(t('gui.issue.authority_required',
+                'Tick the explicit authorization checkbox first \u2014 approvals never mutate remotely without it.'), true);
+              return;
+            }
+            issuePanelState.stale = '';
+            const payload = {
+              id: tid,
+              revision: String(revInput.value || '').trim(),
+              head_sha: String(shaInput.value || '').trim(),
+              authority: true,
+            };
+            PDC.api('/api/issue/workflow/approve', payload).then((j) => {
+              if (j && (j.stale || j._status === 409)) {
+                issuePanelState.stale = t('gui.issue.stale_msg',
+                  'Approval refused: the task moved on (stale revision/head SHA). The task was reloaded \u2014 re-check the values and try again.')
+                  + (j.detail ? '\n' + j.detail : '');
+                load();
+                return;
+              }
+              if (!j || !j.ok) {
+                PDC.toast((j && (j.detail || j.error)) || t('gui.issue.action_failed', 'Action failed.'), true);
+                load();
+                return;
+              }
+              issuePanelState.task = j.task || issuePanelState.task;
+              issuePanelState.notice = t('gui.issue.approved', 'Approval recorded for the displayed revision.');
+              paint();
+            }, () => PDC.toast(t('gui.issue.action_failed', 'Action failed.'), true));
+          } }))));
+  };
+
+  const load = () => {
+    const id = String(issuePanelState.id || '').trim();
+    if (!id) { paint(); return; }
+    PDC.api('/api/issue/workflow?id=' + encodeURIComponent(id)).then((j) => {
+      if (!inner.isConnected) return;
+      if (!j || !j.ok) {
+        issuePanelState.task = null;
+        issuePanelState.notice = (j && (j.detail || j.error)) || t('gui.issue.load_failed', 'Could not load that task.');
+        paint();
+        return;
+      }
+      issuePanelState.task = j.task || null;
+      issuePanelState.notice = '';
+      paint();
+    }, () => { if (inner.isConnected) { issuePanelState.unavailable = true; paint(); } });
+  };
+
+  const refresh = () => {
+    PDC.api('/api/issue/workflows').then((j) => {
+      if (!inner.isConnected) return;
+      if (j && j.ok) {
+        issuePanelState.tasks = j.tasks || [];
+        issuePanelState.unavailable = false;
+        issuePanelState.loaded = true;
+        if (issuePanelState.id) load();
+        else paint();
+      } else if (j && (j._status === 404 || j._status === 501)) {
+        issuePanelState.unavailable = true;
+        paint();
+      } else {
+        issuePanelState.notice = (j && j.detail) || t('gui.issue.list_failed', 'Could not list workflow tasks.');
+        paint();
+      }
+    }, () => {
+      if (inner.isConnected) {
+        issuePanelState.unavailable = true;
+        paint();
+      }
+    });
+  };
+
+  const act = (id, path, payload) => {
+    PDC.api(path, payload).then((j) => {
+      if (j && (j.stale || j._status === 409)) {
+        issuePanelState.stale = t('gui.issue.stale_msg',
+          'Approval refused: the task moved on (stale revision/head SHA). The task was reloaded \u2014 re-check the values and try again.')
+          + (j.detail ? '\n' + j.detail : '');
+        load();
+        return;
+      }
+      if (!j || !j.ok) {
+        PDC.toast((j && (j.detail || j.error)) || t('gui.issue.action_failed', 'Action failed.'), true);
+        if (id) load();
+        else refresh();
+        return;
+      }
+      if (j.task) {
+        issuePanelState.task = j.task;
+        issuePanelState.id = String(issuePanelField(j.task, 'id', 'task_id') || issuePanelState.id);
+        issuePanelState.notice = '';
+        issuePanelState.loaded = false;
+        refresh();
+      } else refresh();
+    }, () => {
+      issuePanelState.unavailable = true;
+      paint();
+    });
+  };
+
+  inner.appendChild(h('div', { class: 'tip', text: t('gui.issue.loading', 'Loading issue workflows\u2026') }));
+  if (issuePanelState.open) refresh();
+  return box;
+}
+
+
 function openGitDialog() {
   const body = h('div', { class: 'git-dialog' });
   const msg = h('textarea', {
@@ -1273,6 +1553,9 @@ function openGitDialog() {
         title: 'Explicitly draft and open a pull request with gh (never pushes automatically)',
         onclick: openPullRequest }));
     body.appendChild(prBox);
+    // WP-9901B Slice 4B: the revision-bound Issue-to-PR workflow lives in the
+    // Git dialog (collapsed by default), never on the default chat screen.
+    body.appendChild(issueToPrPanel());
     body.appendChild(h('div', { class: 'tip', style: 'margin-top:10px',
       text: 'Pull requests: `pedacito pr` drafts from the branch diff and opens '
         + 'it with gh. Pedacito never pushes for you.' }));

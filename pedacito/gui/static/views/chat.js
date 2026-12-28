@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { scopeKey } from './sessions.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
@@ -2660,6 +2660,22 @@ function closePowerOptions() {
   return false;
 }
 
+// WP-9901B Slice 4B: reviewer-profile choices for the Critic Pass group,
+// sourced defensively from the status payload (profile_groups first, then the
+// flat profiles list). Only ever rendered inside the Power Options popover.
+function criticProfileChoices(s) {
+  s = s || S.status || {};
+  const names = [];
+  const push = (n) => {
+    n = String(n || '').trim();
+    if (n && names.indexOf(n) < 0) names.push(n);
+  };
+  const pg = s.profile_groups && typeof s.profile_groups === 'object' ? s.profile_groups : {};
+  ['local', 'hosted'].forEach((g) => (Array.isArray(pg[g]) ? pg[g] : []).forEach(push));
+  (Array.isArray(s.profiles) ? s.profiles : []).forEach(push);
+  return names;
+}
+
 // WP-9900A: compact Power Options disclosure in the mode bar. The details
 // element is just the trigger; the open grid renders as the #powerBox
 // overlay popover so it never occupies a composer row.
@@ -2722,10 +2738,26 @@ function PowerGrid() {
         </div>
         <div class="power-group" id="powerCritic">
           <b>${PDC.t('gui.power.critic', null, 'Critic Pass')}</b>
-          <label class="chk power-note" title=${PDC.t('gui.power.critic_title', null, 'A second adversarial review pass is planned (WP-9901B) and is not available yet.')}>
-            <input type="checkbox" disabled />
-            <span>${PDC.t('gui.power.critic_soon', null, 'Coming soon')}</span>
+          <label class="chk power-note" title=${PDC.t('gui.power.critic_title', null, 'Opt-in read-only Critic Pass: after the work finishes, a second adversarial reviewer profile audits the proposed diff against the stated requirements and test/lint evidence, and its findings are recorded with the result. The critic itself never writes files.')}>
+            <input type="checkbox" checked=${!!s.critic_pass}
+                   onChange=${(e) => setCriticPass(e.target.checked)} />
+            <span>${PDC.t('gui.power.critic_toggle', null, 'Run read-only critic before finishing')}</span>
           </label>
+          ${(criticProfileChoices(s).length
+            ? html`<label class="power-note power-file">
+                ${PDC.t('gui.power.critic_profile', null, 'Reviewer profile (optional)')}
+                <select class="power-critic-profile" value=${String(s.critic_profile || '')}
+                        onChange=${(e) => setCriticProfile(e.target.value)}>
+                  <option value="">${PDC.t('gui.power.critic_profile_ph', null, 'same as active profile')}</option>
+                  ${criticProfileChoices(s).map((n) => html`<option key=${n} value=${n} selected=${String(s.critic_profile || '') === n}>${n}</option>`)}
+                </select>
+              </label>`
+            : html`<label class="power-note power-file">
+                ${PDC.t('gui.power.critic_profile', null, 'Reviewer profile (optional)')}
+                <input type="text" value=${String(s.critic_profile || '')} spellcheck="false"
+                       placeholder=${PDC.t('gui.power.critic_profile_ph', null, 'same as active profile')}
+                       onChange=${(e) => setCriticProfile(e.target.value)} />
+              </label>`)}
         </div>
         <div class="power-group" id="powerRouting">
           <b>${PDC.t('gui.power.delegation', null, 'Delegation & verification')}</b>

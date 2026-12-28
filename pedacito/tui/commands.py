@@ -358,6 +358,16 @@ Pedacito TUI commands
   /unload [SERVER]          unload models on SERVER, or every idle local server
   /creative [on|off|auto]   design mode: on=every task, auto=detect design tasks,
                             off=surgical edits (warmer sampling + whole-file CSS/HTML)
+  /critic [on|off|status|PROFILE]
+                            opt-in read-only critic pass before finishing;
+                            PROFILE names the reviewer profile (empty = the
+                            active profile); persisted to the user config
+  /issue [list|start REF [--offline] [--brief PATH]|show ID|resume ID|
+        approve ID REVISION HEAD_SHA --authorize|deny ID|interrupt ID]
+                            revision-bound issue-to-PR workflow tasks:
+                            stage/CI status, hunk review, draft PR; approval
+                            is a remote mutation and needs explicit
+                            --authorize (stale revisions are refused)
   /theme [NAME]             list color themes, or switch to NAME and save it
   /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
@@ -608,6 +618,16 @@ Comandos de Pedacito TUI
                             expulsión LRU omite modelos fijados (otros servidores: sin efecto)
   /unload [SERVIDOR]        descargar modelos del servidor local
   /creative [on|off|auto]   modo diseño/creativo para cambios de interfaz
+  /critic [on|off|status|PERFIL]
+                             pase de crítico de solo lectura opcional antes de
+                             terminar; PERFIL nombra el perfil revisor (vacío =
+                             el perfil activo); se guarda en la config de usuario
+  /issue [list|start REF [--offline] [--brief RUTA]|show ID|resume ID|
+        approve ID REVISIÓN HEAD_SHA --authorize|deny ID|interrupt ID]
+                             tareas issue-to-PR ligadas a una revisión: estado
+                             de etapas/CI, revisión de hunks, borrador de PR;
+                             la aprobación muta en remoto y exige --authorize
+                             explícito (las revisiones obsoletas se rechazan)
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
   /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
@@ -4134,7 +4154,8 @@ class CommandsMixin:
                 or (cmd in ("branch", "switch", "resume", "arena") and arg)
                 or (cmd == "campaign" and sub in ("restore", "run"))
                 or (cmd == "worktree" and sub in ("merge", "cherry-pick"))
-                or (cmd == "agents" and sub in ("retry", "followup"))):
+                or (cmd == "agents" and sub in ("retry", "followup"))
+                or (cmd == "issue" and sub in ("start", "approve"))):
             if self._reject_busy(f"/{cmd}"):
                 return
         if cmd == "control":
@@ -4387,6 +4408,12 @@ class CommandsMixin:
             return
         if cmd == "git":
             self._git(arg)
+            return
+        if cmd == "critic":
+            self._critic(arg)
+            return
+        if cmd == "issue":
+            self._issue_command(arg)
             return
         if cmd == "checkpoints":
             self._checkpoints(arg)
@@ -6344,6 +6371,357 @@ class CommandsMixin:
         else:
             state = "OFF (surgical edits)"
         self._append(f"Creative mode: {state}", "system")
+
+    # ---- WP-9901B Slice 4B: opt-in read-only critic pass ---------------------
+
+    def _critic(self, arg: str) -> None:
+        """`/critic [on|off|status|PROFILE]`: toggle cfg.critic_pass and set an
+        optional reviewer profile (cfg.critic_profile). Any other token is
+        taken as a profile name. Persisted to the user config through the
+        same settings API the GUI toggles use."""
+        raw = str(arg or "").strip()
+        value = raw.lower()
+        cfg = self.cfg
+        if value in ("", "status", "show"):
+            on = bool(getattr(cfg, "critic_pass", False))
+            profile = str(getattr(cfg, "critic_profile", "") or "").strip()
+            self._append("\n".join([
+                "Critic Pass (critic_pass): " + ("ON" if on else "OFF")
+                + " \u2014 a read-only adversarial critic reviews finished work"
+                  " before it is declared done; its findings are recorded with"
+                  " the result. The critic itself never writes files.",
+                "Reviewer profile (critic_profile): "
+                + (profile if profile else "(same as active profile)"),
+                "Usage: /critic on|off|status|PROFILE",
+            ]), "system")
+            return
+        changes: dict = {}
+        if value in ("on", "true", "yes", "1"):
+            changes["critic_pass"] = True
+        elif value in ("off", "false", "no", "0"):
+            changes["critic_pass"] = False
+        elif value in ("toggle",):
+            changes["critic_pass"] = not bool(getattr(cfg, "critic_pass", False))
+        else:
+            # Any other token names the reviewer profile (e.g. /critic reviewer).
+            changes["critic_profile"] = raw
+        self._critic_persist(changes)
+
+    def _critic_persist(self, changes: dict) -> None:
+        """Apply /critic changes to the live config and persist them to the
+        user config file via gui.settings_api (same mechanism as /preset)."""
+        persist_note = ""
+        try:
+            from ..gui import settings_api
+            path = settings_api.USER_CONFIG
+            revision = (settings_api._file_revision(path)
+                        if path.exists() else None)
+            settings_api.apply_changes("user", None, changes, [],
+                                       expected_revision=revision)
+            persist_note = " (saved to user config)"
+        except Exception as exc:
+            persist_note = (f" (in memory only \u2014 could not save to the"
+                            f" user config: {exc})")
+        for key, val in changes.items():
+            setattr(self.cfg, key, val)
+            try:
+                self.cfg.sources[key] = "tui /critic"
+            except Exception:
+                pass
+        if self.agent is not None:
+            try:
+                self.agent.cfg = self.cfg
+            except Exception:
+                pass
+        self._dirty = True
+        if "critic_pass" in changes:
+            self._append("Critic Pass: "
+                         + ("ON" if bool(changes["critic_pass"]) else "OFF")
+                         + persist_note, "system")
+        if "critic_profile" in changes:
+            profile = str(changes["critic_profile"] or "").strip()
+            self._append("Critic reviewer profile: "
+                         + (profile or "(same as active profile)")
+                         + persist_note, "system")
+
+    # ---- WP-9901B Slice 4B: revision-bound issue-to-PR workflow --------------
+
+    def _issue_import(self):
+        """Lazy `pedacito.issue_workflow` import with a readable error."""
+        try:
+            from .. import issue_workflow as issue_wf
+            return issue_wf, None
+        except Exception as exc:  # ImportError or a half-landed backend slice
+            return None, ("The issue workflow backend is not available yet "
+                          f"(pedacito.issue_workflow: {exc}).")
+
+    def _wf_get(self, task, *names):
+        """First non-empty field from a dict-shaped or object-shaped task."""
+        for name in names:
+            try:
+                v = task.get(name) if isinstance(task, dict) \
+                    else getattr(task, name, None)
+            except Exception:
+                v = None
+            if v not in (None, ""):
+                return v
+        return ""
+
+    def _issue_call(self, issue_wf, name, *args, **kwargs):
+        """Call an issue_workflow helper, dropping unsupported kwargs when an
+        older/newer backend signature differs (defensive while Slice 4A lands)."""
+        fn = getattr(issue_wf, name, None)
+        if not callable(fn):
+            raise AttributeError(
+                f"pedacito.issue_workflow has no {name}()")
+        try:
+            return fn(*args, **kwargs)
+        except TypeError:
+            return fn(*args)
+
+    def _issue_summary(self, issue_wf, task):
+        """Best-effort dict summary for a task record."""
+        tid = self._wf_get(task, "id", "task_id")
+        if tid:
+            for call in (lambda: issue_wf.task_summary(self.root, tid),
+                         lambda: issue_wf.task_summary(task)):
+                try:
+                    s = call()
+                except Exception:
+                    continue
+                if isinstance(s, dict):
+                    return s
+        return task if isinstance(task, dict) else {}
+
+    def _issue_ci_state(self, issue_wf, summary):
+        """CI classification, preferring the backend's own classifier."""
+        classify = getattr(issue_wf, "classify_ci_state", None)
+        if callable(classify):
+            for arg in (summary, self._wf_get(summary, "ci_state", "ci")):
+                try:
+                    val = classify(arg)
+                except Exception:
+                    continue
+                if val:
+                    return str(val)
+        return str(self._wf_get(summary, "ci_state", "ci_classification",
+                                "ci_status"))
+
+    def _issue_render(self, issue_wf, task) -> None:
+        """Concise status panel lines for one revision-bound task."""
+        s = self._issue_summary(issue_wf, task)
+        tid = self._wf_get(s, "id", "task_id")
+        lines = [
+            f"Issue-to-PR task #{tid} \u2014 {self._wf_get(s, 'issue_ref', 'issue')}"
+            + (f" \u2014 {self._wf_get(s, 'title')}"
+               if self._wf_get(s, "title") else ""),
+            f"  stage/status: "
+            f"{self._wf_get(s, 'status', 'stage', 'state') or '?'}",
+        ]
+        rev = str(self._wf_get(s, "revision", "rev"))
+        head = str(self._wf_get(s, "head_sha", "head", "sha"))
+        if rev or head:
+            lines.append(f"  revision: {rev or '?'}"
+                         + (f"   head_sha: {head[:12]}" if head else ""))
+        ci = self._issue_ci_state(issue_wf, s)
+        if ci:
+            lines.append(f"  CI: {ci}")
+        elapsed = self._wf_get(s, "elapsed_to_verified_sec",
+                               "elapsed_to_verified")
+        if elapsed not in ("", None):
+            try:
+                e = float(elapsed)
+                el = (f"{e:.0f}s" if e < 60
+                      else (f"{e / 60:.0f}m {e % 60:.0f}s" if e < 3600
+                            else f"{e / 3600:.1f}h"))
+            except (TypeError, ValueError):
+                el = str(elapsed)
+            lines.append(f"  elapsed_to_verified: {el}")
+        iv = self._wf_get(s, "human_interventions", "interventions")
+        if iv not in ("", None):
+            lines.append(f"  human interventions: {iv}")
+        self._append("\n".join(lines), "system")
+
+    def _issue_command(self, arg: str) -> None:
+        """`/issue`: list, start, inspect, resume, approve, deny or interrupt
+        revision-bound issue-to-PR workflow tasks (WP-9901B).
+
+        Usage:
+          /issue [list]
+          /issue start REF [--offline] [--brief PATH]
+          /issue show ID
+          /issue resume ID
+          /issue approve ID REVISION HEAD_SHA --authorize
+          /issue deny ID | /issue interrupt ID
+        """
+        usage = ("Usage: /issue [list | start REF [--offline] [--brief PATH]"
+                 " | show ID | resume ID | approve ID REVISION HEAD_SHA"
+                 " --authorize | deny ID | interrupt ID]")
+        issue_wf, err = self._issue_import()
+        if issue_wf is None:
+            self._append(err, "error")
+            return
+        try:
+            parts = shlex.split(arg)
+        except ValueError:
+            parts = arg.split()
+        if not parts or parts[0].lower() in ("list", "ls"):
+            try:
+                tasks = issue_wf.list_tasks(self.root)
+            except Exception as exc:
+                self._append(f"Could not list issue workflow tasks: {exc}",
+                             "error")
+                return
+            if not tasks:
+                self._append(
+                    "No issue workflow tasks yet. Start one: "
+                    "/issue start REF [--offline] [--brief PATH]", "system")
+                return
+            rows = ["Issue-to-PR tasks:"]
+            for tk in tasks:
+                s = self._issue_summary(issue_wf, tk)
+                rev = self._wf_get(s, "revision", "rev")
+                rows.append(
+                    f"  #{self._wf_get(s, 'id', 'task_id')}  "
+                    f"{self._wf_get(s, 'issue_ref', 'issue')}  "
+                    f"{self._wf_get(s, 'status', 'stage', 'state') or '?'}"
+                    + (f"  rev {rev}" if rev else ""))
+            self._append("\n".join(rows), "system")
+            return
+        action = parts[0].lower()
+        args = parts[1:]
+        if action == "start":
+            ref, brief, offline, bad = "", "", False, None
+            i = 0
+            while i < len(args):
+                tok = args[i]
+                if tok == "--offline":
+                    offline = True
+                elif tok == "--brief":
+                    if i + 1 >= len(args):
+                        bad = "--brief needs a PATH"
+                        break
+                    brief = args[i + 1]
+                    i += 1
+                elif tok.startswith("--brief="):
+                    brief = tok.split("=", 1)[1]
+                elif tok.startswith("-"):
+                    bad = f"unknown option {tok}"
+                    break
+                elif not ref:
+                    ref = tok
+                else:
+                    bad = f"unexpected argument {tok}"
+                    break
+                i += 1
+            if bad or not ref:
+                self._append((bad + "\n" if bad else "")
+                             + "Usage: /issue start REF [--offline]"
+                               " [--brief PATH]", "error")
+                return
+            try:
+                task = self._issue_call(
+                    issue_wf, "create_task", self.root, ref,
+                    offline=offline, brief=brief or None)
+            except Exception as exc:
+                self._append(f"Could not start the issue workflow: {exc}",
+                             "error")
+                return
+            self._issue_render(issue_wf, task)
+            self._append(
+                "Workflow started. Remote approval needs explicit "
+                "authorization: /issue approve ID REVISION HEAD_SHA "
+                "--authorize", "system")
+            return
+        if action == "show":
+            if len(args) != 1:
+                self._append("Usage: /issue show ID", "error")
+                return
+            try:
+                task = self._issue_call(issue_wf, "load_task",
+                                        self.root, args[0])
+            except Exception as exc:
+                self._append(f"Could not load task {args[0]}: {exc}", "error")
+                return
+            self._issue_render(issue_wf, task)
+            return
+        if action == "resume":
+            if len(args) != 1:
+                self._append("Usage: /issue resume ID", "error")
+                return
+            try:
+                task = self._issue_call(issue_wf, "resume_task",
+                                        self.root, args[0])
+            except Exception as exc:
+                self._append(f"Could not resume task {args[0]}: {exc}",
+                             "error")
+                return
+            self._issue_render(issue_wf, task)
+            self._append(
+                "Resumed. If this task is running in another client (GUI), "
+                "its state is refreshed there; cross-client resume reloads "
+                "the record on both sides.", "system")
+            return
+        if action == "approve":
+            if "--authorize" not in args:
+                self._append(
+                    "Refused: approval is a remote mutation and requires "
+                    "explicit authorization.\nUsage: /issue approve ID "
+                    "REVISION HEAD_SHA --authorize", "error")
+                return
+            ids = [a for a in args if a != "--authorize"]
+            if len(ids) < 3:
+                self._append("Usage: /issue approve ID REVISION HEAD_SHA "
+                             "--authorize", "error")
+                return
+            tid, rev, head = ids[0], ids[1], ids[2]
+            try:
+                result = self._issue_call(
+                    issue_wf, "approve_task", self.root, tid,
+                    revision=rev, head_sha=head, authority=True)
+            except Exception as exc:
+                self._append(f"Approval refused for {tid}: {exc}", "error")
+                return
+            if isinstance(result, dict) and result.get("ok") is False:
+                if result.get("stale"):
+                    self._append(
+                        "Stale approval refused: the task moved on since the "
+                        "record you saw. Run /issue show " + tid
+                        + " and approve the freshly displayed revision and "
+                          "head SHA.", "error")
+                else:
+                    self._append(str(result.get("detail") or result.get(
+                        "error") or "Approval refused."), "error")
+                return
+            self._issue_render(issue_wf, result)
+            self._append(
+                f"Approval recorded for {tid} (revision {rev}, head "
+                f"{head[:12]}).", "receipt")
+            return
+        if action in ("deny", "interrupt"):
+            if len(args) != 1:
+                self._append(f"Usage: /issue {action} ID", "error")
+                return
+            fn_name = "deny_task" if action == "deny" else "interrupt_task"
+            fn = getattr(issue_wf, fn_name, None)
+            if not callable(fn):
+                self._append(
+                    f"/issue {action} is not supported by this backend build "
+                    f"(pedacito.issue_workflow has no {fn_name}()).",
+                    "error")
+                return
+            try:
+                try:
+                    task = fn(self.root, args[0])
+                except TypeError:
+                    task = fn(args[0])
+            except Exception as exc:
+                self._append(f"Could not {action} task {args[0]}: {exc}",
+                             "error")
+                return
+            self._issue_render(issue_wf, task)
+            return
+        self._append(usage, "error")
 
     def _apply_toggle(self, arg: str) -> None:
         value = arg.strip().lower()

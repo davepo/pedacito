@@ -825,6 +825,38 @@ function setPostEditVerify(on) {
     });
 }
 
+// WP-9901B Slice 4B: opt-in read-only Critic Pass. Same /api/settings/set
+// contract as the other capability toggles; critic_pass is a backend field
+// (Slice 4A), so a missing key errors honestly instead of being dropped.
+function setCriticPass(on) {
+  PDC.api('/api/settings/set', { file: 'user', changes: { critic_pass: !!on } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change Critic Pass (critic_pass)', true); return; }
+      if (S.status) S.status.critic_pass = !!on;
+      emit();
+      PDC.toast(on
+        ? PDC.t('gui.power.critic_on_toast', null, 'Critic Pass on: a read-only adversarial critic reviews the finished work before it is declared done.')
+        : PDC.t('gui.power.critic_off_toast', null, 'Critic Pass off: runs finish without the extra reviewer pass.'));
+      refreshState();
+    });
+}
+
+function setCriticProfile(name) {
+  const value = String(name || '').trim();
+  PDC.api('/api/settings/set', { file: 'user', changes: { critic_profile: value } })
+    .then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not change the critic reviewer profile (critic_profile)', true); return; }
+      if (S.status) S.status.critic_profile = value;
+      emit();
+      PDC.toast(value
+        ? PDC.t('gui.power.critic_profile_toast', { profile: value },
+          'Critic reviewer profile: ' + value + '.')
+        : PDC.t('gui.power.critic_profile_cleared_toast', null,
+          'Critic reviewer profile cleared \u2014 the critic runs on the active profile.'));
+      refreshState();
+    });
+}
+
 function setReasoningEffort(level) {
   PDC.api('/api/effort', { level }).then((j) => {
     if (!j.ok) { PDC.toast(j.detail || 'could not set reasoning effort', true); return; }
@@ -1870,7 +1902,8 @@ export {
   reconcileTreeRename, refreshLiveAgents, remapTreePath, renameWorkspaceFile,
   resolveAnchoredScrollTop, restoreBackup, retrySteer, runAsTaskFromConfirm, runAutoAnyway,
   scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents,
-  setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
+  setAutoRoute, setComposerH, setCriticPass, setCriticProfile,
+  setPostEditVerify, setPreviewPage,
   setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject,
   startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
   swapTranscript, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer,

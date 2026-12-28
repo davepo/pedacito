@@ -30,6 +30,7 @@ from .phases.prepare import (
 from .phases.finalize import (
     _auto_finish_tally as _auto_finish_tally,
     _settled_for_plan as _settled_for_plan,
+    maybe_run_critic as maybe_run_critic,
 )
 
 from .phases.repair import (

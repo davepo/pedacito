@@ -578,3 +578,174 @@ def _checkpoints_restore(q, body):
         out["external_error"] = ext_err
     return 200, out
 
+
+# ---------------------------------------------------------------------------
+# Revision-bound Issue-to-PR workflow routes (WP-9901B)
+# ---------------------------------------------------------------------------
+
+def _issue_task_payload(root, task):
+    """Enrich a durable issue-workflow record with the stable summary fields."""
+    if not isinstance(task, dict):
+        return task
+    try:
+        from pedacito import issue_workflow as iw
+        summary = iw.task_summary(task)
+    except Exception:
+        summary = {}
+    out = dict(task)
+    for key, value in summary.items():
+        out.setdefault(key, value)
+    # Canonical compatibility fields (revision, head_sha, status, stages,
+    # ci_status/classification, approval state) are always present.
+    out["id"] = out.get("task_id") or out.get("id") or ""
+    out["revision"] = out.get("revision", summary.get("revision", 0))
+    out["head_sha"] = out.get("head_sha", summary.get("head_sha", ""))
+    out["status"] = out.get("status", summary.get("status", ""))
+    out["stage"] = out.get("stage", summary.get("stage", ""))
+    out["stages"] = out.get("stages") or summary.get("stages") or []
+    out["ci_status"] = out.get("ci_status") or summary.get("ci_status") or {}
+    cls = (out.get("ci_classification")
+           or summary.get("ci_classification") or "")
+    out["ci_classification"] = cls
+    out["ci_state"] = cls
+    out["classification"] = cls
+    out["approvals"] = out.get("approvals") or summary.get("approvals") or {}
+    out["approval_state"] = summary.get("approval_state") or {}
+    out["approval"] = out["approval_state"]
+    out["summary"] = summary
+    return out
+
+
+@get("/api/issue/workflows")
+def _issue_workflows(q, body=None):
+    """List durable issue-workflow tasks for the open project."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    try:
+        from pedacito import issue_workflow as iw
+        tasks = iw.list_tasks(root)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True,
+                 "tasks": [_issue_task_payload(root, t) for t in tasks]}
+
+
+@get("/api/issue/workflow")
+def _issue_workflow_get(q, body=None):
+    """Read one durable issue-workflow task by id."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    q = q or {}
+    raw_id = q.get("id") if q.get("id") is not None else q.get("task_id")
+    if isinstance(raw_id, (list, tuple)):
+        raw_id = raw_id[0] if raw_id else ""
+    task_id = str(raw_id or "").strip()
+    if not task_id:
+        return 400, {"ok": False, "detail": "An issue workflow id is required."}
+    try:
+        from pedacito import issue_workflow as iw
+        task = iw.load_task(root, task_id)
+    except Exception as exc:
+        return 404, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "task": _issue_task_payload(root, task)}
+
+
+@post("/api/issue/workflow/start")
+def _issue_workflow_start(q, body):
+    """Start a durable issue-workflow task (offline/local or online intake)."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body if isinstance(body, dict) else {}
+    issue_ref = str(body.get("issue_ref") or body.get("ref") or "").strip()
+    brief = body.get("brief")
+    if not issue_ref and not brief:
+        return 400, {"ok": False,
+                     "detail": "issue_ref or brief is required."}
+    offline = bool(body.get("offline", False))
+    if offline and not issue_ref:
+        issue_ref = str(brief or "")
+    try:
+        from pedacito import issue_workflow as iw
+        task = iw.create_task(
+            root, issue_ref,
+            offline=offline,
+            brief=brief,
+            title=str(body.get("title") or ""),
+            base=body.get("base") or body.get("base_sha"),
+        )
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "task": _issue_task_payload(root, task)}
+
+
+@post("/api/issue/workflow/action")
+def _issue_workflow_action(q, body):
+    """Advance one issue-workflow stage (mutable stage API over HTTP)."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body if isinstance(body, dict) else {}
+    task_id = str(body.get("id") or body.get("task_id") or "").strip()
+    action = str(body.get("action") or "").strip().lower()
+    if not task_id or not action:
+        return 400, {"ok": False,
+                     "detail": "id and action are required."}
+    payload = {k: v for k, v in body.items()
+               if k not in ("id", "task_id", "action")}
+    try:
+        from pedacito import issue_workflow as iw
+        result = iw.run_action(root, task_id, action, **payload)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc), "error": str(exc)}
+    task = result.get("task")
+    if isinstance(task, dict):
+        task = _issue_task_payload(root, task)
+    out = dict(result)
+    out["task"] = task
+    if not out.get("ok"):
+        if out.get("stale"):
+            return 409, out
+        if out.get("detail") is None and out.get("error") is not None:
+            out["detail"] = out.get("error")
+        return 400, out
+    return 200, out
+
+
+@post("/api/issue/workflow/approve")
+def _issue_workflow_approve(q, body):
+    """Revision+head_sha-bound approval; stale approvals fail closed (409)."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body if isinstance(body, dict) else {}
+    task_id = str(body.get("id") or body.get("task_id") or "").strip()
+    if not task_id:
+        return 400, {"ok": False, "detail": "id is required."}
+    if "revision" not in body or body.get("revision") in (None, ""):
+        return 400, {"ok": False, "detail": "revision is required."}
+    if "head_sha" not in body or body.get("head_sha") in (None, ""):
+        return 400, {"ok": False, "detail": "head_sha is required."}
+    authority = bool(body.get("authority"))
+    try:
+        from pedacito import issue_workflow as iw
+        result = iw.approve(
+            root, task_id, body.get("revision"), body.get("head_sha"),
+            authority=authority, note=str(body.get("note") or ""))
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    task = result.get("task")
+    if isinstance(task, dict):
+        task = _issue_task_payload(root, task)
+    if not result.get("ok"):
+        if result.get("stale"):
+            return 409, {"ok": False, "stale": True,
+                         "detail": result.get("detail") or "stale approval",
+                         "task": task}
+        return 400, {"ok": False, "detail": result.get("detail")
+                     or "approval failed", "task": task}
+    return 200, {"ok": True, "stale": False, "task": task,
+                 "approval": (task or {}).get("approvals") if isinstance(task, dict) else {}}
+

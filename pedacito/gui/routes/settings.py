@@ -811,6 +811,9 @@ def _profile_switch(q, body):
                          cfg.auto_route_specialties),
                      "allow_subagents": bool(
                          getattr(cfg, "allow_subagents", False)),
+                     "critic_pass": bool(getattr(cfg, "critic_pass", False)),
+                     "critic_profile": str(
+                         getattr(cfg, "critic_profile", "") or ""),
                      **gui_core.thinking_status_fields(cfg)}
     known = sorted(cfg.profiles) if cfg else []
     if name and known and name not in known:

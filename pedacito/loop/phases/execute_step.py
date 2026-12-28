@@ -1242,12 +1242,12 @@ def _baseline_index(idx, root: Path):
     return out
 
 
-def run_task(root: Path, cfg, client, agent, idx, task: str, *,
-             apply: bool = True, review: bool = False,
-             answer_system: str | None = None,
-             is_repair: bool = False,
-             pinned: list | None = None,
-             images: list[dict] | None = None) -> TaskResult:
+def _run_task_impl(root: Path, cfg, client, agent, idx, task: str, *,
+                   apply: bool = True, review: bool = False,
+                   answer_system: str | None = None,
+                   is_repair: bool = False,
+                   pinned: list | None = None,
+                   images: list[dict] | None = None) -> TaskResult:
     """`_run_ladder`, plus failure memory: a task that ends without a usable
     edit is remembered (files looked at, why) so a similar later task is warned
     off the same dead end; a success clears the warning. Zero-edit runs are
@@ -1649,6 +1649,33 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 cfg._task_images = saved_images
             elif hasattr(cfg, "_task_images"):
                 delattr(cfg, "_task_images")
+
+
+def run_task(root: Path, cfg, client, agent, idx, task: str, *,
+             apply: bool = True, review: bool = False,
+             answer_system: str | None = None,
+             is_repair: bool = False,
+             pinned: list | None = None,
+             images: list[dict] | None = None) -> TaskResult:
+    """Run one task; opt-in critic hook runs once before final completion.
+
+    ``cfg.critic_pass`` is off by default, so the hook is a single truthy
+    branch with zero imports, events or output.  When enabled, one bounded
+    read-only critic turn runs on the final TaskResult (after the task
+    ladder, so retries never multiply critic turns), attaches
+    ``tr.critic_result`` and flags gaps without starting a retry loop.
+    """
+    tr = _run_task_impl(
+        root, cfg, client, agent, idx, task, apply=apply, review=review,
+        answer_system=answer_system, is_repair=is_repair, pinned=pinned,
+        images=images)
+    if bool(getattr(cfg, "critic_pass", False)):
+        try:
+            from .finalize import maybe_run_critic
+            maybe_run_critic(cfg, root, tr, task=task, client=client)
+        except Exception:
+            pass
+    return tr
 
 
 def _policy_denied(tr) -> bool:
