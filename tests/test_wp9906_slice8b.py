@@ -107,7 +107,7 @@ def test_detected_sensors_structured_zero_download(tmp_path, monkeypatch):
     by = {s["name"]: s for s in sensors}
     assert {"ty", "ruff", "mypy", "pyright", "tsgo", "tsc"} <= set(by)
     assert by["ty"]["available"] is True
-    assert by["ty"]["path"] == "/usr/bin/ty"
+    assert by["ty"]["path"].replace("\\", "/") == "/usr/bin/ty"
     assert by["ty"]["kind"] == "type_checker"
     assert by["ty"]["activation"] == "zero-config"
     assert by["ty"]["source"] == "local"

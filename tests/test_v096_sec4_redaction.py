@@ -41,10 +41,16 @@ def test_cli_logs_exports_and_summary_cache_mask_secret_and_private_path(
     index_mod._put(cache, "key", text, "fake-model")
     index_mod._save_cache(root, cache)
 
+    event_notes = "\n".join(
+        str(json.loads(line).get("note") or "")
+        for line in log.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    )
     surfaces = {
         "session": session.read_text(encoding="utf-8"),
         "log": (root / ".pedacito" / "log.txt").read_text(encoding="utf-8"),
-        "events": log.path.read_text(encoding="utf-8"),
+        # JSONL escapes Windows backslashes; assert on decoded note values.
+        "events": event_notes,
         "summaries": (root / ".pedacito" / "summaries.json").read_text(
             encoding="utf-8"),
     }

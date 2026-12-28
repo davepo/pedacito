@@ -1648,6 +1648,11 @@ def list_submodules(root, *, recursive: bool = False) -> list[dict]:
     return list(submodule_status(root, recursive=recursive)["submodules"])
 
 
+def _is_windows_drive_path(text: str) -> bool:
+    """True for a Windows drive-letter absolute path (``D:\\...`` / ``D:/...``)."""
+    return bool(re.match(r"^[A-Za-z]:[\\/]", str(text or "")))
+
+
 def _validate_submodule_url(url) -> str:
     text = str(url or "").strip()
     if not text:
@@ -1657,23 +1662,34 @@ def _validate_submodule_url(url) -> str:
         raise GitOpsError(f"refusing unsafe submodule URL: {url!r}")
     if any(ch.isspace() for ch in text):
         raise GitOpsError(f"refusing submodule URL with whitespace: {url!r}")
-    parsed = urlparse(text)
-    if parsed.scheme:
-        if parsed.scheme.lower() not in ("https", "http", "ssh", "git", "file"):
-            raise GitOpsError(
-                f"refusing unsupported submodule URL scheme: {parsed.scheme!r}")
-        if parsed.username or parsed.password:
-            raise GitOpsError(
-                "refusing submodule URL with embedded credentials; use a "
-                "credential helper or SSH agent instead.")
-    elif text.startswith("git@"):
-        pass
-    else:
-        # Plain local path: only an existing directory is accepted.
+    if _is_windows_drive_path(text):
+        # urlparse("D:\\src") reports scheme "d"; treat a drive-letter path as
+        # the local directory it is before scheme validation.
         candidate = Path(text).expanduser()
         if not candidate.is_dir():
             raise GitOpsError(
                 f"submodule source is not a URL or existing directory: {url}")
+    else:
+        parsed = urlparse(text)
+        if parsed.scheme:
+            if parsed.scheme.lower() not in ("https", "http", "ssh", "git",
+                                             "file"):
+                raise GitOpsError(
+                    f"refusing unsupported submodule URL scheme: "
+                    f"{parsed.scheme!r}")
+            if parsed.username or parsed.password:
+                raise GitOpsError(
+                    "refusing submodule URL with embedded credentials; use a "
+                    "credential helper or SSH agent instead.")
+        elif text.startswith("git@"):
+            pass
+        else:
+            # Plain local path: only an existing directory is accepted.
+            candidate = Path(text).expanduser()
+            if not candidate.is_dir():
+                raise GitOpsError(
+                    f"submodule source is not a URL or existing directory: "
+                    f"{url}")
     try:
         findings = security.scan_text_for_secrets(text, "<submodule url>")
     except Exception:
@@ -1710,9 +1726,10 @@ def submodule_add(root, url, path, *, branch: str = "",
     clean_branch = _validate_branch(branch) if str(branch or "").strip() else ""
     clean_name = _validate_submodule_name(name)
     args: list[str] = []
-    if clean_url.startswith("file:") or (
-            not urlparse(clean_url).scheme
-            and not clean_url.startswith("git@")):
+    windows_local = _is_windows_drive_path(clean_url)
+    if (clean_url.startswith("file:") or windows_local
+            or (not urlparse(clean_url).scheme
+                and not clean_url.startswith("git@"))):
         args.extend(["-c", "protocol.file.allow=always"])
     args.extend(["submodule", "add"])
     if clean_branch:

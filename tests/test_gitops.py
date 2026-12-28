@@ -360,3 +360,28 @@ def test_gui_git_commit_refuses_a_staged_secret(tmp_path, monkeypatch):
     code, payload = server.POST_ROUTES["/api/git/commit"](
         {}, {"message": "feat: oops", "allow_secrets": True, **binding})
     assert code == 200 and payload["ok"] is True
+
+
+def test_validate_submodule_url_treats_windows_drive_path_as_local(monkeypatch):
+    class _FakePath:
+        def __init__(self, value):
+            self.value = value
+
+        def expanduser(self):
+            return self
+
+        def is_dir(self):
+            return True
+
+    monkeypatch.setattr(gitops, "Path", _FakePath)
+    url = r"D:\a\_temp\submodule-src"
+    assert gitops._validate_submodule_url(url) == url
+    assert gitops._is_windows_drive_path(url) is True
+
+    class _MissingPath(_FakePath):
+        def is_dir(self):
+            return False
+
+    monkeypatch.setattr(gitops, "Path", _MissingPath)
+    with pytest.raises(gitops.GitOpsError, match="not a URL or existing directory"):
+        gitops._validate_submodule_url(url)

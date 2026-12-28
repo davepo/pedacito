@@ -90,6 +90,9 @@ def _isolated_local_env(monkeypatch):
         diagnostics.env_resolve, "resolve_environment",
         lambda *a, **k: SimpleNamespace(root=None, bin_dirs=(), python=None))
     monkeypatch.setattr(diagnostics, "_tool_bin_dirs", lambda *a, **k: ())
+    # The fake local sensor binaries are extensionless shell shims; on
+    # Windows shutil.which would otherwise require PATHEXT extensions.
+    monkeypatch.setenv("PATHEXT", "")
 
 
 def _pid_alive(pid: int) -> bool:
