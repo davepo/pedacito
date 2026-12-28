@@ -37,6 +37,7 @@ plan path is invalid and exits 2.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -690,6 +691,120 @@ def _is_shell_binary_path(clean: str) -> bool:
     return True
 
 
+# Non-repository path references (user config, home-relative paths, OS/runtime
+# locations, and known runtime filenames mentioned in task prose) must not
+# abort Auto with a fatal missing_file/path_escape finding. They are downgraded
+# to warnings unless this is an explicit write/edit target or a sensitive path.
+_NON_REPO_PATH_PREFIXES = (
+    "/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/",
+    "/dev/", "/proc/", "/sys/", "/run/", "/etc/", "/usr/", "/var/",
+    "/opt/", "/home/", "/root/", "/users/", "/library/",
+    "/.config/", "/.local/", "/.cache/", "/.pedacito/",
+    "/.ssh/", "/.gnupg/", "/.aws/", "/.docker/",
+)
+_RUNTIME_REF_NAMES = frozenset({"model_catalog.pin.json"})
+_DIRECT_ACTION_VERBS = frozenset({
+    "update", "updating", "modify", "modifying", "edit", "editing", "fix",
+    "fixing", "change", "changing", "refactor", "refactoring", "remove",
+    "removing", "delete", "deleting", "replace", "replacing", "adjust",
+    "adjusting", "repair", "repairing", "correct", "correcting", "patch",
+    "patching", "bump", "bumping", "upgrade", "upgrading", "rename",
+    "renaming", "move", "moving", "create", "creating", "add", "adding",
+    "new", "scaffold", "scaffolding", "generate", "generating", "introduce",
+    "introducing", "write", "writing", "implement", "implementing", "build",
+    "building", "design", "designing", "extract", "extracting", "split",
+    "splitting", "port", "porting", "append", "appending",
+})
+_DIRECT_CREATE_VERBS = frozenset({
+    "create", "creating", "add", "adding", "new", "scaffold", "scaffolding",
+    "generate", "generating", "introduce", "introducing", "write", "writing",
+    "implement", "implementing", "build", "building", "design", "designing",
+    "extract", "extracting", "split", "splitting", "port", "porting",
+    "append", "appending",
+})
+_TARGET_FILLER_WORDS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "file", "files",
+    "path", "paths", "code", "module", "script", "function", "class",
+    "method", "config", "configuration", "target", "existing", "new",
+    "following", "given", "named", "called", "inside", "under", "within",
+    "in", "at", "on", "into", "to", "from", "of", "for", "with", "src",
+    "app", "lib", "pkg", "tests", "test", "package", "repo", "repository",
+    "project", "root", "its", "their", "your", "our", "my",
+})
+
+
+def _is_non_repo_path_reference(clean: str, title: str, start: int) -> bool:
+    """True for user-config/home-relative/OS-runtime path spellings."""
+    low = str(clean or "").replace("\\", "/").strip().lower()
+    if not low:
+        return False
+    # ``_FILE_TOKEN_RE`` starts at the slash after a leading tilde, so inspect
+    # the character immediately before the extracted token too.
+    if start > 0 and title[start - 1:start] == "~":
+        return True
+    if low.startswith("~/") or low.startswith("~\\"):
+        return True
+    if low.startswith("./"):
+        return False
+    if low.startswith(_NON_REPO_PATH_PREFIXES):
+        return True
+    if re.match(r"^(?:[a-z]:/)?(?:users|home)/", low):
+        return True
+    return False
+
+
+def _is_runtime_reference_name(rel: str) -> bool:
+    text = _norm_rel(rel)
+    if not text or "/" in text:
+        return False
+    name = text.rsplit("/", 1)[-1].lower()
+    return name in _RUNTIME_REF_NAMES
+
+
+def _direct_target_intent(title: str, start: int, end: int) -> str:
+    """Return 'create'/'edit' when an action verb directly governs the token.
+
+    A verb earlier in a prose clause ("Update the loader to respect X") does
+    not count; only a short filler chain between the verb and the path does.
+    """
+    before = str(title[max(0, start - 100):start])
+    before = before.rstrip(" \t`\"'([<~")
+    segment = re.split(r"[.!?;:\n]", before)[-1]
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", segment.lower())
+    if not tokens:
+        return ""
+    for tok in reversed(tokens[-6:]):
+        if tok in _DIRECT_ACTION_VERBS:
+            return "create" if tok in _DIRECT_CREATE_VERBS else "edit"
+        if tok in _TARGET_FILLER_WORDS:
+            continue
+        return ""
+    return ""
+
+
+def _bare_runtime_repo_intent(title: str, start: int, end: int) -> bool:
+    """Whether a bare runtime filename is a clear repository edit/create target.
+
+    ``Create model_catalog.pin.json with ...`` / ``Update
+    model_catalog.pin.json`` count; prose like ``Add model_catalog.pin.json
+    support`` or ``Update model_catalog.pin.json handling`` does not.
+    """
+    verb = _direct_target_intent(title, start, end)
+    if not verb:
+        return False
+    after = str(title[end:end + 60]).strip()
+    if not after or after[0] in ":,.;([{-/":
+        return True
+    first = re.match(r"[A-Za-z]+", after)
+    word = first.group(0).lower() if first else ""
+    if verb == "create":
+        return word in {"with", "using", "at", "in", "inside", "under",
+                        "from", "to", "for", "as", "that", "which",
+                        "containing", "and", "or"}
+    return word in {"with", "using", "at", "in", "inside", "under", "from",
+                    "to", "for", "as", "so", "and", "or"}
+
+
 def _path_under_any(resolved: Path, entries, base: Path) -> bool:
     """True when `resolved` is (or sits under) one of the approved roots in
     `entries`; relative entries anchor to `base`."""
@@ -791,6 +906,20 @@ def _mentions_in(root: Path, title: str, *, cfg=None
                 continue
             blocked_host, _reason = security.is_host_denylisted(clean)
             sensitive = security.is_sensitive_path(clean) or blocked_host
+            # User-config / home-relative / OS-runtime path mentioned in prose
+            # is a reference, not a repository edit target. Sensitive paths
+            # (e.g. ~/.ssh/config) and explicit write-intent containment
+            # violations still block.
+            direct_intent = _direct_target_intent(title, start, end)
+            if (_is_non_repo_path_reference(clean, title, start)
+                    and not sensitive and not direct_intent):
+                # An unrelated edit verb earlier in the clause can make
+                # `_edit_marker` true; the path itself is still only prose.
+                escapes.append(_issue(
+                    "path_escape", WARNING, 0, file=raw,
+                    message=f"the plan mentions a non-repository/runtime path "
+                            f"(reference only): {raw}"))
+                continue
             if (security.permission_broker_active()
                     and not bool(getattr(cfg, "safe_mode", False))
                     and not sensitive):
@@ -820,6 +949,21 @@ def _mentions_in(root: Path, title: str, *, cfg=None
             rel = resolved_rel
         if Path(clean).is_absolute():
             rel = resolved_rel
+        # A bare runtime/user-config filename mentioned in prose is not a
+        # repository file. Missing + no clear repo edit/create intent becomes a
+        # warning instead of a fatal missing_file (and never a fake creation).
+        if _is_runtime_reference_name(rel):
+            try:
+                exists_on_disk = (root / resolved_rel).exists()
+            except OSError:
+                exists_on_disk = False
+            if not exists_on_disk \
+                    and not _bare_runtime_repo_intent(title, start, end):
+                escapes.append(_issue(
+                    "missing_file", WARNING, 0, file=rel,
+                    message=f"{rel} looks like a runtime/user-config "
+                            f"reference, not a repository file; not blocking"))
+                continue
         symbols = _symbols_after(title, end)
         creation = _creation_marked(title, start, end)
         key = (rel.casefold(), symbols, creation)
@@ -1543,8 +1687,422 @@ def render_impact(impact: PlanImpact, limit: int = 12) -> list[str]:
     ]
 
 
+# --------------------------------------------------------------------------- #
+# Bounded one-pass plan self-repair
+# --------------------------------------------------------------------------- #
+
+_PLAN_REPAIR_MAX_PASSES = 1
+
+
+class PlanRepairResult(tuple):
+    """``(repaired, issues)`` pair whose truthiness is the repaired flag."""
+
+    def __new__(cls, repaired: bool, issues: list[PlanIssue]):
+        return super().__new__(cls, (bool(repaired), list(issues or [])))
+
+    @property
+    def repaired(self) -> bool:
+        return bool(self[0])
+
+    @property
+    def issues(self) -> list[PlanIssue]:
+        return list(self[1])
+
+    def __bool__(self) -> bool:
+        return bool(self[0])
+
+
+_NON_REPAIRABLE_CODES = frozenset({
+    "invalid_root", "invalid_plan", "invalid_plan_path",
+    "path_escape", "sensitive_path", "protected_path",
+    "permission_denied", "policy_denied", "security_denied",
+})
+_REPAIRABLE_CODES = frozenset({
+    "missing_file", "missing_symbol", "task_order",
+    "task_dependency_missing", "task_dependency_cycle",
+    "creation_parent_not_directory", "case_collision",
+})
+PLAN_REPAIR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "plan": {"type": "string"},
+        "notes": {"type": "string"},
+    },
+    "required": ["plan"],
+    "additionalProperties": False,
+}
+PLAN_REPAIR_SYSTEM = """\
+You repair an executable markdown checklist (PLAN.md) that failed static
+validation. Fix ONLY the reported blockers with the smallest possible edit that
+preserves the user's intent, task order, dependencies and checkbox state.
+Never remove or weaken security constraints, secret/protected paths, or
+project containment. Mark a repository file that must be created with an
+explicit creation verb (Create/Add/Implement/Write). Do not touch unrelated
+tasks. Reply with ONE JSON object: {"plan": "<full corrected plan markdown>",
+"notes": "<short reason>"}."""
+
+
+def repairable_plan_issues(issues: list[PlanIssue]) -> list[PlanIssue]:
+    """Blocking plan issues that a bounded structural self-repair may fix.
+
+    Security/permission/containment findings, invalid plan paths/roots and
+    permission denials are never repairable. If any non-repairable blocker is
+    present, return [] so the model is not asked to rewrite around it.
+    """
+    blockers = [i for i in blocking_issues(issues or [])
+                if i.code != "invalid_plan"]
+    if not blockers:
+        return []
+    for issue in blockers:
+        code = str(issue.code or "").strip().lower()
+        if (code in _NON_REPAIRABLE_CODES or "denied" in code
+                or "security" in code):
+            return []
+    if not all(str(i.code or "").strip().lower() in _REPAIRABLE_CODES
+               for i in blockers):
+        return []
+    return blockers
+
+
+_ANON_REPAIR_ATTEMPTED_PATHS: set[str] = set()
+
+
+def _repair_attempt_recorded(cfg, plan_file: Path) -> bool:
+    if cfg is None:
+        return str(plan_file) in _ANON_REPAIR_ATTEMPTED_PATHS
+    seen = getattr(cfg, "_plan_repair_attempted_paths", None)
+    return isinstance(seen, set) and str(plan_file) in seen
+
+
+def _record_repair_attempt(cfg, plan_file: Path) -> None:
+    if cfg is None:
+        _ANON_REPAIR_ATTEMPTED_PATHS.add(str(plan_file))
+        return
+    try:
+        seen = getattr(cfg, "_plan_repair_attempted_paths", None)
+        if not isinstance(seen, set):
+            seen = set()
+        seen.add(str(plan_file))
+        cfg._plan_repair_attempted_paths = seen
+        cfg._plan_repair_passes = int(
+            getattr(cfg, "_plan_repair_passes", 0) or 0) + 1
+        cfg._plan_repair_max_passes = _PLAN_REPAIR_MAX_PASSES
+        cfg._plan_repair_attempted = True
+        cfg._plan_repair_last_path = str(plan_file)
+    except Exception:
+        pass
+
+
+def _repair_prompt_text(plan_text: str, blockers: list[PlanIssue],
+                        plan_file: Path, root_path: Path) -> str:
+    try:
+        rel = plan_file.relative_to(root_path).as_posix()
+    except ValueError:
+        rel = str(plan_file)
+    shown_plan = str(plan_text or "")[:16000]
+    blocker_lines = "\n".join(
+        f"[{b.severity}] {b.code}: {render_issue(b).strip()}"
+        for b in blockers[:20]) or "(none)"
+    return (
+        f"PLAN FILE: {rel}\n\n"
+        f"CURRENT PLAN:\n{shown_plan}\n\n"
+        f"BLOCKERS:\n{blocker_lines}\n\n"
+        "Return the complete minimal corrected plan markdown. Preserve the "
+        "Goal line and every task's intent; only fix these blockers.")
+
+
+def _strip_markdown_fence(text: str) -> str:
+    s = str(text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[A-Za-z0-9_-]*\s*\n?", "", s)
+        s = re.sub(r"\n?```\s*$", "", s)
+    return s.strip()
+
+
+def _plan_text_from_titles(original_text: str, titles: list[str]) -> str:
+    """Replace unchecked task lines with `titles`, keeping header/done lines."""
+    if not titles:
+        return ""
+    lines = str(original_text or "").splitlines()
+    out: list[str] = []
+    inserted = False
+    for ln in lines:
+        m = _TASK_LINE_RE.match(ln)
+        if m and m.group(2) == " ":
+            if not inserted:
+                out.extend(f"- [ ] {str(t).strip()}" for t in titles
+                           if str(t).strip())
+                inserted = True
+            continue
+        out.append(ln)
+    if not inserted:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(f"- [ ] {str(t).strip()}" for t in titles if str(t).strip())
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _plan_text_from_repair_result(raw, original_text: str) -> str:
+    if isinstance(raw, str):
+        text = _strip_markdown_fence(raw)
+        if not text:
+            return ""
+        if text[:1] in "{[":
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return _plan_text_from_repair_result(parsed, original_text)
+        # A repair reply must be an executable checklist (or structured
+        # dict/list tasks handled below). Never treat bare single-line prose
+        # like "No changes needed" as a one-task replacement that drops every
+        # original task; the post-repair check_plan rejects non-plans and
+        # restores the original file.
+        return text if text.endswith("\n") else text + "\n"
+    if isinstance(raw, dict):
+        for key in ("plan", "plan_text", "markdown", "content", "text",
+                    "reply", "result", "output"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return _plan_text_from_repair_result(val, original_text)
+        entries = raw.get("tasks")
+        if isinstance(entries, list):
+            titles: list[str] = []
+            for entry in entries:
+                if isinstance(entry, dict) and str(
+                        entry.get("title") or "").strip():
+                    titles.append(str(entry["title"]).strip())
+                elif isinstance(entry, str) and entry.strip():
+                    titles.append(entry.strip())
+            if titles:
+                return _plan_text_from_titles(original_text, titles)
+        return ""
+    if isinstance(raw, list):
+        titles = []
+        for entry in raw:
+            if isinstance(entry, dict) and str(
+                    entry.get("title") or "").strip():
+                titles.append(str(entry["title"]).strip())
+            elif isinstance(entry, str) and entry.strip():
+                titles.append(entry.strip())
+        if titles:
+            return _plan_text_from_titles(original_text, titles)
+    return ""
+
+
+def _invoke_plan_repair_callback(callback, *, prompt: str, messages: list,
+                                 plan_text: str, blockers: list[PlanIssue],
+                                 plan_file: Path, root_path: Path, cfg) -> object:
+    """Call an injected repair callback with a small, flexible signature."""
+    import inspect
+    try:
+        sig = inspect.signature(callback)
+        params = [p for p in sig.parameters.values()
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.KEYWORD_ONLY)]
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                         for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        params, has_var_kw = [], False
+    blockers_text = "\n".join(render_issue(b).strip() for b in blockers)
+    values = {
+        "prompt": prompt,
+        "messages": messages,
+        "plan_text": plan_text,
+        "plan": plan_text,
+        "current_plan": plan_text,
+        "plan_file": plan_file,
+        "root": root_path,
+        "blockers": blockers,
+        "blocker_text": blockers_text,
+        "cfg": cfg,
+    }
+    names = [p.name for p in params]
+    if has_var_kw or (names and all(n in values for n in names)):
+        return callback(**{n: values[n] for n in names})
+    if not names:
+        return callback()
+    if len(names) == 1:
+        return callback(values.get(names[0], prompt))
+    if len(names) == 2:
+        return callback(values.get(names[0], prompt),
+                        values.get(names[1], plan_text))
+    if len(names) == 3:
+        return callback(values.get(names[0], prompt),
+                        values.get(names[1], plan_text),
+                        values.get(names[2], blockers))
+    return callback(prompt)
+
+
+def _invoke_plan_repair_client(client, cfg, messages: list) -> object:
+    if client is None:
+        return None
+    max_tokens = int(getattr(cfg, "max_tokens_plan", 2000) or 2000)
+    try:
+        return client.chat_json(
+            messages, PLAN_REPAIR_SCHEMA, max_tokens=max_tokens,
+            disable_thinking=True)
+    except Exception:
+        chat = getattr(client, "chat", None)
+        if callable(chat):
+            return chat(messages, max_tokens=max_tokens,
+                        disable_thinking=True)
+        raise
+
+
+def repair_plan(root: Path, plan_path: Path, index, blockers=None, *,
+                issues: list[PlanIssue] | None = None, cfg=None,
+                client=None, repair_callback=None, callback=None,
+                repair_fn=None, repair_client=None, stream=None
+                ) -> tuple[bool, list[PlanIssue]]:
+    """Attempt ONE bounded self-repair of a substantively broken plan.
+
+    Returns ``(repaired, issues)``. Never attempts repair for security,
+    sensitive/protected, path_escape, invalid-path/root or permission-denial
+    blockers, and never writes outside ``root``. Records whether the plan's
+    single pass was used on ``cfg`` (``_plan_repair_passes`` etc.).
+    """
+    root_path = Path(root)
+    try:
+        plan_file = security.resolve_safe_path(root_path, plan_path)
+    except security.SecurityError:
+        return PlanRepairResult(False, list(issues or blockers or []))
+    if not plan_file.is_file():
+        return PlanRepairResult(False, list(issues or blockers or []))
+    if repair_callback is None:
+        repair_callback = callback if callback is not None else repair_fn
+    if client is None:
+        client = repair_client
+    if repair_callback is None and cfg is not None:
+        cb = getattr(cfg, "_plan_repair_callback", None)
+        if callable(cb):
+            repair_callback = cb
+    all_issues = list(issues) if issues is not None else (
+        list(blockers) if blockers is not None else None)
+    if all_issues is None:
+        try:
+            all_issues, _impact = check_plan(root_path, plan_file, index,
+                                             cfg=cfg)
+        except Exception:
+            return PlanRepairResult(False, [])
+    repairable = repairable_plan_issues(all_issues)
+    if not repairable:
+        return PlanRepairResult(False, all_issues)
+    if cfg is not None and not bool(getattr(cfg, "auto_plan_repair", True)):
+        return PlanRepairResult(False, all_issues)
+    if client is None and repair_callback is None:
+        return PlanRepairResult(False, all_issues)
+    if _repair_attempt_recorded(cfg, plan_file):
+        return PlanRepairResult(False, all_issues)
+    if cfg is not None and not hasattr(cfg, "auto_plan_repair"):
+        try:
+            cfg.auto_plan_repair = True
+        except Exception:
+            pass
+    try:
+        if plan_file.stat().st_size > _MAX_READ_BYTES:
+            return PlanRepairResult(False, all_issues)
+        original_text, _style = fileio.read(plan_file, errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return PlanRepairResult(False, all_issues)
+
+    _record_repair_attempt(cfg, plan_file)
+    prompt = _repair_prompt_text(original_text, repairable, plan_file,
+                                 root_path)
+    messages = [{"role": "system", "content": PLAN_REPAIR_SYSTEM},
+                {"role": "user", "content": prompt}]
+    out = stream or sys.stderr
+    try:
+        if repair_callback is not None:
+            raw = _invoke_plan_repair_callback(
+                repair_callback, prompt=prompt, messages=messages,
+                plan_text=original_text, blockers=repairable,
+                plan_file=plan_file, root_path=root_path, cfg=cfg)
+        else:
+            raw = _invoke_plan_repair_client(client, cfg, messages)
+    except Exception as exc:
+        print(f"  [plan repair] pass failed ({type(exc).__name__}: "
+              f"{str(exc)[:120]}); keeping the original plan", file=out)
+        try:
+            workspace.log_event(
+                root_path,
+                f"plan repair pass failed: {type(exc).__name__}", "WARN")
+        except Exception:
+            pass
+        return PlanRepairResult(False, all_issues)
+
+    new_text = _plan_text_from_repair_result(raw, original_text)
+    if not new_text.strip():
+        print("  [plan repair] model returned no usable plan; keeping the "
+              "original plan", file=out)
+        return PlanRepairResult(False, all_issues)
+    try:
+        if len(new_text.encode("utf-8")) > _MAX_READ_BYTES:
+            print("  [plan repair] repaired plan exceeds the size limit; "
+                  "keeping the original plan", file=out)
+            return PlanRepairResult(False, all_issues)
+        workspace.atomic_update_text(plan_file, lambda _old: new_text)
+    except Exception as exc:
+        print(f"  [plan repair] could not rewrite plan "
+              f"({type(exc).__name__}: {str(exc)[:120]})", file=out)
+        return PlanRepairResult(False, all_issues)
+
+    try:
+        new_issues, _impact = check_plan(root_path, plan_file, index, cfg=cfg)
+    except Exception:
+        new_issues = list(all_issues)
+    # Include invalid_plan here: a "repair" that returns prose or drops the
+    # checklist must fail validation and restore the original plan, never
+    # open the gate with a non-executable document.
+    remaining = blocking_issues(new_issues)
+    if not remaining:
+        if cfg is not None:
+            try:
+                cfg._plan_repair_recovered = True
+            except Exception:
+                pass
+        print("  [plan repair] 1 bounded pass resolved the plan blockers",
+              file=out)
+        try:
+            workspace.log_event(
+                root_path, "plan self-repair resolved blockers (1 pass)", "INFO")
+        except Exception:
+            pass
+        return PlanRepairResult(True, new_issues)
+
+    # Repair did not clear the blockers: restore the original plan so a failed
+    # attempt never leaves a half-rewritten checklist, then fall through to the
+    # existing blocker path.
+    try:
+        workspace.atomic_update_text(plan_file, lambda _old: original_text)
+    except Exception:
+        pass
+    if cfg is not None:
+        try:
+            cfg._plan_repair_recovered = False
+        except Exception:
+            pass
+    try:
+        workspace.log_event(
+            root_path,
+            f"plan self-repair still has {len(remaining)} blocker(s); "
+            "restoring original plan", "WARN")
+    except Exception:
+        pass
+    return PlanRepairResult(False, all_issues)
+
+
+# Alias kept for callers/tests that name the operation explicitly.
+attempt_plan_repair = repair_plan
+
+
 def gate_plan(root: Path, plan_path: Path, index, *, cfg=None,
-              stream=None, issues_out: list | None = None) -> int | None:
+              stream=None, issues_out: list | None = None,
+              client=None, repair_callback=None, callback=None,
+              repair_fn=None, repair_client=None,
+              repair: bool | None = None) -> int | None:
     """Run `check_plan` at an execution boundary.
 
     Returns None when execution may proceed (clean or warnings), otherwise the
@@ -1581,6 +2139,42 @@ def gate_plan(root: Path, plan_path: Path, index, *, cfg=None,
     blockers = [i for i in blocking_issues(issues) if i.code != "invalid_plan"]
     if not blockers:
         return None
+    # One bounded self-repair attempt at the execution boundary only (plain
+    # `plan --check` never calls gate_plan, so it stays read-only). Security /
+    # permission / containment blockers are filtered inside repair_plan.
+    if cfg is not None and not hasattr(cfg, "auto_plan_repair"):
+        try:
+            cfg.auto_plan_repair = True
+        except Exception:
+            pass
+    repair_enabled = repair is not False
+    if cfg is not None and not bool(getattr(cfg, "auto_plan_repair", True)):
+        repair_enabled = False
+    use_client = client if client is not None else repair_client
+    if use_client is None and cfg is not None:
+        use_client = getattr(cfg, "_plan_repair_client", None)
+    use_callback = (repair_callback if repair_callback is not None
+                    else callback if callback is not None else repair_fn)
+    if use_callback is None and cfg is not None:
+        cb = getattr(cfg, "_plan_repair_callback", None)
+        if callable(cb):
+            use_callback = cb
+    if repair_enabled and (use_client is not None or use_callback is not None):
+        try:
+            repaired, _new_issues = repair_plan(
+                root, plan_path, index, blockers, issues=issues, cfg=cfg,
+                client=use_client, repair_callback=use_callback,
+                stream=stream)
+        except Exception as exc:
+            repaired = False
+            try:
+                workspace.log_event(
+                    Path(root),
+                    f"plan repair skipped: {type(exc).__name__}", "WARN")
+            except Exception:
+                pass
+        if repaired:
+            return None
     out = stream or sys.stderr
     for issue in blockers[:12]:
         print(render_issue(issue), file=out)

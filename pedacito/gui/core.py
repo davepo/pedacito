@@ -6015,6 +6015,8 @@ class State:
                         "subagents": [dict(x) for x in job.subagents[-16:]],
                         "budget_mode": str(
                             getattr(job, "budget_mode", "") or status_budget_mode),
+                        "budget_cap_usd": float(
+                            getattr(job, "budget_cap_usd", 0.0) or 0.0),
                         "receipt_path": str(
                             getattr(job, "receipt_path", "") or ""),
                     }
@@ -6042,6 +6044,8 @@ class State:
                         "subagents": [dict(x) for x in job.subagents[-32:]],
                         "budget_mode": str(
                             getattr(job, "budget_mode", "") or status_budget_mode),
+                        "budget_cap_usd": float(
+                            getattr(job, "budget_cap_usd", 0.0) or 0.0),
                         "receipt_path": str(
                             getattr(job, "receipt_path", "") or ""),
                     }
@@ -6112,6 +6116,12 @@ class State:
                 "last_job_done": self.last_job_done,
                 # WP-9208-B2: strict vs advisory budget mode + last receipt.
                 "budget_mode": status_budget_mode,
+                "budget_cap_usd": (
+                    max(0.0, float(getattr(cfg, "max_cost", 0.0) or 0.0))
+                    if cfg is not None else 0.0),
+                "strict_cost_budget": (
+                    bool(getattr(cfg, "strict_cost_budget", False))
+                    if cfg is not None else False),
                 "last_receipt_path": str(
                     getattr(self, "last_receipt_path", "") or ""),
                 # Live LLM heartbeat ({provider, model, phase, started} while

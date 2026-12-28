@@ -353,8 +353,15 @@ class RunCoordinator:
             if validate_plan:
                 try:
                     from .. import plan as plan_mod
-                    gate_code = plan_mod.gate_plan(root, Path(plan_path), idx,
-                                                   cfg=cfg)
+                    # One bounded self-repair per run/plan: a fresh run resets
+                    # the per-plan attempt marker; gate_plan itself enforces
+                    # max 1 pass across repeated direct calls.
+                    if cfg is not None and isinstance(
+                            cfg.__dict__.get("_plan_repair_attempted_paths"),
+                            set):
+                        cfg.__dict__.pop("_plan_repair_attempted_paths", None)
+                    gate_code = plan_mod.gate_plan(
+                        root, Path(plan_path), idx, cfg=cfg, client=client)
                 except Exception as exc:  # validation must not become a new failure
                     gate_code = None
                     try:

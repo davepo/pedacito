@@ -541,6 +541,189 @@ def _is_explicit_limit(source: str) -> bool:
     return not source.strip().lower().endswith(" default")
 
 
+# WP-9901 A: hosted coding models advertise per-reply output limits (8k-128k
+# via models.dev/signed catalog). The old bare default (3000) truncated tool
+# calls mid-JSON. This is the floor we target for a coding turn when the user
+# has not pinned a smaller value and the provider/catalog allows it.
+HOSTED_DEFAULT_OUTPUT_TOKENS = 16384
+HOSTED_MIN_OUTPUT_TOKENS = 8192
+
+
+def _budget_source_is_explicit(cfg, key: str, default: int) -> bool:
+    """True when ``key`` came from an explicit user/profile value.
+
+    Mirrors :func:`_is_explicit_limit`, with one distinction for hand-built
+    ``Config`` objects that set a non-default attribute directly without
+    populating ``sources``: that non-default value is treated as explicit.
+    """
+    val = int(getattr(cfg, key, default) or default)
+    src = str((getattr(cfg, "sources", None) or {}).get(key, "default")
+              or "default")
+    low = src.strip().lower()
+    if low in ("", "default"):
+        return val > 0 and val != default
+    if low == "default" or "preset" in low:
+        return False
+    if low.startswith(("auto-fit", "auto-detected", "model card",
+                       "max_output_tokens")):
+        return False
+    return not low.endswith(" default")
+
+
+def hosted_catalog_output_tokens(cfg) -> int:
+    """The provider's advertised max output tokens for ``cfg``'s model.
+
+    Reads the cached/verified model catalog first (no network), then falls
+    back to the bundled offline index when a catalog cache is absent. Returns
+    0 for local endpoints, unknown models, or any catalog failure.
+    """
+    base = str(getattr(cfg, "base_url", "") or "")
+    model = str(getattr(cfg, "model", "") or "")
+    if not base or not model:
+        return 0
+    try:
+        from .. import model_catalog
+        if model_catalog.is_local_base_url(base):
+            return 0
+        meta = model_catalog.lookup_model_meta(
+            base, model, allow_fetch=False, cfg=cfg)
+        tok = int((meta or {}).get("output_tokens") or 0)
+        if tok > 0:
+            return tok
+        # Offline deterministic fallback (same provider|model keys as the
+        # catalog cache). Never fetches or writes anything.
+        index = model_catalog.offline_fallback_index()
+        norm = model_catalog.normalize_model_id(model)
+        cands = list(model_catalog._candidate_model_ids(norm))
+        if "/" in norm:
+            bare = norm.split("/", 1)[1]
+            for cand in model_catalog._candidate_model_ids(bare):
+                if cand not in cands:
+                    cands.append(cand)
+        pids = list(model_catalog.provider_ids_for_base_url(base))
+        if "/" in norm:
+            vendor = norm.split("/", 1)[0]
+            if vendor not in pids:
+                pids.append(vendor)
+        for pid in pids:
+            for cand in cands:
+                hit = index.get(f"{pid}|{cand}")
+                if isinstance(hit, dict):
+                    val = int(hit.get("output_tokens") or 0)
+                    if val > 0:
+                        return val
+    except Exception:
+        return 0
+    return 0
+
+
+def hosted_output_token_ceiling(cfg) -> int:
+    """Effective hard output ceiling for a hosted model (0 = no known cap).
+
+    Combines the configured ``max_output_tokens`` provider cap (explicit or
+    auto-detected) with the catalog's advertised ``output_tokens``; the lower
+    known bound wins so a request never exceeds the provider's limit.
+    """
+    try:
+        hosted = bool(_live("is_hosted")(cfg))
+    except Exception:
+        try:
+            hosted = bool(_endpoints.is_hosted(cfg))
+        except Exception:
+            hosted = False
+    if not hosted:
+        return 0
+    caps: list[int] = []
+    try:
+        mot = int(getattr(cfg, "max_output_tokens", 0) or 0)
+    except (TypeError, ValueError):
+        mot = 0
+    if mot > 0:
+        caps.append(mot)
+    cat = hosted_catalog_output_tokens(cfg)
+    if cat > 0:
+        caps.append(cat)
+    return min(caps) if caps else 0
+
+
+def effective_hosted_output_budget(
+    cfg,
+    requested: int | None = None,
+    *,
+    default: int = HOSTED_DEFAULT_OUTPUT_TOKENS,
+) -> int:
+    """Resolve the reply output-token budget sent on the wire for one turn.
+
+    Local endpoints keep their historical behaviour exactly (``requested`` or
+    ``cfg.max_tokens_answer``). Hosted endpoints resolve deterministically:
+
+    * an explicit caller ``requested`` value wins (still bounded by the
+      provider ceiling);
+    * an explicit user/profile ``max_tokens_answer`` wins;
+    * otherwise a hosted coding turn targets at least ``default`` (16,384),
+      raised from the old 3,000 default, never above the provider ceiling;
+    * the configured ``max_output_tokens`` and the model catalog's
+      ``output_tokens`` bound the result (lower known cap wins).
+
+    Hand-built ``Config`` objects with a non-default ``max_tokens_answer`` and
+    no ``sources`` entry count as explicit so tests/callers that set a small
+    budget directly keep it.
+    """
+    try:
+        hosted = bool(_live("is_hosted")(cfg))
+    except Exception:
+        try:
+            hosted = bool(_endpoints.is_hosted(cfg))
+        except Exception:
+            hosted = False
+    if not hosted:
+        raw = (requested if requested is not None
+               else getattr(cfg, "max_tokens_answer", 3000))
+        try:
+            return max(256, int(raw or 3000))
+        except (TypeError, ValueError):
+            return 3000
+    try:
+        cfg_val = int(getattr(cfg, "max_tokens_answer", 3000) or 3000)
+    except (TypeError, ValueError):
+        cfg_val = 3000
+    if requested is not None:
+        try:
+            candidate = int(requested or 0)
+        except (TypeError, ValueError):
+            candidate = 0
+    elif _budget_source_is_explicit(cfg, "max_tokens_answer", 3000):
+        candidate = cfg_val
+    else:
+        candidate = max(int(default), cfg_val)
+    ceiling = hosted_output_token_ceiling(cfg)
+    if ceiling > 0:
+        candidate = min(candidate, ceiling)
+    return max(256, int(candidate))
+
+
+# Readable aliases for callers that resolve the budget without caring whether
+# the target endpoint is hosted (local behaviour is unchanged).
+effective_output_budget = effective_hosted_output_budget
+resolve_effective_output_budget = effective_hosted_output_budget
+
+
+def clamp_hosted_output_tokens(cfg, max_tokens) -> int:
+    """Clamp a wire output budget to a hosted model's known provider ceiling.
+
+    Never raises a budget above what the caller asked for, and leaves local
+    endpoints and unknown models untouched.
+    """
+    try:
+        n = int(max_tokens or 0)
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0:
+        return n
+    ceiling = hosted_output_token_ceiling(cfg)
+    return min(n, ceiling) if ceiling > 0 else n
+
+
 def _is_moe_config(cfg: Config) -> bool:
     """True when ``cfg`` describes a local sparse Mixture-of-Experts model.
 

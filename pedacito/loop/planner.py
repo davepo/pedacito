@@ -1110,6 +1110,13 @@ def generate_tasks(spec_text: str, client, cfg,
     tasks" nudge on an empty reply, and finally falls back to one task built
     from the goal. When `root` is given, the project's instruction file is
     added to the planner prompt."""
+    if cfg is not None and client is not None:
+        # Expose the planner client to the execution-boundary plan gate so a
+        # generated plan gets the same one-pass self-repair as direct runs.
+        try:
+            cfg._plan_repair_client = client
+        except Exception:
+            pass
     schema = PLAN_SCHEMA if with_deps else TASK_SCHEMA
     budget = getattr(cfg, "max_spec_chars", 60_000)
     body = spec_text.strip()[:budget]

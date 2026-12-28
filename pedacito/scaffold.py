@@ -5210,7 +5210,11 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     # the first implementation task runs. A caller that stubbed write_plan has
     # nothing on disk to validate; leave that harness case to the loop.
     if titles and plan_file.is_file():
-        gate_code = plan_mod.gate_plan(root, plan_file, idx, cfg=cfg)
+        if cfg is not None and isinstance(
+                cfg.__dict__.get("_plan_repair_attempted_paths"), set):
+            cfg.__dict__.pop("_plan_repair_attempted_paths", None)
+        gate_code = plan_mod.gate_plan(
+            root, plan_file, idx, cfg=cfg, client=client)
         if gate_code is not None:
             if gate_code:
                 issues.append(("plan gate", "the plan checklist was rejected "

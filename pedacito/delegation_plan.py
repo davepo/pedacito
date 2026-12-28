@@ -431,6 +431,75 @@ def profile_endpoint_is_hosted(cfg: Any, profile_name: str,
     return not servers_mod.is_local_url(base_url, provider)
 
 
+def parent_profile_is_hosted(cfg: Any, parent_res: Any = None) -> bool:
+    """True when the running parent itself targets a hosted endpoint.
+
+    The user-facing profile name (explicitly selected profile first, then
+    ``active_profile``) decides when it is present in the profile table; the
+    top-level endpoint is the fallback. A policy-selected child/route target
+    is never mistaken for the parent's own endpoint.
+    """
+    if cfg is None:
+        return bool(getattr(parent_res, "is_hosted", False))
+    explicit = ""
+    try:
+        from . import model_policy as mp
+        explicit = str(mp.explicit_profile_selection(cfg) or "").strip()
+    except Exception:
+        explicit = str(getattr(cfg, "_explicit_profile", "") or "").strip()
+    active = str(getattr(cfg, "active_profile", "") or "").strip()
+    chosen = explicit or active
+    profiles = getattr(cfg, "profiles", None)
+    body = None
+    if chosen and isinstance(profiles, Mapping):
+        body = profiles.get(chosen)
+    if body is not None:
+        try:
+            return bool(profile_endpoint_is_hosted(cfg, chosen, body))
+        except Exception:
+            pass
+    if chosen:
+        try:
+            return bool(profile_endpoint_is_hosted(cfg, chosen, None))
+        except Exception:
+            pass
+    if parent_res is not None and bool(getattr(parent_res, "is_hosted", False)):
+        pname = str(getattr(parent_res, "profile_name", "") or "")
+        if not chosen or not pname or pname == chosen:
+            return True
+    try:
+        return bool(profile_endpoint_is_hosted(cfg, chosen or "default", {
+            "base_url": str(getattr(cfg, "base_url", "") or ""),
+            "provider": str(getattr(cfg, "provider", "") or ""),
+        }))
+    except Exception:
+        try:
+            from .config import is_hosted as _cfg_is_hosted
+            return bool(_cfg_is_hosted(cfg))
+        except Exception:
+            return False
+
+
+def hosted_delegation_allowed(cfg: Any, *, local_only: bool | None = None,
+                              parent_res: Any = None) -> bool:
+    """Whether a hosted subagent target may run for this parent config.
+
+    - ``local_only`` is a hard invariant: always refuses hosted delegation.
+    - ``auto_route_allow_hosted`` permits it for any parent.
+    - A parent already running an explicitly selected/active hosted profile
+      may delegate explicitly to hosted profiles within the same budget
+      ceiling even when ``auto_route_allow_hosted`` is false. A local parent
+      still needs the opt-in, so local -> hosted auto-routing stays refused.
+    """
+    lo = (bool(local_only) if local_only is not None
+          else bool(getattr(cfg, "local_only", False)))
+    if lo:
+        return False
+    if bool(getattr(cfg, "auto_route_allow_hosted", False)):
+        return True
+    return parent_profile_is_hosted(cfg, parent_res)
+
+
 def _profile_has_credentials(cfg: Any, body: Mapping[str, Any], *,
                              is_hosted: bool,
                              env: Mapping[str, str] | None = None) -> bool:
@@ -879,38 +948,155 @@ def resolve_profile_ref(
             )
             return _apply_policy_route(res), issues
 
-    # Inline thinking suffix like "gemini_h:low"
+    # Inline thinking/variant suffixes:
+    #   "gemini_h:low"                 -> profile gemini_h + effort low
+    #   "provider/model#high"          -> provider/model alias + effort high
+    #   "provider/model#variant"       -> strip the non-thinking variant and
+    #                                     match the model/profile alias
+    # Exact configured profile names keep priority (a name may contain ':'/'#').
+    orig_ref = raw_ref
+    orig_lower = raw_ref.lower()
+    profile_keys_lower = {k.lower() for k in profiles}
     inline_effort = ""
-    if ":" in raw_ref and raw_ref not in profiles:
-        head, maybe_lvl = thinking_mod.parse_inline_thinking(raw_ref)
-        if maybe_lvl:
-            raw_ref = head
-            inline_effort = maybe_lvl
+    variant_stripped = ""
+    if raw_ref.strip().lower() not in profile_keys_lower:
+        if "#" in raw_ref:
+            head, sep, tail = raw_ref.rpartition("#")
+            if sep and head and tail.strip():
+                maybe_lvl = ""
+                try:
+                    _clean, maybe_lvl = thinking_mod.parse_inline_thinking(
+                        "variant:" + tail.strip())
+                except Exception:
+                    maybe_lvl = ""
+                if maybe_lvl:
+                    raw_ref = head.strip()
+                    variant_stripped = raw_ref
+                    if not inline_effort:
+                        inline_effort = maybe_lvl
+                else:
+                    # Unknown variant: keep the original for exact alias/model
+                    # matching and also try the stripped form.
+                    variant_stripped = head.strip()
+        if ":" in raw_ref and raw_ref.lower() not in profile_keys_lower:
+            head, maybe_lvl = thinking_mod.parse_inline_thinking(raw_ref)
+            if maybe_lvl:
+                raw_ref = head
+                if not inline_effort:
+                    inline_effort = maybe_lvl
     eff = thinking_effort or inline_effort
     eff = _EFFORT_ALIASES.get(eff.strip().lower(), eff.strip().lower()) if eff else ""
 
     req_local, req_hosted, cleaned = _extract_location_hint(raw_ref)
     cleaned_lower = cleaned.lower()
     raw_lower = raw_ref.lower()
+    # Alias/model matching also understands the pre-strip spelling (including
+    # an explicit '#variant') and the location-hint-cleaned form.
+    query_forms: list[str] = []
+    cand_list = [orig_ref, raw_ref, cleaned, variant_stripped]
+    if variant_stripped:
+        _rl, _rh, v_clean = _extract_location_hint(variant_stripped)
+        cand_list.extend((variant_stripped, v_clean))
+    for cand in cand_list:
+        s = str(cand or "").strip().lower()
+        if s and s not in query_forms:
+            query_forms.append(s)
+    if cleaned_lower and cleaned_lower not in query_forms:
+        query_forms.append(cleaned_lower)
 
     # Stage 1: Exact profile key match (case-insensitive)
-    exact_key = [k for k in profiles if k.lower() in (raw_lower, cleaned_lower)]
-    # Stage 2: Exact model ID or explicit alias match
+    exact_key = [k for k in profiles if k.lower() in (orig_lower, raw_lower,
+                                                       cleaned_lower)]
+    # Stage 2: Exact model ID, (provider, model) or explicit alias match
+    def _strip_variant_suffix(text: str) -> str:
+        s = str(text or "").strip().lower()
+        if "#" in s:
+            head, _sep, tail = s.rpartition("#")
+            if head and tail:
+                return head
+        return s
+
+    def _provider_model_match(body: Mapping[str, Any], q: str) -> bool:
+        model_l = str(body.get("model") or "").strip().lower()
+        provider_l = str(body.get("provider")
+                         or body.get("server_type") or "").strip().lower()
+        if not q:
+            return False
+        model_variants = {model_l, _strip_variant_suffix(model_l)} - {""}
+        if model_variants and q in model_variants:
+            return True
+        if provider_l and model_l:
+            if q == f"{provider_l}/{model_l}":
+                return True
+            if q == f"{provider_l}/{_strip_variant_suffix(model_l)}":
+                return True
+            if model_l.startswith(provider_l + "/") and q == model_l:
+                return True
+        q_form = q
+        for sep in ("/", ":"):
+            if sep in q_form:
+                q_provider, _, q_model = q_form.partition(sep)
+                if not q_provider or not q_model:
+                    continue
+                if provider_l and provider_l != q_provider:
+                    continue
+                if not provider_l:
+                    # A full model id such as "openrouter/model" is matched as-is
+                    # above; do not infer a provider when the profile has none.
+                    continue
+                if q_model in model_variants:
+                    return True
+                # Configured model carrying a path prefix ("openai/gpt-4o") vs
+                # query "openai/gpt-4o" is handled above; compare basenames when
+                # the full model id embeds a provider prefix.
+                if (model_l.rsplit("/", 1)[-1].lower()
+                        == q_model.rsplit("/", 1)[-1].lower()):
+                    return True
+        return False
+
     exact_alias: list[str] = []
     if not exact_key:
         for name, body in profiles.items():
             model_l = str(body.get("model") or "").strip().lower()
             aliases_l = _profile_aliases_lower(body)
-            if cleaned_lower and (model_l == cleaned_lower or cleaned_lower in aliases_l):
-                exact_alias.append(name)
-            elif raw_lower and (model_l == raw_lower or raw_lower in aliases_l):
-                exact_alias.append(name)
+            prov_l = str(body.get("provider")
+                         or body.get("server_type") or "").strip().lower()
+            # Provider-qualified forms advertised implicitly by the profile.
+            pm_forms = set(aliases_l)
+            for alias in list(aliases_l):
+                stripped = _strip_variant_suffix(alias)
+                if stripped:
+                    pm_forms.add(stripped)
+            if model_l:
+                pm_forms.add(model_l)
+                stripped_model = _strip_variant_suffix(model_l)
+                if stripped_model:
+                    pm_forms.add(stripped_model)
+                if prov_l:
+                    pm_forms.add(f"{prov_l}/{model_l}")
+                    if stripped_model:
+                        pm_forms.add(f"{prov_l}/{stripped_model}")
+            for q in query_forms:
+                if not q:
+                    continue
+                if q in aliases_l or (model_l and q == model_l):
+                    exact_alias.append(name)
+                    break
+                if q in pm_forms or _provider_model_match(body, q):
+                    exact_alias.append(name)
+                    break
+    exact_alias = [n for n in dict.fromkeys(exact_alias)]
 
     # Stage 3: Token-subset match against profile name, model, aliases, server
     token_matches: list[str] = []
     if not exact_key and not exact_alias:
+        token_source = variant_stripped or cleaned or raw_ref
+        try:
+            token_source = _extract_location_hint(token_source)[2] or token_source
+        except Exception:
+            pass
         q_tokens = [
-            t for t in _tokenize_ref(cleaned)
+            t for t in _tokenize_ref(token_source)
             if t not in _NOISE_TOKENS and t not in _LOCAL_HOST_HINTS and t not in _HOSTED_HINTS
         ]
         if q_tokens:
@@ -929,25 +1115,28 @@ def resolve_profile_ref(
         ]
         if filtered:
             candidates = filtered
-        elif req_local:
-            issues.append(ValidationIssue(
-                code="missing_profile",
-                subject=ref,
-                message=(
-                    f"Requested local profile '{ref}' matched only hosted "
-                    f"profile(s): {', '.join(sorted(candidates))}."
-                ),
-            ))
-            return None, issues
-        elif req_hosted:
-            issues.append(ValidationIssue(
-                code="missing_profile",
-                subject=ref,
-                message=(
-                    f"Requested hosted profile '{ref}' matched only local "
-                    f"profile(s): {', '.join(sorted(candidates))}."
-                ),
-            ))
+        else:
+            available = ", ".join(sorted(str(k) for k in profiles)) or "(none)"
+            if req_local:
+                issues.append(ValidationIssue(
+                    code="missing_profile",
+                    subject=ref,
+                    message=(
+                        f"Requested local profile '{ref}' matched only hosted "
+                        f"profile(s): {', '.join(sorted(candidates))}. "
+                        f"Available profiles: {available}."
+                    ),
+                ))
+            else:
+                issues.append(ValidationIssue(
+                    code="missing_profile",
+                    subject=ref,
+                    message=(
+                        f"Requested hosted profile '{ref}' matched only local "
+                        f"profile(s): {', '.join(sorted(candidates))}. "
+                        f"Available profiles: {available}."
+                    ),
+                ))
             return None, issues
 
     # Disambiguate by server hint if user named e.g. "on local Strata"
@@ -965,10 +1154,12 @@ def resolve_profile_ref(
             candidates = server_filtered
 
     if not candidates:
+        available = ", ".join(sorted(str(k) for k in profiles)) or "(none)"
         issues.append(ValidationIssue(
             code="missing_profile",
             subject=ref,
-            message=f"Could not resolve profile '{ref}' in configured profiles.",
+            message=(f"Could not resolve profile '{ref}' in configured "
+                     f"profiles. Available profiles: {available}."),
         ))
         return None, issues
 
@@ -2810,9 +3001,6 @@ def build_delegation_plan(
         bool(local_only) if local_only is not None
         else bool(getattr(cfg, "local_only", False))
     )
-    allow_hosted = (
-        bool(getattr(cfg, "auto_route_allow_hosted", False)) and not eff_local_only
-    )
     allow_subagents = bool(getattr(cfg, "allow_subagents", False))
     allow_write = bool(getattr(cfg, "allow_write", False))
     allow_shell = bool(getattr(cfg, "allow_shell", False))
@@ -2850,6 +3038,11 @@ def build_delegation_plan(
             and not parent_res.cpu_only:
         parent_res = replace(parent_res, cpu_only=True, device="cpu",
                              gpu_device="")
+    # Effective hosted authority: local_only always blocks; a hosted parent
+    # explicitly selected/active may delegate to hosted workers, while a local
+    # parent still needs auto_route_allow_hosted.
+    allow_hosted = hosted_delegation_allowed(
+        cfg, local_only=eff_local_only, parent_res=parent_res)
 
     # Build worker specs
     raw_workers = list(workers) if workers is not None else list(parsed.worker_requests)
@@ -3123,7 +3316,7 @@ def build_profile_roster(
         return ""
 
     local_only = bool(getattr(cfg, "local_only", False))
-    allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
+    allow_hosted = hosted_delegation_allowed(cfg, local_only=local_only)
 
     entries: list[tuple[str, str, str]] = []
     for name, body in profiles.items():

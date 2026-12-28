@@ -1271,7 +1271,8 @@ def _plan_atomic_write(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.replace(tmp, path)
+        from .. import fileio
+        fileio._os_replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -1445,6 +1446,10 @@ def _plan_execute(q, body):
         opts["execution_mode"] = _exec_body["execution_mode"]
     elif _exec_body.get("loop") not in (None, ""):
         opts["loop"] = _exec_body["loop"]
+    for budget_key in ("max_cost_usd", "max_cost",
+                       "strict_cost_budget", "strict_cost"):
+        if _exec_body.get(budget_key) not in (None, ""):
+            opts[budget_key] = _exec_body[budget_key]
     job = jobs.spawn(
         "auto", "executing reviewed plan",
         lambda current_job: jobs.run_auto(current_job, opts),

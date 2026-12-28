@@ -6820,6 +6820,42 @@ def use_ledger(ledger: BillingLedger | None, cfg=None):
                 pass
 
 
+def effective_hosted_output_budget(cfg, requested=None, *,
+                                   default=None) -> int:
+    """Resolve a turn's hosted wire output budget (WP-9901 A).
+
+    Thin compatibility wrapper around
+    :func:`pedacito.config.budgets.effective_hosted_output_budget`; the quote
+    estimator continues to bound whatever ``max_tokens``/``max_output_tokens``
+    the rendered payload actually carries.
+    """
+    from .config.budgets import (
+        HOSTED_DEFAULT_OUTPUT_TOKENS,
+        effective_hosted_output_budget as _resolve,
+    )
+    return _resolve(
+        cfg, requested,
+        default=(HOSTED_DEFAULT_OUTPUT_TOKENS if default is None else default))
+
+
+def hosted_output_token_ceiling(cfg) -> int:
+    """Provider/catalog output ceiling for a hosted model (0 = unknown)."""
+    from .config.budgets import hosted_output_token_ceiling as _ceiling
+    return _ceiling(cfg)
+
+
+def hosted_catalog_output_tokens(cfg) -> int:
+    """Catalog-advertised output tokens for a hosted model (0 = unknown)."""
+    from .config.budgets import hosted_catalog_output_tokens as _catalog
+    return _catalog(cfg)
+
+
+def clamp_hosted_output_tokens(cfg, max_tokens) -> int:
+    """Clamp a wire output budget to the hosted provider/catalog ceiling."""
+    from .config.budgets import clamp_hosted_output_tokens as _clamp
+    return _clamp(cfg, max_tokens)
+
+
 __all__ = [
     "AttemptCost",
     "BILLING_FLAT_RATE_QUOTA",
@@ -6851,11 +6887,15 @@ __all__ = [
     "UsageStreamTracker",
     "aggregate_ledgers",
     "bind_ledger",
+    "clamp_hosted_output_tokens",
     "compute_actual_cost",
     "configured_daily_limit_usd",
     "create_project_ledger",
     "create_task_ledger",
     "current_ledger",
+    "effective_hosted_output_budget",
+    "hosted_catalog_output_tokens",
+    "hosted_output_token_ceiling",
     "RATE_SOURCE_BUILTIN_ESTIMATE",
     "RATE_SOURCE_EXPLICIT",
     "RATE_SOURCE_MODELS_DEV",

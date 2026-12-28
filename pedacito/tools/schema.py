@@ -1336,6 +1336,26 @@ def approved_delegation_step(cfg) -> dict | None:
 TASK_ROLES = ("explore", "general", "verifier")
 
 
+def configured_profile_names(cfg) -> list[str]:
+    """Sorted configured profile names for task-tool discovery, or []."""
+    if cfg is None:
+        return []
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or not profiles:
+        return []
+    return sorted(str(name) for name in profiles if str(name).strip())
+
+
+def _configured_profiles_sentence(cfg) -> str:
+    names = configured_profile_names(cfg)
+    if not names:
+        return ""
+    # Keep the tool description token-efficient even on unusually large tables.
+    shown = names[:32]
+    suffix = f" (+{len(names) - len(shown)} more)" if len(names) > len(shown) else ""
+    return f" Configured profiles: {', '.join(shown)}{suffix}."
+
+
 def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
     """Return the OpenAI-style function tool schema for `task`.
 
@@ -1346,6 +1366,7 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
     ``content`` calls.
     """
     use_ext = _extended_task_enabled(cfg) if extended is None else bool(extended)
+    profile_note = _configured_profiles_sentence(cfg)
     if not use_ext:
         return {
             "type": "function",
@@ -1353,7 +1374,7 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                 "name": "task",
                 "description": (
                     "Delegate a self-contained sub-question to a read-only "
-                    "subagent and return its findings."
+                    "subagent and return its findings." + profile_note
                 ),
                 "parameters": {
                     "type": "object",
@@ -1371,6 +1392,7 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
     description = (
         "Delegate a bounded task (or batched tasks) to a subagent "
         "with optional role, profile, evidence_scope, and session_id."
+        + profile_note
     )
     if roster:
         description += (
@@ -1401,7 +1423,9 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                     },
                     "profile": {
                         "type": "string",
-                        "description": "Optional exact target profile name.",
+                        "description": (
+                            "Optional exact target profile name." + profile_note
+                        ),
                     },
                     "evidence_scope": {
                         "type": "array",
@@ -1568,11 +1592,20 @@ def schema_for(cfg) -> dict:
                 or getattr(cfg, "allow_browser", False)
                 or broker):
             drop.add("command")
-    return build_gather_json_schema(
+    schema = build_gather_json_schema(
         actions, reasoning_first(cfg),
         compact=bool(getattr(cfg, "compact_step_schema", False)),
         drop=drop,
         extended_task=_extended_task_enabled(cfg))
+    # Advertise configured profile names on the task `profile` argument when
+    # available; no profiles configured keeps the schema byte-identical.
+    profile_note = _configured_profiles_sentence(cfg)
+    if profile_note and "profile" in schema.get("properties", {}):
+        prop = schema["properties"]["profile"]
+        prop["description"] = (
+            str(prop.get("description") or "Optional target profile name.")
+            + profile_note)
+    return schema
 
 
 ACTION_PERMISSION = {

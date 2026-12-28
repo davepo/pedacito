@@ -361,7 +361,13 @@ def build_request(
         "stream": bool(stream),
     }
     if int(max_tokens or 0) > 0:
-        body["max_output_tokens"] = int(max_tokens)
+        n = int(max_tokens)
+        try:
+            from .config.budgets import clamp_hosted_output_tokens
+            n = clamp_hosted_output_tokens(cfg, n) or n
+        except Exception:
+            pass
+        body["max_output_tokens"] = n
     if instructions:
         body["instructions"] = instructions
     if previous_response_id:

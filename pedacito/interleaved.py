@@ -67,6 +67,9 @@ from .config.schema import (
     capability_explicitly_disabled,
     capability_prompted_default,
 )
+from .config.budgets import (
+    effective_output_budget,
+)
 from .tools import navigation as tools_nav
 from .edits import Result, locate
 from .edits.validate_targets import malformed_write_path_refusal
@@ -3300,6 +3303,8 @@ class _Loop:
         self.xml_nudges = 0                # consecutive leaked XML nudges (max 1)
         self._total_schema_nudges = 0      # per-run cap across all schema nudges (max 4)
         self.truncation_retries = 0        # bounded LH4 regeneration retries
+        self._request_max_tokens = 0       # current reply output budget on the wire
+        self._output_budget_escalated = False  # at most one output-cap raise
         self.folds = 0
         self.t0 = time.time()
         self._user0 = ""
@@ -3474,9 +3479,13 @@ class _Loop:
             for call, text in zip(calls, rec["results"]):
                 out.append({"role": "tool", "tool_call_id": call.id,
                             "content": text})
+            if rec.get("nudge"):
+                out.append({"role": "user", "content": rec["nudge"]})
         else:
             body = "\n\n".join(f"RESULT ({c.name}):\n{t}"
                                for c, t in zip(calls, rec["results"]))
+            if rec.get("nudge"):
+                body = f"{body}\n\n{rec['nudge']}"
             out.append({"role": "user", "content": body})
         return out
 
@@ -3749,13 +3758,8 @@ class _Loop:
         self.runner._sync_workspace_revision()
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
-        ctx = int(getattr(cfg, "context_tokens", 0) or 0)
-        reserve = int(getattr(cfg, "reserve_tokens", 0) or 0)
-        max_tokens = max(256, int(getattr(cfg, "max_tokens_answer", 3000) or 3000))
-        if ctx > 0:
-            headroom = (max(256, ctx - reserve) if ctx > reserve
-                        else max(256, ctx // 2))
-            max_tokens = min(max_tokens, headroom)
+        max_tokens = self._resolved_output_budget()
+        self._request_max_tokens = max_tokens
         try:
             self._preflight_step(max_tokens)
         except llm_mod.errors.RateLimitPausedError:
@@ -3801,7 +3805,7 @@ class _Loop:
             res.turns += 1
             _tw_e0, _tw_m0 = _clock_pair()
             try:
-                turn = self._request(max_tokens)
+                turn = self._request(self._request_max_tokens)
             except _Stop as exc:
                 stop, res.error = exc.reason, exc.message
                 break
@@ -4269,6 +4273,118 @@ class _Loop:
         return ""
 
     # ---------------------------------------------- LH4 truncation guards
+    def _resolved_output_budget(self) -> int:
+        """The reply output budget for this run (WP-9901 A).
+
+        Hosted models resolve to their catalog/provider ceiling and a sensible
+        coding default (>=8k-16k) instead of the old 3k default; local models
+        keep their configured ``max_tokens_answer`` unchanged. The context
+        window still caps the reply when it is smaller.
+        """
+        try:
+            budget = int(effective_output_budget(self.cfg))
+        except Exception:
+            try:
+                budget = int(getattr(self.cfg, "max_tokens_answer", 3000)
+                             or 3000)
+            except (TypeError, ValueError):
+                budget = 3000
+        hosted = False
+        try:
+            from .config import is_hosted
+            hosted = bool(is_hosted(self.cfg))
+        except Exception:
+            hosted = False
+        if not hosted:
+            # Hosted APIs have no local KV window to protect: context_tokens
+            # is a declared budget, not a server cap, so an output budget
+            # resolved from the catalog/provider limit is honoured directly.
+            ctx = int(getattr(self.cfg, "context_tokens", 0) or 0)
+            reserve = int(getattr(self.cfg, "reserve_tokens", 0) or 0)
+            if ctx > 0:
+                headroom = (max(256, ctx - reserve) if ctx > reserve
+                            else max(256, ctx // 2))
+                budget = min(budget, headroom)
+        return max(256, budget)
+
+    def _maybe_escalate_output_budget(self, terminal: str) -> bool:
+        """Raise a hosted reply budget once when a turn was cut by output_cap.
+
+        Bounded to one raise per run and capped by the resolved hosted budget
+        (which already honours explicit user budgets and the provider/catalog
+        ceiling). Local runs are untouched.
+        """
+        if terminal != FINISH_OUTPUT_CAP or self._output_budget_escalated:
+            return False
+        try:
+            from .config import is_hosted
+            if not is_hosted(self.cfg):
+                return False
+        except Exception:
+            return False
+        cur = int(getattr(self, "_request_max_tokens", 0) or 0)
+        target = self._resolved_output_budget()
+        if target <= cur:
+            return False
+        self._request_max_tokens = target
+        self._output_budget_escalated = True
+        self.emit("output_budget_escalated", previous_tokens=cur,
+                  max_tokens=target, terminal=terminal)
+        return True
+
+    _WRITE_CALL_NAMES = frozenset({
+        "write_file", "write", "edit_file", "edit", "append", "create_file"})
+    _WRITE_TRUNCATION_TOKENS = (
+        '"write_file"', '"edit_file"', '"tool": "write"', '"tool":"write"',
+        '"action": "write"', '"action":"write"', '"action": "edit"',
+        '"action":"edit"', '"action": "append"', '"action":"append"',
+    )
+
+    def _is_write_truncation(self, calls=None, partial: str = "") -> bool:
+        """True when a truncated turn was emitting a large write/edit payload."""
+        for call in (calls or ()):
+            name = str(getattr(call, "name", "") or "").strip().lower()
+            if name in self._WRITE_CALL_NAMES:
+                return True
+        body = str(partial or "")
+        low = body.lower()
+        return any(tok in low for tok in self._WRITE_TRUNCATION_TOKENS) \
+            or ("write_file" in low and "{" in body) \
+            or ("edit_file" in low and "{" in body)
+
+    def _truncation_recovery_nudge(self, terminal: str, calls=None,
+                                   partial: str = "", *,
+                                   escalated: bool = False) -> str:
+        has_calls = bool(calls)
+        if self._is_write_truncation(calls, partial):
+            nudge = (
+                f"Your previous reply hit the output cap ({terminal}) while "
+                "emitting a large write/edit tool call. The clipped call was "
+                "NOT executed; the workspace is at its last committed state. "
+                "Split the change into smaller complete calls: for a new or "
+                "large file, call write_file with only a small initial chunk "
+                "(<= ~120 lines), then add the rest with separate edit_file "
+                "calls (unique search/replace blocks) or several smaller "
+                "edit_file calls. Do not repeat the truncated payload; emit "
+                "at most one or two small, complete tool calls now."
+            )
+        elif has_calls:
+            nudge = (
+                f"Your previous reply hit the output cap ({terminal}) while "
+                "emitting tool calls; none of the clipped batch was executed. "
+                "Re-emit from the last committed state with fewer, smaller "
+                "complete tool calls (split large payloads into chunks)."
+            )
+        else:
+            nudge = (
+                f"Your previous reply was truncated ({terminal}) before "
+                "completing. Continue concisely from the last complete point, "
+                "or call `finish` with a brief summary."
+            )
+        if escalated:
+            nudge += " The reply output budget was increased for this retry."
+        return nudge
+
     def _validate_tool_batch(self, calls: list[ToolCall],
                              terminal: str) -> tuple[bool, str]:
         """Validate an ENTIRE proposed tool call batch before executing any call.
@@ -4322,14 +4438,29 @@ class _Loop:
 
         Preserves every tool_call_id in the transcript so committed history
         stays valid, emits telemetry, and allows bounded regeneration only when
-        budget and context headroom permit.
+        budget and context headroom permit. On an output-cap truncation the
+        retry carries a concrete chunked-edit continuation nudge and may raise
+        the hosted reply budget once.
         """
         self.text_nudges = 0
+        full_calls = list(turn.tool_calls)
+        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
+                       else _MAX_TRUNCATION_RETRIES)
+        can_retry = (self.truncation_retries < max_retries
+                     and not self._lease_stop()
+                     and self._has_regeneration_headroom())
+        escalated = False
+        if can_retry:
+            escalated = self._maybe_escalate_output_budget(terminal)
         self.emit("truncated_turn", terminal=terminal,
                   finish_reason=turn.finish_reason,
                   aborted_calls=[c.name for c in calls],
-                  reason=batch_err)
-        full_calls = list(turn.tool_calls)
+                  reason=batch_err,
+                  will_retry=can_retry,
+                  write_truncation=self._is_write_truncation(
+                      full_calls, turn.content),
+                  escalated_budget=escalated,
+                  max_tokens=self._request_max_tokens)
         aborted_results: list[str] = []
         for call in full_calls:
             if call.error:
@@ -4344,14 +4475,14 @@ class _Loop:
                     "Re-emit from the last committed state with smaller, "
                     "complete tool calls.]"
                 )
-        self._append({"turn": turn, "calls": full_calls,
-                      "results": aborted_results,
-                      "content": turn.content})
-        max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
-                       else _MAX_TRUNCATION_RETRIES)
-        can_retry = (self.truncation_retries < max_retries
-                     and not self._lease_stop()
-                     and self._has_regeneration_headroom())
+        rec = {"turn": turn, "calls": full_calls,
+               "results": aborted_results,
+               "content": turn.content}
+        if can_retry:
+            nudge = self._truncation_recovery_nudge(
+                terminal, full_calls, turn.content, escalated=escalated)
+            rec["nudge"] = nudge
+        self._append(rec)
         if can_retry:
             self.truncation_retries += 1
             self.no_progress += 1
@@ -4363,6 +4494,12 @@ class _Loop:
                     self.result.summary = _mark_incomplete_prose(
                         turn.content.strip(), terminal)
                 return STOP_TRUNCATED
+            self.emit("truncation_retry", terminal=terminal,
+                      retry=self.truncation_retries,
+                      write_truncation=self._is_write_truncation(
+                          full_calls, turn.content),
+                      escalated_budget=escalated,
+                      max_tokens=self._request_max_tokens)
             return ""
         self.result.incomplete = True
         self.result.error = f"stopped: {batch_err}"
@@ -4376,20 +4513,30 @@ class _Loop:
 
         Never accepts clipped prose or reasoning-only exhaustion as a completed
         answer; preserves visible partial prose marked incomplete and permits
-        bounded regeneration only when budget and context headroom allow.
+        bounded regeneration only when budget and context headroom allow. A
+        reply cut mid-JSON tool call gets the same write-aware chunked
+        continuation nudge and one-time hosted output-budget escalation.
         """
         partial = turn.content.strip()
         if terminal == FINISH_REASONING_ONLY:
             self.emit("reasoning_only", finish_reason=turn.finish_reason,
                       terminal=terminal)
-        self.emit("truncated_turn", terminal=terminal,
-                  finish_reason=turn.finish_reason,
-                  aborted_calls=[], partial_chars=len(partial))
         max_retries = (1 if terminal == FINISH_REPEATED_TOKEN
                        else _MAX_TRUNCATION_RETRIES)
         can_retry = (self.truncation_retries < max_retries
                      and not self._lease_stop()
                      and self._has_regeneration_headroom())
+        escalated = False
+        if can_retry:
+            escalated = self._maybe_escalate_output_budget(terminal)
+        self.emit("truncated_turn", terminal=terminal,
+                  finish_reason=turn.finish_reason,
+                  aborted_calls=[], partial_chars=len(partial),
+                  will_retry=can_retry,
+                  write_truncation=self._is_write_truncation(
+                      None, partial),
+                  escalated_budget=escalated,
+                  max_tokens=self._request_max_tokens)
         if can_retry:
             self.truncation_retries += 1
             self.no_progress += 1
@@ -4400,11 +4547,8 @@ class _Loop:
                     "call (or call `finish` with a brief summary) directly."
                 )
             else:
-                nudge = (
-                    f"Your previous reply was truncated ({terminal}) before "
-                    "completing. Continue concisely from the last complete "
-                    "point, or call `finish` with a brief summary."
-                )
+                nudge = self._truncation_recovery_nudge(
+                    terminal, None, partial, escalated=escalated)
             self._append({"turn": turn, "calls": [], "results": [],
                           "content": partial, "nudge": nudge})
             prog_stop = self._progress_stop()
@@ -4414,6 +4558,12 @@ class _Loop:
                 self.result.error = (
                     f"stopped: generation truncated ({terminal})")
                 return STOP_TRUNCATED
+            self.emit("truncation_retry", terminal=terminal,
+                      retry=self.truncation_retries,
+                      write_truncation=self._is_write_truncation(
+                          None, partial),
+                      escalated_budget=escalated,
+                      max_tokens=self._request_max_tokens)
             return ""
         self.result.incomplete = True
         self._append({"turn": turn, "calls": [], "results": [],

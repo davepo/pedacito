@@ -22,6 +22,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -606,10 +607,55 @@ def _resolve_model(cfg: Any, ref: str) -> str:
     if not ref:
         return ""
     profiles = getattr(cfg, "profiles", {}) or {}
-    entry = profiles.get(ref) if isinstance(profiles, dict) else None
-    if isinstance(entry, dict):
-        return str(entry.get("model") or ref)
+    if isinstance(profiles, dict):
+        entry = profiles.get(ref)
+        if isinstance(entry, dict):
+            return str(entry.get("model") or ref)
+        if profiles:
+            try:
+                from . import delegation_plan as _dp_mod
+                res, _issues = _dp_mod.resolve_profile_ref(cfg, ref)
+                if res is not None and res.model_id:
+                    return str(res.model_id)
+            except Exception:
+                pass
     return ref
+
+
+def _canonical_spec_profile(cfg: Any, profile: str
+                            ) -> tuple[str, str, str]:
+    """Resolve a task profile ref/alias to ``(canonical_name, effort, model)``.
+
+    Only consults ``delegation_plan.resolve_profile_ref`` when the config has
+    a profile table; otherwise the legacy name pass-through (and test fakes
+    monkeypatching ``roles.derive_config``) stays intact.
+    """
+    raw = str(profile or "").strip()
+    if not raw or cfg is None:
+        return raw, "", ""
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, Mapping) or not profiles:
+        return raw, "", ""
+    try:
+        from . import delegation_plan as _dp_mod
+        # Resolve aliases/provider-model/thinking spellings purely against the
+        # profile table; model_policy substitution is applied separately after
+        # this step so an unknown explicit profile is never silently pinned.
+        probe_cfg = cfg
+        try:
+            from . import model_policy as _mp
+            if _mp.cfg_policy_mode(cfg):
+                probe_cfg = copy.copy(cfg)
+                probe_cfg.model_policy_mode = ""
+        except Exception:
+            probe_cfg = cfg
+        res, _issues = _dp_mod.resolve_profile_ref(probe_cfg, raw)
+        if res is not None and res.profile_name:
+            return (res.profile_name, str(res.thinking_effort or ""),
+                    str(res.model_id or ""))
+    except Exception:
+        pass
+    return raw, "", ""
 
 
 def _parent_policy(ctx: session_ctx.SessionContext) -> Any:
@@ -751,8 +797,15 @@ def _child_context(
         profile = str(getattr(spec, "profile", "") or "").strip()
         verifier_client = client
         if profile:
-            derived = roles.derive_config(cfg, profile)
+            canon, effort, _model = _canonical_spec_profile(cfg, profile)
+            derived = roles.derive_config(cfg, canon)
             if derived is not None:
+                if effort:
+                    try:
+                        derived.thinking_level = effort
+                        derived.disable_thinking = (effort == "off")
+                    except Exception:
+                        pass
                 from .llm import LLMClient
                 verifier_client = LLMClient(derived)
             else:
@@ -950,6 +1003,16 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
     from . import roles
     cfg = getattr(parent_ctx, "cfg", None)
     profile = str(getattr(spec, "profile", "") or "").strip()
+    requested_profile = profile
+    resolved_effort = ""
+    resolved_model = ""
+    if profile and cfg is not None:
+        # Resolve aliases / provider/model / #variant / :thinking forms to the
+        # configured profile name before policy + derive_config run.
+        canon, resolved_effort, resolved_model = _canonical_spec_profile(
+            cfg, profile)
+        if canon:
+            profile = canon
     child_cfg = cfg
     if cfg is not None:
         # WP-9618 Repair 1 & 2: run the SAME policy resolver as dispatch for
@@ -973,11 +1036,20 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
                     f"{reasons}")
         if profile:
             derived = roles.derive_config(cfg, profile, _policy_res=policy_res)
+            if derived is None and profile != requested_profile:
+                derived = roles.derive_config(
+                    cfg, requested_profile, _policy_res=policy_res)
             if derived is None and policy_res is not None:
                 raise mp.ModelPolicyError(
                     f"unknown subagent profile {profile!r}")
             if derived is not None:
                 child_cfg = derived
+                if resolved_effort:
+                    try:
+                        child_cfg.thinking_level = resolved_effort
+                        child_cfg.disable_thinking = (resolved_effort == "off")
+                    except Exception:
+                        pass
                 if policy_res is not None and policy_res.selected_profile:
                     profile = policy_res.selected_profile
         elif policy_res is not None and policy_res.configured:
@@ -998,6 +1070,8 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
         if child_cfg is not None else ""
     model = str(getattr(child_cfg, "model", "") or "").strip() \
         if child_cfg is not None else ""
+    if not model and resolved_model:
+        model = resolved_model
     is_hosted = False
     if base_url:
         try:
@@ -1252,13 +1326,13 @@ def read_subagent_checkpoint(path: Path | str) -> dict[str, Any] | None:
 def write_subagent_checkpoint(path: Path | str, state: dict[str, Any]) -> None:
     """Atomically persist a subagent-run checkpoint (idempotent, best-effort)."""
     import json
-    import os
+    from . import fileio
     p = Path(path)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(p.name + ".tmp")
         tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, p)
+        fileio._os_replace(tmp, p)
     except OSError:
         pass
 
@@ -3802,8 +3876,12 @@ class SubagentScheduler:
         wave_start = self._clock()
         swapping = self._swapping()
         cfg = getattr(self.parent_ctx, "cfg", None)
-        allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) \
-            and not bool(getattr(cfg, "local_only", False))
+        try:
+            from . import delegation_plan as _dp_mod
+            allow_hosted = bool(_dp_mod.hosted_delegation_allowed(cfg))
+        except Exception:
+            allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) \
+                and not bool(getattr(cfg, "local_only", False))
         hosted = [s for s in specs if self._targets[s.child_id]["is_hosted"]]
         # A2 / WP-9109 item 2: never silently delegate to a hosted API when
         # auto_route_allow_hosted is false or local_only is active.

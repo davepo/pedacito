@@ -2737,7 +2737,6 @@ def _prepare_child_plan_item(
 
     # 3. Profile resolution & hosted isolation (A2)
     local_only = bool(getattr(cfg, "local_only", False))
-    allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
     avail = getattr(cfg, "_available_profiles", None)
 
     parent_prof, parent_issues = delegation_plan.resolve_profile_ref(
@@ -2765,6 +2764,12 @@ def _prepare_child_plan_item(
             is_hosted=delegation_plan.profile_endpoint_is_hosted(cfg, ""),
             arch_family="",
         )
+    # Effective hosted authority: local_only always blocks; a parent running
+    # an explicitly selected/active hosted profile may explicitly delegate to
+    # hosted profiles without auto_route_allow_hosted, while a local parent
+    # still requires the opt-in (Invariants 2 & 5).
+    allow_hosted = delegation_plan.hosted_delegation_allowed(
+        cfg, local_only=local_only, parent_res=parent_prof)
 
     eff_profile = req_profile
     if not eff_profile:
@@ -2791,6 +2796,14 @@ def _prepare_child_plan_item(
                 f"ERROR: hosted delegation to '{prof_res.profile_name}' ({prof_res.model_id}) "
                 "is refused because auto_route_allow_hosted is false or local_only is active."
             )
+        # Canonicalize the effective profile (aliases / provider/model / #variant
+        # / :thinking resolved above) so downstream derive_config/scheduler specs
+        # never receive an unresolvable spelling.
+        if prof_res.profile_name:
+            eff_profile = prof_res.profile_name
+            if prof_res.thinking_effort:
+                eff_profile = (f"{prof_res.profile_name}:"
+                               f"{prof_res.thinking_effort}")
         cfg_ep = str(getattr(cfg, "base_url", "") or "").rstrip("/")
         cfg_model = str(getattr(cfg, "model", "") or "")
         client_cfg = getattr(client, "cfg", None) if client is not None else None

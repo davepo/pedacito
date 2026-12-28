@@ -136,7 +136,24 @@ def _null_context():
     yield
 
 
-def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
+def _load_session_config(root: Path | None):
+    """Load the project/user config for a TUI session without hardware probes.
+
+    Preserves configured session spend limits (max_cost / strict_cost_budget)
+    instead of falling back to a bare ``Config()``. A broken config still
+    opens a usable default session rather than crashing the UI.
+    """
+    try:
+        loaded = config_mod.load(
+            root=root, require_hardware=False, warn_budgets=False,
+            upgrade_user_config=False)
+    except Exception:
+        loaded = None
+    return loaded if loaded is not None else config_mod.Config()
+
+
+def run_tui(root: Path, cfg: config_mod.Config | None = None, *,
+            initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
             client=None, apply: bool = True, lang: str | None = None,
@@ -153,6 +170,9 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
     # ``pedacito.tui.TuiSession`` keeps steering the entry point, exactly as
     # the old single-module function did.
     from . import TuiSession as session_cls
+    if cfg is None:
+        cfg = _load_session_config(Path(str(root)).expanduser().resolve()
+                                   if root is not None else None)
     session = session_cls(root, cfg, client=client, apply=apply,
                           headless=headless, stdin=stdin, stdout=stdout,
                           initial_task=initial_task,
@@ -581,7 +601,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  inherit_background: bool | None = None,
                  attach_daemon: bool = False):
         self.root = Path(str(root)).expanduser().resolve()
-        self.cfg = cfg if cfg is not None else config_mod.Config()
+        self.cfg = (cfg if cfg is not None
+                    else _load_session_config(self.root))
         # Unified composer (WP-8007): plain text defaults to auto-route; an
         # explicit mode pins it. `_last_route` feeds the ask -> task/auto
         # escalation guard, and `/chat-mode` cycles the mode pill.

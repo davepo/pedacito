@@ -15,6 +15,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -117,6 +118,82 @@ def _budget_active(cfg) -> bool:
 def _is_budget_refusal_text(text) -> bool:
     low = str(text or "").lower()
     return any(marker in low for marker in _BUDGET_REFUSAL_MARKERS)
+
+
+def _coerce_budget_cap(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        cap = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(cap) or cap < 0.0:
+        return None
+    return cap
+
+
+def _coerce_budget_strict(value) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on", "strict"):
+            return True
+        if low in ("0", "false", "no", "off", "advisory"):
+            return False
+    return None
+
+
+def _apply_budget_options(cfg, opts: dict) -> None:
+    """Apply per-request spend limits onto the run's cloned config.
+
+    Request bodies may carry ``max_cost_usd``/``max_cost`` and
+    ``strict_cost_budget`` (the same fields the delegation preflight reads).
+    A positive cap always propagates (advisory when strict is false, strict
+    when the config or request asks for strict). A request can tighten or
+    upgrade a configured limit, but never silently clears a configured strict
+    mode or positive cap back to uncapped/0.0.
+    """
+    if cfg is None or not isinstance(opts, dict):
+        return
+    sources = getattr(cfg, "sources", None)
+    if not isinstance(sources, dict):
+        try:
+            cfg.sources = {}
+            sources = cfg.sources
+        except Exception:
+            sources = None
+    raw_cap = opts.get("max_cost_usd")
+    if raw_cap is None or (isinstance(raw_cap, str)
+                           and not raw_cap.strip()):
+        raw_cap = opts.get("max_cost")
+    cap = _coerce_budget_cap(raw_cap)
+    if cap is not None and cap > 0.0:
+        try:
+            cfg.max_cost = cap
+            if sources is not None:
+                sources["max_cost"] = "gui request"
+        except Exception:
+            pass
+    raw_strict = opts.get("strict_cost_budget")
+    if raw_strict is None or (isinstance(raw_strict, str)
+                              and not raw_strict.strip()):
+        raw_strict = opts.get("strict_cost")
+    strict = _coerce_budget_strict(raw_strict)
+    if strict is True:
+        try:
+            cfg.strict_cost_budget = True
+            if sources is not None:
+                sources["strict_cost_budget"] = "gui request"
+        except Exception:
+            pass
+    # strict=False never downgrades an already-configured strict cap.
 
 
 class _JobBudgetScope:
@@ -5472,6 +5549,7 @@ def run_task(job: Job, opts: dict) -> None:
     plan_pref = opts.get("plan", "auto")
     steps = int(opts.get("steps") or 0)
     cfg, client, root = p.cfg, p.client, p.root
+    _apply_budget_options(cfg, opts)
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     _report_pin_preflight(task, p.idx or root, cfg)
@@ -5899,6 +5977,7 @@ def run_explain(job: Job, opts: dict) -> None:
     current_turn_id = _echo_user(
         "explain", opts.get("text", "") or question,
         opts.get("attachments"), opts, images=images, job=job)
+    _apply_budget_options(p.cfg, opts)
     _set_pinned_refs(p.cfg, opts)
     if p.agent is not None:
         _report_pin_preflight(question, p.idx or p.root, p.cfg)
@@ -6122,6 +6201,7 @@ def run_auto(job: Job, opts: dict) -> None:
     with STATE.lock:
         STATE.last_auto = {"text": opts.get("text", ""), "plan_file": plan_file}
         STATE.plan_path = plan_path
+    _apply_budget_options(cfg, opts)
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
     if goal:
@@ -6367,6 +6447,7 @@ def run_new(job: Job, opts: dict) -> None:
             override = getattr(STATE, "thinking_override", None)
         if override is not None:
             apply_thinking_override(cfg, override)
+        _apply_budget_options(cfg, opts)
         _apply_security_choices(cfg, opts)
         if "creative" in opts:
             cfg.creative_mode = bool(opts.get("creative"))
@@ -6384,6 +6465,7 @@ def run_new(job: Job, opts: dict) -> None:
         job.project_root = str(target)
         with STATE.lock:
             cfg, client = session_ctx.clone_config(STATE.cfg), STATE.client
+        _apply_budget_options(cfg, opts)
         _apply_security_choices(cfg, opts)
         if "creative" in opts:
             cfg.creative_mode = bool(opts.get("creative"))
