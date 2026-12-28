@@ -8,6 +8,7 @@ import { openFileViewer } from './file_viewer.js';
 import { openIndexScopeModal } from './index_scope.js';
 import { openCheckpointsDialog, openGitDialog } from './review.js';
 import { openRunnerDrawer } from './runner_drawer.js';
+import { openImportDialog, openRecipesDialog, openSensorsDialog } from './dialogs.js';
 
 function fuzzyScore(query, text) {
   const q = String(query || '').trim().toLowerCase();
@@ -152,7 +153,11 @@ function CommandPalette() {
       { id: 'act-new-tab', group: grpAction, label: PDC.t('gui.palette.new_tab', null, 'New Session Tab'), hint: 'Open isolated GUI tab', run: newGuiSession },
       { id: 'act-new-thread', group: grpAction, label: PDC.t('gui.palette.new_thread', null, 'New Conversation Thread'), hint: 'Start fresh thread', disabled: busy, run: newThread },
       { id: 'act-hc', group: grpAction, label: PDC.t('gui.palette.high_contrast', null, 'Toggle High-Contrast Theme'), hint: s.gui_high_contrast ? 'Currently ON' : 'Currently OFF', run: () => setHighContrast(!s.gui_high_contrast) },
-      { id: 'act-roots', group: grpAction, label: PDC.t('gui.palette.external_roots', null, 'External Roots & Grants'), hint: 'Manage allowed folders & active grants', disabled: !s.root, run: openExternalRoots }
+      { id: 'act-roots', group: grpAction, label: PDC.t('gui.palette.external_roots', null, 'External Roots & Grants'), hint: 'Manage allowed folders & active grants', disabled: !s.root, run: openExternalRoots },
+      // WP-9904: rationale memory, deterministic sensors and safe import.
+      { id: 'act-recipes', group: grpAction, label: PDC.t('gui.palette.recipes', null, 'Project Recipes (rationale memory)'), hint: 'Verify, retire, promote fixes', disabled: !s.root, run: openRecipesDialog },
+      { id: 'act-sensors', group: grpAction, label: PDC.t('gui.palette.sensors', null, 'Rules \u2192 Deterministic Sensors'), hint: 'Promote rules, run sensors', disabled: !s.root, run: openSensorsDialog },
+      { id: 'act-import', group: grpAction, label: PDC.t('gui.palette.import', null, 'Import with Dry-Run Preview'), hint: 'Claude/Cursor/MCP \u2192 Pedacito', disabled: !s.root, run: openImportDialog }
     );
 
     const activeProf = s.profile || s.default_profile || '';

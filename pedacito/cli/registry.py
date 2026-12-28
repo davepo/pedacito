@@ -31,7 +31,7 @@ COMMAND_HANDLERS = {
     # branch in dispatch._dispatch_main (never loads config, model or index).
     "usage": ("cmd_state", "_cmd_usage"),
     "recover": ("cmd_state", "_cmd_recover"),
-    "import": ("cmd_tools", "_cmd_import"),
+    "import": ("cmd_import", "_cmd_import"),
     "daemon": ("cmd_ops", "_cmd_daemon"),
     "instance": ("cmd_ops", "_cmd_instance"),
     "agents": ("cmd_ops", "_cmd_agents"),
@@ -75,6 +75,8 @@ COMMAND_HANDLERS = {
     "domcheck": ("cmd_tools", "_cmd_domcheck"),
     "skills": ("cmd_tools", "_cmd_skills"),
     "evidence": ("cmd_tools", "_cmd_evidence"),
+    "recipes": ("cmd_rules", "_cmd_recipes"),
+    "rules": ("cmd_rules", "_cmd_rules"),
     "plan": ("cmd_run", "_cmd_plan"),
     "autopsy": ("cmd_tools", "_cmd_autopsy"),
     "debug-report": ("cmd_tools", "_cmd_debug_report"),
@@ -153,7 +155,8 @@ GUARDED_EARLY_COMMANDS = ("workflow", "workspace", "diagnose", "diag")
 # `workflow` also appears here but is caught by the guarded early branch.
 LIGHT_COMMANDS = frozenset({
     "prune", "reset", "memory", "trust", "pkg", "create-skill", "tests",
-    "webcheck", "domcheck", "skills", "evidence", "plan", "autopsy", "debug-report",
+    "webcheck", "domcheck", "skills", "evidence", "recipes", "rules",
+    "plan", "autopsy", "debug-report",
     "tools", "prompt", "codemod", "workflow", "redteam", "artifacts",
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",

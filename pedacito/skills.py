@@ -2064,29 +2064,59 @@ def select_skills(root, task, cfg=None, limit: int = MAX_SELECTED_SKILLS,
     return picked
 
 
+def project_recipe_suggestions(root, task, cfg=None, limit: int = 2,
+                               max_chars: int = 800) -> list[dict]:
+    """Thin WP-9904 wrapper: active, relevant, tier-applicable project recipes.
+
+    Returns [] when skills are disabled, nothing matches, or recipes are
+    stale/retired/gated (zero prompt tokens). Never raises on malformed
+    recipe storage."""
+    try:
+        from . import evidence_recipes as _er
+        return _er.select_project_recipes(
+            root, task, cfg, limit=limit, max_chars=max_chars)
+    except Exception:
+        return []
+
+
+def render_project_recipes(root, task, cfg=None) -> str:
+    """Compact bounded project-recipe suggestion block ('' when none)."""
+    try:
+        from . import evidence_recipes as _er
+        return _er.render_project_recipes(root, task, cfg)
+    except Exception:
+        return ""
+
+
 def render_selected(root, task, cfg=None, session_overrides=None,
                     profile_overrides=None, card=None,
                     resources=None) -> str:
     """The matched-checklist block for a task's first user turn ('' when
     nothing matches). Whole block capped at MAX_SELECTED_CHARS. Session /
-    profile overrides pass straight through to `select_skills`."""
+    profile overrides pass straight through to `select_skills`. Relevant
+    active project recipes (WP-9904) are appended quietly."""
     picked = select_skills(
         root, task, cfg, session_overrides=session_overrides,
         profile_overrides=profile_overrides, card=card,
         resources=resources)
-    if not picked:
-        return ""
-    head = ("SKILLS FOR THIS TASK (matched checklists -- follow them; load "
-            "another with the `skill` action):")
-    blocks = [head]
-    used = len(head)
-    for row in picked:
-        block = f"## {row['name']}\n{row['body']}"
-        if used + len(block) + 2 > MAX_SELECTED_CHARS:
-            break
-        blocks.append(block)
-        used += len(block) + 2
-    return "\n\n".join(blocks) if len(blocks) > 1 else ""
+    parts: list[str] = []
+    if picked:
+        head = ("SKILLS FOR THIS TASK (matched checklists -- follow them; load "
+                "another with the `skill` action):")
+        blocks = [head]
+        used = len(head)
+        for row in picked:
+            block = f"## {row['name']}\n{row['body']}"
+            if used + len(block) + 2 > MAX_SELECTED_CHARS:
+                break
+            blocks.append(block)
+            used += len(block) + 2
+        if len(blocks) > 1:
+            parts.append("\n\n".join(blocks))
+    project_block = render_project_recipes(root, task, cfg)
+    if project_block:
+        parts.append(project_block)
+    return "\n\n".join(part for part in parts if part)
 
 
 def load(root, cfg, name: str, *, session_overrides=None,

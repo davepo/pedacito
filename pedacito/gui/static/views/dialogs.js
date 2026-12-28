@@ -395,6 +395,7 @@ function checksDialog() {
     ['diagnose', 'Linter / Typecheck (diagnose)', 'Runs the project\u2019s own ruff/pyflakes/mypy/tsc/cargo/... checks.'],
     ['webcheck', 'Static Web Contracts (webcheck)', 'Missing <script src> targets, DOM ids, ESM behind classic scripts, undeclared imports.'],
     ['domcheck', 'Headless DOM Smoke Check (domcheck)', 'Loads the entry page in headless Chromium and proves the module graph mounts (needs Playwright).'],
+    ['sensors', 'Deterministic Sensors', 'Promoted rule-to-sensor checks (pytest/ruff/typecheck), fail-closed and offline.'],
   ];
   function run(kind, label) {
     status.textContent = 'Running ' + label + '\u2026';
@@ -1143,6 +1144,458 @@ function createSkillsBrowser(opts) {
 }
 
 
+// ---- WP-9904: project recipes (rationale memory) ----------------------------
+// Every read is defensive: the parallel backend slice may not be present yet,
+// in which case the panel renders one quiet line instead of an error popup.
+function recipeStatusBadge(status) {
+  const s = String(status || 'active').toLowerCase();
+  if (s === 'stale') return { cls: 'warn', text: PDC.t('gui.recipes.badge_stale', null, 'Stale') };
+  if (s === 'retired' || s === 'contradicted') return { cls: '', text: PDC.t('gui.recipes.badge_retired', null, 'Retired') };
+  return { cls: 'act', text: PDC.t('gui.recipes.badge_active', null, 'Active') };
+}
+
+function recipesFieldRow(label, value) {
+  const text = value === null || value === undefined ? '' : String(value);
+  if (!text.trim()) return null;
+  return h('div', { class: 'row small-text', style: 'padding:1px 0' },
+    h('span', { class: 'tag', text: label }),
+    h('span', { class: 'grow', text: text }));
+}
+
+function recipesListRow(r, onChanged) {
+  const id = String(r.id || r.recipe_id || r.name || '');
+  const status = recipeStatusBadge(r.status);
+  const stale = String(r.status || 'active').toLowerCase() !== 'active';
+  const parts = [
+    h('div', { class: 'row' },
+      h('b', { text: id }),
+      h('span', { class: 'tag', text: 'v' + (r.version == null ? '?' : r.version) }),
+      h('span', { class: 'tag ' + status.cls, text: status.text }),
+      r.model_tier ? h('span', { class: 'muted small-text', text: r.model_tier + (r.model_version ? ' \u00b7 ' + r.model_version : '') }) : null,
+      h('span', { class: 'grow' }),
+      h('button', { class: 'ghost small', text: PDC.t('gui.recipes.verify_btn', null, 'Verify'),
+        onclick: () => {
+          PDC.api('/api/recipes', { action: 'verify', recipe_id: id }).then((j) => {
+            if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.recipes.verify_fail', null, 'Verification failed.'), true); return; }
+            PDC.toast(PDC.t('gui.recipes.verify_toast', { id: id }, 'Recipe \u201c' + id + '\u201d verified.'));
+            if (onChanged) onChanged();
+          }, () => PDC.toast(PDC.t('gui.recipes.server_fail', null, 'The GUI server did not answer.'), true));
+        } }),
+      stale ? null : h('button', { class: 'ghost small danger', text: PDC.t('gui.recipes.retire_btn', null, 'Retire'),
+        onclick: () => recipesRetireDialog(id, onChanged) })),
+  ];
+  const fields = [
+    recipesFieldRow(PDC.t('gui.recipes.field_problem', null, 'problem'), r.problem),
+    recipesFieldRow(PDC.t('gui.recipes.field_fix', null, 'fix'), r.fix),
+    recipesFieldRow(PDC.t('gui.recipes.field_rationale', null, 'verification'), r.verification_rationale || r.rationale),
+    recipesFieldRow(PDC.t('gui.recipes.field_prereq', null, 'prerequisites'), (r.prerequisites || []).join(', ')),
+    recipesFieldRow(PDC.t('gui.recipes.field_scope', null, 'scope'), (r.scope || []).join(', ')),
+    recipesFieldRow(PDC.t('gui.recipes.field_source_sha', null, 'source_sha'), r.source_sha),
+    recipesFieldRow(PDC.t('gui.recipes.field_rollback', null, 'rollback_ref'), r.rollback_ref),
+  ].filter(Boolean);
+  return h('div', { class: 'note-box' + (stale ? ' muted' : ''), style: 'margin:6px 0' + (stale ? ';opacity:0.75' : '') },
+    parts.concat(fields));
+}
+
+function recipesRetireDialog(id, onChanged) {
+  const reasonIn = h('textarea', { rows: 3, spellcheck: false, style: 'width:100%',
+    placeholder: PDC.t('gui.recipes.retire_ph', null, 'what contradicted this recipe? (e.g. the fix no longer reproduces)') });
+  const m = PDC.modal(PDC.t('gui.recipes.retire_title', null, 'Retire recipe') + ' \u201c' + id + '\u201d',
+    h('div', {}, reasonIn),
+    [{ label: PDC.t('common.cancel', null, 'Cancel') },
+     { label: PDC.t('gui.recipes.retire_ok', null, 'Retire'), primary: true, onclick: () => {
+       const reason = (reasonIn.value || '').trim();
+       if (!reason) { PDC.toast(PDC.t('gui.recipes.retire_need_reason', null, 'A reason is required to retire a recipe.'), true); return; }
+       PDC.api('/api/recipes', { action: 'retire', recipe_id: id, reason: reason }).then((j) => {
+         if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.recipes.retire_fail', null, 'Could not retire the recipe.'), true); return; }
+         PDC.toast(PDC.t('gui.recipes.retire_toast', { id: id }, 'Recipe \u201c' + id + '\u201d retired.'));
+         m.close();
+         if (onChanged) onChanged();
+       }, () => PDC.toast(PDC.t('gui.recipes.server_fail', null, 'The GUI server did not answer.'), true));
+     } }],
+    { narrow: true });
+  setTimeout(() => { reasonIn.focus(); }, 30);
+}
+
+// One shared builder so the Skills modal section and the standalone palette
+// dialog render exactly the same panel.
+function buildRecipesPanel() {
+  const box = h('div', { style: 'margin-top:12px' });
+  const summary = h('span', { class: 'muted small-text grow' });
+  const list = h('div', {});
+  const formBox = h('div', {});
+  const reload = () => {
+    clear(list);
+    list.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.recipes.loading', null, 'Loading project recipes\u2026') }));
+    PDC.api('/api/recipes').then((j) => {
+      clear(list);
+      if (j._status === 404 || (j._status >= 400 && !j.ok)) {
+        summary.textContent = '';
+        list.appendChild(h('div', { class: 'muted small-text', text: j.detail || PDC.t('gui.recipes.unavailable', null, 'Project recipes are not available in this build yet.') }));
+        return;
+      }
+      const recipes = j.recipes || [];
+      const s = j.summary || {};
+      summary.textContent = Object.keys(s).map((k) => k + ': ' + s[k]).join(' \u00b7 ');
+      if (!recipes.length) {
+        list.appendChild(h('div', { class: 'tip', text: PDC.t('gui.recipes.empty', null, 'No project recipes yet: promote a verified fix below after a repair is confirmed.') }));
+        return;
+      }
+      recipes.slice(0, 50).forEach((r) => list.appendChild(recipesListRow(r, reload)));
+      if (recipes.length > 50) list.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.recipes.truncated', { n: recipes.length - 50 }, '+ ' + (recipes.length - 50) + ' more not shown.') }));
+    }, () => { clear(list); summary.textContent = ''; list.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.recipes.server_fail', null, 'The GUI server did not answer.') })); });
+  };
+  const promoteToggle = h('button', { class: 'ghost small', text: PDC.t('gui.recipes.promote_toggle', null, '+ Promote verified fix'), onclick: () => {
+    formBox.hidden = !formBox.hidden;
+    if (!formBox.hidden) { clear(formBox); formBox.appendChild(recipesPromoteForm(() => { formBox.hidden = true; reload(); })); formBox.querySelector('textarea, input').focus(); }
+  } });
+  const refreshBtn = h('button', { class: 'ghost small', text: PDC.t('gui.recipes.refresh_btn', null, 'Refresh'), onclick: reload });
+  const mkInp = (ph) => h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: ph });
+  function recipesPromoteForm(onDone) {
+    const problem = h('textarea', { rows: 2, spellcheck: false, style: 'width:100%', placeholder: PDC.t('gui.recipes.promote_problem', null, 'problem: what went wrong (symptom, not guess)') });
+    const fix = h('textarea', { rows: 2, spellcheck: false, style: 'width:100%', placeholder: PDC.t('gui.recipes.promote_fix', null, 'fix: what actually resolved it') });
+    const rationale = h('textarea', { rows: 2, spellcheck: false, style: 'width:100%', placeholder: PDC.t('gui.recipes.promote_rationale', null, 'verification rationale: how you know the fix works') });
+    const tier = mkInp(PDC.t('gui.recipes.promote_tier', null, 'model tier (optional, e.g. small / mid / large)'));
+    const version = mkInp(PDC.t('gui.recipes.promote_version', null, 'model version (optional)'));
+    const prereq = mkInp(PDC.t('gui.recipes.promote_prereq', null, 'prerequisites, comma-separated (optional)'));
+    const scope = mkInp(PDC.t('gui.recipes.promote_scope', null, 'scope, comma-separated (optional)'));
+    const files = mkInp(PDC.t('gui.recipes.promote_files', null, 'source files, comma-separated (optional)'));
+    const sha = mkInp(PDC.t('gui.recipes.promote_sha', null, 'source sha (optional)'));
+    const rollback = mkInp(PDC.t('gui.recipes.promote_rollback', null, 'rollback ref (optional)'));
+    const submit = h('button', { class: 'primary', text: PDC.t('gui.recipes.promote_submit', null, 'Promote recipe'), onclick: () => {
+      const payload = { action: 'promote',
+        problem: problem.value.trim(), fix: fix.value.trim(),
+        verification_rationale: rationale.value.trim(),
+        model_tier: tier.value.trim(), model_version: version.value.trim(),
+        prerequisites: prereq.value, scope: scope.value,
+        target_files: files.value, source_sha: sha.value.trim(),
+        rollback_ref: rollback.value.trim() };
+      PDC.api('/api/recipes', payload).then((j) => {
+        if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.recipes.promote_fail', null, 'Could not promote the recipe.'), true); return; }
+        PDC.toast(PDC.t('gui.recipes.promote_toast', null, 'Recipe promoted.'));
+        if (onDone) onDone();
+      }, () => PDC.toast(PDC.t('gui.recipes.server_fail', null, 'The GUI server did not answer.'), true));
+    } });
+    return h('div', { class: 'note-box', style: 'margin:8px 0' },
+      h('b', { text: PDC.t('gui.recipes.promote_title', null, 'Promote a verified fix') }),
+      h('div', { class: 'form', style: 'margin-top:6px' },
+        h('label', { text: PDC.t('gui.recipes.promote_problem_label', null, 'Problem') }), problem,
+        h('label', { text: PDC.t('gui.recipes.promote_fix_label', null, 'Fix') }), fix,
+        h('label', { text: PDC.t('gui.recipes.promote_rationale_label', null, 'Verification rationale') }), rationale,
+        h('label', { text: PDC.t('gui.recipes.promote_meta_label', null, 'Model tier / version (optional)') }),
+        h('div', { class: 'row' }, tier, version),
+        h('label', { text: PDC.t('gui.recipes.promote_prereq_label', null, 'Prerequisites') }), prereq,
+        h('label', { text: PDC.t('gui.recipes.promote_scope_label', null, 'Scope') }), scope,
+        h('label', { text: PDC.t('gui.recipes.promote_files_label', null, 'Source files') }), files,
+        h('div', { class: 'row' }, sha, rollback),
+        h('div', { class: 'row', style: 'margin-top:8px' },
+          h('span', { class: 'grow' }), submit)));
+  }
+  box.appendChild(h('div', { class: 'row', style: 'margin:10px 0 6px' },
+    h('b', { text: PDC.t('gui.recipes.section', null, 'Project recipes (rationale memory)') }),
+    summary, refreshBtn, promoteToggle));
+  box.appendChild(list);
+  box.appendChild(formBox);
+  reload();
+  return box;
+}
+
+// A standalone palette entry reuses the same panel in its own modal.
+function openRecipesDialog() {
+  if (!_needRoot()) return;
+  PDC.modal(PDC.t('gui.recipes.dialog_title', null, 'Project recipes (rationale memory)'),
+    buildRecipesPanel(), [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
+}
+
+// ---- WP-9904: rules -> deterministic sensors --------------------------------
+function sensorResultLine(rep) {
+  const passed = rep && (rep.passed === true || rep.ok === true);
+  const failed = rep && (rep.passed === false || (rep.ok === false && rep.passed !== undefined));
+  const reason = String((rep && (rep.reason || rep.detail || rep.output)) || '').trim();
+  const cls = passed ? 'act' : (failed ? 'danger' : 'warn');
+  const text = passed ? PDC.t('gui.sensors.pass', null, 'pass')
+    : (failed ? PDC.t('gui.sensors.fail', null, 'FAIL (fail-closed)') : PDC.t('gui.sensors.unknown', null, 'unknown'));
+  return { cls, text, reason, failed };
+}
+
+function openSensorsDialog() {
+  if (!_needRoot()) return;
+  const note = h('div', { class: 'muted small-text' });
+  const candList = h('div', {});
+  const sensorList = h('div', {});
+  const loadSensors = () => {
+    clear(sensorList);
+    sensorList.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.sensors.loading', null, 'Loading sensor registry\u2026') }));
+    PDC.api('/api/sensors').then((j) => {
+      clear(sensorList);
+      if (j._status >= 400 && !j.ok) {
+        sensorList.appendChild(h('div', { class: 'muted small-text', text: j.detail || PDC.t('gui.sensors.unavailable', null, 'Sensors are not available in this build yet.') }));
+        return;
+      }
+      const sensors = j.sensors || [];
+      if (!sensors.length) { sensorList.appendChild(h('div', { class: 'tip', text: PDC.t('gui.sensors.none', null, 'No sensors yet: promote a mechanical rule above.') })); return; }
+      const runAll = h('button', { class: 'ghost small', text: PDC.t('gui.sensors.run_all', null, 'Run all'), onclick: () => {
+        runAll.disabled = true;
+        PDC.api('/api/sensors/run', {}).then((j2) => {
+          runAll.disabled = false;
+          if (!j2.ok) { PDC.toast(j2.detail || PDC.t('gui.sensors.run_fail', null, 'Sensor run failed.'), true); return; }
+          loadSensors();
+        }, () => { runAll.disabled = false; PDC.toast(PDC.t('gui.sensors.server_fail', null, 'The GUI server did not answer.'), true); });
+      } });
+      sensorList.appendChild(h('div', { class: 'row', style: 'margin:4px 0' },
+        h('b', { text: PDC.t('gui.sensors.registry', null, 'Sensor registry') }), h('span', { class: 'grow' }), runAll));
+      sensors.forEach((s) => {
+        const id = String(s.id || s.sensor_id || s.name || '');
+        const kind = String(s.kind || s.type || '');
+        const runBtn = h('button', { class: 'primary small', text: PDC.t('gui.sensors.run_btn', null, 'Run'), onclick: () => {
+          runBtn.disabled = true; runBtn.textContent = PDC.t('gui.sensors.running', null, 'Running\u2026');
+          PDC.api('/api/sensors/run', { id: id }).then((j2) => {
+            runBtn.disabled = false; runBtn.textContent = PDC.t('gui.sensors.run_btn', null, 'Run');
+            if (!j2.ok) { PDC.toast(j2.detail || PDC.t('gui.sensors.run_fail', null, 'Sensor run failed.'), true); return; }
+            const rep = j2.report || j2;
+            const line = sensorResultLine(rep);
+            const old = sensorList.querySelector('[data-sensor-result="' + id + '"]');
+            if (old) old.remove();
+            sensorList.appendChild(h('div', { class: 'row small-text', 'data-sensor-result': id },
+              h('span', { class: 'tag ' + (line.failed ? 'warn' : line.cls), text: (id + ' \u00b7 ') + line.text }),
+              line.reason ? h('span', { class: 'grow muted', text: line.reason }) : h('span', { class: 'grow' })));
+            if (line.failed) PDC.toast(PDC.t('gui.sensors.fail_toast', { id: id }, 'Sensor \u201c' + id + '\u201d failed (fail-closed).'), true);
+          }, () => { runBtn.disabled = false; runBtn.textContent = PDC.t('gui.sensors.run_btn', null, 'Run'); PDC.toast(PDC.t('gui.sensors.server_fail', null, 'The GUI server did not answer.'), true); });
+        } });
+        sensorList.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
+          h('span', { class: 'tag', text: kind || 'sensor' }),
+          h('b', { text: id, style: 'min-width:140px' }),
+          h('span', { class: 'grow muted ellip', text: String(s.command || s.rule || '') }),
+          runBtn));
+      });
+    }, () => { clear(sensorList); sensorList.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.sensors.server_fail', null, 'The GUI server did not answer.') })); });
+  };
+  const loadCandidates = () => {
+    clear(candList);
+    candList.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.sensors.candidates_loading', null, 'Loading rule candidates\u2026') }));
+    PDC.api('/api/rules/sensor-candidates').then((j) => {
+      clear(candList);
+      if (j._status >= 400 && !j.ok) {
+        candList.appendChild(h('div', { class: 'muted small-text', text: j.detail || PDC.t('gui.sensors.candidates_unavailable', null, 'Sensor candidates are not available in this build yet.') }));
+        return;
+      }
+      const cands = j.candidates || [];
+      if (!cands.length) { candList.appendChild(h('div', { class: 'tip', text: PDC.t('gui.sensors.candidates_none', null, 'No mechanically checkable rules found in .pedacito/rules.md.') })); return; }
+      cands.forEach((c) => {
+        const ruleId = String(c.id || c.rule_id || '');
+        const ruleText = String(c.rule || c.text || c.rule_text || (typeof c === 'string' ? c : ''));
+        const kindSel = h('select', {}, ['pytest', 'ruff', 'typecheck'].map((k) => h('option', { value: k, text: k })));
+        if (c.suggested_kind || c.kind) kindSel.value = String(c.suggested_kind || c.kind);
+        if (kindSel.selectedIndex < 0) kindSel.selectedIndex = 0;
+        const dryChk = h('input', { type: 'checkbox' });
+        const rmChk = h('input', { type: 'checkbox' });
+        candList.appendChild(h('div', { class: 'note-box', style: 'margin:4px 0' },
+          h('div', { class: 'row small-text' },
+            ruleId ? h('span', { class: 'tag', text: ruleId }) : null,
+            h('span', { class: 'grow', text: ruleText })),
+          h('div', { class: 'row small-text', style: 'margin-top:4px' },
+            kindSel,
+            h('label', { class: 'chk', title: PDC.t('gui.sensors.dry_run_title', null, 'Preview the sensor without writing it') }, dryChk, PDC.t('gui.sensors.dry_run', null, 'dry-run')),
+            h('label', { class: 'chk', title: PDC.t('gui.sensors.remove_title', null, 'Also remove the rule text from rules.md after promotion') }, rmChk, PDC.t('gui.sensors.remove_source', null, 'remove from rules.md')),
+            h('span', { class: 'grow' }),
+            h('button', { class: 'primary small', text: PDC.t('gui.sensors.promote_btn', null, 'Promote'), onclick: () => {
+              const payload = { rule: ruleText, rule_id: ruleId, kind: kindSel.value,
+                dry_run: dryChk.checked, remove_from_source: rmChk.checked };
+              PDC.api('/api/rules/promote-sensor', payload).then((j2) => {
+                if (!j2.ok) { PDC.toast(j2.detail || PDC.t('gui.sensors.promote_fail', null, 'Promotion refused.'), true); return; }
+                if (payload.dry_run) PDC.toast(PDC.t('gui.sensors.dry_run_toast', null, 'Dry run ready \u2014 nothing was written. Uncheck dry-run to promote.'));
+                else PDC.toast(PDC.t('gui.sensors.promote_toast', null, 'Rule promoted to a deterministic sensor.'));
+                loadSensors();
+              }, () => PDC.toast(PDC.t('gui.sensors.server_fail', null, 'The GUI server did not answer.'), true));
+            } }))));
+      });
+      if (j.agents_brevity !== undefined) note.textContent = PDC.t('gui.sensors.brevity', { n: String(j.agents_brevity) }, 'AGENTS.md note kept concise (' + String(j.agents_brevity) + ' chars): sensors stay out of the prose.');
+    }, () => { clear(candList); candList.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.sensors.server_fail', null, 'The GUI server did not answer.') })); });
+  };
+  const body = h('div', {},
+    h('div', { class: 'note-box' }, h('b', { text: PDC.t('gui.sensors.brevity_title', null, 'Keep AGENTS.md concise') }),
+      h('div', { class: 'muted small-text', text: PDC.t('gui.sensors.brevity_note', null, 'Promoted sensors run deterministically outside the model; they are never pasted into AGENTS.md prose, so the brevity budget is untouched.') })),
+    h('div', { class: 'row', style: 'margin:10px 0 4px' }, h('b', { text: PDC.t('gui.sensors.candidates_title', null, 'Promotable rules') })),
+    candList,
+    sensorList,
+    note);
+  PDC.modal(PDC.t('gui.sensors.dialog_title', null, 'Rules \u2192 deterministic sensors'), body,
+    [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
+  loadCandidates();
+  loadSensors();
+}
+
+// ---- WP-9904: import with dry-run preview -----------------------------------
+function importStatusTag(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'create' || s === 'new') return { cls: 'act', text: PDC.t('gui.import.status_new', null, 'new') };
+  if (s.indexOf('skip') === 0 || s === 'exists') return { cls: '', text: PDC.t('gui.import.status_exists', null, 'exists') };
+  if (s.indexOf('conflict') >= 0) return { cls: 'warn', text: PDC.t('gui.import.status_conflict', null, 'conflict') };
+  if (s.indexOf('unsupported') >= 0) return { cls: 'warn', text: PDC.t('gui.import.status_unsupported', null, 'unsupported') };
+  if (s.indexOf('refus') >= 0 || s.indexOf('block') >= 0) return { cls: 'warn', text: PDC.t('gui.import.status_refused', null, 'refused') };
+  return { cls: '', text: s || '?' };
+}
+
+function openImportDialog() {
+  if (!_needRoot()) return;
+  const pathIn = h('input', { type: 'text', class: 'grow mono', spellcheck: false,
+    placeholder: PDC.t('gui.import.path_ph', null, 'path to the settings / rules file or folder (e.g. ~/.claude/CLAUDE.md)') });
+  const kindSel = h('select', {}, ['auto', 'claude', 'opencode', 'pi', 'cursor', 'mcp'].map((k) => h('option', { value: k, text: k })));
+  const conflictSel = h('select', {}, [
+    h('option', { value: 'skip', text: PDC.t('gui.import.on_conflict_skip', null, 'skip') }),
+    h('option', { value: 'overwrite', text: PDC.t('gui.import.on_conflict_overwrite', null, 'overwrite') }),
+  ]);
+  const out = h('div', {});
+  const applyBtn = h('button', { class: 'primary', text: PDC.t('gui.import.apply_btn', null, 'Apply import\u2026'), disabled: true, onclick: () => applyNow() });
+  const previewBtn = h('button', { text: PDC.t('gui.import.preview_btn', null, 'Preview'), onclick: previewNow });
+  let lastPreview = null;
+  const setBusy = (btn, on, label) => { btn.disabled = on; if (label) btn.textContent = label; };
+  function previewNow() {
+    lastPreview = null;
+    applyBtn.disabled = true;
+    clear(out);
+    setBusy(previewBtn, true, PDC.t('gui.import.previewing', null, 'Previewing\u2026'));
+    PDC.api('/api/import/preview', { path: pathIn.value.trim(), kind: kindSel.value }).then((j) => {
+      setBusy(previewBtn, false, PDC.t('gui.import.preview_btn', null, 'Preview'));
+      clear(out);
+      if (j._status >= 400 && !j.ok) { out.appendChild(h('div', { class: 'muted small-text', text: j.detail || PDC.t('gui.import.preview_unavailable', null, 'Import preview is not available in this build yet.') })); return; }
+      lastPreview = j;
+      renderPreview(j);
+      applyBtn.disabled = false;
+    }, () => { setBusy(previewBtn, false, PDC.t('gui.import.preview_btn', null, 'Preview')); clear(out); out.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.import.server_fail', null, 'The GUI server did not answer.') })); });
+  }
+  function renderPreview(j) {
+    const items = Array.isArray(j.items) ? j.items : [];
+    const conflicts = Array.isArray(j.conflicts) ? j.conflicts : [];
+    const unsupported = Array.isArray(j.unsupported) ? j.unsupported : [];
+    const refusedSecrets = Array.isArray(j.refused_secrets) ? j.refused_secrets : [];
+    const refusedGrants = Array.isArray(j.refused_grants) ? j.refused_grants : [];
+    const sum = j.summary || {};
+    out.appendChild(h('div', { class: 'row small-text', style: 'margin:6px 0' },
+      h('b', { text: PDC.t('gui.import.preview_title', null, 'Dry-run preview (nothing was written)') }),
+      Object.keys(sum).length ? h('span', { class: 'grow muted', text: Object.keys(sum).map((k) => k + ': ' + sum[k]).join(' \u00b7 ') }) : h('span', { class: 'grow muted', text: items.length + ' items' })));
+    if (!items.length && !conflicts.length && !unsupported.length && !refusedSecrets.length && !refusedGrants.length) {
+      out.appendChild(h('div', { class: 'tip', text: PDC.t('gui.import.nothing', null, 'Nothing importable found for this path.') }));
+      return;
+    }
+    items.slice(0, 80).forEach((it) => {
+      const st = importStatusTag(it.status || it.action);
+      const warns = [].concat(it.warnings || [], it.conflicts || []);
+      out.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
+        h('span', { class: 'tag ' + st.cls, text: st.text }),
+        h('b', { text: String(it.source || it.source_path || it.path || '') }),
+        h('span', { class: 'tag', text: String(it.kind || '') }),
+        h('span', { class: 'grow muted ellip', text: String(it.target || it.target_path || '') }),
+        warns.length ? h('span', { class: 'muted', text: warns.join('; ') }) : null));
+    });
+    if (conflicts.length) {
+      out.appendChild(h('div', { class: 'note-box', style: 'margin:6px 0' },
+        h('b', { class: 'warn', text: PDC.t('gui.import.conflicts_title', null, 'Conflicts (kept on skip)') }),
+        conflicts.slice(0, 20).map((c) => {
+          const text = typeof c === 'string' ? c
+            : String(c.source || c.source_path || c.path || '') +
+              (c.target || c.target_path ? ' -> ' + String(c.target || c.target_path) : '') +
+              (c.reason ? ' (' + c.reason + ')' : '');
+          return h('div', { class: 'row small-text' }, h('span', { class: 'grow', text: text || JSON.stringify(c) }));
+        })));
+    }
+    if (unsupported.length) {
+      out.appendChild(h('div', { class: 'note-box', style: 'margin:6px 0' },
+        h('b', { text: PDC.t('gui.import.unsupported_title', null, 'Unsupported settings (not imported)') }),
+        unsupported.slice(0, 20).map((c) => {
+          const e = (typeof c === 'object' && c) || {};
+          const text = typeof c === 'string' ? c
+            : [String(e.source || e.path || e.key || ''), String(e.reason || '')].filter(Boolean).join(' \u2014 ');
+          return h('div', { class: 'row small-text' }, h('span', { class: 'grow', text: text || JSON.stringify(c) }));
+        })));
+    }
+    if (refusedSecrets.length) {
+      out.appendChild(h('div', { class: 'note-box', style: 'margin:6px 0;border:1px solid var(--warn,#b58900)' },
+        h('b', { text: PDC.t('gui.import.secrets_title', null, '\u26A0 Refused secrets \u2014 these will NEVER be imported') }),
+        refusedSecrets.slice(0, 20).map((c) => {
+          const e = (typeof c === 'object' && c) || {};
+          const label = String(e.field || e.key || e.name || 'secret');
+          const where = String(e.source || e.path || '');
+          const why = String(e.reason || '');
+          const masked = String(e.preview || e.masked || e.value || '');
+          return h('div', { class: 'row small-text' },
+            h('span', { class: 'tag warn', text: label }),
+            h('span', { class: 'grow muted ellip', text: [where, why].filter(Boolean).join(' \u2014 ') }),
+            masked ? h('span', { class: 'mono', text: masked }) : null);
+        }),
+        refusedSecrets.length > 20 ? h('div', { class: 'muted small-text', text: PDC.t('gui.import.more_refused', { n: refusedSecrets.length - 20 }, '+ ' + (refusedSecrets.length - 20) + ' more refused entries.') }) : null,
+        h('div', { class: 'muted small-text', text: PDC.t('gui.import.secrets_note', null, 'Only masked previews are shown; the real values stay in the source file.') })));
+    }
+    if (refusedGrants.length) {
+      out.appendChild(h('div', { class: 'note-box', style: 'margin:6px 0;border:1px solid var(--warn,#b58900)' },
+        h('b', { text: PDC.t('gui.import.grants_title', null, '\u26A0 Refused execution grants \u2014 these will NEVER be imported') }),
+        refusedGrants.slice(0, 20).map((c) => {
+          const e = (typeof c === 'object' && c) || {};
+          const label = String(e.field || e.grant || (typeof c === 'string' ? c : 'grant'));
+          const where = String(e.source || e.path || '');
+          const value = e.value === undefined || e.value === null ? '' : ' = ' + e.value;
+          return h('div', { class: 'row small-text' },
+            h('span', { class: 'tag warn', text: label }),
+            h('span', { class: 'grow muted', text: where }),
+            value ? h('span', { class: 'mono', text: value }) : null);
+        }),
+        h('div', { class: 'muted small-text', text: PDC.t('gui.import.grants_note', null, 'allow_shell / allow_write / auto_route_allow_hosted and friends are execution permissions; import never carries them across.') })));
+    }
+  }
+  function applyNow() {
+    if (!lastPreview) { PDC.toast(PDC.t('gui.import.apply_needs_preview', null, 'Run the dry-run preview first.'), true); return; }
+    PDC.confirm(PDC.t('gui.import.apply_confirm', null, 'Apply this import into the open project now? Conflicts are handled per the selector; refused secrets and grants are never imported.'),
+      PDC.t('gui.import.apply_ok', null, 'Apply'), false).then((ok) => {
+      if (!ok) return;
+      setBusy(applyBtn, true, PDC.t('gui.import.applying', null, 'Applying\u2026'));
+      PDC.api('/api/import/apply', { path: pathIn.value.trim(), kind: kindSel.value, on_conflict: conflictSel.value, preview: lastPreview }).then((j) => {
+        setBusy(applyBtn, false, PDC.t('gui.import.apply_btn', null, 'Apply import\u2026'));
+        if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.import.apply_fail', null, 'Import failed.'), true); return; }
+        const rollbackId = String(j.rollback_id || '');
+        clear(out);
+        out.appendChild(h('div', { class: 'note-box' },
+          h('b', { text: PDC.t('gui.import.applied_title', null, 'Import applied') }),
+          h('div', { class: 'row small-text', style: 'margin-top:4px' },
+            h('span', { class: 'tag act', text: PDC.t('gui.import.applied_n', { n: j.applied != null ? j.applied : '?' }, 'applied: ' + (j.applied != null ? j.applied : '?')) }),
+            h('span', { class: 'tag', text: PDC.t('gui.import.skipped_n', { n: j.skipped != null ? j.skipped : '?' }, 'skipped: ' + (j.skipped != null ? j.skipped : '?')) }),
+            (j.refused ? h('span', { class: 'tag warn', text: PDC.t('gui.import.refused_n', { n: j.refused }, 'refused: ' + j.refused) }) : null),
+            h('span', { class: 'grow' })),
+          rollbackId ? h('div', { class: 'row small-text', style: 'margin-top:4px' },
+            h('span', { class: 'tag', text: PDC.t('gui.import.rollback_id', null, 'rollback id') }),
+            h('span', { class: 'mono', text: rollbackId })) : null));
+        const rbIn = out.querySelector('input');
+        if (rollbackId && rbIn) rbIn.value = rollbackId;
+      }, () => { setBusy(applyBtn, false, PDC.t('gui.import.apply_btn', null, 'Apply import\u2026')); PDC.toast(PDC.t('gui.import.server_fail', null, 'The GUI server did not answer.'), true); });
+    });
+  }
+  const rollbackIn = h('input', { type: 'text', class: 'grow mono', spellcheck: false, placeholder: PDC.t('gui.import.rollback_ph', null, 'rollback id (empty = latest snapshot)') });
+  const rollbackBtn = h('button', { class: 'ghost', text: PDC.t('gui.import.rollback_btn', null, 'Rollback'), onclick: () => {
+    setBusy(rollbackBtn, true);
+    PDC.api('/api/import/rollback', { rollback_id: rollbackIn.value.trim() }).then((j) => {
+      setBusy(rollbackBtn, false);
+      if (!j.ok) { PDC.toast(j.detail || PDC.t('gui.import.rollback_fail', null, 'Rollback failed.'), true); return; }
+      const restored = j.restored != null ? j.restored : (j.applied != null ? j.applied : '?');
+      const removed = j.removed != null ? j.removed : '?';
+      PDC.toast(PDC.t('gui.import.rollback_toast', { restored: restored, removed: removed }, 'Rollback done (restored ' + restored + ', removed ' + removed + ').'));
+      clear(out);
+      out.appendChild(h('div', { class: 'muted small-text', text: PDC.t('gui.import.rollback_done', { restored: restored, removed: removed }, 'Rollback complete: restored ' + restored + ' file(s), removed ' + removed + '.') }));
+    }, () => { setBusy(rollbackBtn, false); PDC.toast(PDC.t('gui.import.server_fail', null, 'The GUI server did not answer.'), true); });
+  } });
+  const body = h('div', {},
+    h('div', { class: 'row' }, pathIn, kindSel, previewBtn),
+    h('div', { class: 'row', style: 'margin-top:8px' },
+      h('label', { text: PDC.t('gui.import.on_conflict', null, 'On conflict') }), conflictSel,
+      h('span', { class: 'grow' }), applyBtn),
+    out,
+    h('div', { class: 'row', style: 'margin-top:10px;border-top:1px solid var(--border,#444);padding-top:8px' },
+      rollbackIn, rollbackBtn),
+    h('div', { class: 'muted small-text', style: 'margin-top:4px', text: PDC.t('gui.import.note', null, 'Preview never writes. Secrets and execution grants (allow_shell, allow_write, auto_route_allow_hosted\u2026) are refused on every path.') }));
+  PDC.modal(PDC.t('gui.import.dialog_title', null, 'Import with dry-run preview'), body,
+    [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
+  setTimeout(() => { pathIn.focus(); }, 30);
+}
+
+
 
 // ---- remote PWA pairing + CSRF rehydration ----------------------------------
 function rehydrateRemote() {
@@ -1341,6 +1794,9 @@ function openSkillsDialog() {
   body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, filter, newBtn));
   body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, task, h('button', { text: 'Preview matches', onclick: () => browser.previewMatches() })));
   body.appendChild(note); body.appendChild(pinBox); body.appendChild(list); body.appendChild(detail); body.appendChild(editor);
+  // WP-9904: the rationale-memory panel rides inside the Skills modal, under
+  // the skill library, with the same quiet, no-popup conventions.
+  body.appendChild(buildRecipesPanel());
   browser.paintPins();
   PDC.modal('Skills library & creator', body, [{ label: 'Close' }], { wide: true });
   PDC.api('/api/skills').then((j) => {
@@ -1467,6 +1923,9 @@ export {
   openRenameSymbolDialog,
   openResetDialog,
   openSkillsDialog,
+  openRecipesDialog,
+  openSensorsDialog,
+  openImportDialog,
   organizeProfiles,
   renameThread,
   restoreDialog,

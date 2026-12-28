@@ -859,6 +859,22 @@ def _project_check(q, body):
         passed, report = diagnostics.run(root, cfg)
         return 200, {"ok": True, "kind": kind, "passed": bool(passed),
                      "report": report, "findings": []}
+    if kind in ("sensors", "checks"):
+        from .. import checks as checks_mod
+        rows = checks_mod.detect_project_checks(root)
+        sensor_rows = [r for r in rows if r.get("kind") == "sensor"]
+        report_lines = []
+        for row in rows:
+            report_lines.append(
+                f"{row.get('name') or row.get('kind')}: {row.get('kind')} "
+                f"({row.get('command') or row.get('path') or ''})"
+                f"{'' if row.get('available', True) else ' [unavailable]'}")
+        return 200, {"ok": True, "kind": kind,
+                     "passed": all(bool(r.get("available", True))
+                                   for r in sensor_rows),
+                     "count": len(rows), "checks": rows,
+                     "sensors": sensor_rows,
+                     "report": "\n".join(report_lines)}
     if kind == "webcheck":
         files = body.get("files")
         found = webcheck.run(root, files=list(files)

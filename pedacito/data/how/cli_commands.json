@@ -6079,5 +6079,64 @@
       {"flag": "--json", "help": "print the JSON payload"}
     ],
     "common": false
+  },
+  {
+    "name": "recipes",
+    "usage": "pedacito recipes list|show ID|promote ...|verify ID|retire ID|suggest [--task TEXT] [--json]",
+    "summary": "Rationale-preserving project recipes: promote a verified fix into an inspectable, versioned recipe carrying problem -> fix -> verification rationale, model tier/version tag, prerequisites, scope, source_sha and rollback metadata. Active recipes are suggested quietly only when relevant; repo changes or model upgrades flag stale recipes and contradicted recipes retire. Stored under .pedacito/project-recipes/.",
+    "keywords": [
+      "recipes",
+      "project recipes",
+      "rationale",
+      "verified fix",
+      "rationale memory",
+      "stale",
+      "rollback"
+    ],
+    "examples": [
+      "pedacito recipes list --json",
+      "pedacito recipes promote --problem \"padlock contention\" --fix \"retry with lock\" --verification-rationale \"pytest passes\" --target-file src/worker.py",
+      "pedacito recipes retire my-recipe --reason \"no longer relevant\""
+    ],
+    "flags": [
+      {"flag": "list|show|promote|verify|retire|suggest", "help": "project recipe action"},
+      {"flag": "--problem / --fix / --verification-rationale TEXT", "help": "promote a verified fix with explicit rationale"},
+      {"flag": "--model-tier / --model-version TAG", "help": "model limitation the workaround compensated for"},
+      {"flag": "--scope / --target-file PATH", "help": "scope and files whose drift flags the recipe stale"},
+      {"flag": "--reason TEXT", "help": "retire reason"},
+      {"flag": "--task TEXT", "help": "suggest active recipes relevant to a task"},
+      {"flag": "--json", "help": "print the JSON payload"}
+    ],
+    "common": false
+  },
+  {
+    "name": "rules",
+    "usage": "pedacito rules list|promote-sensor RULE|sensors|run [SENSOR_ID] [--kind pytest|ruff|typecheck] [--scope PATH] [--dry-run] [--json]",
+    "summary": "Rule-to-sensor promotion: list recurring review/style/architecture rules from .pedacito/rules.md and AGENTS.md, promote one into a deterministic offline sensor (targeted pytest check, ruff rule or typecheck config) registered under .pedacito/sensors/, and run sensors fail-closed. AGENTS.md is kept concise and never rewritten unless --remove-from-source is passed.",
+    "keywords": [
+      "rules",
+      "sensors",
+      "promote sensor",
+      "rule to sensor",
+      "pytest sensor",
+      "ruff",
+      "typecheck",
+      "fail closed"
+    ],
+    "examples": [
+      "pedacito rules list --json",
+      "pedacito rules promote-sensor \"Never use bare except in src/*.py\" --kind pytest --scope src",
+      "pedacito rules sensors --json",
+      "pedacito rules run --json"
+    ],
+    "flags": [
+      {"flag": "list|promote-sensor|sensors|run", "help": "rule/sensor action"},
+      {"flag": "--kind pytest|ruff|typecheck", "help": "deterministic sensor kind"},
+      {"flag": "--scope PATH", "help": "one or more target paths"},
+      {"flag": "--dry-run", "help": "preview without writing"},
+      {"flag": "--remove-from-source", "help": "remove the rule from rules.md/AGENTS.md after promotion"},
+      {"flag": "--json", "help": "print the JSON payload"}
+    ],
+    "common": false
   }
 ]

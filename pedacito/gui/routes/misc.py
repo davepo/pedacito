@@ -612,3 +612,569 @@ def _benchmarks_cost_export(q, body=None):
         "content": content,
     }
 
+
+# --------------------------------------------------------------------------- #
+# WP-9904: Project recipes (rationale memory), deterministic sensors and the
+# safe importer API. The backend modules are owned by a parallel slice, so
+# every call below is defensive: a missing module or function answers with a
+# clear "unavailable" payload instead of a 500, and nothing here trusts a
+# caller-supplied path (the backend's own safe-path checks stay in charge).
+# --------------------------------------------------------------------------- #
+
+
+def _wp9904_module(name):
+    """`pedacito.<name>` or None when the backend slice has not landed yet."""
+    import importlib
+    try:
+        return importlib.import_module("pedacito." + name)
+    except Exception:
+        return None
+
+
+def _wp9904_fn(mod, name):
+    return getattr(mod, name, None) if mod is not None else None
+
+
+def _wp9904_root():
+    with STATE.lock:
+        root = STATE.root
+    return Path(root).expanduser() if root else None
+
+
+def _wp9904_cfg():
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is not None:
+        return cfg
+    try:
+        return STATE.global_config()
+    except Exception:
+        return None
+
+
+def _wp9904_unavailable(what):
+    return 200, {
+        "ok": False,
+        "available": False,
+        "detail": f"{what} is not available in this build yet "
+                  "(the backend module is missing).",
+    }
+
+
+def _wp9904_json_safe(value, depth=0):
+    """Best-effort JSON-safe copy: Paths to strings, tuples/sets to lists,
+    dataclass-ish objects to dicts. Anything exotic degrades to `str()`."""
+    if depth > 6:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    try:
+        import dataclasses
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            value = dataclasses.asdict(value)
+        else:
+            asdict = getattr(value, "as_dict", None)
+            if callable(asdict):
+                value = asdict()
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                return [_wp9904_json_safe(v, depth + 1) for v in value]
+            elif isinstance(value, dict):
+                return {str(k): _wp9904_json_safe(v, depth + 1)
+                        for k, v in value.items()}
+    except Exception:
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _wp9904_json_safe(v, depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_wp9904_json_safe(v, depth + 1) for v in value]
+    return str(value)
+
+
+def _wp9904_call(fn, *args, **kwargs):
+    """Call a backend function, dropping keyword arguments its signature does
+    not accept (the parallel backend slice may lag this API surface)."""
+    if fn is None:
+        return None
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    kwargs = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **kwargs)
+
+
+def _wp9904_str_list(raw):
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        return [str(p).strip() for p in raw if str(p).strip()]
+    return []
+
+
+def _wp9904_recipe_error_status(exc):
+    """404 for unknown ids, 400 for everything else the backend refused."""
+    name = type(exc).__name__.lower()
+    text = str(exc or "").lower()
+    if "not found" in text or "unknown" in text or "notfound" in name:
+        return 404
+    return 400
+
+
+@get("/api/recipes")
+def _recipes_get(q, body=None):
+    """Project recipes (rationale memory): every stored problem->fix recipe,
+    a status summary and, with `?task=`, the quiet suggestions for that task."""
+    task = ""
+    if isinstance(q, dict):
+        task = (q.get("task") or [""])[0] or ""
+    task = str(task or "").strip()
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: project recipes live "
+                               "inside the project's .pedacito state."}
+    mod = _wp9904_module("evidence_recipes")
+    list_fn = _wp9904_fn(mod, "list_project_recipes")
+    if list_fn is None:
+        return _wp9904_unavailable("Project recipes")
+    cfg = _wp9904_cfg()
+    try:
+        try:
+            rows = list_fn(root, cfg=cfg)
+        except TypeError:
+            rows = list_fn(root)
+    except Exception as exc:
+        return _wp9904_recipe_error_status(exc), {
+            "ok": False, "detail": str(exc)}
+    recipes = _wp9904_json_safe(rows)
+    summary = {"total": len(recipes)}
+    for row in recipes:
+        status = str((row or {}).get("status") or "active").lower()
+        summary[status] = summary.get(status, 0) + 1
+    out = {"ok": True, "recipes": recipes, "summary": summary}
+    if task:
+        skills_mod = _wp9904_module("skills")
+        suggest_fn = _wp9904_fn(skills_mod, "project_recipe_suggestions")
+        if suggest_fn is not None:
+            try:
+                try:
+                    sugg = suggest_fn(root, task, cfg=cfg)
+                except TypeError:
+                    sugg = suggest_fn(root, task)
+                if sugg:
+                    out["suggestions"] = _wp9904_json_safe(sugg)
+            except Exception:
+                pass  # suggestions are a quiet extra; never fail the list
+    return 200, out
+
+
+@post("/api/recipes")
+def _recipes_post(q, body):
+    """Mutate project recipes: {action: promote|verify|retire|contradict|use}.
+
+    promote needs problem/fix/verification_rationale; verify/retire/contradict
+    need recipe_id (retire takes a reason); use resolves one recipe, or, with
+    `task`, the recipes selected for that task."""
+    body = body if isinstance(body, dict) else {}
+    action = str(body.get("action") or "").strip().lower()
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: project recipes live "
+                               "inside the project's .pedacito state."}
+    mod = _wp9904_module("evidence_recipes")
+    if mod is None:
+        return _wp9904_unavailable("Project recipes")
+    recipe_id = str(body.get("recipe_id") or body.get("id") or "").strip()
+    cfg = _wp9904_cfg()
+
+    if action == "promote":
+        problem = str(body.get("problem") or "").strip()
+        fix = str(body.get("fix") or "").strip()
+        rationale = str(body.get("verification_rationale")
+                        or body.get("rationale") or "").strip()
+        missing = [label for label, val in
+                   (("problem", problem), ("fix", fix),
+                    ("verification_rationale", rationale)) if not val]
+        if missing:
+            return 400, {"ok": False,
+                         "detail": "Missing required field(s): "
+                                   + ", ".join(missing)}
+        fn = _wp9904_fn(mod, "promote_project_recipe")
+        if fn is None:
+            return _wp9904_unavailable("Recipe promotion")
+        kwargs = {
+            "problem": problem,
+            "fix": fix,
+            "verification_rationale": rationale,
+            "model_tier": str(body.get("model_tier") or "").strip(),
+            "model_version": str(body.get("model_version") or "").strip(),
+            "prerequisites": _wp9904_str_list(body.get("prerequisites")),
+            "scope": _wp9904_str_list(body.get("scope")),
+            "source_sha": str(body.get("source_sha") or "").strip(),
+            "rollback_ref": str(body.get("rollback_ref") or "").strip(),
+            "target_files": _wp9904_str_list(body.get("target_files")),
+        }
+        if recipe_id:
+            kwargs["recipe_id"] = recipe_id
+        try:
+            result = _wp9904_call(fn, root, **kwargs)
+        except Exception as exc:
+            return _wp9904_recipe_error_status(exc), {
+                "ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "action": "promote",
+                     "recipe": _wp9904_json_safe(result)}
+
+    if action == "verify":
+        if not recipe_id:
+            return 400, {"ok": False, "detail": "recipe_id is required."}
+        fn = _wp9904_fn(mod, "verify_project_recipe")
+        if fn is None:
+            return _wp9904_unavailable("Recipe verification")
+        try:
+            try:
+                result = fn(root, recipe_id, cfg=cfg)
+            except TypeError:
+                result = fn(root, recipe_id)
+        except Exception as exc:
+            return _wp9904_recipe_error_status(exc), {
+                "ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "action": "verify", "recipe_id": recipe_id,
+                     "recipe": _wp9904_json_safe(result)}
+
+    if action in ("retire", "contradict"):
+        if not recipe_id:
+            return 400, {"ok": False, "detail": "recipe_id is required."}
+        reason = str(body.get("reason") or "").strip()
+        if not reason:
+            return 400, {"ok": False,
+                         "detail": "A reason is required to retire a recipe."}
+        fn = _wp9904_fn(mod, "contradict_project_recipe")
+        if fn is None:
+            return _wp9904_unavailable("Recipe retirement")
+        try:
+            try:
+                result = fn(root, recipe_id, reason=reason, cfg=cfg)
+            except TypeError:
+                result = fn(root, recipe_id, reason=reason)
+        except Exception as exc:
+            return _wp9904_recipe_error_status(exc), {
+                "ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "action": action, "recipe_id": recipe_id,
+                     "recipe": _wp9904_json_safe(result)}
+
+    if action == "use":
+        fn = _wp9904_fn(mod, "get_project_recipe")
+        select_fn = _wp9904_fn(mod, "select_project_recipes")
+        task = str(body.get("task") or "").strip()
+        if task and select_fn is not None:
+            try:
+                try:
+                    result = select_fn(root, task, cfg=cfg)
+                except TypeError:
+                    result = select_fn(root, task)
+                return 200, {"ok": True, "action": "use", "task": task,
+                             "recipes": _wp9904_json_safe(result)}
+            except Exception as exc:
+                return _wp9904_recipe_error_status(exc), {
+                    "ok": False, "detail": str(exc)}
+        if not recipe_id:
+            return 400, {"ok": False,
+                         "detail": "Provide recipe_id or task to use a "
+                                   "recipe."}
+        if fn is None:
+            return _wp9904_unavailable("Project recipes")
+        try:
+            try:
+                result = fn(root, recipe_id, cfg=cfg)
+            except TypeError:
+                result = fn(root, recipe_id)
+        except Exception as exc:
+            return _wp9904_recipe_error_status(exc), {
+                "ok": False, "detail": str(exc)}
+        if result is None:
+            return 404, {"ok": False,
+                         "detail": f"unknown project recipe: {recipe_id}"}
+        return 200, {"ok": True, "action": "use", "recipe_id": recipe_id,
+                     "recipe": _wp9904_json_safe(result)}
+
+    return 400, {"ok": False,
+                 "detail": "action must be one of promote, verify, retire, "
+                           "contradict or use."}
+
+
+@get("/api/rules/sensor-candidates")
+def _sensor_candidates_get(q, body=None):
+    """Rules that look mechanically checkable, as sensor-promotion candidates."""
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: sensor candidates are "
+                               "read from the project's rules."}
+    mod = _wp9904_module("sensor_promotion")
+    fn = _wp9904_fn(mod, "list_rule_candidates")
+    if fn is None:
+        return _wp9904_unavailable("Sensor candidates")
+    try:
+        candidates = fn(root)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    candidates = _wp9904_json_safe(candidates)
+    out = {"ok": True, "candidates": candidates}
+    brevity_fn = _wp9904_fn(mod, "agents_brevity")
+    if brevity_fn is not None:
+        try:
+            info = _wp9904_json_safe(brevity_fn(root))
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            out["agents_md"] = info
+            out["agents_brevity"] = int(info.get("chars") or 0)
+    if "agents_brevity" not in out:
+        for row in candidates:
+            if isinstance(row, dict) and "agents_brevity" in row:
+                out["agents_brevity"] = row.get("agents_brevity")
+                break
+    return 200, out
+
+
+@post("/api/rules/promote-sensor")
+def _promote_sensor_post(q, body):
+    """Promote one rule to a deterministic sensor: {rule|rule_id, kind, ...}."""
+    body = body if isinstance(body, dict) else {}
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: sensors live inside "
+                               "the project's .pedacito state."}
+    kind = str(body.get("kind") or "pytest").strip().lower()
+    if kind not in ("pytest", "ruff", "typecheck"):
+        return 400, {"ok": False,
+                     "detail": "kind must be one of pytest, ruff, typecheck."}
+    rule = body.get("rule")
+    rule_id = str(body.get("rule_id") or "").strip()
+    if not rule and not rule_id:
+        return 400, {"ok": False,
+                     "detail": "Provide the rule text or a rule_id."}
+    mod = _wp9904_module("sensor_promotion")
+    fn = _wp9904_fn(mod, "promote_rule_to_sensor")
+    if fn is None:
+        return _wp9904_unavailable("Sensor promotion")
+    kwargs = {
+        "rule": rule,
+        "kind": kind,
+        "rule_id": rule_id or None,
+        "command": str(body.get("command") or "").strip() or None,
+        "scope": _wp9904_str_list(body.get("scope")) or None,
+        "dry_run": bool(body.get("dry_run")),
+        "remove_from_source": bool(body.get("remove_from_source")),
+    }
+    try:
+        result = _wp9904_call(fn, root, **kwargs)
+    except Exception as exc:
+        return _wp9904_recipe_error_status(exc), {
+            "ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "kind": kind,
+                 "sensor": _wp9904_json_safe(result)}
+
+
+@get("/api/sensors")
+def _sensors_get(q, body=None):
+    """The project's deterministic sensor registry."""
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: sensors live inside "
+                               "the project's .pedacito state."}
+    mod = _wp9904_module("sensor_promotion")
+    fn = _wp9904_fn(mod, "list_sensors")
+    if fn is None:
+        return _wp9904_unavailable("Sensors")
+    try:
+        sensors = fn(root)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "sensors": _wp9904_json_safe(sensors)}
+
+
+@post("/api/sensors/run")
+def _sensors_run_post(q, body):
+    """Run one sensor ({id}) or every sensor; the report is fail-closed."""
+    body = body if isinstance(body, dict) else {}
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: sensors live inside "
+                               "the project's .pedacito state."}
+    mod = _wp9904_module("sensor_promotion")
+    sensor_id = str(body.get("id") or body.get("sensor_id") or "").strip()
+    if sensor_id:
+        fn = _wp9904_fn(mod, "run_sensor")
+        if fn is None:
+            return _wp9904_unavailable("Sensor runs")
+        try:
+            result = fn(root, sensor_id)
+        except Exception as exc:
+            return _wp9904_recipe_error_status(exc), {
+                "ok": False, "detail": str(exc)}
+        return 200, {"ok": True, "report": _wp9904_json_safe(result)}
+    fn = _wp9904_fn(mod, "run_sensors")
+    if fn is None:
+        return _wp9904_unavailable("Sensor runs")
+    only = _wp9904_str_list(body.get("only")) or None
+    try:
+        try:
+            result = fn(root, only=only)
+        except TypeError:
+            result = fn(root)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "report": _wp9904_json_safe(result)}
+
+
+@get("/api/import/preview")
+def _import_preview_get(q, body=None):
+    """Dry-run import preview for `?path=`; reads only, never writes."""
+    path = ""
+    if isinstance(q, dict):
+        path = (q.get("path") or [""])[0] or ""
+    return _import_preview_impl(str(path or "").strip(), None, "auto")
+
+
+@post("/api/import/preview")
+def _import_preview_post(q, body):
+    """Dry-run import preview for {path, kind?, text?}; never writes."""
+    body = body if isinstance(body, dict) else {}
+    kind = str(body.get("kind") or "auto").strip().lower() or "auto"
+    path = str(body.get("path") or "").strip()
+    text = body.get("text")
+    if text is not None and not isinstance(text, str):
+        text = None
+    return _import_preview_impl(path, text, kind)
+
+
+def _import_preview_impl(path, text, kind):
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: imports land inside "
+                               "the open project."}
+    if not path and not text:
+        return 400, {"ok": False,
+                     "detail": "Provide a path (or raw text) to preview."}
+    mod = _wp9904_module("importers")
+    fn = _wp9904_fn(mod, "preview_import")
+    if fn is None:
+        return _wp9904_unavailable("Import preview")
+    try:
+        try:
+            preview = fn(root, text if text else path, kind=kind)
+        except TypeError:
+            preview = fn(root, text if text else path)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    out = _wp9904_json_safe(preview)
+    if isinstance(out, dict):
+        out["ok"] = bool(out.get("ok", True))
+        out.setdefault("dry_run", True)
+    return 200, out
+
+
+@post("/api/import/apply")
+def _import_apply_post(q, body):
+    """Apply a previewed import: {path, kind?, on_conflict?, preview?}.
+
+    The backend's own preview (passed back as `preview` when the client has
+    one) or a fresh dry-run gates every write; refused secrets and execution
+    grants are never imported."""
+    body = body if isinstance(body, dict) else {}
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: imports land inside "
+                               "the open project."}
+    kind = str(body.get("kind") or "auto").strip().lower() or "auto"
+    on_conflict = str(body.get("on_conflict") or "skip").strip().lower()
+    if on_conflict not in ("skip", "overwrite"):
+        return 400, {"ok": False,
+                     "detail": "on_conflict must be skip or overwrite."}
+    mod = _wp9904_module("importers")
+    fn = _wp9904_fn(mod, "apply_import")
+    if fn is None:
+        return _wp9904_unavailable("Import apply")
+    target = body.get("preview")
+    if not isinstance(target, (dict, str)) or not target:
+        target = str(body.get("path") or "").strip()
+    if not target:
+        return 400, {"ok": False,
+                     "detail": "Provide the previewed path (or preview "
+                               "object) to apply."}
+    try:
+        try:
+            result = fn(root, target, kind=kind, on_conflict=on_conflict)
+        except TypeError:
+            result = fn(root, target)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    out = _wp9904_json_safe(result)
+    if isinstance(out, dict):
+        out["ok"] = bool(out.get("ok", True))
+    return 200, out
+
+
+@post("/api/import/rollback")
+def _import_rollback_post(q, body):
+    """Undo a previous apply: {rollback_id?} (latest snapshot when omitted)."""
+    body = body if isinstance(body, dict) else {}
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: import snapshots live "
+                               "inside the project."}
+    mod = _wp9904_module("importers")
+    fn = _wp9904_fn(mod, "rollback_import")
+    if fn is None:
+        return _wp9904_unavailable("Import rollback")
+    rollback_id = str(body.get("rollback_id") or "").strip() or None
+    try:
+        result = fn(root, rollback_id)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    out = _wp9904_json_safe(result)
+    if isinstance(out, dict):
+        out["ok"] = bool(out.get("ok", True))
+    return 200, out
+
+
+@get("/api/import/rollbacks")
+def _import_rollbacks_get(q, body=None):
+    """Import snapshots kept by the backend, newest first (best effort)."""
+    root = _wp9904_root()
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first: import snapshots live "
+                               "inside the project."}
+    mod = _wp9904_module("importers")
+    fn = None
+    for name in ("list_rollbacks", "list_snapshots", "rollback_list"):
+        fn = _wp9904_fn(mod, name)
+        if fn is not None:
+            break
+    if fn is None:
+        return 200, {"ok": True, "rollbacks": [],
+                     "detail": "Snapshot listing is not available in this "
+                               "build yet."}
+    try:
+        rollbacks = fn(root)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {"ok": True, "rollbacks": _wp9904_json_safe(rollbacks)}
+

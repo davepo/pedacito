@@ -66,7 +66,9 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   "/autopsy", "/debug-report",
                   # WP-9902: unified project inbox (summary cards, lazy detail,
                   # locate/revise/resume, supervision observe/promote, compare).
-                  "/inbox"):
+                  "/inbox",
+                  # WP-9904: rationale recipes, rule->sensor promotion, import.
+                  "/recipes", "/import"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -436,6 +438,22 @@ Pedacito TUI commands
                             a file path or indexed symbol (Class.method)
   /rules [list|set TEXT|clear]
                             show or edit persistent .pedacito/rules.md
+  /rules promote-sensor RULE [--kind pytest|ruff|typecheck] [--dry-run]
+                            promote one mechanical rule to a deterministic,
+                            fail-closed sensor that runs outside the model
+  /recipes [list|show ID|verify ID|retire ID REASON]
+                            project recipes (rationale memory): the problem,
+                            fix and verification rationale behind each stored
+                            repair; stale/retired ones are shown quietly
+  /recipes promote problem=... fix=... verification=... [model_tier=...|
+        model_version=...|prerequisites=a,b|scope=a,b|source_sha=...|
+        rollback_ref=...|target_files=a,b]
+                            promote a verified fix into the recipe memory
+  /import --dry-run PATH | --apply PATH | --rollback [ID]
+                            import Claude/Cursor/MCP settings with a mandatory
+                            dry-run preview; refused secrets (masked) and
+                            execution grants are never imported; apply asks
+                            first and prints the rollback id
   /security                 scan and show unacknowledged secrets / .env files
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
@@ -699,6 +717,21 @@ Comandos de Pedacito TUI
   /campaign takeover ID WP  pausar y tomar el WP (Task/Diff), luego reanudar
   /pin [list|add|remove|clear] fijar archivos o símbolos al contexto
   /rules [list|set|clear]   ver o editar .pedacito/rules.md
+  /rules promote-sensor REGLA [--kind pytest|ruff|typecheck] [--dry-run]
+                            promueve una regla mecánica a un sensor
+                            determinista a prueba de fallos (fuera del modelo)
+  /recipes [list|show ID|verify ID|retire ID MOTIVO]
+                            recetas del proyecto (memoria de razonamiento):
+                            problema, arreglo y justificación de verificación;
+                            las obsoletas/retiradas se muestran sin avisos
+  /recipes promote problem=... fix=... verification=... [model_tier=...|
+        scope=a,b|source_sha=...|rollback_ref=...]
+                            promueve un arreglo verificado a la memoria
+  /import --dry-run RUTA | --apply RUTA | --rollback [ID]
+                            importa ajustes de Claude/Cursor/MCP con vista
+                            previa obligatoria; los secretos rechazados
+                            (enmascarados) y los permisos de ejecución nunca
+                            se importan; apply pide confirmación antes
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
   /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
   /debug-report [json|recheck]  informe local redactado de errores
@@ -4901,6 +4934,12 @@ class CommandsMixin:
         if cmd == "rules":
             self._rules(arg)
             return
+        if cmd == "recipes":
+            self._recipes_command(arg)
+            return
+        if cmd == "import":
+            self._import_command(arg)
+            return
         if cmd in ("consolidate", "compact"):
             self._consolidate()
             return
@@ -8012,7 +8051,502 @@ class CommandsMixin:
         if action == "path" and path is not None:
             self._append(str(path), "system")
             return
-        self._append("Usage: /rules [list|set TEXT|clear]", "error")
+        if action in ("promote-sensor", "promote_sensor", "sensor"):
+            self._rules_promote_sensor(rest)
+            return
+        self._append("Usage: /rules [list|set TEXT|clear|promote-sensor RULE "
+                     "[--kind pytest|ruff|typecheck] [--dry-run]]", "error")
+
+    # --- WP-9904 helpers: defensive backend access ---------------------------
+    @staticmethod
+    def _wp9904_module(name: str):
+        """`pedacito.<name>` or None: the backend slices may land after the
+        TUI, so every command degrades to a clear line instead of a crash."""
+        try:
+            import importlib
+            return importlib.import_module("pedacito." + name)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _wp9904_fn(mod, name: str):
+        return getattr(mod, name, None) if mod is not None else None
+
+    @staticmethod
+    def _wp9904_call(fn, *args, **kwargs):
+        """Call a backend function, dropping kwargs its signature rejects."""
+        if fn is None:
+            return None
+        import inspect
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return fn(*args, **kwargs)
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values()):
+            return fn(*args, **kwargs)
+        return fn(*args, **{k: v for k, v in kwargs.items() if k in params})
+
+    def _rules_promote_sensor(self, arg: str) -> None:
+        """`/rules promote-sensor RULE [--kind KIND] [--dry-run] [--remove]`.
+
+        Promotes one mechanical rule to a deterministic sensor that runs
+        outside the model (fail-closed: a missing tool counts as a failure).
+        """
+        mod = self._wp9904_module("sensor_promotion")
+        fn = self._wp9904_fn(mod, "promote_rule_to_sensor")
+        if fn is None:
+            self._append("rules promote-sensor: the sensor backend is not "
+                         "available in this build yet.", "error")
+            return
+        tokens = arg.split()
+        rule_words, kind, dry_run, remove_from_source = [], "pytest", False, False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            low = tok.lower()
+            if low in ("--kind", "-k") and i + 1 < len(tokens):
+                kind = tokens[i + 1].strip().lower()
+                i += 2
+                continue
+            if low.startswith("--kind="):
+                kind = low.split("=", 1)[1]
+                i += 1
+                continue
+            if low in ("--dry-run", "--dryrun", "--dry"):
+                dry_run = True
+                i += 1
+                continue
+            if low in ("--remove", "--remove-from-source"):
+                remove_from_source = True
+                i += 1
+                continue
+            rule_words.append(tok)
+            i += 1
+        if kind not in ("pytest", "ruff", "typecheck"):
+            self._append("rules promote-sensor: --kind must be pytest, ruff "
+                         "or typecheck.", "error")
+            return
+        rule = " ".join(rule_words).strip().strip("\"'")
+        if not rule:
+            self._append("Usage: /rules promote-sensor RULE [--kind "
+                         "pytest|ruff|typecheck] [--dry-run]", "error")
+            return
+        try:
+            result = self._wp9904_call(
+                fn, self.root, rule=rule, kind=kind, dry_run=dry_run,
+                remove_from_source=remove_from_source)
+        except Exception as exc:
+            self._append(f"rules promote-sensor: {exc}", "error")
+            return
+        if dry_run:
+            self._append("Dry run: nothing was written. Drop --dry-run to "
+                         "promote for real.", "system")
+        else:
+            self._append("Rule promoted to a deterministic sensor "
+                         f"(kind={kind}); it runs outside the model and is "
+                         "fail-closed.", "system")
+        text = self._wp9904_describe(result)
+        if text:
+            self._append(text, "system")
+
+    @staticmethod
+    def _wp9904_describe(result) -> str:
+        """A short, safe text view of a backend result dict/object."""
+        if result is None:
+            return ""
+        data = result
+        if not isinstance(data, dict):
+            asdict = getattr(result, "as_dict", None) or getattr(
+                result, "to_dict", None)
+            if callable(asdict):
+                try:
+                    data = asdict()
+                except Exception:
+                    data = {}
+            else:
+                return _untrusted_text(str(result))[:2000]
+        keys = ("id", "sensor_id", "name", "kind", "command", "status",
+                "passed", "ok", "reason", "detail", "rollback_id", "applied",
+                "skipped", "refused", "restored", "removed", "dry_run",
+                "recipe_id", "version")
+        parts = []
+        for key in keys:
+            if key in data and data[key] not in (None, ""):
+                parts.append(f"{key}={data[key]}")
+        return _untrusted_text("  " + " ".join(str(p) for p in parts))[:2000]
+
+    def _recipes_list(self) -> None:
+        mod = self._wp9904_module("evidence_recipes")
+        fn = self._wp9904_fn(mod, "list_project_recipes")
+        if fn is None:
+            self._append("recipes: the project-recipe backend is not "
+                         "available in this build yet.", "error")
+            return
+        try:
+            try:
+                rows = self._wp9904_call(fn, self.root, cfg=self.cfg)
+            except TypeError:
+                rows = fn(self.root)
+        except Exception as exc:
+            self._append(f"recipes: {exc}", "error")
+            return
+        if not rows:
+            self._append("No project recipes yet. Promote a verified fix "
+                         "with `/recipes promote problem=... fix=... "
+                         "verification=...`.", "system")
+            return
+        for row in rows:
+            data = row if isinstance(row, dict) else {}
+            rid = str(data.get("id") or data.get("recipe_id")
+                      or data.get("name") or "?")
+            status = str(data.get("status") or "active").lower()
+            badge = {"stale": "stale",
+                     "retired": "retired",
+                     "contradicted": "retired"}.get(status, "active")
+            problem = _untrusted_text(str(data.get("problem") or ""))[:120]
+            self._append(f"{rid}  [{badge}]  v{data.get('version', '?')}  "
+                         f"{problem}", "system")
+        self._append("`/recipes show ID` for the full problem/fix/rationale.",
+                     "system")
+
+    def _recipes_show(self, recipe_id: str) -> None:
+        mod = self._wp9904_module("evidence_recipes")
+        fn = self._wp9904_fn(mod, "get_project_recipe")
+        if fn is None:
+            self._append("recipes: the project-recipe backend is not "
+                         "available in this build yet.", "error")
+            return
+        try:
+            try:
+                recipe = self._wp9904_call(fn, self.root, recipe_id,
+                                           cfg=self.cfg)
+            except TypeError:
+                recipe = fn(self.root, recipe_id)
+        except Exception as exc:
+            self._append(f"recipes show: {exc}", "error")
+            return
+        self._append(self._wp9904_describe(recipe) or "(empty recipe)",
+                     "system")
+        data = recipe if isinstance(recipe, dict) else {}
+        for key, label in (("problem", "problem"), ("fix", "fix"),
+                           ("verification_rationale", "verification"),
+                           ("prerequisites", "prerequisites"),
+                           ("scope", "scope"), ("source_sha", "source_sha"),
+                           ("rollback_ref", "rollback_ref")):
+            value = data.get(key)
+            if value in (None, "", [], ()):
+                continue
+            text = _untrusted_text(str(value))
+            self._append(f"{label}: {text}", "system")
+
+    def _recipes_command(self, arg: str) -> None:
+        """`/recipes [list|show ID|verify ID|retire ID REASON|promote ...]`."""
+        words = arg.split(None, 1)
+        action = words[0].lower() if words else "list"
+        rest = words[1].strip() if len(words) > 1 else ""
+        mod = self._wp9904_module("evidence_recipes")
+        if action == "list":
+            self._recipes_list()
+            return
+        if action == "show":
+            if not rest:
+                self._append("Usage: /recipes show <ID>", "error")
+                return
+            self._recipes_show(rest.split()[0])
+            return
+        if action == "verify":
+            recipe_id = rest.split()[0] if rest else ""
+            if not recipe_id:
+                self._append("Usage: /recipes verify <ID>", "error")
+                return
+            fn = self._wp9904_fn(mod, "verify_project_recipe")
+            if fn is None:
+                self._append("recipes: the project-recipe backend is not "
+                             "available in this build yet.", "error")
+                return
+            try:
+                try:
+                    result = self._wp9904_call(fn, self.root, recipe_id,
+                                               cfg=self.cfg)
+                except TypeError:
+                    result = fn(self.root, recipe_id)
+            except Exception as exc:
+                self._append(f"recipes verify: {exc}", "error")
+                return
+            self._append(f"Recipe {recipe_id} re-verified.", "system")
+            text = self._wp9904_describe(result)
+            if text:
+                self._append(text, "system")
+            return
+        if action in ("retire", "contradict"):
+            parts = rest.split(None, 1)
+            recipe_id = parts[0] if parts else ""
+            reason = parts[1].strip() if len(parts) > 1 else ""
+            if not recipe_id or not reason:
+                self._append("Usage: /recipes retire <ID> <REASON>", "error")
+                return
+            fn = self._wp9904_fn(mod, "contradict_project_recipe")
+            if fn is None:
+                self._append("recipes: the project-recipe backend is not "
+                             "available in this build yet.", "error")
+                return
+            try:
+                try:
+                    result = self._wp9904_call(fn, self.root, recipe_id,
+                                               reason=reason, cfg=self.cfg)
+                except TypeError:
+                    result = fn(self.root, recipe_id, reason=reason)
+            except Exception as exc:
+                self._append(f"recipes retire: {exc}", "error")
+                return
+            self._append(f"Recipe {recipe_id} retired "
+                         f"(contradiction recorded): {reason}", "system")
+            text = self._wp9904_describe(result)
+            if text:
+                self._append(text, "system")
+            return
+        if action == "promote":
+            self._recipes_promote(rest)
+            return
+        self._append("Usage: /recipes [list|show ID|verify ID|retire ID "
+                     "REASON|promote KEY=VALUE...]", "error")
+
+    def _recipes_promote(self, arg: str) -> None:
+        """`/recipes promote problem=... fix=... verification=... [k=v ...]`.
+
+        Optional keys: verification_rationale (alias of verification),
+        model_tier, model_version, prerequisites (comma list), scope (comma
+        list), source_sha, rollback_ref, recipe_id, target_files (comma list).
+        Three bare positional values also work: problem, fix, rationale."""
+        mod = self._wp9904_module("evidence_recipes")
+        fn = self._wp9904_fn(mod, "promote_project_recipe")
+        if fn is None:
+            self._append("recipes: the project-recipe backend is not "
+                         "available in this build yet.", "error")
+            return
+        values: dict[str, str] = {}
+        positional: list[str] = []
+        for token in shlex.split(arg) if arg else []:
+            if "=" in token and token[:token.index("=")].strip().isidentifier():
+                key, _, value = token.partition("=")
+                values[key.strip().lower()] = value.strip().strip("\"'")
+            else:
+                positional.append(token)
+        if positional and not values:
+            while len(positional) < 3:
+                positional.append("")
+            values = {"problem": positional[0], "fix": positional[1],
+                      "verification": positional[2]}
+        problem = values.get("problem", "")
+        fix = values.get("fix", "")
+        rationale = (values.get("verification")
+                     or values.get("verification_rationale") or "")
+        missing = [name for name, value in
+                   (("problem", problem), ("fix", fix),
+                    ("verification", rationale)) if not value]
+        if missing:
+            self._append(
+                "recipes promote: missing " + ", ".join(missing) + ". Use "
+                "key=value pairs, e.g. /recipes promote problem=\"tests "
+                "flake on retry\" fix=\"seed the tmp dir\" "
+                "verification=\"suite passes 10/10 twice\" "
+                "[model_tier=small scope=tests]", "error")
+            return
+
+        def split_list(raw: str) -> list[str]:
+            return [p.strip() for p in raw.replace(";", ",").split(",")
+                    if p.strip()]
+
+        kwargs = {
+            "problem": problem,
+            "fix": fix,
+            "verification_rationale": rationale,
+            "model_tier": values.get("model_tier", ""),
+            "model_version": values.get("model_version", ""),
+            "prerequisites": split_list(values.get("prerequisites", "")),
+            "scope": split_list(values.get("scope", "")),
+            "source_sha": values.get("source_sha", ""),
+            "rollback_ref": values.get("rollback_ref", ""),
+            "target_files": split_list(values.get("target_files",
+                                                  values.get("files", ""))),
+        }
+        if values.get("recipe_id"):
+            kwargs["recipe_id"] = values["recipe_id"]
+        try:
+            result = self._wp9904_call(fn, self.root, **kwargs)
+        except Exception as exc:
+            self._append(f"recipes promote: {exc}", "error")
+            return
+        self._append("Recipe promoted to the project's rationale memory.",
+                     "system")
+        text = self._wp9904_describe(result)
+        if text:
+            self._append(text, "system")
+
+    def _import_command(self, arg: str) -> None:
+        """`/import --dry-run PATH | --apply PATH | --rollback [ID]`."""
+        words = arg.split()
+        action = ""
+        for tok in words:
+            low = tok.lower()
+            if low in ("--dry-run", "--dryrun", "--dry", "--preview"):
+                action = "preview"
+            elif low in ("--apply", "--doit"):
+                action = "apply"
+            elif low in ("--rollback", "--undo"):
+                action = "rollback"
+        rest = [t for t in words if not t.lower().startswith("--")]
+        path = rest[0] if rest else ""
+        mod = self._wp9904_module("importers")
+        if not action:
+            self._append(
+                "Usage: /import --dry-run PATH | --apply PATH | "
+                "--rollback [ID]", "error")
+            return
+        if action == "rollback":
+            fn = self._wp9904_fn(mod, "rollback_import")
+            if fn is None:
+                self._append("import: the import backend is not available "
+                             "in this build yet.", "error")
+                return
+            rollback_id = rest[0] if rest else None
+            if rollback_id and not self._confirm(
+                    f"Roll back import snapshot {rollback_id}? (y/N):"):
+                self._append("import rollback cancelled", "system")
+                return
+            try:
+                result = fn(self.root, rollback_id)
+            except Exception as exc:
+                self._append(f"import rollback: {exc}", "error")
+                return
+            self._append("Import rolled back.", "system")
+            text = self._wp9904_describe(result)
+            if text:
+                self._append(text, "system")
+            return
+        preview_fn = self._wp9904_fn(mod, "preview_import")
+        if preview_fn is None:
+            self._append("import: the import backend is not available in "
+                         "this build yet.", "error")
+            return
+        if not path:
+            self._append("Usage: /import --dry-run PATH (then --apply PATH "
+                         "after reviewing)", "error")
+            return
+        path = path.strip("\"'")
+        try:
+            try:
+                preview = self._wp9904_call(preview_fn, self.root, path,
+                                            kind="auto")
+            except TypeError:
+                preview = preview_fn(self.root, path)
+        except Exception as exc:
+            self._append(f"import: {exc}", "error")
+            return
+        items = self._wp9904_items(preview)
+        if not items:
+            self._append("Import preview: nothing importable found.", "system")
+            return
+        self._append(f"Import preview ({len(items)} item(s), dry-run: "
+                     "nothing was written):", "system")
+        for item in items[:20]:
+            self._append("  " + item, "system")
+        refused = self._wp9904_refusals(preview)
+        if refused:
+            for line in refused[:5]:
+                self._append(line, "error")
+            if len(refused) > 5:
+                self._append(f"  \u2026 and {len(refused) - 5} more refused "
+                             "entries.", "error")
+            self._append("Refused entries are never imported: secrets stay "
+                         "masked and execution grants (allow_shell, "
+                         "allow_write, auto_route_allow_hosted) are never "
+                         "carried across.", "system")
+        if action == "preview":
+            self._append("Dry run only. Review the list above, then run "
+                         "`/import --apply " + path + "` to write it.",
+                         "system")
+            return
+        fn = self._wp9904_fn(mod, "apply_import")
+        if fn is None:
+            self._append("import: the import backend is not available in "
+                         "this build yet.", "error")
+            return
+        if refused and not self._confirm(
+                "Some entries were refused (secrets/grants, never imported). "
+                "Apply the remaining items anyway? (y/N):"):
+            self._append("import apply cancelled", "system")
+            return
+        if not self._confirm(f"Apply import of {path} into this project now? "
+                             "(y/N):"):
+            self._append("import apply cancelled", "system")
+            return
+        try:
+            try:
+                result = self._wp9904_call(fn, self.root, path, kind="auto",
+                                           on_conflict="skip")
+            except TypeError:
+                result = fn(self.root, path)
+        except Exception as exc:
+            self._append(f"import apply: {exc}", "error")
+            return
+        self._append("Import applied. Roll it back with "
+                     "`/import --rollback`.", "system")
+        text = self._wp9904_describe(result)
+        if text:
+            self._append(text, "system")
+
+    @staticmethod
+    def _wp9904_items(preview) -> list[str]:
+        """Compact 'status source -> target' lines from a preview payload."""
+        if preview is None:
+            return []
+        data = preview
+        if not isinstance(data, dict):
+            asdict = getattr(preview, "as_dict", None) or getattr(
+                preview, "to_dict", None)
+            if callable(asdict):
+                try:
+                    data = asdict()
+                except Exception:
+                    data = {}
+        items = data.get("items") if isinstance(data, dict) else None
+        lines: list[str] = []
+        for item in items or []:
+            if isinstance(item, dict):
+                status = str(item.get("status") or item.get("action") or "?")
+                src = str(item.get("source") or item.get("source_path")
+                          or item.get("path") or "")
+                dst = str(item.get("target") or item.get("target_path") or "")
+                lines.append(_untrusted_text(f"{status}: {src} -> {dst}"))
+            else:
+                lines.append(_untrusted_text(str(item)))
+        return lines
+
+    @staticmethod
+    def _wp9904_refusals(preview) -> list[str]:
+        """Human lines for refused secrets / execution grants, if any."""
+        if not isinstance(preview, dict):
+            return []
+        lines: list[str] = []
+        for key, label in (("refused_secrets", "Refused secret (masked)"),
+                           ("refused_grants", "Refused execution grant")):
+            for entry in preview.get(key) or []:
+                if isinstance(entry, dict):
+                    name = str(entry.get("field") or entry.get("key")
+                               or entry.get("name") or entry.get("grant")
+                               or "?")
+                    where = str(entry.get("source") or entry.get("path")
+                                or "")
+                    extra = str(entry.get("preview") or entry.get("masked")
+                                or entry.get("reason")
+                                or entry.get("value") or "")
+                    lines.append(
+                        f"{label}: {name} {where} {extra}".rstrip())
+                else:
+                    lines.append(f"{label}: {entry}")
+        return [_untrusted_text(line) for line in lines]
 
     def _procs(self, arg: str) -> None:
         words = arg.split(None, 1)
