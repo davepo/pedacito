@@ -158,10 +158,12 @@ def _q_opt(query, key: str) -> str | None:
     """Return the raw first value for `key` when the parameter is present."""
     if not query or key not in query:
         return None
-    vals = query.get(key) or []
-    if not vals:
+    vals = query.get(key)
+    if vals is None:
         return ""
-    return str(vals[0])
+    if isinstance(vals, (list, tuple)):
+        return str(vals[0]) if vals else ""
+    return str(vals)
 
 
 def _truthy(value, default: bool = False) -> bool:
@@ -524,9 +526,17 @@ def _sessions_handoff(sid: str, body: dict):
     return 200, payload
 
 def _q1(query, key: str, default: str = "") -> str:
-    """First value of a `parse_qs` list parameter ('' when absent)."""
-    vals = (query or {}).get(key) or []
-    return str(vals[0]) if vals else default
+    """First value of a `parse_qs` list parameter ('' when absent).
+
+    Also accepts a plain scalar value so direct route invocations (tests and
+    embedded clients) behave the same as HTTP parse_qs dictionaries.
+    """
+    vals = (query or {}).get(key)
+    if vals is None:
+        return default
+    if isinstance(vals, (list, tuple)):
+        return str(vals[0]) if vals else default
+    return str(vals)
 
 def _sessions_search(query, body=None):
     """`GET /api/sessions/search`: FTS5 search over turn content + titles."""
@@ -1952,3 +1962,706 @@ def _session_consolidate(q, body):
     STATE.bus.publish("status")
     return 200, {"ok": True, **res, "status": STATE.status()}
 
+
+
+# ---------------------------------------------------------------------------
+# WP-9902 Part B: Unified Project Inbox, supervision, attempt comparison
+# ---------------------------------------------------------------------------
+def _inbox_review_queues():
+    """Live GUI review queues keyed by session id (best effort)."""
+    queues = {}
+    try:
+        ids = list(REGISTRY.list_ids())
+    except Exception:
+        ids = []
+    for sid in ids:
+        try:
+            target = REGISTRY.get(sid, create=False)
+        except Exception:
+            target = None
+        q = getattr(target, "review_queue", None) if target is not None else None
+        if q is not None:
+            queues[str(sid)] = q
+    try:
+        q = getattr(STATE, "review_queue", None)
+        sid = str(getattr(STATE, "session_id", "") or "active")
+        if q is not None and sid not in queues:
+            queues[sid] = q
+    except Exception:
+        pass
+    return queues
+
+
+def _inbox_require_root():
+    root = _project_root()
+    if root is None:
+        return None, (400, {"ok": False, "detail": "Open a project first."})
+    return root, None
+
+
+def _inbox_empty_payload():
+    from .. import inbox
+    return {
+        "ok": True,
+        "root": "",
+        "generated_at": time.time(),
+        "groups": [],
+        "hierarchy": {"group_by": "folder", "groups": [], "folders": []},
+        "categories": {cat: {"count": 0, "items": []} for cat in inbox.CATEGORIES},
+        "counts": {cat: 0 for cat in inbox.CATEGORIES},
+        "total": 0,
+        "summary": {"total": 0,
+                    "counts": {cat: 0 for cat in inbox.CATEGORIES},
+                    "blocked": 0, "approvals": 0, "active_agents": 0,
+                    "failed_requirements": 0},
+        "requirements": [],
+        "items": [],
+        "lazy": True,
+        "chain_of_recall": {"compact": True, "lazy": True,
+                            "detail_endpoint": "/api/inbox/detail"},
+        **{cat: [] for cat in inbox.CATEGORIES},
+        "side_effects": 0,
+    }
+
+
+@get("/api/inbox")
+def _inbox_get(q, body=None):
+    """`GET /api/inbox`: unified Project Inbox snapshot (compact, lazy)."""
+    from .. import inbox
+    root = _project_root()
+    if root is None:
+        return 200, _inbox_empty_payload()
+    folder = _q1(q, "folder", "").strip() or None
+    group_by = _q1(q, "group_by", "") or _q1(q, "group", "") or "folder"
+    include_archived = _truthy(_q1(q, "archived", "0"))
+    payload = inbox.snapshot(
+        root, folder=folder, group_by=group_by,
+        include_archived=include_archived,
+        live_sessions=_daemon_sessions(),
+        review_queues=_inbox_review_queues())
+    return 200, inbox.redact_payload(payload)
+
+
+@get("/api/inbox/detail")
+def _inbox_detail(q, body=None):
+    """`GET /api/inbox/detail`: explicit lazy full diff/log/event detail."""
+    from .. import inbox
+    root = _project_root()
+    if root is None:
+        return 200, {"ok": False, "loaded": False,
+                     "detail": "Open a project first."}
+    item_id = (_q1(q, "item_id", "") or _q1(q, "id", "")
+               or _q1(q, "item", "")).strip()
+    kind = _q1(q, "kind", "").strip()
+    session_id = _q1(q, "session_id", "") or _q1(q, "session", "")
+    review_id = _q1(q, "review_id", "") or _q1(q, "review", "")
+    requirement_id = (_q1(q, "requirement_id", "")
+                      or _q1(q, "requirement", "") or _q1(q, "clause", ""))
+    rel = _q1(q, "rel", "") or _q1(q, "file", "")
+    payload = inbox.detail(
+        root, item_id=item_id, kind=kind, session_id=session_id,
+        review_id=review_id, requirement_id=requirement_id, rel=rel,
+        live_sessions=_daemon_sessions(),
+        review_queues=_inbox_review_queues())
+    if not payload.get("ok"):
+        return 404, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "inbox item not found", 300)}
+    return 200, inbox.redact_payload(payload)
+
+
+@post("/api/inbox/requirement/locate")
+def _inbox_locate(q, body):
+    """`POST /api/inbox/requirement/locate`: locate a failed requirement."""
+    from .. import inbox
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    requirement_id = str(body.get("requirement_id") or body.get("requirement")
+                         or body.get("clause") or "").strip()
+    session_id = str(body.get("session_id") or body.get("session") or "").strip()
+    review_id = str(body.get("review_id") or body.get("review") or "").strip()
+    item_id = str(body.get("item_id") or body.get("id") or "").strip()
+    if not (requirement_id or session_id or review_id or item_id):
+        return 400, {"ok": False,
+                     "detail": "requirement_id, session_id, review_id or item_id is required"}
+    payload = inbox.locate(
+        root, requirement_id=requirement_id, session_id=session_id,
+        review_id=review_id, item_id=item_id,
+        live_sessions=_daemon_sessions(),
+        review_queues=_inbox_review_queues())
+    return 200, inbox.redact_payload(payload)
+
+
+@post("/api/inbox/hunk/revise")
+def _inbox_revise(q, body):
+    """`POST /api/inbox/hunk/revise`: revise one hunk of a staged review."""
+    from .. import inbox
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    review_id = str(body.get("review_id") or body.get("review") or "").strip()
+    if not review_id and str(body.get("id") or "").startswith("rev_"):
+        review_id = str(body.get("id"))
+    session_id = str(body.get("session_id") or body.get("session") or "").strip()
+    rel = str(body.get("rel") or body.get("file") or "").strip()
+    hunk_id = str(body.get("hunk_id") or "").strip()
+    raw_hunk = body.get("hunk_index", body.get("hunk"))
+    hunk_index = None
+    if isinstance(raw_hunk, int) and not isinstance(raw_hunk, bool):
+        hunk_index = raw_hunk
+    elif isinstance(raw_hunk, str) and raw_hunk.strip():
+        if raw_hunk.strip().isdigit():
+            hunk_index = int(raw_hunk.strip())
+        elif not hunk_id:
+            hunk_id = raw_hunk.strip()
+    replacement = body.get("replacement", body.get("text",
+                                                   body.get("after")))
+    if not review_id:
+        return 400, {"ok": False, "detail": "review_id is required"}
+    if replacement is None:
+        return 400, {"ok": False, "detail": "replacement text is required"}
+    base_revision = body.get("base_revision")
+    try:
+        base_revision = int(base_revision) if base_revision not in (None, "") else None
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "detail": "base_revision must be an integer"}
+    queues = _inbox_review_queues()
+    payload = inbox.revise_hunk(
+        root, review_id, session_id=session_id, hunk_id=hunk_id, rel=rel,
+        hunk_index=hunk_index, replacement=replacement,
+        base_revision=base_revision,
+        requirement_id=str(body.get("requirement_id") or ""),
+        reason=str(body.get("reason") or ""),
+        review_queues=queues,
+        queue=queues.get(session_id) if session_id else None)
+    if not payload.get("ok"):
+        code = 404 if payload.get("error_code") == "not_found" else 409
+        return code, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "revision failed", 500)}
+    return 200, inbox.redact_payload(payload)
+
+
+@post("/api/inbox/resume")
+def _inbox_resume(q, body):
+    """`POST /api/inbox/resume`: re-arm/return a resume descriptor (0 side effects)."""
+    from .. import inbox
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    payload = inbox.resume(
+        root,
+        session_id=str(body.get("session_id") or body.get("session") or "").strip(),
+        requirement_id=str(body.get("requirement_id")
+                           or body.get("requirement")
+                           or body.get("clause") or "").strip(),
+        review_id=str(body.get("review_id") or body.get("review") or "").strip(),
+        item_id=str(body.get("item_id") or body.get("id") or "").strip(),
+        live_sessions=_daemon_sessions(),
+        review_queues=_inbox_review_queues())
+    if not payload.get("ok"):
+        return 404, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "nothing to resume", 300)}
+    return 200, inbox.redact_payload(payload)
+
+
+@get("/api/supervision")
+def _supervision_get(q, body=None):
+    """`GET /api/supervision`: status, modes and observe-mode log."""
+    from .. import supervision
+    root = _project_root()
+    action = (_q1(q, "action", "") or "status").strip().lower()
+    trigger = (_q1(q, "trigger_id", "") or _q1(q, "trigger", "")
+               or _q1(q, "id", "")).strip()
+    kind = _q1(q, "kind", "").strip()
+    try:
+        limit = max(0, min(500, int(_q1(q, "limit", "50") or "50")))
+    except (TypeError, ValueError):
+        limit = 50
+    root_s = "" if root is None else str(root)
+    status = supervision.supervision_status(
+        root=root_s, trigger_id=trigger, observe_limit=limit)
+    if action in ("log", "observe", "observe-log", "observe_log", "records"):
+        rows = supervision.observe_log(
+            trigger_kind=kind, trigger_id=trigger, limit=limit)
+        payload = {"ok": True, "records": rows, "observe_log": rows,
+                   "entries": rows, "count": len(rows), "status": status}
+    else:
+        payload = status
+    return 200, _inbox_redact(payload)
+
+
+def _inbox_redact(payload):
+    from .. import inbox
+    return inbox.redact_payload(payload)
+
+
+@post("/api/supervision")
+def _supervision_post(q, body):
+    """`POST /api/supervision`: status / promote / set mode / observe log / clear."""
+    from .. import supervision
+    root = _project_root()
+    body = body or {}
+    action = str(body.get("action") or "").strip().lower()
+    trigger = str(body.get("trigger_id") or body.get("trigger")
+                  or body.get("id") or body.get("target") or "").strip()
+    kind = str(body.get("kind") or "").strip()
+    if not action:
+        if str(body.get("mode") or "").strip():
+            action = "mode"
+        elif trigger:
+            action = "promote"
+        else:
+            action = "status"
+    if action in ("status", "observe-log", "observe_log", "log", "records"):
+        try:
+            limit = max(0, min(500, int(body.get("limit", 50) or 50)))
+        except (TypeError, ValueError):
+            limit = 50
+        status = supervision.supervision_status(
+            root="" if root is None else str(root), trigger_id=trigger,
+            observe_limit=limit)
+        if action == "status":
+            return 200, _inbox_redact(status)
+        rows = supervision.observe_log(
+            trigger_kind=kind, trigger_id=trigger, limit=limit)
+        return 200, _inbox_redact({
+            "ok": True, "records": rows, "observe_log": rows,
+            "entries": rows, "count": len(rows), "status": status})
+    if action == "clear":
+        return 200, _inbox_redact(supervision.clear_observe_log())
+    if action in ("promote", "activate"):
+        if not trigger:
+            return 400, {"ok": False, "detail": "trigger_id is required"}
+        res = supervision.promote_trigger(
+            trigger, kind=kind, root="" if root is None else str(root),
+            reason=str(body.get("reason") or ""), by=str(body.get("by") or "owner"))
+        return (200 if res.get("ok") else 400), _inbox_redact(res)
+    if action in ("mode", "set_mode", "set-mode", "demote", "observe", "set"):
+        mode = str(body.get("mode") or body.get("set") or "").strip().lower()
+        if action == "demote":
+            mode = supervision.OBSERVE_MODE
+        elif action == "observe" and not mode and not trigger:
+            rows = supervision.observe_log(trigger_kind=kind, limit=200)
+            return 200, _inbox_redact({
+                "ok": True, "records": rows, "observe_log": rows,
+                "entries": rows, "count": len(rows),
+                "status": supervision.supervision_status(
+                    root="" if root is None else str(root))})
+        if not mode:
+            mode = supervision.OBSERVE_MODE if action != "mode" else ""
+        if not mode:
+            return 400, {"ok": False, "detail": "mode must be observe or active"}
+        res = supervision.set_trigger_mode(
+            trigger or "*", mode, kind=kind,
+            root="" if root is None else str(root),
+            reason=str(body.get("reason") or ""), by=str(body.get("by") or "owner"))
+        return (200 if res.get("ok") else 400), _inbox_redact(res)
+    return 400, {"ok": False, "detail": f"unknown supervision action {action!r}"}
+
+
+@get("/api/attempt-compare")
+def _attempt_compare_get(q, body=None):
+    """`GET /api/attempt-compare`: comparison history/status (lazy detail)."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    action = (_q1(q, "action", "") or "status").strip().lower()
+    compare_id = (_q1(q, "compare_id", "") or _q1(q, "run_id", "")
+                  or _q1(q, "id", "") or _q1(q, "target", "")).strip()
+    if action in ("preview",):
+        raw = _q1(q, "attempts", "")
+        attempts = None
+        if raw:
+            try:
+                attempts = json.loads(raw)
+            except ValueError:
+                return 400, {"ok": False, "detail": "attempts must be JSON"}
+        models = [m for m in (_q1(q, "models", "") or "").split(",") if m.strip()]
+        try:
+            count = int(_q1(q, "count", "0") or "0")
+        except ValueError:
+            count = 0
+        payload = ac.preview_attempts(
+            root, attempts, task=_q1(q, "task", ""),
+            max_cost_per_attempt=(float(_q1(q, "max_cost", ""))
+                                  if _q1(q, "max_cost", "") else None),
+            max_combined_usd=(float(_q1(q, "max_combined", ""))
+                              if _q1(q, "max_combined", "") else None),
+            count=count, models=models or None)
+        return 200, _inbox_redact(payload)
+    payload = ac.compare_status(root, compare_id)
+    if not payload.get("ok"):
+        return 404, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "not found", 300)}
+    return 200, _inbox_redact(payload)
+
+
+@post("/api/attempt-compare")
+def _attempt_compare_post(q, body):
+    """`POST /api/attempt-compare`: preview / run / status / select / integrate."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    action = str(body.get("action") or "status").strip().lower()
+    if action in ("dispatch", "dispatch-run"):
+        action = "run"
+    if action in ("select_winner", "winner"):
+        action = "select"
+    if action in ("request_integration", "request_integration_verified",
+                  "verified_integration", "verify"):
+        action = "integrate"
+    compare_id = str(body.get("compare_id") or body.get("run_id")
+                     or body.get("id") or body.get("target") or "").strip()
+    attempt_id = str(body.get("attempt_id") or body.get("winner")
+                     or body.get("attempt") or "").strip()
+    task = str(body.get("task") or body.get("prompt") or "")
+    attempts = body.get("attempts")
+    if attempts is None and body.get("attempt_specs") is not None:
+        attempts = body.get("attempt_specs")
+    raw_models = body.get("models")
+    if isinstance(raw_models, str):
+        raw_models = [raw_models]
+    models = raw_models if isinstance(raw_models, list) else None
+    model_single = body.get("model")
+    if models is None and isinstance(model_single, str) and model_single.strip():
+        models = [model_single]
+    try:
+        count = int(body.get("count") or body.get("n")
+                    or body.get("n_attempts") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    max_cost = body.get("max_cost_per_attempt", body.get("max_cost",
+                      body.get("budget_per_attempt")))
+    if max_cost is None and isinstance(body.get("attempts"), dict):
+        max_cost = None
+    try:
+        max_cost_f = float(max_cost) if max_cost not in (None, "") else None
+    except (TypeError, ValueError):
+        max_cost_f = None
+    max_combined = body.get("max_combined_usd",
+                            body.get("max_combined",
+                                     body.get("combined_cap_usd")))
+    try:
+        max_combined_f = (float(max_combined)
+                          if max_combined not in (None, "") else None)
+    except (TypeError, ValueError):
+        max_combined_f = None
+    with STATE.lock:
+        cfg = STATE.cfg
+
+    if action == "preview":
+        payload = ac.preview_attempts(
+            root, attempts, cfg=cfg, task=task,
+            max_cost_per_attempt=max_cost_f,
+            max_combined_usd=max_combined_f, count=count, models=models)
+        return 200, _inbox_redact(payload)
+    if action == "run":
+        # WP-9902 ceiling guard: the generic action route enforces the same
+        # acknowledged-ceiling gate as the dedicated /dispatch alias, so
+        # action="run"/"dispatch" can never bypass the pre-dispatch preview
+        # acknowledgement (budget-ceiling bypass).
+        if not (_truthy(body.get("confirmed"), False)
+                and _truthy(body.get("ceiling_ack"), False)):
+            return 400, {"ok": False,
+                         "detail": "combined maximum spend must be previewed "
+                                   "and acknowledged before dispatch"}
+        payload = ac.run_compare(
+            root, attempts, task=task, cfg=cfg,
+            max_cost_per_attempt=max_cost_f,
+            max_combined_usd=max_combined_f, count=count, models=models,
+            compare_id=compare_id)
+        if not payload.get("ok"):
+            code = 409 if payload.get("refused") else 400
+            return code, _inbox_redact({
+                "ok": False,
+                "detail": _agent_text(payload.get("detail")
+                                      or "comparison failed", 500),
+                **{k: v for k, v in payload.items()
+                   if k not in ("ok", "detail")}})
+        return 200, _inbox_redact(payload)
+    if action == "status":
+        payload = ac.compare_status(root, compare_id)
+        if not payload.get("ok"):
+            return 404, {"ok": False, "detail": _agent_text(
+                payload.get("detail") or "not found", 300)}
+        return 200, _inbox_redact(payload)
+    if action == "select":
+        if not compare_id or not attempt_id:
+            return 400, {"ok": False,
+                         "detail": "compare_id and attempt_id are required"}
+        payload = ac.select_winner(
+            root, compare_id, attempt_id,
+            note=str(body.get("note") or ""))
+        if not payload.get("ok"):
+            return 404, {"ok": False, "detail": _agent_text(
+                payload.get("detail") or "select failed", 300)}
+        return 200, _inbox_redact(payload)
+    if action == "integrate":
+        if not compare_id:
+            return 400, {"ok": False, "detail": "compare_id is required"}
+        if "verify" in body:
+            verify = _truthy(body.get("verify"), True)
+        else:
+            verify = not bool(body.get("no_verify"))
+        payload = ac.integrate(
+            root, compare_id, attempt_id,
+            apply=_truthy(body.get("apply", False)),
+            verify=verify,
+            verify_command=(body.get("verify_command")
+                            or body.get("test_command") or None),
+            note=str(body.get("note") or ""))
+        if not payload.get("ok"):
+            return 409, _inbox_redact({
+                "ok": False,
+                "detail": _agent_text(payload.get("detail")
+                                      or "integration failed", 500),
+                **{k: v for k, v in payload.items()
+                   if k not in ("ok", "detail")}})
+        return 200, _inbox_redact(payload)
+    return 400, {"ok": False,
+                 "detail": f"unknown attempt-compare action {action!r}"}
+
+
+# --- GUI/Desktop compatibility aliases for the inbox drawer callers ---------
+@get("/api/supervision/status")
+def _supervision_status_alias(q, body=None):
+    """`GET /api/supervision/status`: compact supervision status (+ nested)."""
+    from .. import supervision
+    root = _project_root()
+    try:
+        limit = max(0, min(500, int(_q1(q, "limit", "50") or "50")))
+    except (TypeError, ValueError):
+        limit = 50
+    status = supervision.supervision_status(
+        root="" if root is None else str(root), observe_limit=limit)
+    payload = dict(status)
+    payload["supervision"] = dict(status)
+    return 200, _inbox_redact(payload)
+
+
+@get("/api/supervision/log")
+def _supervision_log_alias(q, body=None):
+    """`GET /api/supervision/log`: durable observe-mode proposals."""
+    from .. import supervision
+    root = _project_root()
+    trigger = (_q1(q, "trigger_id", "") or _q1(q, "trigger", "")).strip()
+    kind = _q1(q, "kind", "").strip()
+    try:
+        limit = max(0, min(500, int(_q1(q, "limit", "50") or "50")))
+    except (TypeError, ValueError):
+        limit = 50
+    rows = supervision.observe_log(
+        trigger_kind=kind, trigger_id=trigger, limit=limit)
+    status = supervision.supervision_status(
+        root="" if root is None else str(root), observe_limit=limit)
+    return 200, _inbox_redact({
+        "ok": True, "records": rows, "observe_log": rows,
+        "entries": rows, "count": len(rows), "status": status})
+
+
+@post("/api/supervision/promote")
+def _supervision_promote_alias(q, body):
+    """`POST /api/supervision/promote`: explicit owner promotion to active.
+
+    A specific ``trigger_id`` promotes only that trigger. With no trigger the
+    panel's confirm action promotes the default mode for every background /
+    watch / scheduled trigger after an explicit confirmation.
+    """
+    from .. import supervision
+    root = _project_root()
+    body = body or {}
+    trigger = str(body.get("trigger_id") or body.get("trigger")
+                  or body.get("id") or "").strip()
+    kind = str(body.get("kind") or "").strip()
+    if trigger:
+        res = supervision.promote_trigger(
+            trigger, kind=kind,
+            root="" if root is None else str(root),
+            reason=str(body.get("reason") or ""),
+            by=str(body.get("by") or "owner"))
+    else:
+        if not _truthy(body.get("confirm"), False):
+            return 400, {"ok": False,
+                         "detail": "confirm is required to promote supervision "
+                                   "to active"}
+        res = supervision.set_trigger_mode(
+            "*", supervision.ACTIVE_MODE, kind=kind,
+            root="" if root is None else str(root),
+            reason=str(body.get("reason") or ""),
+            by=str(body.get("by") or "owner"))
+    if not res.get("ok"):
+        return 400, _inbox_redact(res)
+    status = supervision.supervision_status(
+        root="" if root is None else str(root), observe_limit=50)
+    payload = dict(res)
+    payload.update({"ok": True, "supervision": status, "status": status})
+    return 200, _inbox_redact(payload)
+
+
+def _compare_attempts_input(body: dict):
+    """Shared body parsing for the compare drawer alias routes."""
+    raw = body.get("attempts")
+    if raw is None and body.get("attempt_specs") is not None:
+        raw = body.get("attempt_specs")
+    raw_models = body.get("models")
+    if isinstance(raw_models, str):
+        raw_models = [raw_models]
+    models = raw_models if isinstance(raw_models, list) else None
+    model_single = body.get("model")
+    if models is None and isinstance(model_single, str) and model_single.strip():
+        models = [model_single]
+    try:
+        count = int(body.get("count") or body.get("n") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    max_cost = body.get("max_cost_per_attempt", body.get("max_cost",
+                      body.get("budget_per_attempt")))
+    try:
+        max_cost_f = float(max_cost) if max_cost not in (None, "") else None
+    except (TypeError, ValueError):
+        max_cost_f = None
+    max_combined = body.get("max_combined_usd",
+                            body.get("max_combined",
+                                     body.get("combined_cap_usd")))
+    try:
+        max_combined_f = (float(max_combined)
+                          if max_combined not in (None, "") else None)
+    except (TypeError, ValueError):
+        max_combined_f = None
+    return {
+        "attempts": raw,
+        "models": models,
+        "count": count,
+        "max_cost_f": max_cost_f,
+        "max_combined_f": max_combined_f,
+        "task": str(body.get("task") or body.get("prompt") or ""),
+        "compare_id": str(body.get("compare_id") or body.get("run_id")
+                          or body.get("id") or "").strip(),
+        "attempt_id": str(body.get("attempt_id") or body.get("winner")
+                          or body.get("attempt") or "").strip(),
+    }
+
+
+@get("/api/attempt-compare/status")
+def _attempt_compare_status_alias(q, body=None):
+    """`GET /api/attempt-compare/status?run_id=`: one comparison or history."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    compare_id = (_q1(q, "run_id", "") or _q1(q, "compare_id", "")
+                  or _q1(q, "id", "")).strip()
+    payload = ac.compare_status(root, compare_id)
+    if not payload.get("ok"):
+        return 404, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "not found", 300)}
+    return 200, _inbox_redact(payload)
+
+
+@post("/api/attempt-compare/preview")
+def _attempt_compare_preview_alias(q, body):
+    """`POST /api/attempt-compare/preview`: worst-case ceiling before dispatch."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    parsed = _compare_attempts_input(body or {})
+    with STATE.lock:
+        cfg = STATE.cfg
+    payload = ac.preview_attempts(
+        root, parsed["attempts"], cfg=cfg, task=parsed["task"],
+        max_cost_per_attempt=parsed["max_cost_f"],
+        max_combined_usd=parsed["max_combined_f"],
+        count=parsed["count"], models=parsed["models"])
+    return 200, _inbox_redact(payload)
+
+
+@post("/api/attempt-compare/dispatch")
+def _attempt_compare_dispatch_alias(q, body):
+    """`POST /api/attempt-compare/dispatch`: acknowledged isolated attempts."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    if not (_truthy(body.get("confirmed"), False)
+            and _truthy(body.get("ceiling_ack"), False)):
+        return 400, {"ok": False,
+                     "detail": "combined maximum spend must be previewed and "
+                               "acknowledged before dispatch"}
+    parsed = _compare_attempts_input(body)
+    with STATE.lock:
+        cfg = STATE.cfg
+    payload = ac.run_compare(
+        root, parsed["attempts"], task=parsed["task"], cfg=cfg,
+        max_cost_per_attempt=parsed["max_cost_f"],
+        max_combined_usd=parsed["max_combined_f"],
+        count=parsed["count"], models=parsed["models"],
+        compare_id=parsed["compare_id"])
+    if not payload.get("ok"):
+        code = 409 if payload.get("refused") else 400
+        return code, _inbox_redact({
+            "ok": False,
+            "detail": _agent_text(payload.get("detail") or "comparison failed",
+                                  500),
+            **{k: v for k, v in payload.items() if k not in ("ok", "detail")}})
+    return 200, _inbox_redact(payload)
+
+
+@post("/api/attempt-compare/select")
+def _attempt_compare_select_alias(q, body):
+    """`POST /api/attempt-compare/select`: choose a winner, keep history."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    parsed = _compare_attempts_input(body or {})
+    if not parsed["compare_id"] or not parsed["attempt_id"]:
+        return 400, {"ok": False,
+                     "detail": "compare_id and attempt_id are required"}
+    payload = ac.select_winner(
+        root, parsed["compare_id"], parsed["attempt_id"],
+        note=str((body or {}).get("note") or ""))
+    if not payload.get("ok"):
+        return 404, {"ok": False, "detail": _agent_text(
+            payload.get("detail") or "select failed", 300)}
+    return 200, _inbox_redact(payload)
+
+
+@post("/api/attempt-compare/integrate")
+def _attempt_compare_integrate_alias(q, body):
+    """`POST /api/attempt-compare/integrate`: separately verified integration."""
+    from .. import attempt_compare as ac
+    root, err = _inbox_require_root()
+    if err is not None:
+        return err
+    body = body or {}
+    parsed = _compare_attempts_input(body)
+    if not parsed["compare_id"]:
+        return 400, {"ok": False, "detail": "compare_id is required"}
+    if "verify" in body:
+        verify = _truthy(body.get("verify"), True)
+    elif "verified" in body:
+        verify = _truthy(body.get("verified"), True)
+    else:
+        verify = not bool(body.get("no_verify"))
+    payload = ac.integrate(
+        root, parsed["compare_id"], parsed["attempt_id"],
+        apply=_truthy(body.get("apply", False)),
+        verify=verify,
+        verify_command=(body.get("verify_command")
+                        or body.get("test_command") or None),
+        note=str(body.get("note") or ""))
+    if not payload.get("ok"):
+        return 409, _inbox_redact({
+            "ok": False,
+            "detail": _agent_text(payload.get("detail")
+                                  or "integration failed", 500),
+            **{k: v for k, v in payload.items() if k not in ("ok", "detail")}})
+    return 200, _inbox_redact(payload)

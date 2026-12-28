@@ -178,7 +178,7 @@ _RUNTIME_MODULES = ()
 _SKIP_OVERRIDE_NAMES = frozenset({
     "main", "_main", "build_parser", "_compat", "common", "parser",
     "formatters", "cmd_run", "cmd_models", "cmd_state", "cmd_ops",
-    "cmd_tools", "cmd_campaign", "dispatch",
+    "cmd_tools", "cmd_campaign", "cmd_inbox", "dispatch",
 })
 
 
@@ -349,6 +349,7 @@ def _load_runtime():
         import_module(".cmd_ops", __package__),
         import_module(".cmd_tools", __package__),
         import_module(".cmd_campaign", __package__),
+        import_module(".cmd_inbox", __package__),
     ]
     namespace = {}
     for module in modules:

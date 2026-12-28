@@ -49,6 +49,7 @@ from .. import agent as agent_mod
 from ..command_aliases import TUI_COMMAND_ALIASES, resolve_tui_command
 from . import common as _tui_common
 from .common import sr_rows
+from .common import _untrusted_text
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _fit, _meter, _safe_glyph, _truncate_visible
 
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
@@ -62,7 +63,10 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   "/control", "/hunks", "/revise-hunk", "/steer", "/pause",
                   # WP-9805A: offline failure diagnosis and the redacted,
                   # manually shared bug report (zero model calls by default).
-                  "/autopsy", "/debug-report"):
+                  "/autopsy", "/debug-report",
+                  # WP-9902: unified project inbox (summary cards, lazy detail,
+                  # locate/revise/resume, supervision observe/promote, compare).
+                  "/inbox"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -329,6 +333,22 @@ Pedacito TUI commands
   /control branch NAME CHECKPOINT | compare A B | retry STRATEGY
   /hunks                    list staged review and Git hunk IDs and bases
   /revise-hunk ID BASE REPLACEMENT  request a revision at the next step
+  /inbox                    unified project inbox: blocked work, approvals,
+                            agents, sessions, worktrees, notes, spend, results
+  /inbox detail ID          lazy detail for one inbox card (loads on demand)
+  /inbox locate REQ         locate a failed requirement from this client
+  /inbox revise REVIEW REQ REL HUNK [REPLACEMENT]
+                            revise exactly one hunk; server truth re-read after
+  /inbox resume [SESSION]   resume blocked work
+  /inbox supervision        supervision mode (observe default) + observe log;
+                            proposed triggers logged with zero side effects
+  /inbox promote TRIGGER    explicitly promote one logged trigger to active
+  /inbox compare preview PROMPT [--attempts N]
+                            combined maximum spend shown BEFORE dispatch
+  /inbox compare confirm    dispatch isolated attempts (needs the preview)
+  /inbox compare select|integrate ATTEMPT_ID
+                            pick a winner or request a separately verified
+                            integration (history/edits/budget preserved)
   /control update-criteria TEXT
   /auto-delegate [on|off]   specialist auto-delegation on/off
                             (/auto-route is the compatibility alias)
@@ -577,6 +597,17 @@ Comandos de Pedacito TUI
   /control [attach ID|local|status]  supervisar la sesión y ver sus controles
   /hunks                    listar cambios preparados, sus ID y bases
   /revise-hunk ID BASE TEXTO  solicitar una revisión en el siguiente paso
+  /inbox                    bandeja unificada del proyecto: trabajo bloqueado,
+                            aprobaciones, agentes, sesiones, worktrees, notas,
+                            gasto y resultados (detalle bajo demanda)
+  /inbox supervision        modo de supervisión (observe por defecto) y registro
+                            de disparadores propuestos, sin efectos secundarios
+  /inbox promote TRIGGER    promover explícitamente un disparador registrado
+  /inbox compare preview PROMPT [--attempts N]
+                            gasto máximo combinado mostrado ANTES de lanzar
+  /inbox compare confirm    lanzar intentos aislados (requiere la vista previa)
+  /inbox compare select|integrate ATTEMPT_ID
+                            elegir ganador o solicitar integración verificada
   /ask PREGUNTA             preguntas sobre el código; /undo revierte los
                             cambios aprobados
   /chat-mode [MODO]         modo del compositor: auto-route (por defecto;
@@ -753,6 +784,51 @@ _ALIAS_HELP = "\n".join(f"  {alias} = {target}"
                         for alias, target in TUI_COMMAND_ALIASES.items())
 HELP_TEXT += "\n\nSpanish aliases:\n" + _ALIAS_HELP
 HELP_TEXT_ES += "\n\nAlias en español:\n" + _ALIAS_HELP
+
+
+def _try_call_shapes(fn, *args, **kwargs):
+    """Call `fn` tolerating several payload conventions ((root), (root,
+    payload), (payload), **kwargs) so an evolving backend signature never
+    crashes the TUI. Returns (True, value) on success, (False, error) when the
+    call itself failed, and (None, None) when no shape matched."""
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        try:
+            return (True, fn(*args, **kwargs))
+        except Exception as exc:  # noqa: BLE001 - reported verbatim
+            return (False, exc)
+    shapes = [(args, kwargs), (args[:1], kwargs), ((), kwargs),
+              ((dict(kwargs),) if kwargs else ()), (args,)]
+    for a, kw in shapes:
+        try:
+            sig.bind(*a, **kw)
+        except TypeError:
+            continue
+        try:
+            return (True, fn(*a, **kw))
+        except Exception as exc:  # noqa: BLE001
+            return (False, exc)
+    return (None, None)
+
+
+def _fmt_inbox_scalar(value, limit: int = 90) -> str:
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return str(value)
+    try:
+        return json.dumps(value, sort_keys=True, default=str)[:limit]
+    except Exception:
+        return str(value)[:limit]
+
+
+def _inbox_result_ok(val) -> bool:
+    """True unless a dict-shaped backend result explicitly reports failure."""
+    if isinstance(val, dict) and val.get("ok") is False:
+        return False
+    return True
 
 
 def help_text(lang: str = "en") -> str:
@@ -4124,6 +4200,521 @@ class CommandsMixin:
                 "tui.cutover.error", "Cutover refused [{code}]: {message}",
                 code="invalid_request", message=str(exc)), "error")
 
+    # --- WP-9902: unified project inbox / supervision / attempt compare ------
+    def _inbox_text(self, key: str, fallback: str, **kw) -> str:
+        value = i18n.t(key, lang=self.lang, **kw)
+        if value == key:
+            try:
+                return fallback.format(**kw)
+            except (KeyError, ValueError):
+                return fallback
+        return value
+
+    def _inbox_backend_mod(self, names):
+        """The first importable backend module among `names` (Slice 6A may not
+        have landed yet; the TUI must degrade honestly, never crash)."""
+        import importlib
+        pkg = type(self).__module__.rsplit(".", 1)[0]  # ...pedacito.tui
+        base = pkg.rsplit(".", 1)[0] if "." in pkg else pkg
+        for name in names:
+            try:
+                return importlib.import_module(f"{base}.{name}")
+            except Exception:
+                continue
+        return None
+
+    def _inbox_root(self):
+        return str(getattr(self, "root", "") or "")
+
+    def _inbox_collect(self):
+        """Collect the unified inbox payload from the backend, or None."""
+        mod = self._inbox_backend_mod(("inbox", "project_inbox"))
+        if mod is None:
+            return None
+        fn = _resolve_catalog_fn(mod, ("snapshot", "collect_inbox", "build_inbox",
+                                       "inbox_payload", "summary"))
+        if fn is None:
+            return None
+        ok, val = _try_call_shapes(fn, self._inbox_root())
+        return val if ok else None
+
+    def _inbox_entries(self, payload):
+        """Flatten a defensive payload into (label, key, items) tuples."""
+        if not isinstance(payload, dict):
+            return []
+        body = payload.get("inbox") if isinstance(payload.get("inbox"), dict) else payload
+        labels = {
+            "blocked": "Blocked work", "approvals": "Pending approvals",
+            "agents": "Active agents", "sessions": "Sessions",
+            "worktrees": "Worktrees", "notes": "Notes", "spend": "Spend",
+            "results": "Results",
+        }
+        meta_keys = {
+            "ok", "root", "generated_at", "group_by", "total", "counts",
+            "summary", "hierarchy", "pointers", "items", "lazy",
+            "side_effects", "mode", "version", "requirements",
+            "chain_of_recall", "supervision",
+        }
+        sources = []
+        cats = body.get("categories")
+        if isinstance(cats, dict):
+            sources.append(cats)
+        sources.append(body)
+        groups = []
+        seen = set()
+        for source in sources:
+            for key, raw in source.items():
+                if key in meta_keys or key in seen:
+                    continue
+                items = raw if isinstance(raw, list) else (
+                    raw.get("items") if isinstance(raw, dict)
+                    and isinstance(raw.get("items"), list) else None)
+                if items is None:
+                    if raw is None or raw == "":
+                        continue
+                    items = [raw]
+                if not items:
+                    continue
+                seen.add(key)
+                groups.append((labels.get(key, key.replace("_", " ")), key, items))
+        return groups
+
+    def _inbox_supervision_payload(self):
+        mod = self._inbox_backend_mod(("supervision",))
+        if mod is None:
+            return None
+        fn = _resolve_catalog_fn(mod, ("supervision_status", "status"))
+        if fn is None:
+            return None
+        ok, val = _try_call_shapes(fn, root=self._inbox_root(), observe_limit=20)
+        return val if ok else None
+
+    def _inbox_actionable(self, row):
+        """Silence by default: only actionable / blocking / hard-stop rows."""
+        if not isinstance(row, dict):
+            return False
+        sev = str(row.get("severity") or row.get("level") or "").lower()
+        if sev in ("actionable", "blocking", "hard_stop", "hard-stop"):
+            return True
+        return bool(row.get("actionable") or row.get("blocking") or row.get("hard_stop"))
+
+    def _inbox_command(self, arg: str) -> None:
+        """WP-9902: /inbox [detail ID|locate REQ|revise ...|resume|supervision|
+        promote TRIGGER|compare ...] — compact summary cards first; full
+        diffs/logs/events load strictly on the lazy /inbox detail command."""
+        parts = str(arg or "").strip().split(None, 1)
+        sub = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub == "compare":
+            self._inbox_compare_command(rest)
+            return
+        if sub in ("supervision", "observe"):
+            self._inbox_supervision_command(rest)
+            return
+        if sub == "promote":
+            if not rest:
+                self._append(self._inbox_text(
+                    "tui.inbox.usage_promote",
+                    "Usage: /inbox promote TRIGGER_ID"), "error")
+                return
+            self._inbox_promote_command(rest)
+            return
+        if sub in ("detail", "show"):
+            self._inbox_detail_command(rest)
+            return
+        if sub == "locate":
+            if not rest:
+                self._append(self._inbox_text(
+                    "tui.inbox.usage_locate", "Usage: /inbox locate REQUIREMENT_ID"), "error")
+                return
+            self._inbox_locate_command(rest)
+            return
+        if sub == "revise":
+            self._inbox_revise_command(rest)
+            return
+        if sub == "resume":
+            self._inbox_resume_command(rest)
+            return
+        if sub in ("", "refresh", "list"):
+            self._inbox_summary_command()
+            return
+        self._append(self._inbox_text(
+            "tui.inbox.usage",
+            "Usage: /inbox [detail ID | locate REQ | revise REVIEW REQ REL HUNK "
+            "REPLACEMENT | resume [SESSION] | supervision | promote TRIGGER | "
+            "compare [preview|run|confirm|select|integrate|status]]"), "error")
+
+    def _inbox_summary_command(self) -> None:
+        payload = self._inbox_collect()
+        if payload is None:
+            self._append(self._inbox_text(
+                "tui.inbox.unavailable",
+                "Project Inbox backend is not available yet (Slice 6A module missing)."), "system")
+            return
+        groups = self._inbox_entries(payload)
+        if not groups:
+            self._append(self._inbox_text(
+                "tui.inbox.empty", "Inbox: nothing needs attention right now."), "system")
+            return
+        lines = [self._inbox_text("tui.inbox.title", "Project Inbox")]
+        for label, key, items in groups:
+            shown = items if key != "results" else items[:8]
+            lines.append(f"  {label} ({len(items)}):")
+            for it in shown:
+                if isinstance(it, dict):
+                    title = _fmt_inbox_scalar(
+                        it.get("title") or it.get("label") or it.get("id")
+                        or it.get("requirement") or it.get("session_id") or "?")
+                    extra = _fmt_inbox_scalar(
+                        it.get("summary") or it.get("detail") or it.get("reason") or "", 70)
+                    sev = str(it.get("severity") or it.get("level") or "").lower()
+                    tag = f" [{sev}]" if sev in ("hard_stop", "blocking", "actionable") else ""
+                    req = str(it.get("requirement") or it.get("requirement_id") or "")
+                    lines.append(f"    - {title}{tag}"
+                                 + (f" ({req})" if req else "")
+                                 + (f": {extra}" if extra else ""))
+                else:
+                    lines.append(f"    - {_fmt_inbox_scalar(it)}")
+            if len(shown) < len(items):
+                lines.append(f"    \u2026 and {len(items) - len(shown)} more")
+        lines.append(self._inbox_text(
+            "tui.inbox.hint",
+            "Lazy detail: /inbox detail ID · locate: /inbox locate REQ · "
+            "supervision: /inbox supervision · compare: /inbox compare"))
+        self._append("\n".join(_untrusted_text(ln) for ln in lines), "system")
+
+    def _inbox_detail_command(self, ident: str) -> None:
+        mod = self._inbox_backend_mod(("inbox", "project_inbox"))
+        if mod is None:
+            self._append(self._inbox_text(
+                "tui.inbox.unavailable",
+                "Project Inbox backend is not available yet (Slice 6A module missing)."), "system")
+            return
+        fn = _resolve_catalog_fn(mod, ("detail", "inbox_detail", "entry_detail"))
+        if fn is None:
+            self._append(self._inbox_text(
+                "tui.inbox.detail_unsupported",
+                "The inbox backend does not expose a detail loader yet."), "system")
+            return
+        ok, val = _try_call_shapes(fn, self._inbox_root(), item_id=str(ident))
+        if not ok or val is None:
+            self._append(self._inbox_text(
+                "tui.inbox.detail_error", "Could not load details for {id}.", id=str(ident)), "error")
+            return
+        lines = [self._inbox_text("tui.inbox.detail_title", "Inbox detail: {id}", id=str(ident))]
+        if isinstance(val, dict):
+            for key in ("summary", "title", "status", "text"):
+                if key in val and val[key]:
+                    lines.append(f"  {key}: {_fmt_inbox_scalar(val[key], 300)}")
+            for key in ("diffs", "hunks", "worktree_diff", "turns",
+                        "events", "event_trace", "logs", "evidence",
+                        "verification_evidence", "unresolved_claims", "claims"):
+                if key in val and val[key]:
+                    lines.append(f"  {key}: ({len(val[key]) if isinstance(val[key], list) else '?'}"
+                                 f" entries)")
+                    for row in (val[key] if isinstance(val[key], list) else [])[:5]:
+                        lines.append("    · " + _fmt_inbox_scalar(row, 160))
+            nested = val.get("session")
+            if isinstance(nested, dict):
+                for key in ("title", "status", "summary"):
+                    if nested.get(key):
+                        lines.append(f"  session.{key}: {_fmt_inbox_scalar(nested[key], 200)}")
+        else:
+            lines.append("  " + _fmt_inbox_scalar(val, 600))
+        self._append("\n".join(_untrusted_text(ln) for ln in lines), "system")
+
+    def _inbox_locate_command(self, requirement: str) -> None:
+        mod = self._inbox_backend_mod(("inbox", "project_inbox"))
+        fn = _resolve_catalog_fn(mod, ("locate", "locate_requirement",
+                                       "requirement_locate")) if mod else None
+        if fn is None:
+            self._append(self._inbox_text(
+                "tui.inbox.locate_unsupported",
+                "The inbox backend does not expose requirement locate yet."), "system")
+            return
+        ok, val = _try_call_shapes(fn, self._inbox_root(), requirement,
+                                   requirement_id=str(requirement))
+        if not ok or not _inbox_result_ok(val):
+            self._append(self._inbox_text(
+                "tui.inbox.locate_error", "Locate failed for {req}: {err}",
+                req=str(requirement),
+                err=_fmt_inbox_scalar((val or {}).get("detail")
+                                      if isinstance(val, dict) else val, 200)), "error")
+            return
+        self._append(self._inbox_text(
+            "tui.inbox.located", "Requirement {req} located: {where}",
+            req=str(requirement), where=_fmt_inbox_scalar(val, 200)), "system")
+
+    def _inbox_revise_command(self, rest: str) -> None:
+        parts = rest.split(None, 4)
+        if len(parts) < 4:
+            self._append(self._inbox_text(
+                "tui.inbox.usage_revise",
+                "Usage: /inbox revise REVIEW_ID REQUIREMENT REL HUNK_INDEX [REPLACEMENT]"), "error")
+            return
+        review_id, requirement, rel, hunk_idx = parts[:4]
+        replacement = parts[4] if len(parts) > 4 else ""
+        mod = self._inbox_backend_mod(("inbox", "project_inbox"))
+        fn = _resolve_catalog_fn(mod, ("revise_hunk", "hunk_revise", "revise")) if mod else None
+        if fn is None:
+            self._append(self._inbox_text(
+                "tui.inbox.revise_unsupported",
+                "The inbox backend does not expose hunk revision yet."), "system")
+            return
+        try:
+            idx = int(hunk_idx)
+        except ValueError:
+            self._append(self._inbox_text(
+                "tui.inbox.revise_bad_index", "HUNK_INDEX must be an integer."), "error")
+            return
+        payload = {"review_id": review_id, "requirement_id": requirement,
+                   "rel": rel, "hunk_index": idx,
+                   "replacement": replacement, "after": replacement}
+        ok, val = _try_call_shapes(fn, self._inbox_root(), review_id, **payload)
+        if not ok or not _inbox_result_ok(val):
+            self._append(self._inbox_text(
+                "tui.inbox.revise_error", "Hunk revision failed: {err}",
+                err=_fmt_inbox_scalar((val or {}).get("detail")
+                                      if isinstance(val, dict) else val, 200)), "error")
+            return
+        self._append(self._inbox_text(
+            "tui.inbox.revised",
+            "Hunk revision requested ({rel} #{idx}); refreshing from server truth.",
+            rel=rel, idx=idx), "system")
+        self._inbox_summary_command()
+
+    def _inbox_resume_command(self, ident: str) -> None:
+        mod = self._inbox_backend_mod(("inbox", "project_inbox"))
+        fn = _resolve_catalog_fn(mod, ("resume", "resume_session")) if mod else None
+        if fn is None:
+            self._append(self._inbox_text(
+                "tui.inbox.resume_unsupported",
+                "The inbox backend does not expose resume yet."), "system")
+            return
+        ident_s = str(ident or "").strip()
+        ok, val = _try_call_shapes(fn, self._inbox_root(),
+                                   session_id=ident_s, item_id=ident_s)
+        if not ok or not _inbox_result_ok(val):
+            self._append(self._inbox_text(
+                "tui.inbox.resume_error", "Resume failed: {err}",
+                err=_fmt_inbox_scalar((val or {}).get("detail")
+                                      if isinstance(val, dict) else val, 200)), "error")
+            return
+        self._append(self._inbox_text(
+            "tui.inbox.resumed", "Resume requested: {where}",
+            where=_fmt_inbox_scalar(val, 200)), "system")
+
+    def _inbox_supervision_command(self, rest: str) -> None:
+        payload = self._inbox_supervision_payload()
+        if payload is None:
+            self._append(self._inbox_text(
+                "tui.inbox.supervision_unavailable",
+                "Supervision status is not available yet."), "system")
+            return
+        mode = str(payload.get("default_mode") or payload.get("mode") or "observe")
+        promoted = payload.get("promoted") or []
+        log = payload.get("observe_log") or []
+        lines = [self._inbox_text("tui.inbox.supervision_title",
+                                  "Supervision mode: {mode}", mode=mode)]
+        if promoted:
+            lines.append(self._inbox_text(
+                "tui.inbox.supervision_promoted",
+                "Promoted (active) triggers: {n}", n=len(promoted)))
+            for tid in promoted[:10]:
+                lines.append(f"  - {_fmt_inbox_scalar(tid)}")
+        actionable = [r for r in log if self._inbox_actionable(r)]
+        if log:
+            lines.append(self._inbox_text(
+                "tui.inbox.observe_count",
+                "Observe log: {n} proposed trigger(s), 0 side effects",
+                n=payload.get("observe_count", len(log))))
+            for row in (actionable or log[-5:]):
+                lines.append(
+                    f"  - {row.get('observe_id', '')} [{row.get('trigger_kind', '')}] "
+                    + _fmt_inbox_scalar(row.get("proposed_action") or row.get("task"), 120))
+        else:
+            lines.append(self._inbox_text(
+                "tui.inbox.observe_empty", "Observe log is empty."))
+        self._append("\n".join(_untrusted_text(ln) for ln in lines), "system")
+
+    def _inbox_promote_command(self, trigger_id: str) -> None:
+        mod = self._inbox_backend_mod(("supervision",))
+        fn = _resolve_catalog_fn(mod, ("promote_trigger", "promote")) if mod else None
+        if fn is None:
+            self._append(self._inbox_text(
+                "tui.inbox.promote_unsupported",
+                "Supervision promote is not available yet."), "system")
+            return
+        ok, val = _try_call_shapes(
+            fn, trigger_id, root=self._inbox_root(), by="tui")
+        if not ok:
+            self._append(self._inbox_text(
+                "tui.inbox.promote_error", "Promote failed: {err}", err=str(val)), "error")
+            return
+        self._append(self._inbox_text(
+            "tui.inbox.promoted",
+            "Trigger {tid} promoted to active execution.", tid=str(trigger_id)), "system")
+        self._inbox_supervision_command("")
+
+    # --- /inbox compare: isolated attempt comparison -------------------------
+    def _inbox_compare_command(self, rest: str) -> None:
+        parts = rest.split(None, 1)
+        sub = parts[0].lower() if parts else "status"
+        rest2 = parts[1].strip() if len(parts) > 1 else ""
+        mod = self._inbox_backend_mod(("attempt_compare", "attemptcompare"))
+        if mod is None:
+            self._append(self._inbox_text(
+                "tui.inbox.compare_unavailable",
+                "Attempt comparison backend is not available yet (Slice 6A module missing)."), "system")
+            return
+        if sub in ("preview", "run"):
+            args = rest2.split()
+            attempts = 2
+            if "--attempts" in args:
+                i = args.index("--attempts")
+                try:
+                    attempts = max(2, int(args[i + 1]))
+                except (IndexError, ValueError):
+                    pass
+                args = args[:i] + args[i + 2:]
+            prompt = " ".join(args).strip()
+            if not prompt:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_usage",
+                    "Usage: /inbox compare preview PROMPT [--attempts N]"), "error")
+                return
+            fn = _resolve_catalog_fn(mod, (
+                "preview_attempts", "preview_attempt_compare",
+                "attempt_compare_preview", "preview"))
+            if fn is None:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_no_preview",
+                    "The attempt-compare backend does not expose a preview yet."), "system")
+                return
+            ok, val = _try_call_shapes(
+                fn, self._inbox_root(), task=prompt, count=attempts)
+            if not ok:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_preview_error", "Preview failed: {err}", err=str(val)), "error")
+                return
+            body = val.get("preview") if isinstance(val, dict) and isinstance(val.get("preview"), dict) else (val or {})
+            max_spend = body.get("combined_max_spend_usd",
+                                body.get("max_spend", body.get("ceiling")))
+            try:
+                spend_txt = "$" + format(float(max_spend), ".2f")
+            except (TypeError, ValueError):
+                spend_txt = _fmt_inbox_scalar(max_spend, 40)
+            self._inbox_compare_state = {
+                "prompt": prompt, "attempts": attempts,
+                "preview_token": str(body.get("preview_token", body.get("token", ""))),
+                "max_spend": max_spend,
+                "compare_id": str(body.get("compare_id", "")),
+            }
+            self._append(self._inbox_text(
+                "tui.inbox.compare_ceiling",
+                "Combined maximum spend before dispatch: {spend} ({n} attempts). "
+                "Review it, then run /inbox compare confirm to dispatch.",
+                spend=spend_txt, n=attempts), "system")
+            return
+        if sub == "confirm":
+            st = getattr(self, "_inbox_compare_state", None)
+            if not st or not st.get("prompt"):
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_need_preview",
+                    "Run /inbox compare preview PROMPT first; dispatch needs an acknowledged spend ceiling."), "system")
+                return
+            fn = _resolve_catalog_fn(mod, (
+                "run_compare", "dispatch_attempt_compare",
+                "run_attempt_compare", "dispatch"))
+            if fn is None:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_no_dispatch",
+                    "The attempt-compare backend does not expose dispatch yet."), "system")
+                return
+            ok, val = _try_call_shapes(fn, self._inbox_root(), task=st["prompt"],
+                                       count=st["attempts"])
+            if not ok:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_dispatch_error", "Dispatch failed: {err}", err=str(val)), "error")
+                return
+            run = val.get("run") if isinstance(val, dict) and isinstance(val.get("run"), dict) else (val or {})
+            self._inbox_compare_state["run"] = run
+            self._append(self._inbox_text(
+                "tui.inbox.compare_dispatched",
+                "Isolated attempts dispatched: {n}", n=st["attempts"]), "system")
+            self._inbox_compare_status_text(run)
+            return
+        if sub in ("select", "integrate"):
+            attempt_id = rest2.split()[0] if rest2.split() else ""
+            if not attempt_id:
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_need_attempt",
+                    "Usage: /inbox compare {action} ATTEMPT_ID", action=sub), "error")
+                return
+            st = getattr(self, "_inbox_compare_state", {}) or {}
+            run = st.get("run") or {}
+            run_id = str(run.get("compare_id") or run.get("run_id")
+                         or run.get("id") or st.get("compare_id") or "")
+            if sub == "select":
+                fn = _resolve_catalog_fn(mod, ("select_winner", "select_attempt", "select"))
+                if fn is None:
+                    self._append(self._inbox_text(
+                        "tui.inbox.compare_no_action",
+                        "The attempt-compare backend does not expose {action} yet.", action=sub), "system")
+                    return
+                ok, val = _try_call_shapes(fn, self._inbox_root(), run_id, attempt_id,
+                                           by="tui")
+            else:
+                fn = _resolve_catalog_fn(mod, ("integrate", "integrate_attempt",
+                                               "request_integration"))
+                if fn is None:
+                    self._append(self._inbox_text(
+                        "tui.inbox.compare_no_action",
+                        "The attempt-compare backend does not expose {action} yet.", action=sub), "system")
+                    return
+                ok, val = _try_call_shapes(fn, self._inbox_root(), run_id, attempt_id,
+                                           verify=True, note="tui /inbox compare integrate")
+            if not ok or not _inbox_result_ok(val):
+                self._append(self._inbox_text(
+                    "tui.inbox.compare_action_error",
+                    "{action} failed: {err}", action=sub,
+                    err=_fmt_inbox_scalar((val or {}).get("detail")
+                                          if isinstance(val, dict) else val, 200)), "error")
+                return
+            updated = (val.get("comparison") if isinstance(val, dict)
+                       and isinstance(val.get("comparison"), dict) else None)
+            self._append(self._inbox_text(
+                "tui.inbox.compare_done",
+                "{action} recorded for {aid}; history, edits and budget boundaries preserved.",
+                action=sub, aid=attempt_id), "system")
+            self._inbox_compare_status_text(updated or run)
+            return
+        # status / unknown
+        st = getattr(self, "_inbox_compare_state", None) or {}
+        self._inbox_compare_status_text(st.get("run") or {})
+
+    def _inbox_compare_status_text(self, run) -> None:
+        attempts = run.get("attempts") if isinstance(run, dict) else None
+        if not isinstance(attempts, list) or not attempts:
+            self._append(self._inbox_text(
+                "tui.inbox.compare_no_results", "No attempt results yet."), "system")
+            return
+        lines = [self._inbox_text(
+            "tui.inbox.compare_results",
+            "Attempt comparison {rid}:", rid=str(run.get("compare_id")
+                                                 or run.get("run_id") or run.get("id") or ""))]
+        for a in attempts:
+            if not isinstance(a, dict):
+                lines.append(f"  - {_fmt_inbox_scalar(a)}")
+                continue
+            label = str(a.get("attempt_id") or a.get("id") or a.get("label") or "?")
+            cost = _fmt_inbox_scalar(a.get("cost", a.get("cost_usd", a.get("spend"))), 20)
+            tests = _fmt_inbox_scalar(a.get("tests", a.get("test_results")), 40)
+            iv = a.get("interventions", a.get("intervention_count", "?"))
+            mark = " *" if (a.get("winner") or a.get("selected")) else ""
+            lines.append(f"  - {label}{mark}: cost {cost} · tests {tests} · interventions {iv}")
+        self._append("\n".join(_untrusted_text(ln) for ln in lines), "system")
+
     # --- dispatch ----------------------------------------------------------
     def handle_line(self, line: str) -> bool:
         """Handle one prompt line. Returns False when the session should end."""
@@ -4181,6 +4772,9 @@ class CommandsMixin:
             return
         if cmd == "cutover":
             self._cutover_command(arg)
+            return
+        if cmd == "inbox":
+            self._inbox_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 

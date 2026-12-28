@@ -44,7 +44,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from . import fileio, notify, proc as proc_mod, safety, sandbox, worktree, workspace
+from . import fileio, notify, proc as proc_mod, safety, sandbox, supervision, worktree, workspace
 from .session_ctx import RunBudget, RunBudgetError
 
 __all__ = [
@@ -592,11 +592,59 @@ def _finalize(cfg, root: Path, outcome: dict[str, Any], session_id: str) -> dict
     return outcome
 
 
+def _observed_trigger_outcome(root, task: str, *, session_id: str = "",
+                              scheduled_task_id: str = "",
+                              trigger_id: str = "",
+                              trigger_kind: str = "scheduler",
+                              mode: str = "auto",
+                              max_cost_usd: float = 0.50,
+                              max_minutes: float = 10.0) -> dict[str, Any]:
+    """Durable observe-mode record with zero lock/sandbox/worktree side effects."""
+    root = Path(root).resolve()
+    tid = str(trigger_id or "").strip() or (
+        f"scheduler:{scheduled_task_id or session_id}")
+    record = supervision.record_observe(
+        tid,
+        trigger_kind=str(trigger_kind or "scheduler"),
+        project=root,
+        task=task,
+        proposed_action=(
+            f"run {trigger_kind or 'scheduled'} trigger "
+            f"{scheduled_task_id or session_id}: {task}"),
+        payload={
+            "session_id": session_id,
+            "scheduled_task_id": scheduled_task_id,
+            "max_cost_usd": float(max_cost_usd or 0.0),
+            "max_minutes": float(max_minutes or 0.0),
+            "engine_mode": str(mode or "auto"),
+            "root": str(root),
+        },
+    )
+    return {
+        "ok": True,
+        "event": "observed",
+        "observed": True,
+        "mode": supervision.OBSERVE_MODE,
+        "trigger_id": tid,
+        "trigger_kind": str(trigger_kind or "scheduler"),
+        "cost_usd": 0.0,
+        "worktree": None,
+        "patch": None,
+        "error": "",
+        "notify": {},
+        "observe": record,
+        "side_effects": 0,
+    }
+
+
 def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
                      max_minutes: float = 10.0, mode: str = "auto",
                      session_id: str = "",
                      scheduled_task_id: str = "",
-                     runner: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
+                     runner: Callable[..., dict[str, Any]] | None = None,
+                     trigger_mode: str | None = None,
+                     trigger_id: str = "",
+                     trigger_kind: str = "scheduler") -> dict[str, Any]:
     """Enforce the shared WP-4202C execution guard around one triggered run.
 
     The guarantees, in order: a cross-process project lock (a busy project
@@ -614,6 +662,23 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
     root = Path(root).resolve()
     session_id = str(session_id or "") or f"ses_{uuid.uuid4().hex[:12]}"
     runner = runner or default_runner
+
+    # WP-9902 Part B: Observe mode before autonomy.  Background/watch/scheduled
+    # triggers default to observe: the proposed action is durably logged with
+    # ZERO lock, sandbox, worktree, command or file side effects until the
+    # owner explicitly promotes the trigger to active execution.
+    inferred_mode = trigger_mode
+    if inferred_mode is None:
+        inferred_mode = ("observe"
+                         if str(mode or "").strip().lower()
+                         in ("observe", "observed") else "active")
+    effective_trigger_mode = str(inferred_mode or "active").strip().lower()
+    if effective_trigger_mode in ("observe", "observed"):
+        return _observed_trigger_outcome(
+            root, task, session_id=session_id,
+            scheduled_task_id=scheduled_task_id, trigger_id=trigger_id,
+            trigger_kind=trigger_kind, mode=mode,
+            max_cost_usd=max_cost_usd, max_minutes=max_minutes)
 
     try:
         workspace.acquire_lock(root, session_id=session_id)
@@ -733,18 +798,46 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
 
 
 def run_due(spec: ScheduleSpec, cfg, now: datetime, *, runner=None,
-            session_id: str = "") -> dict[str, Any]:
-    """Run one schedule's task now, guarded (``pdc schedule run-once``)."""
+            session_id: str = "",
+            trigger_mode: str | None = None,
+            mode: str | None = None,
+            observe: bool = False) -> dict[str, Any]:
+    """Run one schedule's task now, guarded (``pdc schedule run-once``).
+
+    Background/scheduled triggers default to Observe mode (durable log only,
+    zero side effects).  An explicit on-demand ``run-once`` caller passes
+    ``trigger_mode="active"``; the owner's durable promotion overrides the
+    observe default too.
+    """
+    tid = f"scheduler:{spec.id or ''}"
+    effective_mode = trigger_mode
+    if effective_mode is None and mode in ("observe", "active"):
+        effective_mode = mode
+    if observe:
+        effective_mode = "observe"
+    if effective_mode is None:
+        effective_mode = supervision.trigger_mode(tid, kind="scheduler")
+    effective = str(effective_mode or supervision.OBSERVE_MODE).strip().lower()
+    if effective in ("observe", "observed"):
+        return _observed_trigger_outcome(
+            Path(spec.project), spec.task, session_id=session_id,
+            scheduled_task_id=str(spec.id or ""), trigger_id=tid,
+            trigger_kind="scheduler", mode=spec.mode,
+            max_cost_usd=spec.max_cost_usd, max_minutes=spec.max_minutes)
     return run_task_guarded(cfg, Path(spec.project), spec.task,
                             max_cost_usd=spec.max_cost_usd,
                             max_minutes=spec.max_minutes, mode=spec.mode,
                             session_id=session_id,
                             scheduled_task_id=str(spec.id or ""),
-                            runner=runner)
+                            runner=runner,
+                            trigger_mode=effective,
+                            trigger_id=tid,
+                            trigger_kind="scheduler")
 
 
 def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,
-                         runner, due: datetime) -> None:
+                         runner, due: datetime,
+                         trigger_mode: str | None = None) -> None:
     """Run one claimed occurrence on its worker thread and persist the outcome.
 
     The session id is unique per (schedule, due minute) so two overlapping
@@ -753,7 +846,13 @@ def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,
     """
     session_id = f"{spec.id}__{due.strftime('%Y%m%d%H%M')}"
     try:
-        outcome = run_due(spec, cfg, now, runner=runner, session_id=session_id)
+        if trigger_mode is None:
+            outcome = run_due(spec, cfg, now, runner=runner,
+                              session_id=session_id)
+        else:
+            outcome = run_due(spec, cfg, now, runner=runner,
+                              session_id=session_id,
+                              trigger_mode=trigger_mode)
     except Exception as exc:  # noqa: BLE001 - never let a worker crash the poller
         outcome = {"event": "failed", "ok": False, "cost_usd": 0.0,
                    "error": safety.redact(str(exc))}
@@ -806,7 +905,9 @@ def _record_missed_due_occurrences(spec: ScheduleSpec, after_due: datetime,
 def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
                   stop: Callable[[], bool] | None = None,
                   _now: Callable[[], datetime] = datetime.now,
-                  _sleep: Callable[[float], None] = time.sleep) -> dict[str, int]:
+                  _sleep: Callable[[float], None] = time.sleep,
+                  trigger_mode: str | None = None,
+                  mode: str | None = None) -> dict[str, int]:
     """Run due schedules until ``stop()`` is true (``pdc schedule start``).
 
     Each due occurrence is claimed durably on disk (so a restart during the
@@ -816,6 +917,8 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
     processing unrelated schedules. ``_now`` / ``_sleep`` are injectable for
     deterministic tests.
     """
+    if trigger_mode is None and mode in ("observe", "active"):
+        trigger_mode = mode
     dispatched = 0
     missed = 0
     last_due: datetime | None = None
@@ -841,9 +944,16 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
                 continue
             if not claim_occurrence(spec.id, due):
                 continue
+            effective_trigger_mode = trigger_mode
+            if effective_trigger_mode is None:
+                # An explicitly injected runner is the explicit dispatch path
+                # (legacy callers/tests); background schedulers default to
+                # observe through run_due/supervision promotion.
+                effective_trigger_mode = (
+                    "active" if runner is not None else "observe")
             worker = threading.Thread(
                 target=_dispatch_occurrence,
-                args=(spec, cfg, now, runner, due),
+                args=(spec, cfg, now, runner, due, effective_trigger_mode),
                 name=f"scheduler-{_safe_id(spec.id)}", daemon=True)
             worker.start()
             workers.append(worker)

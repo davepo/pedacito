@@ -2221,6 +2221,8 @@ class RenderMixin:
         for row in state.get("commands", [])[-5:]:
             lines.append(f"{row['kind']} · {row['status']} · {row['detail']}")
         lines.append("/hunks: list staged changes · /revise-hunk ID BASE REPLACEMENT")
+        lines.append("/inbox: project inbox (detail/locate/revise/resume, "
+                     "supervision, compare) — lazy detail on demand")
         return "\n".join(lines)
 
     def _loop_badge(self) -> str:

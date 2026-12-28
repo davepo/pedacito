@@ -1175,6 +1175,254 @@ function issueToPrPanel() {
 }
 
 
+// ---- WP-9902: side-by-side isolated attempt comparison ----------------------
+// Tucked inside the Git / Power Options drawer (zero default-screen clutter),
+// exactly like the Issue-to-PR panel above it. The combined maximum spend is
+// ALWAYS previewed and acknowledged before dispatch; winner selection and
+// separately-verified integration never touch history, user edits or the
+// original budget boundary. Defensive while the backend slice lands: a
+// missing route renders an honest note instead of breaking the dialog.
+const compareState = {
+  open: false, loaded: false, unavailable: false, busy: false,
+  prompt: '', attempts: 2, preview: null, ceilingAck: false,
+  run: null, notice: '', error: '',
+};
+
+function compareField(obj, ...names) {
+  for (let i = 0; i < names.length; i += 1) {
+    const v = obj ? obj[names[i]] : undefined;
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return '';
+}
+
+function compareList(obj, ...names) {
+  for (let i = 0; i < names.length; i += 1) {
+    const v = obj ? obj[names[i]] : undefined;
+    if (Array.isArray(v)) return v;
+  }
+  return [];
+}
+
+function compareMoney(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v == null ? '' : v);
+  return '$' + (n >= 0.1 || n === 0 ? n.toFixed(2) : String(+n.toFixed(6)));
+}
+
+function attemptComparePanel() {
+  const t = (key, fallback) => PDC.t(key, null, fallback);
+  const box = h('details', { class: 'cmp-panel' });
+  box.open = !!compareState.open;
+  box.addEventListener('toggle', () => {
+    compareState.open = box.open;
+    if (box.open && !compareState.loaded && !compareState.busy) refresh();
+  });
+  box.appendChild(h('summary', { class: 'cmp-summary' },
+    h('span', { class: 'issue-pr-caret', 'aria-hidden': 'true', text: '\u25B8' }),
+    h('b', { text: t('gui.compare.title', 'Compare attempts') }),
+    h('span', { class: 'muted small-text', text: t('gui.compare.subtitle',
+      'isolated runs · cost shown before dispatch') })));
+  const inner = h('div', { class: 'cmp-body' });
+  box.appendChild(inner);
+
+  const post = (path, payload, onDone) => {
+    if (compareState.busy) return;
+    compareState.busy = true;
+    compareState.error = '';
+    paint();
+    PDC.api(path, payload).then((j) => {
+      compareState.busy = false;
+      if (j && j._status === 404) {
+        compareState.unavailable = true;
+        paint();
+        return;
+      }
+      if (!j || !j.ok) {
+        compareState.error = String((j && (j.detail || j.error))
+          || t('gui.compare.failed', 'The attempt-compare request failed.'));
+        paint();
+        return;
+      }
+      if (typeof onDone === 'function') onDone(j);
+    }, () => {
+      compareState.busy = false;
+      compareState.error = t('gui.compare.failed', 'The attempt-compare request failed.');
+      paint();
+    });
+  };
+
+  const applyRun = (j) => {
+    const run = (j.comparison && typeof j.comparison === 'object') ? j.comparison
+      : ((j.run && typeof j.run === 'object') ? j.run : j);
+    const selectedId = String(compareField(run, 'selected_attempt_id',
+      'selected_attempt', 'winner_attempt_id') || '');
+    compareState.run = {
+      run_id: String(compareField(run, 'run_id', 'id', 'comparison_id') || ''),
+      status: String(compareField(run, 'status', 'state') || ''),
+      attempts: compareList(run, 'attempts', 'results', 'columns').map((a) => ({
+        id: String(compareField(a, 'attempt_id', 'id', 'name') || ''),
+        label: String(compareField(a, 'label', 'profile', 'model', 'name')
+          || compareField(a, 'attempt_id', 'id') || '?'),
+        model: String(compareField(a, 'model', 'profile') || ''),
+        cost: compareField(a, 'cost', 'cost_usd', 'spend', 'total_cost'),
+        tests: compareField(a, 'tests', 'test_results', 'tests_summary'),
+        interventions: Number(compareField(a, 'interventions', 'intervention_count', 'nudges') || 0),
+        history: compareField(a, 'history', 'turns', 'steps', 'history_len'),
+        status: String(compareField(a, 'status', 'state') || ''),
+        winner: !!(a.winner || a.selected || a.is_winner
+          || (selectedId && String(compareField(a, 'attempt_id', 'id') || '') === selectedId)),
+      })),
+    };
+    compareState.notice = String(j.detail || '');
+  };
+
+  const preview = () => {
+    compareState.ceilingAck = false;
+    post('/api/attempt-compare/preview', {
+      prompt: compareState.prompt, attempts: Number(compareState.attempts) || 2,
+    }, (j) => {
+      const p = (j.preview && typeof j.preview === 'object') ? j.preview : j;
+      compareState.preview = {
+        max_spend: compareField(p, 'max_spend', 'combined_max_spend',
+          'combined_max_spend_usd', 'combined_max_spend_ceiling_usd',
+          'ceiling', 'total_max'),
+        per_attempt: compareField(p, 'per_attempt', 'per_attempt_max',
+          'max_per_attempt', 'per_attempt_max_cost_usd'),
+        currency: String(compareField(p, 'currency') || 'USD'),
+        token: String(compareField(p, 'preview_token', 'token') || ''),
+        attempts: Number(compareField(p, 'attempt_count', 'n', 'count')
+          || compareState.attempts),
+      };
+      compareState.loaded = true;
+      paint();
+    });
+  };
+
+  const dispatch = () => {
+    const p = compareState.preview || {};
+    post('/api/attempt-compare/dispatch', {
+      prompt: compareState.prompt, attempts: Number(compareState.attempts) || 2,
+      confirmed: true, ceiling_ack: true, preview_token: p.token || '',
+    }, (j) => {
+      applyRun(j);
+      compareState.preview = null;
+      compareState.ceilingAck = false;
+      paint();
+    });
+  };
+
+  const act = (path, payload) => post(path, payload, (j) => {
+    applyRun(j.run && typeof j.run === 'object'
+      ? j : Object.assign({}, compareState.run, { run_id: payload.run_id }));
+    const refresh = () => PDC.api('/api/attempt-compare/status?run_id='
+      + encodeURIComponent(payload.run_id || '')).then((s) => {
+      if (s && s.ok) applyRun(s);
+      paint();
+    }, () => paint());
+    refresh();
+  });
+
+  const paint = () => {
+    clear(inner);
+    const t2 = (key, fallback) => PDC.t(key, null, fallback);
+    if (compareState.notice) {
+      inner.appendChild(h('div', { class: 'note-box small-text issue-pr-notice', text: compareState.notice }));
+    }
+    if (compareState.error) {
+      inner.appendChild(h('div', { class: 'note-box err small-text', text: compareState.error }));
+    }
+    if (compareState.unavailable) {
+      inner.appendChild(h('div', { class: 'muted small-text', text: t2('gui.compare.unavailable',
+        'Attempt comparison backend is not available in this build yet (routes missing).') }));
+      return;
+    }
+    // Config row
+    const promptIn = h('textarea', {
+      class: 'cmp-prompt grow', rows: 2, spellcheck: 'false',
+      placeholder: t2('gui.compare.prompt_ph', 'Prompt to run on each isolated attempt'),
+    });
+    promptIn.value = compareState.prompt;
+    promptIn.addEventListener('input', () => { compareState.prompt = promptIn.value; });
+    const nSel = h('select', { class: 'cmp-attempts', 'aria-label': t2('gui.compare.attempts', 'Attempts') });
+    [2, 3, 4].forEach((n) => nSel.appendChild(h('option', {
+      value: String(n), text: String(n), selected: Number(compareState.attempts) === n })));
+    nSel.addEventListener('change', () => { compareState.attempts = Number(nSel.value) || 2; });
+    inner.appendChild(h('div', { class: 'cmp-row' }, promptIn));
+    inner.appendChild(h('div', { class: 'row cmp-row' },
+      h('label', { class: 'chk cmp-attempts-label' },
+        t2('gui.compare.attempts', 'Attempts') + ' ', nSel),
+      h('button', { class: 'small', disabled: compareState.busy, text: t2('gui.compare.preview', 'Preview max spend'),
+        onclick: () => { compareState.prompt = promptIn.value; preview(); } })));
+    if (compareState.busy) {
+      inner.appendChild(h('div', { class: 'muted small-text', text: t2('gui.compare.busy', 'Working…') }));
+    }
+    // Spend ceiling before dispatch: explicit and acknowledged.
+    if (compareState.preview) {
+      const p = compareState.preview;
+      const ceiling = compareMoney(p.max_spend);
+      const ack = h('input', { type: 'checkbox' });
+      ack.checked = !!compareState.ceilingAck;
+      ack.addEventListener('change', () => { compareState.ceilingAck = ack.checked; paint(); });
+      inner.appendChild(h('div', { class: 'cmp-ceiling', role: 'note' },
+        h('b', { text: t2('gui.compare.ceiling', 'Combined maximum spend') + ': ' + ceiling }),
+        p.per_attempt ? h('span', { class: 'muted small-text', text: ' (' + t2('gui.compare.per_attempt', 'per attempt') + ' ' + compareMoney(p.per_attempt) + ')' }) : null,
+        h('label', { class: 'chk cmp-ack' }, ack, ' ' + t2('gui.compare.ack', 'I accept this ceiling'))));
+      inner.appendChild(h('div', { class: 'row cmp-row' },
+        h('button', { class: 'small primary', disabled: !compareState.ceilingAck || compareState.busy,
+          text: t2('gui.compare.dispatch', 'Dispatch attempts'),
+          title: t2('gui.compare.dispatch_title', 'Runs isolated attempts up to the acknowledged ceiling; nothing dispatches without it'),
+          onclick: () => dispatch() })));
+    }
+    // Side-by-side result columns.
+    const run = compareState.run;
+    if (run && run.attempts.length) {
+      inner.appendChild(h('div', { class: 'small-text muted cmp-run-id',
+        text: (run.run_id ? run.run_id + ' · ' : '') + (run.status || '') }));
+      const grid = h('div', { class: 'cmp-grid' });
+      run.attempts.forEach((a) => {
+        const col = h('div', { class: 'cmp-col' + (a.winner ? ' cmp-winner' : '') });
+        col.appendChild(h('div', { class: 'cmp-col-head' },
+          h('b', { text: a.label }),
+          a.winner ? h('span', { class: 'sess-pill', text: t2('gui.compare.winner', 'winner') }) : null));
+        col.appendChild(h('div', { class: 'cmp-col-meta small-text' },
+          (a.model ? a.model + ' · ' : '')
+          + t2('gui.compare.cost', 'cost') + ' ' + compareMoney(a.cost)
+          + ' · ' + t2('gui.compare.interventions', 'interventions') + ' ' + a.interventions
+          + (a.history !== '' && a.history !== null && a.history !== undefined
+            ? ' · ' + t2('gui.compare.history', 'history') + ' ' + a.history : '')
+          + (a.status ? ' · ' + a.status : '')));
+        const tests = a.tests && typeof a.tests === 'object' ? a.tests : null;
+        const testSummary = tests ? (compareField(tests, 'summary',
+          'detail') || (String(compareField(tests, 'passed') || '0') + ' passed / '
+            + String(compareField(tests, 'failed') || '0') + ' failed')) : '';
+        col.appendChild(h('div', { class: 'cmp-col-tests small-text', text: tests
+          ? (t2('gui.compare.tests', 'tests') + ': ' + testSummary)
+          : (typeof a.tests === 'string' && a.tests ? a.tests : t2('gui.compare.no_tests', 'no test results yet')) }));
+        col.appendChild(h('div', { class: 'row cmp-row' },
+          h('button', { class: 'small', disabled: compareState.busy,
+            text: t2('gui.compare.select_winner', 'Select winner'),
+            onclick: () => act('/api/attempt-compare/select',
+              { run_id: run.run_id, attempt_id: a.id }) }),
+          h('button', { class: 'ghost small', disabled: compareState.busy,
+            title: t2('gui.compare.integrate_title', 'Request a separately verified integration; history and edits are preserved'),
+            text: t2('gui.compare.integrate', 'Verified integrate'),
+            onclick: () => act('/api/attempt-compare/integrate',
+              { run_id: run.run_id, attempt_id: a.id, verified: true }) })));
+        grid.appendChild(col);
+      });
+      inner.appendChild(grid);
+      inner.appendChild(h('div', { class: 'muted small-text', text: t2('gui.compare.history_note',
+        'Selecting a winner or requesting integration never discards the other attempts, your edits, or budget history.') }));
+    }
+  };
+
+  inner.appendChild(h('div', { class: 'tip', text: t('gui.compare.loading', 'Compare attempts loads on open…') }));
+  if (compareState.open) { compareState.loaded = true; paint(); }
+  return box;
+}
+
+
 function openGitDialog() {
   const body = h('div', { class: 'git-dialog' });
   const msg = h('textarea', {
@@ -1556,6 +1804,9 @@ function openGitDialog() {
     // WP-9901B Slice 4B: the revision-bound Issue-to-PR workflow lives in the
     // Git dialog (collapsed by default), never on the default chat screen.
     body.appendChild(issueToPrPanel());
+    // WP-9902: side-by-side isolated attempt comparison, same drawer contract
+    // (collapsed by default, spend ceiling previewed before any dispatch).
+    body.appendChild(attemptComparePanel());
     body.appendChild(h('div', { class: 'tip', style: 'margin-top:10px',
       text: 'Pull requests: `pedacito pr` drafts from the branch diff and opens '
         + 'it with gh. Pedacito never pushes for you.' }));
@@ -2528,4 +2779,4 @@ function DiffPane() {
 }
 
 
-export { hselOf, fileHunks, toggleHunk, toggleFileSel, buildHunkAnchor, computeRevisionToken, reanchorFileComments, listReviewComments, getStaleComments, requestRevision, isAlreadyResolvedResponse, hasUnsavedEditDraft, loadReview, loadDiffFile, reloadReview, decide, editBox, saveEdit, discardEdit, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, DiffPane, ReviewPane };
+export { hselOf, fileHunks, toggleHunk, toggleFileSel, buildHunkAnchor, computeRevisionToken, reanchorFileComments, listReviewComments, getStaleComments, requestRevision, isAlreadyResolvedResponse, hasUnsavedEditDraft, loadReview, loadDiffFile, reloadReview, decide, editBox, saveEdit, discardEdit, toggleEdit, cpTime, fetchCheckpoints, loadCheckpoints, restoreCheckpoint, branchFromCheckpoint, openGitDialog, openCheckpointsDialog, openArena, setDiffMode, markedCells, codeLine, uniLine, attemptComparePanel, DiffPane, ReviewPane };

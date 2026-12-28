@@ -43,7 +43,8 @@ from .config import NOTIFY_EVENTS
 
 __all__ = [
     "CHANNELS", "NOTIFY_EVENTS", "Notification", "dispatch", "dispatch_async",
-    "make_notification",
+    "make_notification", "notification_category", "classify_notification",
+    "should_notify",
 ]
 
 CHANNELS = ("desktop", "bell", "gui", "webhook")
@@ -85,6 +86,25 @@ _PS_SCRIPT = (
     "$env:PEDACITO_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info); "
     "Start-Sleep -Seconds 6; $n.Dispose()"
 )
+
+
+# WP-9902 Part B: Silence by default.  A notification is emitted only for an
+# actionable result, a blocking judgment call or a hard stop; routine progress
+# pings are classified as suppressed.  The classification lives in supervision
+# so scheduler/watcher/GUI callers share the same policy.
+from . import supervision as _supervision
+
+
+def notification_category(event, payload=None) -> str:
+    return _supervision.notification_category(event, payload)
+
+
+def classify_notification(event, payload=None) -> dict:
+    return _supervision.classify_notification(event, payload)
+
+
+def should_notify(event, payload=None) -> bool:
+    return _supervision.should_notify(event, payload)
 
 
 @dataclass(frozen=True)
@@ -341,6 +361,10 @@ def dispatch(cfg: Any, note: Notification, *, gui_sink: Callable[[dict], Any] | 
     result = {channel: "skipped" for channel in CHANNELS}
     try:
         if note.event not in NOTIFY_EVENTS:
+            return result
+        # Silence by default: routine progress is suppressed; only actionable
+        # results, blocking judgment calls and hard stops reach a channel.
+        if not should_notify(note.event):
             return result
         if not note.timestamp:
             note = dataclasses.replace(note, timestamp=time.time())

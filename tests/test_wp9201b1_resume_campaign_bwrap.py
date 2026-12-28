@@ -315,8 +315,11 @@ def test_watch_once_carries_newly_edited_dirty_git_tree(tmp_path, monkeypatch):
     after = watcher.snapshot(root, patterns=rule.patterns)
 
     snaps = iter([before, after])
+    # Plan 06: watcher triggers default to observe (zero side effects). This
+    # regression exercises the dirty-tree carry path explicitly dispatched
+    # active, so it opts into trigger_mode="active".
     out = watcher.watch_once(
-        rule, cfg, runner=runner, _sleep=lambda s: None,
+        rule, cfg, runner=runner, trigger_mode="active", _sleep=lambda s: None,
         _snapshot=lambda *a, **k: next(snaps))
     assert out["fired"] is True and out["changed"] == ["gamma.py"]
     assert out["outcome"]["ok"] is True

@@ -37,6 +37,10 @@ COMMAND_HANDLERS = {
     "agents": ("cmd_ops", "_cmd_agents"),
     "sessions": ("cmd_ops", "_cmd_sessions"),
     "worktree": ("cmd_ops", "_cmd_worktree"),
+    "inbox": ("cmd_inbox", "_cmd_inbox"),
+    "supervision": ("cmd_inbox", "_cmd_supervision"),
+    "compare": ("cmd_inbox", "_cmd_compare"),
+    "attempt-compare": ("cmd_inbox", "_cmd_compare"),
     "update": ("cmd_tools", "_cmd_update"),
     "deps": ("cmd_tools", "_cmd_deps"),
     "dataset": ("cmd_models", "_cmd_dataset"),
@@ -155,6 +159,7 @@ LIGHT_COMMANDS = frozenset({
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",
     "mcp", "image", "commit", "schedule", "watch", "pr", "issue", "review",
     "fix-ci", "tune", "scorecard", "audit", "campaign", "evolve",
+    "inbox", "supervision", "compare", "attempt-compare",
 })
 
 # `models ACTION` sub-dispatch (list is normalized to show; unknown actions

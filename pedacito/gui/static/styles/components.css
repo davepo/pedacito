@@ -1201,3 +1201,92 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 .issue-pr-authority { color: var(--warn, var(--warning)); }
 .issue-pr-approve { margin-top: 2px; }
 
+/* WP-9902: unified Project Inbox — a compact collapsible section inside the
+   existing sessions sidebar hierarchy (never a second topbar). */
+.inbox-panel { border: 1px solid var(--line, var(--divider, var(--border)));
+  border-radius: 8px; margin: 6px 0 2px; background: var(--panel2, var(--panel)); }
+.inbox-head { display: flex; align-items: center; gap: 6px; width: 100%;
+  padding: 6px 8px; cursor: pointer; user-select: none; background: none;
+  border: 0; color: var(--muted, inherit); font: inherit; text-align: left; }
+.inbox-head:hover { color: var(--text); }
+.inbox-count { margin-left: auto; font-size: 11px; border: 1px solid
+  var(--line, var(--divider, var(--border))); border-radius: 999px;
+  padding: 0 6px; }
+.inbox-count-attn { color: var(--warn, var(--warning));
+  border-color: var(--warn, var(--warning)); }
+.inbox-body { display: flex; flex-direction: column; gap: 6px;
+  padding: 2px 8px 8px; max-height: 40vh; overflow-y: auto; }
+.inbox-toolbar { align-items: center; }
+.inbox-filter { min-width: 0; }
+.inbox-group { display: flex; flex-direction: column; gap: 3px; }
+.inbox-group-head { display: flex; align-items: center; gap: 6px;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--muted); }
+.inbox-group-count { margin-left: auto; }
+.inbox-card { border: 1px solid var(--line, var(--divider, var(--border)));
+  border-radius: 6px; padding: 4px 6px; display: flex;
+  flex-direction: column; gap: 2px; }
+.inbox-card.inbox-hard_stop { border-color: var(--err, var(--danger)); }
+.inbox-card.inbox-blocking { border-color: var(--warn, var(--warning)); }
+.inbox-card-head { display: flex; align-items: center; gap: 5px; background: none;
+  border: 0; color: inherit; font: inherit; cursor: pointer; text-align: left;
+  padding: 0; }
+.inbox-card-title { overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0; }
+.inbox-card-summary { overflow-wrap: anywhere; }
+.inbox-card-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+.inbox-detail { display: flex; flex-direction: column; gap: 4px;
+  border-top: 1px dashed var(--line, var(--divider, var(--border)));
+  padding-top: 4px; }
+.inbox-detail-label { font-size: 11px; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .04em; }
+.inbox-detail-sec { display: flex; flex-direction: column; gap: 2px; }
+.inbox-diff { display: flex; flex-direction: column; gap: 2px; }
+.inbox-diff-head { display: flex; align-items: center; gap: 6px; }
+.inbox-diff-req { font-weight: 700; }
+.inbox-hunk { display: flex; align-items: center; gap: 6px; }
+.inbox-hunk-rel { max-width: 40%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.inbox-hunk-base { flex: 1; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--muted); font-size: 11px; }
+.inbox-detail-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 140px; overflow-y: auto; font-size: 11px; }
+.inbox-supervision { border-top: 1px dashed var(--line, var(--divider, var(--border)));
+  padding-top: 4px; display: flex; flex-direction: column; gap: 4px; }
+.inbox-supervision-head { display: flex; align-items: center; gap: 6px; }
+.inbox-mode-active { color: var(--ok); border-color: var(--ok); }
+.inbox-mode-observe { color: var(--warn, var(--warning));
+  border-color: var(--warn, var(--warning)); }
+.inbox-observe-note { overflow-wrap: anywhere; }
+.inbox-observe-log { display: flex; flex-direction: column; gap: 2px; }
+.inbox-observe-row { display: flex; align-items: center; gap: 6px; }
+.inbox-observe-text { overflow-wrap: anywhere; }
+.inbox-promote-btn { align-self: flex-start; }
+
+/* WP-9902: side-by-side isolated attempt comparison — lives only inside the
+   Git / Power Options drawer, same tokens as the Issue-to-PR panel. */
+.cmp-panel { margin-top: 12px; border: 1px solid var(--line, var(--divider, var(--border)));
+  border-radius: 8px; background: var(--panel2, var(--panel)); }
+.cmp-panel > summary { cursor: pointer; padding: 8px 10px; display: flex;
+  align-items: center; gap: 6px; user-select: none; list-style: none; }
+.cmp-panel > summary::-webkit-details-marker { display: none; }
+.cmp-panel[open] > summary .issue-pr-caret { transform: rotate(90deg); }
+.cmp-body { padding: 2px 10px 10px; display: flex; flex-direction: column;
+  gap: 6px; }
+.cmp-row { gap: 6px; align-items: center; min-width: 0; flex-wrap: wrap; }
+.cmp-prompt { width: 100%; box-sizing: border-box; min-height: 44px;
+  font-family: var(--mono, monospace); }
+.cmp-attempts { min-width: 52px; }
+.cmp-ceiling { border: 1px solid var(--warn, var(--warning)); border-radius: 6px;
+  padding: 6px 8px; display: flex; flex-wrap: wrap; gap: 6px;
+  align-items: center; overflow-wrap: anywhere; }
+.cmp-ack { white-space: nowrap; }
+.cmp-grid { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+.cmp-col { flex: 1 1 200px; min-width: 0; border: 1px solid
+  var(--line, var(--divider, var(--border))); border-radius: 6px;
+  padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.cmp-col.cmp-winner { border-color: var(--ok); }
+.cmp-col-head { display: flex; align-items: center; gap: 6px; }
+.cmp-col-meta, .cmp-col-tests { overflow-wrap: anywhere; }
+.cmp-run-id { overflow-wrap: anywhere; }
+

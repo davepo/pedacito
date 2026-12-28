@@ -1238,9 +1238,15 @@ def _cmd_schedule(args) -> int:
             print(f"ERROR: no schedule named '{spec_id}'", file=sys.stderr)
             return 2
         cfg = _light_config(args)
+        trig_mode = str(getattr(args, "trigger_mode", "") or "").strip() or None
+        if getattr(args, "observe", False):
+            trig_mode = "observe"
+        if trig_mode is None:
+            trig_mode = "active"   # explicit on-demand run-once
         try:
             outcome = scheduler.run_due(specs[0], cfg, datetime.now(),
-                                        session_id=spec_id)
+                                        session_id=spec_id,
+                                        trigger_mode=trig_mode)
         except sandbox_mod.SandboxRefused as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -1252,9 +1258,13 @@ def _cmd_schedule(args) -> int:
 
     # action == "start"
     cfg = _light_config(args)
+    trig_mode = str(getattr(args, "trigger_mode", "") or "").strip() or None
+    if getattr(args, "observe", False):
+        trig_mode = "observe"
     try:
         result = scheduler.run_scheduler(
-            cfg, poll_seconds=float(getattr(args, "poll_seconds", 15.0) or 15.0))
+            cfg, poll_seconds=float(getattr(args, "poll_seconds", 15.0) or 15.0),
+            trigger_mode=trig_mode)
     except KeyboardInterrupt:
         result = {"ran": 0}
     if json_out:
@@ -1288,11 +1298,14 @@ def _cmd_watch(args) -> int:
         max_cost_usd=float(getattr(args, "max_cost", 0.50) or 0.0),
         max_minutes=float(getattr(args, "max_minutes", 5.0) or 0.0))
     cfg = _light_config(args)
+    trig_mode = str(getattr(args, "trigger_mode", "") or "").strip() or None
+    if getattr(args, "observe", False):
+        trig_mode = "observe"
     try:
         if getattr(args, "once", False):
-            result = watcher.watch_once(rule, cfg, wait=wait)
+            result = watcher.watch_once(rule, cfg, wait=wait, mode=trig_mode)
         else:
-            result = watcher.run_watcher(rule, cfg)
+            result = watcher.run_watcher(rule, cfg, mode=trig_mode)
     except sandbox_mod.SandboxRefused as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

@@ -239,6 +239,19 @@ function ensureOrgState() {
   if (u.wsWorktreeCount === undefined) u.wsWorktreeCount = -1;
   if (!u.wsWorktrees) u.wsWorktrees = [];
   if (u.sessionSearchMs === undefined) u.sessionSearchMs = 0;
+  // WP-9902: unified project inbox + attention-preserving supervision state.
+  // Everything lives inside the existing sidebar hierarchy (Invariant 7: no
+  // second topbar); the panel is collapsed until there is something to see.
+  if (!u.inbox) {
+    u.inbox = {
+      open: false, loading: false, loaded: false, error: '',
+      groups: [], total: 0, details: {}, expanded: {}, busy: {},
+      query: '', focusReq: '', focusSession: '', focusApplied: false,
+    };
+  }
+  if (!u.inboxSupervision) {
+    u.inboxSupervision = { loading: false, error: '', data: null, promoting: false };
+  }
 }
 
 // ------------------------------------------------ workspace switcher (6A) ---
@@ -1266,6 +1279,654 @@ function LinkedDrawer() {
     </div>`;
 }
 
+// ------------------------------------------------- WP-9902 project inbox -----
+// The unified Project Inbox lives INSIDE the existing organized workspace
+// hierarchy (WP-9705 sidebar, Invariant 7: never a second topbar). It is a
+// compact collapsible section between the workspace switcher and the session
+// rail, showing scannable Chain-of-Recall summary cards. Full diffs, logs and
+// event traces are NEVER fetched eagerly: detail loads strictly on expand via
+// GET /api/inbox/detail, and actions (locate / revise one hunk / resume)
+// re-read server truth afterwards so a second client stays consistent.
+const INBOX_SEVERITY_RANK = { hard_stop: 0, blocking: 1, actionable: 2, info: 3, routine: 4 };
+
+const INBOX_GROUPS = [
+  ['blocked', 'gui.inbox.group_blocked', 'Blocked work'],
+  ['approvals', 'gui.inbox.group_approvals', 'Pending approvals'],
+  ['agents', 'gui.inbox.group_agents', 'Active agents'],
+  ['sessions', 'gui.inbox.group_sessions', 'Sessions'],
+  ['worktrees', 'gui.inbox.group_worktrees', 'Worktrees'],
+  ['notes', 'gui.inbox.group_notes', 'Notes'],
+  ['spend', 'gui.inbox.group_spend', 'Spend'],
+  ['results', 'gui.inbox.group_results', 'Results'],
+];
+
+function inboxT(key, fallback) {
+  return PDC.t(key, null, fallback);
+}
+
+function inboxUrlFocus() {
+  // Multi-client server truth: a second client can deep-link
+  // ?requirement=R1&session=S to locate the same failed requirement.
+  try {
+    const q = new URLSearchParams(
+      (typeof location !== 'undefined' && location.search) || '');
+    return {
+      requirement: String(q.get('requirement') || q.get('req') || '').trim(),
+      session: String(q.get('session') || q.get('session_id') || '').trim(),
+    };
+  } catch (e) { return { requirement: '', session: '' }; }
+}
+
+function inboxList(raw) {
+  // Accept [] | {items: []} | {count, entries} | scalar; always a plain array.
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object') {
+    for (const key of ['items', 'entries', 'list', 'rows']) {
+      if (Array.isArray(raw[key])) return raw[key];
+    }
+    if (raw.count !== undefined && !Object.keys(raw).some(
+      (k) => ['kind', 'id', 'title', 'summary', 'severity'].includes(k))) {
+      return [{ kind: 'count', id: 'count', title: String(raw.count), summary: raw.note || '' }];
+    }
+    return [raw];
+  }
+  return raw === undefined || raw === null || raw === '' ? [] : [raw];
+}
+
+function inboxEntry(raw, fallbackKind) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw !== 'object') {
+    return { kind: fallbackKind || 'note', id: String(raw), title: String(raw),
+      summary: '', severity: 'info', requirement: '', review_id: '', session_id: '' };
+  }
+  const kind = String(raw.kind || raw.type || raw.group || fallbackKind || 'note');
+  const id = String(raw.id || raw.entry_id || raw.key
+    || raw.requirement || raw.requirement_id || raw.review_id
+    || raw.session_id || raw.name || raw.path || kind + '-'
+    + String(raw.title || raw.summary || '').slice(0, 24) || kind);
+  const title = String(raw.title || raw.label || raw.name || raw.path || id || kind);
+  const summary = String(raw.summary || raw.detail || raw.reason || raw.snippet || raw.note || '');
+  const severity = String(raw.severity || raw.level || raw.priority
+    || (raw.blocking ? 'blocking' : '') || 'info').toLowerCase();
+  const reqIds = Array.isArray(raw.requirement_ids) ? raw.requirement_ids : [];
+  return {
+    kind, id, title, summary, severity,
+    requirement: String(raw.requirement || raw.requirement_id
+      || (reqIds.length ? reqIds[0] : '') || ''),
+    review_id: String(raw.review_id || raw.review || ''),
+    session_id: String(raw.session_id || raw.session || ''),
+    reversible: Array.isArray(raw.reversible_hunks) ? raw.reversible_hunks.length : null,
+    claims: Array.isArray(raw.unresolved_claims) ? raw.unresolved_claims
+      : (Array.isArray(raw.claims) ? raw.claims : []),
+    raw,
+  };
+}
+
+function normalizeInbox(j) {
+  const payload = (j && j.inbox && typeof j.inbox === 'object') ? j.inbox : (j || {});
+  // Aliases first (approvals/pending_approvals, agents/active_agents, …) so a
+  // variant payload never renders the same collection twice.
+  const aliases = {
+    blocked: ['blocked', 'blocked_work', 'blocked_work_items'],
+    approvals: ['approvals', 'pending_approvals', 'approval'],
+    agents: ['agents', 'active_agents', 'running_agents'],
+    sessions: ['sessions'],
+    worktrees: ['worktrees'],
+    notes: ['notes'],
+    spend: ['spend', 'spend_summary'],
+    results: ['results', 'verification_results'],
+  };
+  const consumed = new Set();
+  const groups = [];
+  let total = 0;
+  INBOX_GROUPS.forEach(([key, labelKey, fallback]) => {
+    let rawList;
+    for (const name of aliases[key]) {
+      if (payload[name] !== undefined) { rawList = payload[name]; consumed.add(name); break; }
+    }
+    if (rawList === undefined) return;
+    const entries = inboxList(rawList).map((raw) => inboxEntry(raw, key.replace(/s$/, '')))
+      .filter(Boolean);
+    entries.sort((a, b) => ((INBOX_SEVERITY_RANK[a.severity] ?? 3)
+      - (INBOX_SEVERITY_RANK[b.severity] ?? 3)));
+    if (!entries.length) return;
+    groups.push({ key, label: inboxT(labelKey, fallback), entries });
+    total += entries.length;
+  });
+  // Requirements are a first-class group: compact Chain-of-Recall cards open
+  // the requirement detail on demand (diffs / evidence / unresolved claims /
+  // reversible hunks) instead of dumping backend metadata into the panel.
+  if (Array.isArray(payload.requirements) && payload.requirements.length) {
+    const entries = payload.requirements.map((raw) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const rid = String(raw.requirement_id || raw.id || '');
+      const status = String(raw.status || 'pending').toLowerCase();
+      const entry = inboxEntry({
+        ...raw,
+        id: rid || raw.id,
+        kind: 'requirement',
+        title: raw.title && raw.title !== rid ? rid + ' · ' + raw.title : (rid || raw.title),
+        summary: raw.summary || '',
+        requirement: rid,
+        requirement_id: rid,
+        severity: status === 'failed' ? 'blocking'
+          : (status === 'verified' ? 'info' : 'actionable'),
+      }, 'requirement');
+      return entry;
+    }).filter(Boolean);
+    if (entries.length) {
+      groups.push({ key: 'requirements', label: inboxT('gui.inbox.requirements', 'Requirements'), entries });
+      total += entries.length;
+    }
+  }
+  // Unknown top-level collections still surface, last, as their own group;
+  // backend metadata keys are never rendered as pseudo-cards.
+  const META_KEYS = new Set([
+    'ok', 'supervision', 'generated_at', 'mode', 'version', 'other',
+    'groups', 'hierarchy', 'categories', 'counts', 'total', 'summary', 'items',
+    'requirements', 'lazy', 'chain_of_recall', 'pointers', 'side_effects',
+    'root', 'group_by', 'folder', 'query', 'detail', 'error',
+  ]);
+  Object.keys(payload).forEach((key) => {
+    if (consumed.has(key) || META_KEYS.has(key)) return;
+    const val = payload[key];
+    if (!val || typeof val !== 'object') return;
+    const list = inboxList(val);
+    if (!Array.isArray(list) || !list.length) return;
+    const entries = list.map((raw) => inboxEntry(raw, 'note')).filter(Boolean);
+    if (!entries.length) return;
+    consumed.add(key);
+    groups.push({ key, label: key.replace(/_/g, ' '), entries });
+    total += entries.length;
+  });
+  return { groups, total, supervision: (j && j.supervision) || payload.supervision || null };
+}
+
+function inboxQueryFilter(entries) {
+  const q = String(S.ui.inbox.query || '').trim().toLowerCase();
+  if (!q) return entries;
+  return entries.filter((e) => (
+    e.title + ' ' + e.summary + ' ' + e.requirement + ' ' + e.session_id
+  ).toLowerCase().indexOf(q) >= 0);
+}
+
+function loadInbox(force) {
+  ensureOrgState();
+  const ib = S.ui.inbox;
+  if (!ib.focusApplied) {
+    const focus = inboxUrlFocus();
+    ib.focusReq = focus.requirement;
+    ib.focusSession = focus.session;
+    if (focus.requirement && !ib.query) ib.query = focus.requirement;
+    if (focus.requirement || focus.session) ib.open = true;
+    ib.focusApplied = true;
+  }
+  if (ib.loading) return;
+  ib.loading = true;
+  ib.error = '';
+  emit();
+  const qs = [];
+  if (ib.focusReq) qs.push('requirement=' + encodeURIComponent(ib.focusReq));
+  if (ib.focusSession) qs.push('session=' + encodeURIComponent(ib.focusSession));
+  PDC.api('/api/inbox' + (qs.length ? '?' + qs.join('&') : '')).then((j) => {
+    ib.loading = false;
+    if (!j || !j.ok || (j._status && j._status >= 400)) {
+      // Missing route / empty backend: degrade honestly, never break the rail.
+      ib.error = (j && j.detail) || inboxT('gui.inbox.error', 'Project Inbox is not available right now.');
+      ib.groups = [];
+      ib.total = 0;
+      emit();
+      return;
+    }
+    const norm = normalizeInbox(j);
+    ib.groups = norm.groups;
+    ib.total = norm.total;
+    ib.loaded = true;
+    ib.error = '';
+    if (norm.supervision) S.ui.inboxSupervision.data = norm.supervision;
+    if (!S.ui.inboxSupervision.data) loadSupervision(false);
+    emit();
+    if (ib.focusReq) autoLocateInboxFocus();
+  }, () => {
+    ib.loading = false;
+    ib.error = inboxT('gui.inbox.error', 'Project Inbox is not available right now.');
+    emit();
+  });
+}
+
+function toggleInboxPanel() {
+  ensureOrgState();
+  S.ui.inbox.open = !S.ui.inbox.open;
+  if (S.ui.inbox.open) {
+    if (!S.ui.inbox.loaded) loadInbox();
+    loadSupervision(false);
+  }
+  emit();
+}
+
+function inboxCardKey(entry) {
+  return entry.kind + ':' + entry.id;
+}
+
+function toggleInboxCard(entry) {
+  ensureOrgState();
+  const ib = S.ui.inbox;
+  const key = inboxCardKey(entry);
+  ib.expanded[key] = !ib.expanded[key];
+  if (ib.expanded[key] && !ib.details[key]) loadInboxDetail(entry);
+  emit();
+}
+
+function loadInboxDetail(entry) {
+  ensureOrgState();
+  const ib = S.ui.inbox;
+  const key = inboxCardKey(entry);
+  const qs = [];
+  if (entry.id) qs.push('id=' + encodeURIComponent(entry.id));
+  if (entry.kind) qs.push('kind=' + encodeURIComponent(entry.kind));
+  if (entry.requirement) qs.push('requirement=' + encodeURIComponent(entry.requirement));
+  if (entry.review_id) qs.push('review_id=' + encodeURIComponent(entry.review_id));
+  if (entry.session_id) qs.push('session=' + encodeURIComponent(entry.session_id));
+  ib.details[key] = { loading: true, data: null, error: '' };
+  emit();
+  PDC.api('/api/inbox/detail' + (qs.length ? '?' + qs.join('&') : '')).then((j) => {
+    const cur = S.ui.inbox.details[key] || {};
+    cur.loading = false;
+    if (!j || !j.ok || (j._status && j._status >= 400)) {
+      cur.error = (j && j.detail) || inboxT('gui.inbox.detail_error', 'Could not load the details for this item.');
+      cur.data = null;
+    } else {
+      cur.data = (j.detail && typeof j.detail === 'object') ? j.detail : j;
+      cur.error = '';
+    }
+    S.ui.inbox.details[key] = cur;
+    emit();
+  }, () => {
+    const cur = S.ui.inbox.details[key] || {};
+    cur.loading = false;
+    cur.error = inboxT('gui.inbox.detail_error', 'Could not load the details for this item.');
+    S.ui.inbox.details[key] = cur;
+    emit();
+  });
+}
+
+function inboxPost(path, body, done) {
+  ensureOrgState();
+  const ib = S.ui.inbox;
+  const key = body.__key || '';
+  if (key) ib.busy[key] = true;
+  emit();
+  delete body.__key;
+  return PDC.api(path, body).then((j) => {
+    if (key) delete ib.busy[key];
+    if (!j || !j.ok || (j._status && j._status >= 400)) {
+      PDC.toast((j && (j.detail || j.error)) || inboxT('gui.inbox.action_error', 'The inbox action failed.'), true);
+    } else if (typeof done === 'function') done(j);
+    // Multi-client server truth: refresh from the backend after any mutation.
+    loadInbox(true);
+    emit();
+    return j;
+  }, () => {
+    if (key) delete ib.busy[key];
+    PDC.toast(inboxT('gui.inbox.action_error', 'The inbox action failed.'), true);
+    emit();
+    return null;
+  });
+}
+
+function locateInboxRequirement(entry) {
+  const req = String(entry.requirement || entry.id || '');
+  if (!req) return;
+  ensureOrgState();
+  S.ui.inbox.focusReq = req;
+  inboxPost('/api/inbox/requirement/locate', {
+    __key: inboxCardKey(entry) + ':locate',
+    requirement: req,
+    session_id: entry.session_id || S.ui.inbox.focusSession || '',
+  }, (j) => {
+    const where = (j && (j.session_id || (j.located && j.located.session_id))) || '';
+    PDC.toast(inboxT('gui.inbox.located', 'Requirement {req} located.')
+      .replace('{req}', req) + (where ? ' (' + where + ')' : ''));
+  });
+}
+
+function autoLocateInboxFocus() {
+  // A ?requirement= deep-link locates the failed requirement exactly once:
+  // afterwards the focus is cleared so refreshes never re-fire the locate.
+  const ib = S.ui.inbox;
+  const req = String(ib.focusReq || '').trim();
+  if (!req || ib.busy['__focus__']) return;
+  ib.focusReq = '';
+  const hit = (() => {
+    for (const g of ib.groups) {
+      for (const e of g.entries) {
+        if (String(e.requirement) === req || String(e.id) === req) return e;
+      }
+    }
+    return null;
+  })();
+  ib.busy['__focus__'] = true;
+  const finish = () => { delete ib.busy['__focus__']; emit(); };
+  inboxPost('/api/inbox/requirement/locate', {
+    requirement: req,
+    session_id: ib.focusSession || (hit ? hit.session_id : ''),
+  }, (j) => {
+    const where = (j && (j.session_id || (j.located && j.located.session_id))) || '';
+    PDC.toast(inboxT('gui.inbox.located', 'Requirement {req} located.')
+      .replace('{req}', req) + (where ? ' (' + where + ')' : ''));
+  }).then(finish, finish);
+}
+
+function reviseInboxHunk(entry, hunk) {
+  const rel = String(hunk.rel || hunk.path || hunk.file || '');
+  const hunkIndex = Number(hunk.hunk_index !== undefined ? hunk.hunk_index
+    : (hunk.index !== undefined ? hunk.index : 0));
+  const current = String(hunk.after !== undefined ? hunk.after
+    : (hunk.replacement !== undefined ? hunk.replacement : hunk.base || ''));
+  PDC.prompt(inboxT('gui.inbox.revise_prompt', 'Replacement text for this hunk'), current)
+    .then((replacement) => {
+      if (replacement === null || replacement === current) return;
+      const payload = {
+        __key: inboxCardKey(entry) + ':' + rel + ':' + hunkIndex,
+        review_id: entry.review_id || hunk.review_id || '',
+        requirement_id: entry.requirement || hunk.requirement_id || '',
+        requirement: entry.requirement || hunk.requirement_id || '',
+        rel: rel, hunk_index: hunkIndex,
+        replacement: replacement, after: replacement,
+      };
+      inboxPost('/api/inbox/hunk/revise', payload, () => {
+        PDC.toast(inboxT('gui.inbox.revised', 'Hunk revision requested.'));
+        const key = inboxCardKey(entry);
+        if (S.ui.inbox.expanded[key]) loadInboxDetail(entry);
+      });
+    });
+}
+
+function resumeInboxEntry(entry) {
+  inboxPost('/api/inbox/resume', {
+    __key: inboxCardKey(entry) + ':resume',
+    session_id: entry.session_id || S.ui.inbox.focusSession || '',
+    requirement: entry.requirement || '',
+  }, () => {
+    PDC.toast(inboxT('gui.inbox.resumed', 'Resume requested.'));
+  });
+}
+
+// --------------------------------------- supervision (observe / promote) -----
+function loadSupervision(force) {
+  ensureOrgState();
+  const sv = S.ui.inboxSupervision;
+  if (sv.loading || (sv.data && !force)) return;
+  sv.loading = true;
+  sv.error = '';
+  emit();
+  PDC.api('/api/supervision/status').then((j) => {
+    sv.loading = false;
+    if (j && j.ok && !j.error) {
+      sv.data = (j.supervision && typeof j.supervision === 'object')
+        ? j.supervision : j;
+      sv.error = '';
+    } else {
+      sv.data = sv.data || null;
+      sv.error = (j && j.detail) || inboxT('gui.inbox.supervision_unavailable',
+        'Supervision status is not available yet.');
+    }
+    emit();
+  }, () => {
+    sv.loading = false;
+    sv.error = inboxT('gui.inbox.supervision_unavailable',
+      'Supervision status is not available yet.');
+    emit();
+  });
+}
+
+function promoteSupervision() {
+  ensureOrgState();
+  const sv = S.ui.inboxSupervision;
+  const msg = inboxT('gui.inbox.promote_confirm',
+    'Promote supervision from observe to active? Logged background triggers will start executing with real side effects.');
+  PDC.confirm(msg, inboxT('gui.inbox.promote', 'Promote to active'), true).then((ok) => {
+    if (!ok) return;
+    sv.promoting = true;
+    emit();
+    PDC.api('/api/supervision/promote', { confirm: true }).then((j) => {
+      sv.promoting = false;
+      if (!j || !j.ok) {
+        PDC.toast((j && (j.detail || j.error))
+          || inboxT('gui.inbox.promote_error', 'Could not promote supervision.'), true);
+      } else {
+        PDC.toast(inboxT('gui.inbox.promoted', 'Supervision promoted to active.'));
+        if (j.supervision) sv.data = j.supervision;
+        else sv.data = null;
+        loadSupervision(true);
+      }
+      emit();
+    }, () => {
+      sv.promoting = false;
+      PDC.toast(inboxT('gui.inbox.promote_error', 'Could not promote supervision.'), true);
+      emit();
+    });
+  });
+}
+
+function supervisionModeLabel(mode) {
+  const m = String(mode || 'observe').toLowerCase();
+  return m === 'active'
+    ? inboxT('gui.inbox.mode_active', 'active')
+    : inboxT('gui.inbox.mode_observe', 'observe');
+}
+
+function actionableObserveEntries(log) {
+  // Silence by default: routine progress entries never render. Only an
+  // actionable result, a blocking judgment call or a hard stop surfaces here.
+  const list = Array.isArray(log) ? log : [];
+  return list.filter((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const sev = String(e.severity || e.level || '').toLowerCase();
+    if (['hard_stop', 'hard-stop', 'blocking', 'actionable'].includes(sev)) return true;
+    return !!(e.actionable || e.blocking || e.hard_stop);
+  });
+}
+
+function InboxDetailSection({ entry }) {
+  const ib = S.ui.inbox;
+  const key = inboxCardKey(entry);
+  const d = ib.details[key];
+  if (!ib.expanded[key]) return null;
+  if (!d) return null;
+  const t = inboxT;
+  if (d.loading) return html`<div class="inbox-detail muted small-text">${t('gui.inbox.loading', 'Loading…')}</div>`;
+  if (d.error) return html`<div class="inbox-detail note-box err small-text">${d.error}</div>`;
+  const data = d.data || {};
+  const diffs = Array.isArray(data.diffs) && data.diffs.length ? data.diffs
+    : (Array.isArray(data.requirement_diffs) && data.requirement_diffs.length
+      ? data.requirement_diffs : (Array.isArray(data.files) ? data.files : []));
+  const evidence = Array.isArray(data.evidence) ? data.evidence
+    : (Array.isArray(data.verification_evidence) ? data.verification_evidence : []);
+  const claims = Array.isArray(data.unresolved_claims) ? data.unresolved_claims
+    : (Array.isArray(data.claims) ? data.claims : entry.claims || []);
+  return html`
+    <div class="inbox-detail">
+      ${evidence.length ? html`
+        <div class="inbox-detail-sec">
+          <span class="inbox-detail-label">${t('gui.inbox.evidence', 'Verification evidence')}</span>
+          ${evidence.slice(0, 6).map((ev, i) => html`
+            <div class="inbox-evidence" key=${i}>${typeof ev === 'string' ? ev
+              : String((ev && (ev.summary || ev.label || ev.id)) || JSON.stringify(ev).slice(0, 120))}</div>`)}
+        </div>` : null}
+      ${claims.length ? html`
+        <div class="inbox-detail-sec">
+          <span class="inbox-detail-label">${t('gui.inbox.claims', 'Unresolved claims')}</span>
+          ${claims.slice(0, 6).map((c, i) => html`
+            <div class="inbox-claim" key=${i}>${typeof c === 'string' ? c
+              : String((c && (c.text || c.summary || c.claim)) || JSON.stringify(c).slice(0, 120))}</div>`)}
+        </div>` : null}
+      ${diffs.length ? diffs.map((diff, di) => {
+        const req = String(diff.requirement || diff.requirement_id || entry.requirement || '');
+        const diffRel = String(diff.rel || diff.path || diff.file || '');
+        const topHunks = Array.isArray(data.hunks) ? data.hunks : [];
+        const hunks = Array.isArray(diff.hunks) && diff.hunks.length
+          ? diff.hunks
+          : topHunks.filter((h) => !h || !diffRel || String(h.rel || h.path || h.file || '') === diffRel);
+        return html`
+          <div class="inbox-diff" key=${di}>
+            <div class="inbox-diff-head">
+              <span class="inbox-diff-req">${req || diffRel || t('gui.inbox.diff', 'Diff')}</span>
+              <button type="button" class="ghost small inbox-locate-btn"
+                      disabled=${ib.busy[key + ':locate']}
+                      onClick=${() => locateInboxRequirement({ ...entry, requirement: req })}>${
+                t('gui.inbox.locate', 'Locate')}</button>
+            </div>
+            ${hunks.length ? hunks.map((hk, hi) => {
+              const rel = String(hk.rel || hk.path || hk.file || diffRel || '');
+              const idx = Number(hk.hunk_index !== undefined ? hk.hunk_index
+                : (hk.index !== undefined ? hk.index : hi));
+              return html`
+                <div class="inbox-hunk" key=${hi}>
+                  <span class="inbox-hunk-rel" title=${rel}>${rel} #${idx}</span>
+                  <span class="inbox-hunk-base mono">${String(hk.base || hk.summary
+                    || (hk.a_start !== undefined ? '@@ a' + hk.a_start + ' → b' + (hk.b_start !== undefined ? hk.b_start : 0) : '')).slice(0, 90)}</span>
+                  <button type="button" class="ghost small inbox-revise-btn"
+                          data-requirement=${req} data-hunk-index=${idx}
+                          disabled=${!!ib.busy[key + ':' + rel + ':' + idx]}
+                          onClick=${() => reviseInboxHunk({ ...entry, requirement: req }, hk)}>${
+                    t('gui.inbox.revise', 'Revise')}</button>
+                </div>`;
+            }) : html`<div class="muted small-text">${t('gui.inbox.no_hunks', 'No hunks listed.')}</div>`}
+          </div>`;
+      }) : null}
+      ${!diffs.length && !evidence.length && !claims.length && data.text
+        ? html`<pre class="inbox-detail-text">${String(data.text).slice(0, 600)}</pre>` : null}
+    </div>`;
+}
+
+function InboxCard({ entry }) {
+  const t = inboxT;
+  const ib = S.ui.inbox;
+  const key = inboxCardKey(entry);
+  const open = !!ib.expanded[key];
+  const sevCls = ['hard_stop', 'blocking', 'actionable'].includes(entry.severity)
+    ? ' inbox-' + entry.severity : '';
+  const canResume = !!(entry.session_id || entry.kind === 'sessions');
+  return html`
+    <div class=${'inbox-card' + sevCls} key=${key} data-inbox-kind=${entry.kind} data-inbox-id=${entry.id}>
+      <button type="button" class="inbox-card-head" aria-expanded=${open ? 'true' : 'false'}
+              title=${t('gui.inbox.detail_title', 'Expand to load details on demand')}
+              onClick=${() => toggleInboxCard(entry)}>
+        <span class="sess-caret" aria-hidden="true">${open ? '▾' : '▸'}</span>
+        <span class="inbox-card-title">${entry.title}</span>
+        ${entry.requirement ? html`<span class="sess-pill">${entry.requirement}</span>` : null}
+        ${['hard_stop', 'blocking'].includes(entry.severity)
+          ? html`<span class=${'attn attn-' + entry.severity}>${entry.severity}</span>` : null}
+      </button>
+      ${entry.summary ? html`<div class="inbox-card-summary muted small-text">${entry.summary}</div>` : null}
+      ${open ? html`
+        <div class="inbox-card-actions">
+          ${entry.requirement ? html`
+            <button type="button" class="ghost small" disabled=${!!ib.busy[key + ':locate']}
+                    onClick=${() => locateInboxRequirement(entry)}>${t('gui.inbox.locate', 'Locate')}</button>` : null}
+          ${canResume ? html`
+            <button type="button" class="ghost small" disabled=${!!ib.busy[key + ':resume']}
+                    onClick=${() => resumeInboxEntry(entry)}>${t('gui.inbox.resume', 'Resume')}</button>` : null}
+        </div>
+        <${InboxDetailSection} entry=${entry} />` : null}
+    </div>`;
+}
+
+function SupervisionSection() {
+  const t = inboxT;
+  ensureOrgState();
+  const sv = S.ui.inboxSupervision;
+  const data = sv.data;
+  const mode = data ? String(data.mode || 'observe') : '';
+  const log = data ? actionableObserveEntries(data.observe_log || data.proposed || data.log) : [];
+  return html`
+    <div class="inbox-supervision" id="inboxSupervision">
+      <div class="inbox-supervision-head">
+        <b>${t('gui.inbox.supervision', 'Supervision')}</b>
+        ${data ? html`<span class=${'sess-pill inbox-mode-' + String(mode).toLowerCase()}>${
+          t('gui.inbox.mode', 'Mode') + ': ' + supervisionModeLabel(mode)}</span>` : null}
+        <button type="button" class="ghost small inbox-supervision-refresh"
+                onClick=${() => loadSupervision(true)}>↻</button>
+      </div>
+      ${sv.loading && !data ? html`<div class="muted small-text">${t('gui.inbox.loading', 'Loading…')}</div>` : null}
+      ${sv.error ? html`<div class="muted small-text">${sv.error}</div>` : null}
+      ${data && String(mode).toLowerCase() !== 'active' ? html`
+        <div class="muted small-text inbox-observe-note">${
+          t('gui.inbox.observe_note', 'Observe mode: logged triggers have zero side effects until promoted.')}</div>` : null}
+      ${log.length ? html`
+        <div class="inbox-observe-log">
+          ${log.slice(0, 6).map((e, i) => html`
+            <div class="inbox-observe-row" key=${i}>
+              <span class=${'attn attn-' + (String(e.severity || 'actionable').replace('-', '_'))}>${
+                String(e.severity || e.level || 'actionable')}</span>
+              <span class="inbox-observe-text">${String(e.text || e.summary || e.trigger || e.action || JSON.stringify(e).slice(0, 100))}</span>
+            </div>`)}
+        </div>` : null}
+      ${data && String(mode).toLowerCase() !== 'active' ? html`
+        <button type="button" class="small inbox-promote-btn"
+                disabled=${sv.promoting}
+                onClick=${promoteSupervision}>${t('gui.inbox.promote', 'Promote to active')}</button>` : null}
+    </div>`;
+}
+
+function ProjectInboxPanel() {
+  const t = inboxT;
+  ensureOrgState();
+  const ib = S.ui.inbox;
+  const groups = ib.groups.map((g) => ({
+    ...g,
+    entries: inboxQueryFilter(g.entries),
+  })).filter((g) => g.entries.length);
+  const shown = groups.reduce((n, g) => n + g.entries.length, 0);
+  const attention = ib.groups.reduce((n, g) => n + g.entries.filter(
+    (e) => ['hard_stop', 'blocking', 'actionable'].includes(e.severity)).length, 0);
+  return html`
+    <section class="inbox-panel" id="projectInbox" role="group"
+             aria-label=${t('gui.inbox.title', 'Project Inbox')}>
+      <button type="button" class="inbox-head" id="projectInboxHead"
+              aria-expanded=${ib.open ? 'true' : 'false'} aria-controls="projectInboxBody"
+              title=${t('gui.inbox.title_hint', 'Unified inbox: blocked work, approvals, agents, spend and results')}
+              onClick=${toggleInboxPanel}>
+        <span class="sess-caret" aria-hidden="true">${ib.open ? '▾' : '▸'}</span>
+        <span class="sess-group-title">${t('gui.inbox.title', 'Project Inbox')}</span>
+        ${attention ? html`<span class="inbox-count inbox-count-attn">${attention}</span>` : null}
+      </button>
+      ${ib.open ? html`
+        <div class="inbox-body" id="projectInboxBody">
+          <div class="row inbox-toolbar" style="gap:6px">
+            <input type="search" class="inbox-filter grow" id="inboxFilter"
+                   value=${ib.query}
+                   placeholder=${t('gui.inbox.filter_ph', 'Filter by requirement or session')}
+                   aria-label=${t('gui.inbox.filter', 'Inbox filter')}
+                   onInput=${(e) => { S.ui.inbox.query = e.target.value; emit(); }} />
+            <button type="button" class="ghost small" id="inboxRefresh"
+                    disabled=${ib.loading}
+                    onClick=${() => loadInbox(true)}>${t('gui.inbox.refresh', 'Refresh')}</button>
+          </div>
+          <${SupervisionSection} />
+          ${ib.loading && !ib.groups.length ? html`
+            <div class="muted small-text">${t('gui.inbox.loading', 'Loading…')}</div>` : null}
+          ${ib.error ? html`
+            <div class="note-box err small-text row" style="gap:8px;align-items:center">
+              <span class="grow">${ib.error}</span>
+              <button class="small" onClick=${() => loadInbox(true)}>${
+                t('gui.retry', PDC.lang === 'es' ? 'Reintentar' : 'Retry')}</button>
+            </div>` : null}
+          ${!ib.loading && !ib.error && !groups.length ? html`
+            <div class="muted small-text">${t('gui.inbox.empty', 'Nothing needs attention right now.')}</div>` : null}
+          ${groups.map((g) => html`
+            <div class="inbox-group" key=${g.key} data-inbox-group=${g.key}>
+              <div class="inbox-group-head">
+                <span class="inbox-group-title">${g.label}</span>
+                <span class="sess-group-count">${g.entries.length}</span>
+              </div>
+              ${g.entries.map((e) => html`<${InboxCard} entry=${e} />`)}
+            </div>`)}
+        </div>` : null}
+    </section>`;
+}
+
 // ------------------------------------------------------------- row & rail ----
 function formatSessionTime(ts) {
   const n = Number(ts);
@@ -1691,6 +2352,7 @@ function SessionsSidebar() {
   return html`
     <div class="sess-side" id="sessionSide">
       <${WorkspaceSwitcher} />
+      <${ProjectInboxPanel} />
       <div class="row" style="gap:6px;flex-wrap:wrap">
         <input type="search" class="sess-search grow" id="sessionSearch" value=${query}
                placeholder=${PDC.t('gui.session.search_hint', null, 'Search title, tag, branch, model and content')}
@@ -1943,4 +2605,4 @@ function SearchMessageList() {
     </div>`;
 }
 
-export { ATTN_LABELS, LinkedDrawer, SearchMessageList, SessionTabItem, SessionsSidebar, WorkspaceSwitcher, attentionBadge, clearScopedDraft, clearSessionFilters, clearSessionSelection, closeGuiSession, dedupeWorkspacePaths, ensureOrgState, groupSessionRows, loadRecentSessions, loadSessionFolders, loadWorkspaceBadges, normalizeWorkspacePath, persistSessionDrafts, pruneScopedMap, readPinnedWorkspaces, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, sessionBulk, sessionStatusMeta, setSessionFilter, threadScopeKey, toggleSessionsSidebar, workspaceEntries, writePinnedWorkspaces, writeScopedDraft };
+export { ATTN_LABELS, InboxCard, LinkedDrawer, ProjectInboxPanel, SearchMessageList, SessionTabItem, SessionsSidebar, SupervisionSection, WorkspaceSwitcher, attentionBadge, clearScopedDraft, clearSessionFilters, clearSessionSelection, closeGuiSession, dedupeWorkspacePaths, ensureOrgState, groupSessionRows, inboxEntry, inboxList, inboxUrlFocus, loadInbox, loadRecentSessions, loadSessionFolders, loadWorkspaceBadges, normalizeInbox, normalizeWorkspacePath, persistSessionDrafts, pruneScopedMap, readPinnedWorkspaces, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, sessionBulk, sessionStatusMeta, setSessionFilter, threadScopeKey, toggleSessionsSidebar, workspaceEntries, writePinnedWorkspaces, writeScopedDraft };

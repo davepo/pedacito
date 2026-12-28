@@ -5941,5 +5941,143 @@
       }
     ],
     "common": false
+  },
+  {
+    "name": "inbox",
+    "usage": "pedacito inbox [list|show|locate|revise|resume] [TARGET] [--root DIR] [--json]",
+    "summary": "Unified Project Inbox inside the existing WP-9705 workspace hierarchy: aggregates blocked work, pending approvals, active agents/sessions, worktrees, notes, spend and results as compact Chain-of-Recall summaries with lazy pointers. Groups diffs by requirement, verification evidence, unresolved claims and independently reversible hunks; locates a failed requirement from a second client using durable state, revises one hunk with append-only durable revisions, and returns a zero-side-effect resume descriptor. Full diffs, logs and event traces load only on demand.",
+    "keywords": [
+      "inbox",
+      "project inbox",
+      "blocked work",
+      "pending approvals",
+      "failed requirement",
+      "locate requirement",
+      "revise hunk",
+      "resume",
+      "chain of recall",
+      "workspace hierarchy"
+    ],
+    "examples": [
+      "pedacito inbox list --json",
+      "pedacito inbox locate R1 --json",
+      "pedacito inbox revise rev_abc_1 --rel app.py --hunk-index 0 --replacement 'x = 2' --json",
+      "pedacito inbox resume --session ses_123 --json"
+    ],
+    "flags": [
+      {"flag": "list|show|locate|revise|resume", "help": "inbox action; list is the default compact snapshot"},
+      {"flag": "--root PATH", "help": "project root"},
+      {"flag": "--json", "help": "print the JSON payload"},
+      {"flag": "--folder NAME", "help": "filter snapshot cards to one workspace folder"},
+      {"flag": "--group-by folder|project|status|tag", "help": "grouping key for the workspace hierarchy"},
+      {"flag": "--requirement / --clause ID", "help": "requirement id to locate or show"},
+      {"flag": "--review / --review-id ID", "help": "review id for show or revise"},
+      {"flag": "--session / --session-id ID", "help": "session id for locate, show, revise or resume"},
+      {"flag": "--rel PATH", "help": "file path for hunk revision"},
+      {"flag": "--hunk / --hunk-index N", "help": "hunk id or index to revise"},
+      {"flag": "--replacement / --text TEXT", "help": "replacement text for one hunk"}
+    ],
+    "common": false
+  },
+  {
+    "name": "supervision",
+    "usage": "pedacito supervision [status|mode|promote|demote|observe|log|observe-log|clear] [TRIGGER] [VALUE] [--root DIR] [--json]",
+    "summary": "Attention-preserving supervision: silence by default suppresses routine progress notifications and emits only actionable results, blocking judgment calls and hard stops. Background, watch and scheduled triggers default to observe mode, logging proposed actions with zero project side effects until the owner explicitly promotes them to active execution. Also exposes the durable observe log and compact Chain-of-Recall summaries.",
+    "keywords": [
+      "supervision",
+      "silence by default",
+      "observe mode",
+      "promote trigger",
+      "notification policy",
+      "observe log",
+      "background supervision",
+      "attention"
+    ],
+    "examples": [
+      "pedacito supervision status --json",
+      "pedacito supervision promote watcher:py --kind watch --json",
+      "pedacito supervision log --limit 20 --json",
+      "pedacito supervision mode scheduler:s1 observe --json"
+    ],
+    "flags": [
+      {"flag": "status|mode|promote|demote|observe|log|observe-log|clear", "help": "supervision action; status is the default"},
+      {"flag": "TRIGGER", "help": "trigger id such as watcher:ID or scheduler:ID"},
+      {"flag": "VALUE", "help": "mode value observe or active"},
+      {"flag": "--kind watch|scheduler", "help": "trigger kind prefix"},
+      {"flag": "--trigger ID", "help": "filter observe-log rows or target a trigger"},
+      {"flag": "--limit N", "help": "maximum observe-log rows"},
+      {"flag": "--clear", "help": "clear the durable observe log"},
+      {"flag": "--state-dir PATH", "help": "override the supervision state directory"},
+      {"flag": "--root PATH", "help": "project root"},
+      {"flag": "--json", "help": "print the JSON payload"}
+    ],
+    "common": false
+  },
+  {
+    "name": "compare",
+    "usage": "pedacito compare [preview|run|dispatch|status|select|integrate|list] [COMPARE_ID] [ATTEMPT_ID] [--root DIR] [--json]",
+    "summary": "On-demand side-by-side isolated model attempt comparison: preview the combined maximum spend ceiling before any dispatch, run each attempt in an isolated worktree/staging boundary with separate cost, test results and intervention counts, select one winner, or request a separately verified integration without losing history, user edits or the original budget boundaries.",
+    "keywords": [
+      "compare",
+      "attempt compare",
+      "isolated attempts",
+      "side by side",
+      "combined maximum spend",
+      "preview ceiling",
+      "select winner",
+      "verified integration",
+      "model comparison"
+    ],
+    "examples": [
+      "pedacito compare preview --count 2 --max-cost 0.25 --json",
+      "pedacito compare run --attempt-spec attempts.json --task 'fix bug' --json",
+      "pedacito compare select cmp_123 attempt-a --json",
+      "pedacito compare integrate cmp_123 attempt-a --json"
+    ],
+    "flags": [
+      {"flag": "preview|run|dispatch|status|select|integrate|list", "help": "compare action; preview shows the ceiling before dispatch"},
+      {"flag": "COMPARE_ID", "help": "comparison run id"},
+      {"flag": "ATTEMPT_ID", "help": "attempt id for select or integrate"},
+      {"flag": "--root PATH", "help": "project root"},
+      {"flag": "--attempts / --attempt-spec JSON_OR_FILE", "help": "attempt descriptors (inline JSON or a file)"},
+      {"flag": "--model ID", "help": "model for an attempt (repeatable)"},
+      {"flag": "-n / --count N", "help": "number of attempts to preview or run"},
+      {"flag": "--max-cost USD", "help": "per-attempt maximum cost ceiling"},
+      {"flag": "--max-combined USD", "help": "combined ceiling; over-cap dispatch is refused"},
+      {"flag": "-t / --task TEXT", "help": "task/prompt text for each attempt"},
+      {"flag": "--compare-id ID", "help": "explicit comparison id"},
+      {"flag": "--apply", "help": "apply a verified integration (default is isolated verification only)"},
+      {"flag": "--no-verify", "help": "skip integration verification"},
+      {"flag": "--verify-command CMD", "help": "command for separately verified integration"},
+      {"flag": "--json", "help": "print the JSON payload"}
+    ],
+    "common": false
+  },
+  {
+    "name": "attempt-compare",
+    "usage": "pedacito attempt-compare [preview|run|dispatch|status|select|integrate|list] [COMPARE_ID] [ATTEMPT_ID] [--root DIR] [--json]",
+    "summary": "Alias of pedacito compare: on-demand side-by-side isolated model attempt comparison with combined maximum spend previewed before dispatch, per-attempt cost/test results/interventions, winner selection and separately verified integration that preserves history, user edits and budget boundaries.",
+    "keywords": [
+      "attempt-compare",
+      "attempt comparison",
+      "aliases",
+      "compare"
+    ],
+    "examples": [
+      "pedacito attempt-compare preview --count 2 --max-cost 0.25 --json",
+      "pedacito attempt-compare status cmp_123 --json"
+    ],
+    "flags": [
+      {"flag": "preview|run|dispatch|status|select|integrate|list", "help": "compare action; preview shows the combined ceiling before dispatch"},
+      {"flag": "--root PATH", "help": "project root"},
+      {"flag": "--attempts / --attempt-spec JSON_OR_FILE", "help": "attempt descriptors (inline JSON or a file)"},
+      {"flag": "--model ID", "help": "model for an attempt (repeatable)"},
+      {"flag": "-n / --count N", "help": "number of attempts to preview or run"},
+      {"flag": "--max-cost USD", "help": "per-attempt maximum cost ceiling"},
+      {"flag": "--max-combined USD", "help": "combined ceiling; over-cap dispatch is refused"},
+      {"flag": "--compare-id ID", "help": "explicit comparison id"},
+      {"flag": "--json", "help": "print the JSON payload"}
+    ],
+    "common": false
   }
 ]

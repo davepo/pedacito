@@ -46,6 +46,7 @@ import json
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -62,6 +63,34 @@ __all__ = [
     "PENDING_STATUSES",
     "SUCCESS_STATUSES",
     "default_token_estimator",
+    # WP-9902 Part B: attention-preserving supervision.
+    "OBSERVE_MODE",
+    "ACTIVE_MODE",
+    "NOTIFICATION_CATEGORIES",
+    "ACTIONABLE_RESULT",
+    "BLOCKING_JUDGMENT",
+    "HARD_STOP",
+    "ROUTINE_PROGRESS",
+    "notification_category",
+    "classify_notification",
+    "should_notify",
+    "observation_state_dir",
+    "observe_store_path",
+    "trigger_mode",
+    "set_trigger_mode",
+    "promote_trigger",
+    "promote",
+    "observe_trigger",
+    "record_observe",
+    "observe_log",
+    "supervision_status",
+    "clear_observe_log",
+    "chain_of_recall",
+    "compact_summary",
+    "make_pointer",
+    "ObserveStore",
+    "SILENCE_BY_DEFAULT",
+    "classify_notification_event",
 ]
 
 FAILING_STATUSES = frozenset(
@@ -1009,8 +1038,9 @@ class SupervisionEngine:
         digest = hashlib.sha256(raw).hexdigest()[:12]
         quarantine = path.with_name(f"{path.stem}.corrupt.{digest}.json")
         try:
-            os.replace(path, quarantine)
-        except OSError:
+            from . import fileio as _fileio
+            _fileio._os_replace(path, quarantine)
+        except (OSError, ImportError):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -1076,3 +1106,569 @@ class SupervisionEngine:
         if isinstance(value, list):
             return value
         raise ValueError(f"expected array, got {type(value).__name__}")
+
+# ===========================================================================
+# WP-9902 Part B — attention-preserving supervision
+# ===========================================================================
+# Silence by default: only an actionable result, a blocking judgment call or
+# a hard stop may notify the owner.  Routine progress is kept silent and can
+# still be inspected from the lazy event/log pointers.
+OBSERVE_MODE = "observe"
+ACTIVE_MODE = "active"
+TRIGGER_MODES = (OBSERVE_MODE, ACTIVE_MODE)
+
+ACTIONABLE_RESULT = "actionable_result"
+BLOCKING_JUDGMENT = "blocking_judgment"
+HARD_STOP = "hard_stop"
+ROUTINE_PROGRESS = "routine_progress"
+NOTIFICATION_CATEGORIES = (
+    ACTIONABLE_RESULT,
+    BLOCKING_JUDGMENT,
+    HARD_STOP,
+    ROUTINE_PROGRESS,
+)
+
+_ACTIONABLE_RESULT_EVENTS = frozenset({
+    "done", "complete", "completed", "success", "succeeded", "result",
+    "finished", "ready", "actionable", "actionable_result", "landed",
+})
+_BLOCKING_JUDGMENT_EVENTS = frozenset({
+    "permission", "approval", "approvals", "review", "judgment",
+    "judgment_call", "blocking_judgment", "blocked", "needs_input",
+    "needs_review", "question", "consent", "confirm", "confirmation",
+})
+_HARD_STOP_EVENTS = frozenset({
+    "failed", "failure", "error", "budget", "hard_stop", "stopped",
+    "cancelled", "canceled", "aborted", "crash", "panic", "timeout",
+    "timed_out", "refused", "denied",
+})
+_ROUTINE_PROGRESS_EVENTS = frozenset({
+    "progress", "step", "heartbeat", "tick", "started", "start", "running",
+    "token", "tokens", "call", "tool_call", "gather", "poll", "observe",
+    "observed", "updated", "status", "debug", "trace", "log", "ping",
+    "queued", "pending", "waiting", "partial_step", "progress_update",
+})
+
+_OBSERVE_DIRNAME = "supervision"
+_OBSERVE_FILENAME = "observe.json"
+_OBSERVE_VERSION = 1
+
+
+def _clean_event_name(event: Any) -> str:
+    return str(event or "").strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def notification_category(event: Any, payload: dict[str, Any] | None = None) -> str:
+    """Classify one notification/event name for silence-by-default gating.
+
+    Returns one of :data:`NOTIFICATION_CATEGORIES`.  Only
+    ``actionable_result``, ``blocking_judgment`` and ``hard_stop`` are allowed
+    to emit by default; routine progress is suppressed.
+    """
+    body = payload if isinstance(payload, dict) else {}
+    name = _clean_event_name(event)
+    if body.get("routine") or body.get("progress") or body.get("suppress"):
+        return ROUTINE_PROGRESS
+    if body.get("hard_stop") or body.get("fatal"):
+        return HARD_STOP
+    if body.get("blocking") or body.get("needs_judgment"):
+        return BLOCKING_JUDGMENT
+    if name in _ACTIONABLE_RESULT_EVENTS:
+        return ACTIONABLE_RESULT
+    if name in _BLOCKING_JUDGMENT_EVENTS:
+        return BLOCKING_JUDGMENT
+    if name in _HARD_STOP_EVENTS:
+        return HARD_STOP
+    if name in _ROUTINE_PROGRESS_EVENTS:
+        return ROUTINE_PROGRESS
+    # Unknown events are silent unless they explicitly declare themselves
+    # actionable; silence by default is the safe posture.
+    if body.get("actionable") is True:
+        status = str(body.get("status") or "").strip().lower()
+        if status in FAILING_STATUSES:
+            return HARD_STOP
+        return ACTIONABLE_RESULT
+    status = str(body.get("status") or "").strip().lower()
+    if status in FAILING_STATUSES:
+        return HARD_STOP
+    return ROUTINE_PROGRESS
+
+
+def classify_notification(event: Any, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Structured classification used by notify/supervision callers."""
+    category = notification_category(event, payload)
+    return {
+        "event": str(event or ""),
+        "category": category,
+        "actionable": category in (ACTIONABLE_RESULT, BLOCKING_JUDGMENT, HARD_STOP),
+        "notify": category in (ACTIONABLE_RESULT, BLOCKING_JUDGMENT, HARD_STOP),
+        "suppressed": category == ROUTINE_PROGRESS,
+        "reason": (
+            "routine progress is silent by default"
+            if category == ROUTINE_PROGRESS
+            else "requires owner attention"
+        ),
+    }
+
+
+def should_notify(event: Any, payload: dict[str, Any] | None = None) -> bool:
+    """True only for actionable results, blocking judgment calls or hard stops."""
+    return bool(classify_notification(event, payload)["notify"])
+
+
+# ---------------------------------------------------------------------------
+# Observe-mode durable store + owner promotion API
+# ---------------------------------------------------------------------------
+def observation_state_dir() -> Path:
+    """Per-instance durable supervision state directory (never project files)."""
+    try:
+        from . import instance_paths
+        base = instance_paths.user_state_dir()
+    except Exception:
+        from . import config as _config
+        base = Path(_config.USER_STATE_DIR)
+    return Path(base) / _OBSERVE_DIRNAME
+
+
+def observe_store_path(state_dir: Path | str | None = None) -> Path:
+    if state_dir is not None:
+        return Path(state_dir) / _OBSERVE_FILENAME
+    return observation_state_dir() / _OBSERVE_FILENAME
+
+
+def _empty_observe_store() -> dict[str, Any]:
+    return {
+        "version": _OBSERVE_VERSION,
+        "default_mode": OBSERVE_MODE,
+        "modes": {},
+        "records": [],
+        "seq": 0,
+    }
+
+
+def _load_observe_store(path: Path) -> dict[str, Any]:
+    empty = _empty_observe_store()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    out = _empty_observe_store()
+    out["version"] = int(data.get("version") or _OBSERVE_VERSION)
+    default_mode = str(data.get("default_mode") or OBSERVE_MODE)
+    out["default_mode"] = default_mode if default_mode in TRIGGER_MODES else OBSERVE_MODE
+    if isinstance(data.get("modes"), dict):
+        out["modes"] = {
+            str(k): dict(v) for k, v in data["modes"].items()
+            if isinstance(v, dict)
+        }
+    if isinstance(data.get("records"), list):
+        out["records"] = [dict(r) for r in data["records"] if isinstance(r, dict)]
+    try:
+        out["seq"] = int(data.get("seq") or len(out["records"]))
+    except (TypeError, ValueError):
+        out["seq"] = len(out["records"])
+    return out
+
+
+def _save_observe_store(path: Path, data: dict[str, Any]) -> None:
+    from . import fileio
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError(f"refusing symlinked supervision store: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False,
+                         default=str).encode("utf-8")
+    fileio.write_bytes(path, payload, mode=0o600)
+
+
+def _redact_text(value: Any, limit: int = 400) -> str:
+    text = str(value or "")
+    try:
+        from . import safety, security
+        text = safety.redact(text)
+        text = security.redact_secrets_in_text(text)
+    except Exception:
+        pass
+    text = "".join(ch if ch >= " " or ch in "\t\n\r" else " " for ch in text)
+    return " ".join(text.split())[:limit]
+
+
+def _canonical_trigger(trigger_id: Any) -> str:
+    text = str(trigger_id or "").strip()
+    low = text.lower()
+    for prefix in ("watcher:", "watch:", "scheduler:", "schedule:"):
+        if low.startswith(prefix):
+            return text[len(prefix):]
+    return text
+
+
+def _trigger_kind_prefix(kind: Any) -> str:
+    k = str(kind or "").strip().lower()
+    return {
+        "watch": "watcher",
+        "watcher": "watcher",
+        "file_watch": "watcher",
+        "schedule": "scheduler",
+        "scheduled": "scheduler",
+        "scheduler": "scheduler",
+    }.get(k, k)
+
+
+def _trigger_lookup_keys(trigger_id: Any, kind: Any = "") -> list[str]:
+    text = str(trigger_id or "").strip()
+    canonical = _canonical_trigger(text)
+    kind_prefix = _trigger_kind_prefix(kind)
+    keys: list[str] = []
+    if text:
+        keys.append(text)
+    if kind_prefix and canonical:
+        keys.append(f"{kind_prefix}:{canonical}")
+    if canonical:
+        keys.append(canonical)
+    keys.extend(["*", "all", "default"])
+    # Preserve order, drop duplicates/empties.
+    out: list[str] = []
+    for key in keys:
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
+def trigger_mode(
+    trigger_id: Any,
+    *,
+    kind: str = "",
+    default: str | None = None,
+    store_path: Path | str | None = None,
+) -> str:
+    """The effective mode for one trigger (default: observe)."""
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    data = _load_observe_store(path)
+    for key in _trigger_lookup_keys(trigger_id, kind):
+        entry = data.get("modes", {}).get(key)
+        if isinstance(entry, dict):
+            mode = str(entry.get("mode") or "").strip().lower()
+            if mode in TRIGGER_MODES:
+                return mode
+    fallback = str(default or data.get("default_mode") or OBSERVE_MODE).lower()
+    return fallback if fallback in TRIGGER_MODES else OBSERVE_MODE
+
+
+def set_trigger_mode(
+    trigger_id: Any,
+    mode: str,
+    *,
+    kind: str = "",
+    by: str = "owner",
+    root: Any = "",
+    reason: str = "",
+    store_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist one trigger's mode durably (owner promotion/demotion)."""
+    want = str(mode or "").strip().lower()
+    if want not in TRIGGER_MODES:
+        return {"ok": False, "detail": f"mode must be one of {TRIGGER_MODES}"}
+    text = str(trigger_id or "").strip()
+    kind_prefix = _trigger_kind_prefix(kind)
+    canonical = _canonical_trigger(text)
+    if not text and not kind_prefix:
+        return {"ok": False, "detail": "trigger_id is required"}
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    data = _load_observe_store(path)
+    now = time.time()
+    keys: list[str] = []
+    if text:
+        keys.append(text)
+    if kind_prefix and canonical:
+        keys.append(f"{kind_prefix}:{canonical}")
+    if not kind_prefix and canonical and text.lower().startswith(
+            ("watcher:", "watch:", "scheduler:", "schedule:")):
+        keys.append(canonical)
+    entry = {
+        "mode": want,
+        "updated_at": now,
+        "updated_iso": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "by": _redact_text(by, 80) or "owner",
+        "root": _redact_text(root, 300),
+        "reason": _redact_text(reason, 300),
+        "promoted": want == ACTIVE_MODE,
+    }
+    for key in keys or [text]:
+        data.setdefault("modes", {})[key] = dict(entry)
+    if text in ("*", "all", "default") or not text:
+        if text in ("*", "all", "default"):
+            data["default_mode"] = want
+    _save_observe_store(path, data)
+    return {
+        "ok": True,
+        "trigger_id": text,
+        "kind": kind_prefix,
+        "mode": want,
+        "promoted": want == ACTIVE_MODE,
+        "entry": entry,
+        "store": str(path),
+    }
+
+
+def promote_trigger(
+    trigger_id: Any,
+    *,
+    kind: str = "",
+    by: str = "owner",
+    root: Any = "",
+    reason: str = "",
+    store_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Explicit owner promotion of a trigger to active execution."""
+    return set_trigger_mode(
+        trigger_id, ACTIVE_MODE, kind=kind, by=by, root=root, reason=reason,
+        store_path=store_path,
+    )
+
+
+promote = promote_trigger
+
+
+def record_observe(
+    trigger_id: Any,
+    *,
+    trigger_kind: str = "",
+    project: Any = "",
+    task: Any = "",
+    proposed_action: Any = "",
+    payload: dict[str, Any] | None = None,
+    mode: str = OBSERVE_MODE,
+    store_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Log a proposed trigger/action with ZERO project/command side effects."""
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    data = _load_observe_store(path)
+    data["seq"] = int(data.get("seq") or 0) + 1
+    seq = data["seq"]
+    now = time.time()
+    action_text = _redact_text(
+        proposed_action or f"run task: {_redact_text(task, 200)}", 400)
+    payload_in = payload if isinstance(payload, dict) else {}
+    severity = str(payload_in.get("severity") or "actionable").strip().lower()
+    if severity not in ("hard_stop", "blocking", "actionable", "info",
+                        "routine"):
+        severity = "actionable"
+    record = {
+        "observe_id": f"obs_{seq:06d}",
+        "seq": seq,
+        "at": now,
+        "at_iso": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        "trigger_id": str(trigger_id or ""),
+        "trigger_kind": str(trigger_kind or ""),
+        "project": _redact_text(project, 300),
+        "task": _redact_text(task, 400),
+        "proposed_action": action_text,
+        "summary": action_text,
+        "text": action_text,
+        "severity": severity,
+        "actionable": severity not in ("info", "routine"),
+        "blocking": severity == "blocking",
+        "hard_stop": severity == "hard_stop",
+        "mode": OBSERVE_MODE,
+        "side_effects": 0,
+        "executed": False,
+        "approved": False,
+        "payload": _redact_payload(payload_in),
+    }
+    data["records"].append(record)
+    _save_observe_store(path, data)
+    return record
+
+
+def observe_trigger(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Alias for :func:`record_observe` (observe mode logs only)."""
+    return record_observe(*args, **kwargs)
+
+
+def observe_log(
+    *,
+    trigger_kind: str = "",
+    trigger_id: str = "",
+    limit: int | None = None,
+    store_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Durable proposed-trigger records, oldest first, bounded by ``limit``."""
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    rows = _load_observe_store(path).get("records", [])
+    kind = str(trigger_kind or "").strip().lower()
+    tid = str(trigger_id or "").strip()
+    if kind:
+        rows = [r for r in rows if str(r.get("trigger_kind") or "").lower() == kind]
+    if tid:
+        rows = [r for r in rows if str(r.get("trigger_id") or "") == tid]
+    if limit is not None:
+        try:
+            n = max(0, int(limit))
+        except (TypeError, ValueError):
+            n = 0
+        rows = rows[-n:] if n else []
+    return [dict(r) for r in rows]
+
+
+def clear_observe_log(*, store_path: Path | str | None = None) -> dict[str, Any]:
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    data = _load_observe_store(path)
+    count = len(data.get("records", []))
+    data["records"] = []
+    _save_observe_store(path, data)
+    return {"ok": True, "cleared": count, "store": str(path)}
+
+
+def supervision_status(
+    *,
+    root: Any = None,
+    trigger_id: str = "",
+    observe_limit: int = 20,
+    store_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compact supervision status: default mode, promoted triggers, observe log."""
+    path = Path(store_path) if store_path is not None else observe_store_path()
+    data = _load_observe_store(path)
+    records = list(data.get("records", []))
+    modes = dict(data.get("modes", {}))
+    active = sorted(k for k, v in modes.items()
+                    if isinstance(v, dict)
+                    and str(v.get("mode") or "").lower() == ACTIVE_MODE)
+    current = ""
+    if trigger_id:
+        current = trigger_mode(trigger_id, store_path=path)
+    default_mode = str(data.get("default_mode") or OBSERVE_MODE)
+    return {
+        "ok": True,
+        "root": str(root or ""),
+        "default_mode": default_mode,
+        # Active/default mode alias consumed by the GUI/Desktop inbox panel.
+        "mode": default_mode,
+        "observe_mode_default": default_mode == OBSERVE_MODE,
+        "modes": modes,
+        "active_triggers": active,
+        "current_trigger": trigger_id,
+        "current_mode": current,
+        "observe_count": len(records),
+        "observe_log": records[-max(0, int(observe_limit or 0)):]
+        if int(observe_limit or 0) > 0 else [],
+        "silence_by_default": True,
+        "suppressed_categories": [ROUTINE_PROGRESS],
+        "notify_categories": [ACTIONABLE_RESULT, BLOCKING_JUDGMENT, HARD_STOP],
+        "chain_of_recall": {"compact": True, "lazy": True},
+        "side_effects": 0,
+        "store": str(path),
+    }
+
+
+def _redact_payload(value: Any, depth: int = 0) -> Any:
+    if depth > 4:
+        return _redact_text(value, 200)
+    if isinstance(value, str):
+        return _redact_text(value, 400)
+    if isinstance(value, dict):
+        return {str(k): _redact_payload(v, depth + 1)
+                for k, v in list(value.items())[:32]}
+    if isinstance(value, (list, tuple, set)):
+        return [_redact_payload(v, depth + 1) for v in list(value)[:32]]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _redact_text(value, 200)
+
+
+# ---------------------------------------------------------------------------
+# Chain of Recall — compact summary + lazy pointers
+# ---------------------------------------------------------------------------
+def make_pointer(
+    kind: str,
+    item_id: Any,
+    *,
+    label: str = "",
+    endpoint: str = "",
+    hint: str = "",
+) -> dict[str, Any]:
+    """A lazy pointer to a full diff/log/event trace."""
+    return {
+        "kind": str(kind or ""),
+        "id": str(item_id or ""),
+        "label": _redact_text(label, 120),
+        "lazy": True,
+        "loaded": False,
+        "endpoint": str(endpoint or ""),
+        "hint": _redact_text(hint, 160),
+    }
+
+
+def chain_of_recall(
+    summary: Any,
+    *,
+    kind: str = "",
+    item_id: Any = "",
+    pointers: dict[str, Any] | None = None,
+    max_chars: int = 200,
+) -> dict[str, Any]:
+    """Compact, scannable summary backed by linked lazy pointers.
+
+    Full diffs, logs and event traces are deliberately NOT embedded here;
+    callers follow the returned pointers through an explicit detail fetch.
+    """
+    text = _redact_text(summary, max_chars)
+    ref = make_pointer(kind, item_id or f"{kind}:{text[:32]}",
+                       hint="load full detail on demand")
+    out = {
+        "summary": text,
+        "compact": True,
+        "lazy": True,
+        "kind": str(kind or ""),
+        "item_id": str(item_id or ""),
+        "detail_ref": ref,
+        "pointers": {"detail": ref},
+    }
+    if isinstance(pointers, dict):
+        for key, value in pointers.items():
+            out["pointers"][str(key)] = value
+    return out
+
+
+def compact_summary(summary: Any, **kwargs: Any) -> dict[str, Any]:
+    """Alias for :func:`chain_of_recall`."""
+    return chain_of_recall(summary, **kwargs)
+
+
+# Convenience aliases / lightweight store wrapper used by callers and tests.
+SILENCE_BY_DEFAULT = True
+classify_notification_event = classify_notification
+
+
+class ObserveStore:
+    """Durable observe-mode store + owner promotion helper (per-instance state)."""
+
+    def __init__(self, state_dir: Path | str | None = None) -> None:
+        self.path = observe_store_path(state_dir)
+
+    def records(self, *, trigger_kind: str = "", trigger_id: str = "",
+                limit: int | None = None) -> list[dict[str, Any]]:
+        return observe_log(trigger_kind=trigger_kind, trigger_id=trigger_id,
+                           limit=limit, store_path=self.path)
+
+    def log(self, trigger_id: Any, **kwargs: Any) -> dict[str, Any]:
+        return record_observe(trigger_id, store_path=self.path, **kwargs)
+
+    record = log
+
+    def mode(self, trigger_id: Any, *, kind: str = "") -> str:
+        return trigger_mode(trigger_id, kind=kind, store_path=self.path)
+
+    def promote(self, trigger_id: Any, *, kind: str = "",
+                **kwargs: Any) -> dict[str, Any]:
+        return promote_trigger(trigger_id, kind=kind, store_path=self.path,
+                               **kwargs)
+
+    def set_mode(self, trigger_id: Any, mode: str, *, kind: str = "",
+                 **kwargs: Any) -> dict[str, Any]:
+        return set_trigger_mode(trigger_id, mode, kind=kind,
+                                store_path=self.path, **kwargs)
+
+    def status(self, *, root: Any = None, **kwargs: Any) -> dict[str, Any]:
+        return supervision_status(root=root, store_path=self.path, **kwargs)

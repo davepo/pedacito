@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import security
+from . import security, supervision
 from .scheduler import run_task_guarded
 
 __all__ = [
@@ -323,7 +323,10 @@ def _restore_stash(repo: Path) -> str:
 
 def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
                                max_cost_usd: float, max_minutes: float,
-                               session_id: str, runner=None) -> dict[str, Any]:
+                               session_id: str, runner=None,
+                               trigger_mode: str = "observe",
+                               trigger_id: str = "",
+                               trigger_kind: str = "watcher") -> dict[str, Any]:
     """Run a watcher-triggered task, carrying a dirty git tree into its worktree.
 
     The watched edit itself always dirties the git checkout. Temporarily stash
@@ -333,6 +336,15 @@ def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
     Non-git projects and clean trees use the guard directly.
     """
     from . import worktree
+    mode = str(trigger_mode or "observe").strip().lower()
+    tid = str(trigger_id or "").strip()
+    # Observe mode is side-effect free: never stash/carry user edits, never
+    # cut a worktree, never run the task.  The guard itself logs the proposal.
+    if mode in ("observe", "observed"):
+        return run_task_guarded(
+            cfg, root, task, max_cost_usd=max_cost_usd,
+            max_minutes=max_minutes, session_id=session_id, runner=runner,
+            trigger_mode=mode, trigger_id=tid, trigger_kind=trigger_kind)
     try:
         repo = worktree._root(root)
     except Exception:
@@ -341,14 +353,16 @@ def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
     if not dirty:
         return run_task_guarded(
             cfg, root, task, max_cost_usd=max_cost_usd,
-            max_minutes=max_minutes, session_id=session_id, runner=runner)
+            max_minutes=max_minutes, session_id=session_id, runner=runner,
+            trigger_mode=mode, trigger_id=tid, trigger_kind=trigger_kind)
 
     import shutil
     stashed, patch, tmp_dir, untracked, _stash_err = _git_capture_dirty(repo)
     if not stashed:
         return run_task_guarded(
             cfg, root, task, max_cost_usd=max_cost_usd,
-            max_minutes=max_minutes, session_id=session_id, runner=runner)
+            max_minutes=max_minutes, session_id=session_id, runner=runner,
+            trigger_mode=mode, trigger_id=tid, trigger_kind=trigger_kind)
 
     def _wrapped(workdir, task_text, task_cfg, **kwargs):
         apply_err = _apply_carried_changes(Path(workdir), patch, tmp_dir,
@@ -366,7 +380,8 @@ def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
     try:
         outcome = run_task_guarded(
             cfg, root, task, max_cost_usd=max_cost_usd,
-            max_minutes=max_minutes, session_id=session_id, runner=_wrapped)
+            max_minutes=max_minutes, session_id=session_id, runner=_wrapped,
+            trigger_mode=mode, trigger_id=tid, trigger_kind=trigger_kind)
     finally:
         restore_err = _restore_stash(repo)
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -378,6 +393,8 @@ def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
 
 def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
                wait: bool = False,
+               mode: str | None = None,
+               trigger_mode: str | None = None,
                _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep,
                _clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
     """One check (``pdc watch --once``).
@@ -389,6 +406,10 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
     returns ``"timed_out": True``). Returns a JSON-safe summary.
     """
     root = Path(rule.project)
+    tid = f"watcher:{rule.id or ''}"
+    effective_mode = mode if mode is not None else trigger_mode
+    if effective_mode is None:
+        effective_mode = supervision.trigger_mode(tid, kind="watch")
     before = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
     if not wait:
         _sleep(float(rule.debounce_ms) / 1000.0)
@@ -399,9 +420,11 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
         outcome = _run_task_with_dirty_carry(
             cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
             max_minutes=rule.max_minutes,
-            session_id=session_id or rule.id, runner=runner)
+            session_id=session_id or rule.id, runner=runner,
+            trigger_mode=str(effective_mode), trigger_id=tid,
+            trigger_kind="watcher")
         return {"fired": True, "changed": changed, "waited": False,
-                "outcome": outcome}
+                "mode": str(effective_mode), "outcome": outcome}
 
     # --wait: poll until the first change or the overall deadline. The poll
     # interval follows the debounce period, with a small floor so a zero
@@ -416,9 +439,11 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
             outcome = _run_task_with_dirty_carry(
                 cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
                 max_minutes=rule.max_minutes,
-                session_id=session_id or rule.id, runner=runner)
+                session_id=session_id or rule.id, runner=runner,
+                trigger_mode=str(effective_mode), trigger_id=tid,
+                trigger_kind="watcher")
             return {"fired": True, "changed": changed, "waited": True,
-                    "outcome": outcome}
+                    "mode": str(effective_mode), "outcome": outcome}
         if _clock() >= deadline:
             return {"fired": False, "changed": [], "waited": True,
                     "timed_out": True}
@@ -427,6 +452,8 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
 
 def run_watcher(rule: WatchRule, cfg, *, runner=None,
                 stop: Callable[[], bool] | None = None,
+                mode: str | None = None,
+                trigger_mode: str | None = None,
                 _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep) -> dict[str, int]:
     """Debounced watch loop until ``stop()`` is true (``pdc watch``).
 
@@ -435,16 +462,23 @@ def run_watcher(rule: WatchRule, cfg, *, runner=None,
     ``_sleep`` are injectable for deterministic tests.
     """
     root = Path(rule.project)
+    tid = f"watcher:{rule.id or ''}"
+    effective_mode = mode if mode is not None else trigger_mode
+    if effective_mode is None:
+        effective_mode = supervision.trigger_mode(tid, kind="watch")
     before = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
     fired = 0
     while not (stop is not None and stop()):
         _sleep(float(rule.debounce_ms) / 1000.0)
         after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
-        if changes_between(before, after):
+        changed = changes_between(before, after)
+        if changed:
             _run_task_with_dirty_carry(
                 cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
                 max_minutes=rule.max_minutes,
-                session_id=rule.id, runner=runner)
+                session_id=rule.id, runner=runner,
+                trigger_mode=str(effective_mode), trigger_id=tid,
+                trigger_kind="watcher")
             fired += 1
         before = after
     return {"fired": fired}
