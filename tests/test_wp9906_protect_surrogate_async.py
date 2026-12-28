@@ -90,9 +90,6 @@ def _isolated_local_env(monkeypatch):
         diagnostics.env_resolve, "resolve_environment",
         lambda *a, **k: SimpleNamespace(root=None, bin_dirs=(), python=None))
     monkeypatch.setattr(diagnostics, "_tool_bin_dirs", lambda *a, **k: ())
-    # The fake local sensor binaries are extensionless shell shims; on
-    # Windows shutil.which would otherwise require PATHEXT extensions.
-    monkeypatch.setenv("PATHEXT", "")
 
 
 def _pid_alive(pid: int) -> bool:
@@ -633,9 +630,13 @@ def _fake_bin_dir(tmp_path: Path, names=_SENSOR_NAMES) -> Path:
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name in names:
-        exe = bin_dir / name
+        # Windows shutil.which resolves executables via PATHEXT (.EXE etc.),
+        # so create a .exe shim there; POSIX uses the extensionless name.
+        filename = f"{name}.exe" if os.name == "nt" else name
+        exe = bin_dir / filename
         exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        exe.chmod(0o755)
+        if os.name != "nt":
+            exe.chmod(0o755)
     return bin_dir
 
 
@@ -662,7 +663,7 @@ def test_fast_local_sensors_detected_with_zero_downloads(tmp_path,
         entry = by[name]
         assert entry["available"] is True, entry
         assert entry["source"] == "local"
-        assert entry["path"].endswith(name)
+        assert Path(entry["path"]).stem == name
         assert entry["downloads"] == 0 and entry["network_calls"] == 0
     assert by["ty"]["kind"] == "type_checker"
     assert by["ty"]["activation"] == "zero-config"
@@ -683,7 +684,9 @@ def test_fast_local_sensors_detected_with_zero_downloads(tmp_path,
     assert executed == []
 
     # Disabled binaries report unavailable (nothing is ever downloaded).
-    (bin_dir / "ty").unlink()
+    for candidate in list(bin_dir.iterdir()):
+        if candidate.stem == "ty":
+            candidate.unlink()
     sensors2 = diagnostics.detected_sensors(project)
     by2 = {s["name"]: s for s in sensors2}
     assert by2["ty"]["available"] is False and by2["ty"]["path"] == ""
