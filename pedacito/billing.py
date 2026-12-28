@@ -6759,6 +6759,14 @@ def create_project_ledger(
     )
 
 
+def configured_daily_limit_usd(cfg) -> float:
+    """The configured ``daily_max_cost`` cap (USD, 0 = no daily limit)."""
+    try:
+        return max(0.0, float(getattr(cfg, "daily_max_cost", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def bind_ledger(ledger: BillingLedger | None, cfg=None) -> contextvars.Token:
     """Bind ``ledger`` to the current execution context and optionally ``cfg``."""
     if cfg is not None:
@@ -6786,6 +6794,7 @@ def current_ledger(cfg=None) -> BillingLedger | None:
                 root_task_id=str(getattr(cfg, "_root_task_id", "") or ""),
                 max_cost_usd=float(getattr(cfg, "max_cost", 0.0) or 0.0),
                 strict=bool(getattr(cfg, "strict_cost_budget", False)),
+                daily_limit_usd=configured_daily_limit_usd(cfg),
             )
             try:
                 setattr(cfg, "_billing_ledger", led)
@@ -6843,6 +6852,7 @@ __all__ = [
     "aggregate_ledgers",
     "bind_ledger",
     "compute_actual_cost",
+    "configured_daily_limit_usd",
     "create_project_ledger",
     "create_task_ledger",
     "current_ledger",

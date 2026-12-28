@@ -914,6 +914,13 @@ post("/api/settings/set")(_settings_write(
         dict(b.get("changes") or {}), list(b.get("removes") or []),
         expected_revision=_expected_rev(b))))
 
+post("/api/settings/preset")(_settings_write(
+    lambda b: settings_api.apply_capability_preset(
+        b.get("file", "user"),
+        str(b.get("preset", b.get("id", b.get("capability_preset", ""))) or ""),
+        profile=b.get("profile") or None,
+        expected_revision=_expected_rev(b))))
+
 post("/api/settings/profile")(_settings_write(
     lambda b: settings_api.profile_action(
         b.get("file", "user"), b.get("action", ""), str(b.get("name", "")),

@@ -4027,5 +4027,58 @@
       "auto",
       "tui"
     ]
+  },
+  {
+    "id": "essential-settings",
+    "title": "Essential vs. Advanced settings (Show Advanced Settings)",
+    "summary": "Settings opens on four calm Essential sections - Models & Rates, Capability Preset, Spend Limit and Language & Theme. Show Advanced Settings reveals every granular knob (Model discovery, Profiles, All settings, Auto-Tune, API Keys, MCP Servers, Updates) plus the Raw file / reset TOML editor, with nothing removed.",
+    "steps": [
+      "GUI: open Settings; it starts on the Essential tab with Models & Rates (local scan + hosted providers + per-profile rates), Capability Preset, Spend Limit and Language & Theme",
+      "Show Advanced Settings (one toggle above the tabs) reveals all advanced tabs and the Raw file / reset tab; toggling off and on preserves unsaved edits",
+      "Capability Preset: click Read-only, Standard Coding or Full Dev + Browser to sync allow_write, allow_shell, allow_browser, allow_screenshots and allow_subagents in one conflict-safe (CAS) change; manual edits of those flags show Custom",
+      "Spend Limit: max_cost caps one run/session in USD (0 = no limit), strict_cost_budget switches to reservation-based enforcement; a daily cap (daily_max_cost) appears when the backend provides it",
+      "Raw TOML: the Raw file / reset tab stays reachable with Advanced off; saving validates with the loader rules and keeps a .bak",
+      "CLI/TUI parity: pdc config preset read-only|standard|full-dev and the TUI /preset command apply the same capability presets",
+      "The Essential view stays usable on narrow screens (780x380, 375x812): cards stack with no horizontal overflow"
+    ],
+    "keywords": [
+      "settings",
+      "essential",
+      "advanced",
+      "show advanced settings",
+      "capability preset",
+      "read-only",
+      "standard coding",
+      "full dev",
+      "preset",
+      "custom preset",
+      "spend limit",
+      "spend cap",
+      "max_cost",
+      "strict_cost_budget",
+      "daily cap",
+      "raw toml",
+      "raw file",
+      "reset config",
+      "allow_write",
+      "allow_shell",
+      "allow_browser",
+      "allow_screenshots",
+      "allow_subagents",
+      "model rates",
+      "theme manager"
+    ],
+    "settings": [
+      "allow_write",
+      "allow_shell",
+      "allow_browser",
+      "allow_screenshots",
+      "allow_subagents",
+      "max_cost",
+      "strict_cost_budget"
+    ],
+    "cli": [
+      "config"
+    ]
   }
 ]

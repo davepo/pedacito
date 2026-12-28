@@ -227,6 +227,52 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   white-space: normal; line-height: 1.4; cursor: pointer; font-size: 12.5px; }
 .reset-checks .chk input[type=checkbox] { width: auto; flex: 0 0 auto; margin: 2px 0 0; }
 
+.stabs { display: flex; gap: 2px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.stabs button { border: none; border-radius: 6px 6px 0 0; background: transparent;
+  padding: 6px 14px; color: var(--muted); }
+.stabs button.on { color: var(--text); font-weight: 700;
+  box-shadow: 0 -2px 0 var(--accent) inset; background: var(--surface-alt); }
+
+/* WP-9900 Slice 2B: Essential Settings layering ---------------------------- */
+.ess-wrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ess-card { border: 1px solid var(--border); border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-alt) 45%, transparent);
+  padding: 10px 12px; min-width: 0; max-width: 100%; }
+.ess-head { margin-bottom: 8px; }
+.ess-title { font-size: 13px; letter-spacing: .2px; }
+.ess-sub { margin-top: 2px; }
+.ess-body { min-width: 0; max-width: 100%; }
+.ess-help { margin-bottom: 8px; }
+.ess-tagline { min-width: 0; overflow-wrap: anywhere; }
+.ess-advrow { align-items: center; }
+.ess-preset { min-width: 0; }
+.ess-preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px; min-width: 0; }
+.ess-preset-card { display: flex; flex-direction: column; align-items: flex-start;
+  gap: 4px; text-align: left; padding: 9px 10px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--surface); min-width: 0; }
+.ess-preset-card:hover:not(:disabled) { border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface)); }
+.ess-preset-card.on { border-color: var(--accent); border-width: 2px;
+  padding: 8px 9px; background: var(--accent-soft); }
+.ess-preset-card:disabled { opacity: .55; cursor: default; }
+.ess-preset-card b { font-size: 12.5px; color: var(--text); }
+.ess-preset-desc { display: block; line-height: 1.35; overflow-wrap: anywhere; }
+.ess-preset-on { align-self: flex-start; }
+.ess-preset-badge { font-size: 11.5px; font-weight: 700; }
+.ess-spend-row { display: grid; grid-template-columns: minmax(0, 1fr) 130px;
+  gap: 4px 12px; align-items: start; padding: 6px 0;
+  border-bottom: 1px dashed var(--border); min-width: 0; }
+.ess-spend-row:last-of-type { border-bottom: none; }
+.ess-spend-label b { font-size: 12.5px; }
+.ess-spend-input { max-width: 130px; width: 100%; }
+.chk.ess-strict-row { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap;
+  padding: 6px 0; font-size: 12.5px; min-width: 0;
+  white-space: normal; /* .chk sets nowrap; the help text must wrap */ }
+.ess-strict-row > span { display: block; flex: 1 1 200px; min-width: 0; }
+.ess-strict-row .help { margin-top: 1px; overflow-wrap: anywhere; }
+.ess-lang-theme .form { grid-template-columns: minmax(140px, 190px) minmax(0, 1fr); }
+
 /* -------------------------------------------------------------- settings --- */
 .set-layout { display: grid; grid-template-columns: minmax(270px, 340px) minmax(0, 1fr);
   gap: 14px; min-height: 360px; }
@@ -557,6 +603,16 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
     min-width: 0; max-width: 100%; overflow: hidden;
     text-overflow: ellipsis; white-space: nowrap;
   }
+  /* WP-9900 Slice 2B: Essential sections stack on narrow/mobile viewports. */
+  .modal.settings-modal .ess-wrap { gap: 8px; }
+  .modal.settings-modal .ess-card { padding: 8px 9px; }
+  .modal.settings-modal .ess-preset-grid { grid-template-columns: minmax(0, 1fr); }
+  .modal.settings-modal .ess-preset-card { width: 100%; }
+  .modal.settings-modal .ess-spend-row { grid-template-columns: minmax(0, 1fr); }
+  .modal.settings-modal .ess-spend-input { max-width: 100%; }
+  .modal.settings-modal .ess-lang-theme .form { grid-template-columns: minmax(0, 1fr); }
+  .modal.settings-modal .ess-lang-theme .form .help { grid-column: 1; }
+  .modal.settings-modal .ess-tagline { display: none; }
 }
 @media (max-height: 500px) and (min-width: 600px) {
   #topbar { padding-top: 3px; }

@@ -1462,7 +1462,7 @@ def test_gui_pricing_rates_section_wired_into_profile_form():
 
 
 def test_gui_rate_pill_on_discovery_and_profile_rows():
-    js = _read("settings.js")
+    js = _read("settings.js") + "\n" + _read("views/settings_essential.js")
     assert js.count("ratePill(n)") >= 2
     discovery = js[js.index("function discoveryTab()"):]
     assert "ratePill(n)" in discovery

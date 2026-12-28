@@ -168,6 +168,10 @@ class _BudgetScope:
         self._export_failed = False
         self._receipt_valid = False
 
+    def _daily_cap(self) -> float:
+        from .. import billing
+        return billing.configured_daily_limit_usd(self.cfg)
+
     @property
     def active(self) -> bool:
         try:
@@ -177,13 +181,15 @@ class _BudgetScope:
         return bool(
             getattr(self.cfg, "strict_cost_budget", False)
             or cap > 0.0
+            or self._daily_cap() > 0.0
             or getattr(self.args, "receipt", None)
         )
 
     @property
     def mode(self) -> str:
         from .. import billing
-        if bool(getattr(self.cfg, "strict_cost_budget", False)):
+        if bool(getattr(self.cfg, "strict_cost_budget", False)
+                or self._daily_cap() > 0.0):
             return billing.BUDGET_MODE_STRICT
         try:
             cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
@@ -209,7 +215,8 @@ class _BudgetScope:
     def _preflight_strict_unknown_pricing(self) -> str:
         """Strict mode without a numeric cap still refuses unknown pricing."""
         from .. import billing
-        if not bool(getattr(self.cfg, "strict_cost_budget", False)):
+        if not bool(getattr(self.cfg, "strict_cost_budget", False)
+                    or self._daily_cap() > 0.0):
             return ""
         try:
             cap = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
@@ -239,7 +246,10 @@ class _BudgetScope:
         self.ledger = billing.current_ledger(self.cfg)
         existed = self.ledger is not None
         if self.ledger is None:
-            strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+            daily_cap = billing.configured_daily_limit_usd(self.cfg)
+            strict = bool(
+                getattr(self.cfg, "strict_cost_budget", False)
+                or daily_cap > 0.0)
             try:
                 max_cost = float(getattr(self.cfg, "max_cost", 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -251,6 +261,7 @@ class _BudgetScope:
                     env_root or None,
                     strict=strict,
                     max_cost_usd=max_cost,
+                    daily_limit_usd=daily_cap,
                     workspace_root=self.root,
                 )
             except OSError:
@@ -1011,7 +1022,12 @@ def _auto_budget_guard_active(cfg) -> bool:
         cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
     except (TypeError, ValueError):
         cap = 0.0
-    return bool(getattr(cfg, "strict_cost_budget", False) or cap > 0.0)
+    try:
+        daily = float(getattr(cfg, "daily_max_cost", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        daily = 0.0
+    return bool(getattr(cfg, "strict_cost_budget", False)
+                or cap > 0.0 or daily > 0.0)
 
 
 @contextlib.contextmanager

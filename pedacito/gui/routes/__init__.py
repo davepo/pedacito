@@ -171,6 +171,7 @@ _ROUTE_ORDER = {
         '/api/term_clear',
         '/api/shutdown',
         '/api/settings/set',
+        '/api/settings/preset',
         '/api/settings/profile',
         '/api/settings/profiles/order',
         '/api/settings/raw',

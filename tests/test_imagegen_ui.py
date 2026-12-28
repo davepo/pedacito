@@ -346,6 +346,10 @@ def test_frontend_static_assets_handle_is_image_model():
               + "\n"
               + (root / "views" / "chat.js").read_text(encoding="utf-8"))
     settings_js = (root / "settings.js").read_text(encoding="utf-8")
+    # WP-9900B Slice 2B: the profile rows (image tag, Probe image button)
+    # moved into the Essential settings module shared with the discovery tab.
+    settings_js += "\n" + (root / "views"
+                           / "settings_essential.js").read_text(encoding="utf-8")
     app_css = (root / "app.css").read_text(encoding="utf-8")
 
     # app.js: CalibrationBadge, ProfileSelect, TopBar, Composer, imageGenDialog

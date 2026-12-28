@@ -471,7 +471,8 @@ def _format_url(host: str, port: int) -> str:
 def _daemon_budget_mode(cfg: Any) -> str:
     """Canonical daemon session budget mode: strict vs advisory (or uncapped)."""
     from . import billing
-    if bool(getattr(cfg, "strict_cost_budget", False)):
+    if bool(getattr(cfg, "strict_cost_budget", False)
+            or billing.configured_daily_limit_usd(cfg) > 0.0):
         return billing.BUDGET_MODE_STRICT
     try:
         cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
@@ -504,7 +505,10 @@ class _DaemonBudgetScope:
     def __enter__(self):
         from . import billing
         self.billing = billing
-        self.strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        daily_cap = billing.configured_daily_limit_usd(self.cfg)
+        self.strict = bool(
+            getattr(self.cfg, "strict_cost_budget", False)
+            or daily_cap > 0.0)
         try:
             self.max_cost = max(
                 0.0, float(getattr(self.cfg, "max_cost", 0.0) or 0.0))
@@ -528,6 +532,7 @@ class _DaemonBudgetScope:
                 env_root or self.ws.session_id,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
+                daily_limit_usd=daily_cap,
                 workspace_root=self.root,
             )
         except OSError:

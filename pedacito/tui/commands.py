@@ -362,6 +362,9 @@ Pedacito TUI commands
   /theme high-contrast [on|off]  WCAG AAA contrast for any theme (GUI + TUI)
                             (shared with the GUI Theme Manager)
   /lang [en|es]             switch interface language (F3 toggles EN/ES)
+  /preset [read-only|standard|full-dev]
+                            show or apply the capability preset (alias
+                            /presets; also standard-coding, full-dev-browser)
   /persona [ID|list|default]
                             switch Persona Pack (alias: /picard [on|off])
   /image PROMPT [--out FILE] [--size WxH]
@@ -608,6 +611,9 @@ Comandos de Pedacito TUI
   /theme [NOMBRE]           listar temas de color o cambiar a NOMBRE
   /theme high-contrast [on|off]  contraste WCAG AAA para cualquier tema (GUI + TUI)
   /lang [en|es]             cambiar idioma de la interfaz (F3 alterna EN/ES)
+  /preset [read-only|standard|full-dev]
+                            mostrar o aplicar el preset de capacidades (alias
+                            /presets, /preajuste; standard-coding, full-dev-browser)
   /persona [ID|list|default]
                             cambiar paquete de persona (alias: /picard [on|off] — 'Hágalo así.')
   /image PROMPT [--out ARCHIVO] [--size WxH]
@@ -1037,6 +1043,140 @@ class CommandsMixin:
             "system",
         )
         self._dirty = True
+
+    def _preset_text(self, key: str, en: str, es: str = "", **kw) -> str:
+        """i18n lookup with an EN/ES inline fallback for `/preset`."""
+        lang = self.lang
+        try:
+            got = i18n.t(key, lang=lang, **kw)
+        except Exception:
+            got = key
+        if got != key:
+            return got
+        template = es if i18n.normalize_lang(lang) == "es" and es else en
+        try:
+            return template.format(**kw) if kw else template
+        except (KeyError, ValueError):
+            return template
+
+    def _preset_label(self, preset: dict) -> str:
+        pid = str(preset.get("id") or "")
+        es_labels = {
+            "read-only": "Solo lectura",
+            "standard": "Código estándar",
+            "full-dev": "Desarrollo completo + navegador",
+            "custom": "Personalizado",
+        }
+        return self._preset_text(
+            str(preset.get("label_key") or ""),
+            str(preset.get("label") or pid),
+            es_labels.get(pid, str(preset.get("label") or pid)))
+
+    def _preset_description(self, preset: dict) -> str:
+        pid = str(preset.get("id") or "")
+        es_desc = {
+            "read-only": ("Solo lectura: sin escrituras de archivos, comandos "
+                          "de shell, navegador, capturas ni subagentes."),
+            "standard": ("Código estándar: escritura en el espacio de trabajo "
+                         "y shell con aprobación por defecto; navegador, "
+                         "capturas y subagentes desactivados."),
+            "full-dev": ("Desarrollo completo + navegador: Código estándar "
+                         "más navegador, capturas y subagentes."),
+        }
+        return self._preset_text(
+            str(preset.get("description_key") or ""),
+            str(preset.get("description") or ""),
+            es_desc.get(pid, str(preset.get("description") or "")))
+
+    def _preset_command(self, arg: str) -> None:
+        """`/preset [read-only|standard|full-dev]`: show or apply a capability
+        preset, persisting all five capability booleans via settings_api."""
+        from ..config.schema import (
+            CAPABILITY_PRESET_FIELDS,
+            CAPABILITY_PRESET_IDS,
+            capability_preset_state,
+            get_capability_preset,
+            normalize_capability_preset,
+        )
+        raw = str(arg or "").strip()
+        if not raw or raw.lower() in ("show", "status", "list", "ls"):
+            state = capability_preset_state(self.cfg)
+            preset = get_capability_preset(state["id"]) or {
+                "id": "custom", "label": "Custom",
+                "label_key": "settings.capability_preset.custom.label",
+                "description": "Custom (manual capability overrides).",
+                "description_key": "settings.capability_preset.custom.description",
+            }
+            label = self._preset_label(preset)
+            desc = self._preset_description(preset)
+            lines = [self._preset_text(
+                "tui.preset.header",
+                "Capability preset: {label} ({id})",
+                "Preset de capacidades: {label} ({id})",
+                label=label, id=state["id"])]
+            if desc:
+                lines.append("  " + desc)
+            for key in CAPABILITY_PRESET_FIELDS:
+                value = "true" if state["fields"][key] else "false"
+                lines.append(f"  {key} = {value}")
+            lines.append(self._preset_text(
+                "tui.preset.usage",
+                "Usage: /preset [read-only|standard|full-dev]",
+                "Uso: /preset [read-only|standard|full-dev]"))
+            self._append("\n".join(lines), "system")
+            return
+        canonical = normalize_capability_preset(raw)
+        if not canonical:
+            available = ", ".join(CAPABILITY_PRESET_IDS)
+            self._append(self._preset_text(
+                "tui.preset.unknown",
+                "Unknown preset '{value}'. Choose one of: {available}.",
+                "Preset desconocido '{value}'. Elige uno de: {available}.",
+                value=raw, available=available), "error")
+            return
+        try:
+            from ..gui import settings_api
+            path = settings_api.USER_CONFIG
+            revision = (settings_api._file_revision(path)
+                        if path.exists() else None)
+            settings_api.apply_capability_preset(
+                "user", canonical, expected_revision=revision)
+        except Exception as exc:
+            self._append(self._preset_text(
+                "tui.preset.failed",
+                "Could not save the preset: {error}",
+                "No se pudo guardar el preset: {error}",
+                error=exc), "error")
+            return
+        preset = get_capability_preset(canonical)
+        assert preset is not None
+        fields = dict(preset["fields"])
+        for key, value in fields.items():
+            setattr(self.cfg, key, value)
+        try:
+            sources = self.cfg.sources
+            if not isinstance(sources, dict):
+                sources = {}
+                self.cfg.sources = sources
+            for key in fields:
+                sources[key] = "tui /preset"
+        except Exception:
+            pass
+        if self.agent is not None:
+            try:
+                self.agent.cfg = self.cfg
+            except Exception:
+                pass
+        self._dirty = True
+        label = self._preset_label(preset)
+        field_text = ", ".join(
+            f"{key}={'true' if fields[key] else 'false'}"
+            for key in CAPABILITY_PRESET_FIELDS)
+        self._append(self._preset_text(
+            "tui.preset.set",
+            "Capability preset applied: {label} ({id}) — {fields}",
+            "Preset de capacidades aplicado: {label} ({id}) — {fields}",
+            label=label, id=canonical, fields=field_text), "receipt")
 
     def _picard_command(self, arg: str) -> None:
         """`/picard [on|off]`: alias for `/persona the_captain` / `/persona default`."""
@@ -4041,6 +4181,9 @@ class CommandsMixin:
             return
         if cmd == "lang":
             self._lang_command(arg)
+            return
+        if cmd in ("preset", "presets", "preajuste", "preajustes"):
+            self._preset_command(arg)
             return
         if cmd == "persona":
             self._persona_command(arg)

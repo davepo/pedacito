@@ -124,6 +124,10 @@ def test_new_gui_keys_exist_in_both_catalogs_and_differ():
 def test_settings_modal_buttons_use_locale_keys():
     source = (REPO / "pedacito" / "gui" / "static" / "settings.js").read_text(
         encoding="utf-8")
+    # WP-9900B Slice 2B: the profile/preset/spend controls moved into the
+    # Essential settings module; both files carry the locale-key contract.
+    source += "\n" + (REPO / "pedacito" / "gui" / "static" / "views"
+                      / "settings_essential.js").read_text(encoding="utf-8")
     for key in NEW_GUI_KEYS:
         assert f"'{key}'" in source, key
     for literal in ("text: 'Scan local servers'", "text: 'Calibrate',",

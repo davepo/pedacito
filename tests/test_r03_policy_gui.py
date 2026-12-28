@@ -290,6 +290,9 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
             page.click("#settingsBtn")
             page.wait_for_selector(".modal.settings-modal .stabs",
                                    timeout=10000)
+            # WP-9900B Slice 2B: the policy preview panel lives in the
+            # discovery tab, behind the Show Advanced Settings toggle now.
+            page.click("#settingsShowAdvanced")
             page.wait_for_selector("#policyPreviewPanel", timeout=10000)
             page.wait_for_function(
                 "() => !!document.querySelector('#policyPreviewBtn')",
@@ -470,6 +473,13 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
             # Dedicated narrow layout: no horizontal overflow in the panel.
             page.set_viewport_size({"width": 375, "height": 812})
             page.click("#settingsBtn")
+            page.wait_for_selector(".modal.settings-modal .stabs",
+                                   timeout=10000)
+            # The reopened modal remembers the advanced toggle (sessionStorage)
+            # but lands on the Essential tab; the policy panel lives in
+            # discovery.
+            page.locator(".modal.settings-modal .stabs [data-stab='discovery']") \
+                .click()
             page.wait_for_selector("#policyPreviewPanel", timeout=10000)
             page.wait_for_selector("#policyPreviewBtn", timeout=10000)
             metrics = page.evaluate("""() => {

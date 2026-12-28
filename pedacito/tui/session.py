@@ -178,7 +178,9 @@ def _tui_budget_active(cfg) -> bool:
     if bool(getattr(cfg, "strict_cost_budget", False)):
         return True
     try:
-        return float(getattr(cfg, "max_cost", 0.0) or 0.0) > 0.0
+        if float(getattr(cfg, "max_cost", 0.0) or 0.0) > 0.0:
+            return True
+        return float(getattr(cfg, "daily_max_cost", 0.0) or 0.0) > 0.0
     except (TypeError, ValueError):
         return False
 
@@ -217,7 +219,10 @@ class _TuiBudgetScope:
     def __enter__(self):
         from .. import billing
         self.billing = billing
-        self.strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        daily_cap = billing.configured_daily_limit_usd(self.cfg)
+        self.strict = bool(
+            getattr(self.cfg, "strict_cost_budget", False)
+            or daily_cap > 0.0)
         try:
             self.max_cost = max(
                 0.0, float(getattr(self.cfg, "max_cost", 0.0) or 0.0))
@@ -239,6 +244,7 @@ class _TuiBudgetScope:
                 env_root or None,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
+                daily_limit_usd=daily_cap,
                 workspace_root=self.root,
             )
         except OSError:

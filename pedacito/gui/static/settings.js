@@ -3,13 +3,13 @@
 // it with the loader's own rules, and keeps the old file as <name>.bak.
 import {
   HC, SCAN, currentCalibration, modelError, modelField,
-  autotuneTab as renderAutotuneTab, buildHcRender, calChips, calLine, calTitle,
+  autotuneTab as renderAutotuneTab, buildHcRender, calTitle,
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
   doImport, doScan, executionModeControl, fmtCtx, fmtPricePair, fmtSize,
   groupRows, hcPicked, hcVisible, thinkingLabel, loadUpdateState, normUrl, modelFitBadge, modelFitBadgeText, scanSizeCell,
   scanFitTitle, openHostedDialog, openHostedRescan, pickedRows,
-  profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
+  routerCard, rowKey, sanitizeName, setPicks,
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
   catalogSection,
@@ -17,6 +17,9 @@ import {
 import { MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp } from './views/settings_mcp.js';
 import { policyPanel, resetPolicy } from './views/settings_policy.js';
 import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceChip, benchmarkEvidenceLine } from './views/settings_bench_cost.js';
+import {
+  essentialTab, profileListSection, langThemeWidgets,
+} from './views/settings_essential.js';
 (function () {
   'use strict';
   var PDC = window.PDC, h = PDC.h;
@@ -35,6 +38,10 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
     'prompt_pack', 'answer_mode', 'edit_style', 'tool_mode', 'best_of',
     'execution_mode', 'fuzzy_match', 'temperature', 'temperature_answer',
     'max_output_tokens', 'context_tokens'];
+  // WP-9900 Slice 2B: advanced tabs hidden behind the Show Advanced toggle.
+  var ADV_TAB_IDS = { discovery: 1, profiles: 1, all: 1, autotune: 1,
+    credentials: 1, mcp: 1, updates: 1 };
+  var DEFAULT_LANGS = ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
   function profileThinkingSpec() {
     if (!X || X.tab !== 'profiles' || !X.profile) return null;
     return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
@@ -45,6 +52,7 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
     '/api/settings/profile': 1,
     '/api/profiles/rename': 1,
     '/api/settings/profiles/order': 1,
+    '/api/settings/preset': 1,
   };
   function rememberRevisions(d) {
     if (!X || !d) return;
@@ -189,9 +197,23 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
       settingsLoadAbort = null;
     }
     settingsLoadSeq++;
+    // WP-9900 Slice 2B: default to the Essential view. Legacy deep links
+    // (opts.tab 'discovery'/'profiles'/'all'/'autotune'/'credentials'/'mcp'/
+    // 'updates') auto-enable the Advanced toggle; 'raw' is always reachable.
+    var reqTab = opts.tab || 'essential';
+    var showAdv = false;
+    if (typeof opts.showAdvanced === 'boolean') showAdv = opts.showAdvanced;
+    else {
+      try { showAdv = sessionStorage.getItem('pedacito_show_advanced') === '1'; }
+      catch (e) { showAdv = false; }
+    }
+    if (ADV_TAB_IDS[reqTab]) showAdv = true;
+    else if (reqTab !== 'raw') reqTab = 'essential';
     X = { data: null, which: opts.which || 'user',
-          tab: opts.tab || 'discovery', profile: opts.profile || '',
+          tab: reqTab, profile: opts.profile || '',
           target: opts.target || '', pending: {},
+          showAdvanced: !!showAdv, _advTab: ADV_TAB_IDS[reqTab] ? reqTab : 'discovery',
+          presetBusy: '',
           rawDraft: {}, rawConflict: null, revisions: {}, conflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
@@ -661,7 +683,10 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         }
       },
     });
-    [['discovery', t('settings.tab.discovery', null, 'Model discovery')],
+    // WP-9900 Slice 2B: Essential first; advanced tabs appear only when the
+    // Show Advanced Settings toggle is on; Raw TOML stays reachable always.
+    [['essential', t('settings.tab.essential', null, 'Essential')],
+     ['discovery', t('settings.tab.discovery', null, 'Model discovery')],
      ['profiles', t('settings.tab.profiles', null, 'Profiles')],
      ['all', t('settings.tab.all', null, 'All settings')],
      ['autotune', t('settings.tab.autotune', null, 'Auto-Tune')],
@@ -669,8 +694,9 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
      ['mcp', t('settings.tab.mcp', null, 'MCP Servers')],
      ['updates', t('settings.tab.updates', null, 'Updates')],
      ['raw', t('settings.tab.raw', null, 'Raw file / reset')]].forEach(function (tb) {
+      if (ADV_TAB_IDS[tb[0]] && !X.showAdvanced) return;
       var isOn = X.tab === tb[0];
-      tabs.appendChild(h('button', {
+      var attrs = {
         type: 'button',
         role: 'tab',
         'aria-selected': isOn ? 'true' : 'false',
@@ -678,8 +704,15 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         'data-stab': tb[0],
         class: isOn ? 'on' : '',
         text: tb[1],
-        onclick: function () { X.tab = tb[0]; X.pending = {}; render(); },
-      }));
+        onclick: function () {
+          X.tab = tb[0]; X.pending = {};
+          if (ADV_TAB_IDS[tb[0]]) X._advTab = tb[0];
+          render();
+        },
+      };
+      if (tb[0] === 'raw') attrs.id = 'settingsRawTab';
+      else if (tb[0] === 'essential') attrs.id = 'settingsEssentialTab';
+      tabs.appendChild(h('button', attrs));
     });
     body.appendChild(tabs);
     if (X._refocusTab) {
@@ -690,92 +723,39 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         try { focusEl.focus({ preventScroll: true }); } catch (e) {}
       }
     }
-    var LANG_NAMES = {
-      en: 'English (en)', es: 'Espa\u00f1ol (es)', fr: 'Fran\u00e7ais (fr)',
-      de: 'Deutsch (de)', 'pt-br': 'Portugu\u00eas (BR) (pt-br)',
-      ja: '\u65e5\u672c\u8a9e (ja)', zh: '\u4e2d\u6587 (zh)'
-    };
-    var langCodes = (PDC.supportedLangs && PDC.supportedLangs.length)
-      ? PDC.supportedLangs : ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
-    var langSel = h('select', { class: 'small', title: t('settings.language_hint', null, 'Choose the language for menus and messages.') },
-      langCodes.map(function (code) { return h('option', { value: code, text: LANG_NAMES[code] || code }); }));
-    langSel.value = langCodes.indexOf(PDC.lang) >= 0 ? PDC.lang : 'en';
-    langSel.addEventListener('change', function () {
-      if (!PDC.setLang) return;
-      trackRevisionWrite(PDC.setLang(langSel.value, true));
-    });
-    var replyVal = (d.resolved && d.resolved.llm_reply_language && d.resolved.llm_reply_language.value) || 'match_ui';
-    var replySel = h('select', { class: 'small', title: t('settings.llm_reply_language_hint', null, 'Language the model writes its prose explanations in.') },
-      h('option', { value: 'match_ui', text: t('settings.reply_lang.match_ui', null, 'Match UI (match_ui)') }),
-      h('option', { value: 'auto', text: t('settings.reply_lang.auto', null, 'Auto (auto)') }),
-      h('option', { value: 'en', text: 'English (en)' }),
-      h('option', { value: 'es', text: 'Espa\u00f1ol (es)' }));
-    replySel.value = replyVal;
-    replySel.addEventListener('change', function () {
-      save({ file: 'user', profile: null, changes: { llm_reply_language: replySel.value }, removes: [] }, '/api/settings/set');
-    });
-    var personaPacks = Array.isArray(d.persona_packs) ? d.persona_packs : [];
-    var personaVal = (d.resolved && d.resolved.persona_pack && d.resolved.persona_pack.value) || d.persona_pack || 'default';
-    if (personaVal === 'default' && ((d.resolved && d.resolved.picard_mode && d.resolved.picard_mode.value) || d.picard_mode)) {
-      personaVal = 'the_captain';
+    var widgets = langThemeWidgets(ESSCTX);
+    var langSel = widgets.langSel, replySel = widgets.replySel,
+        personaSel = widgets.personaSel, hcChk = widgets.hcChk;
+    var rowKids = [advancedSwitch()];
+    if (X.tab === 'essential') {
+      rowKids.push(
+        h('span', { class: 'muted ess-tagline', text: t('settings.essential.tagline', null, 'The everyday settings. Every granular knob stays available behind Show Advanced Settings.') }),
+        h('span', { class: 'grow' }),
+        h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'), title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'), onclick: function () { if (PDC.skillsDialog) PDC.skillsDialog(); } }));
+    } else {
+      rowKids.push(
+        h('span', { class: 'muted', text: t('settings.language', null, 'Interface language') + ':' }), langSel,
+        h('span', { class: 'muted', text: t('settings.llm_reply_language', null, 'Model reply language') + ':' }), replySel,
+        h('span', { class: 'muted', text: t('settings.persona_pack', null, 'Persona') + ':' }), personaSel,
+        h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
+          hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
+        h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),
+        h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'), title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'), onclick: function () { if (PDC.skillsDialog) PDC.skillsDialog(); } }));
     }
-    var personaOpts = [h('option', { value: 'default', text: t('settings.persona_pack.default', null, 'Default (Standard)') })];
-    var knownPackIds = { 'default': true };
-    personaPacks.forEach(function (p) {
-      if (!p || !p.id) return;
-      knownPackIds[p.id] = true;
-      var label = p.name || p.id;
-      if (p.source === 'user') label += ' (user)';
-      personaOpts.push(h('option', { value: p.id, text: label, title: p.tagline || '' }));
-    });
-    if (personaVal && !knownPackIds[personaVal]) personaOpts.push(h('option', { value: personaVal, text: personaVal }));
-    var personaSel = h('select', {
-      class: 'small', 'data-setting': 'persona_pack',
-      title: t('settings.persona_pack_hint', null, 'Stylistic Persona Pack: frames UI action labels, TUI cues, briefings, debriefs, and a concise prompt tone without weakening safety or permissions.'),
-    }, personaOpts);
-    personaSel.value = personaVal;
-    personaSel.addEventListener('change', function () {
-      var val = personaSel.value || 'default';
-      var chosen = personaPacks.filter(function (p) { return p && p.id === val; })[0] || null;
-      if (PDC.S && PDC.S.status) {
-        PDC.S.status.persona_pack = val;
-        PDC.S.status.picard_mode = (val === 'the_captain');
-        PDC.S.status.persona_labels = (chosen && chosen.labels) ? chosen.labels : {};
-      }
-      var msg = val === 'default'
-        ? t('settings.persona_pack.off', null, 'Persona: Default (Standard)')
-        : t('settings.persona_pack.set', { name: (chosen && chosen.name) || val }, 'Persona: ' + ((chosen && chosen.name) || val));
-      save({ file: 'user', profile: null, changes: { persona_pack: val, picard_mode: val === 'the_captain' }, removes: [] }, '/api/settings/set', msg);
-    });
-    var hcVal = !!((d.resolved && d.resolved.gui_high_contrast && d.resolved.gui_high_contrast.value) || (PDC.S && PDC.S.status && PDC.S.status.gui_high_contrast));
-    var hcChk = h('input', {
-      type: 'checkbox', checked: hcVal,
-      onchange: function (e) {
-        var on = !!e.target.checked;
-        if (!PDC.setHighContrast) return;
-        trackRevisionWrite(PDC.setHighContrast(on)).then(function (j) {
-          if (!j || !j.ok) { hcChk.checked = !on; if (PDC.toast) PDC.toast(t('settings.high_contrast_failed', null, 'Could not change high contrast.'), true); return; }
-          if (PDC.toast) PDC.toast(on ? t('settings.high_contrast_on', null, 'High contrast on: WCAG AAA for every theme.') : t('settings.high_contrast_off', null, 'High contrast off.'));
-        });
-      },
-    });
-    body.appendChild(h('div', { class: 'row small-text', style: 'margin:0 0 10px;gap:8px;flex-wrap:wrap' },
-      h('span', { class: 'muted', text: t('settings.language', null, 'Interface language') + ':' }), langSel,
-      h('span', { class: 'muted', text: t('settings.llm_reply_language', null, 'Model reply language') + ':' }), replySel,
-      h('span', { class: 'muted', text: t('settings.persona_pack', null, 'Persona') + ':' }), personaSel,
-      h('label', { class: 'chk', title: t('settings.high_contrast_hint', null, 'WCAG AAA contrast for any theme: text 7:1, borders 3:1, crisp focus rings. Also applies in the TUI.') },
-        hcChk, ' ', t('settings.high_contrast', null, 'High contrast (WCAG AAA)')),
-      h('span', { class: 'muted', style: 'margin-left:auto', text: t('settings.quick_links', null, 'Quick links:') }),
-      h('button', { class: 'ghost small', text: t('gui.menu.skills', null, 'Skills library & creator\u2026'), title: t('gui.menu.skills_title', null, 'browse built-in, user and project skills; write or auto-draft custom ones'), onclick: function () { if (PDC.skillsDialog) PDC.skillsDialog(); } }),
-      h('button', { id: 'policyPreviewJumpBtn', type: 'button', class: 'ghost small', 'data-setting': 'model_policy_mode', text: t('settings.policy_preview', null, 'Model policy preview'), title: t('settings.policy_preview_title', null, 'Open the six-mode model policy preview panel'), onclick: function () { if (X.tab !== 'discovery') { X.tab = 'discovery'; X.pending = {}; render(); } } })));
-    if (X.tab === 'discovery') body.appendChild(discoveryTab());
-    else if (X.tab === 'profiles') body.appendChild(profilesTab());
-    else if (X.tab === 'all') body.appendChild(allTab());
-    else if (X.tab === 'autotune') body.appendChild(autotuneTab());
-    else if (X.tab === 'credentials') body.appendChild(renderCredentialsTab(render));
-    else if (X.tab === 'mcp') body.appendChild(mcpTab());
-    else if (X.tab === 'updates') body.appendChild(updatesTab());
-    else body.appendChild(rawTab());
+    rowKids.push(h('button', { id: 'policyPreviewJumpBtn', type: 'button', class: 'ghost small', 'data-setting': 'model_policy_mode', text: t('settings.policy_preview', null, 'Model policy preview'), title: t('settings.policy_preview_title', null, 'Open the six-mode model policy preview panel'), onclick: function () { X.showAdvanced = true; X._advTab = 'discovery'; if (X.tab !== 'discovery') { X.tab = 'discovery'; X.pending = {}; render(); } } }));
+    body.appendChild(h('div', { class: 'row small-text', style: 'margin:0 0 10px;gap:8px;flex-wrap:wrap' }, rowKids));
+    var content;
+    if (X.tab === 'essential') content = essentialTab(ESSCTX);
+    else if (X.tab === 'discovery') content = discoveryTab();
+    else if (X.tab === 'profiles') content = profilesTab();
+    else if (X.tab === 'all') content = allTab();
+    else if (X.tab === 'autotune') content = autotuneTab();
+    else if (X.tab === 'credentials') content = renderCredentialsTab(render);
+    else if (X.tab === 'mcp') content = mcpTab();
+    else if (X.tab === 'updates') content = updatesTab();
+    else content = rawTab();
+    body.appendChild(X.tab !== 'essential' && X.tab !== 'raw'
+      ? h('div', { id: 'settingsAdvancedPanel' }, content) : content);
     body.appendChild(h('div', { class: 'muted small-text', style: 'margin-top:14px' },
       h('span', { text: 'Web: ' }),
       h('a', { href: 'https://www.pedacito.dev', target: '_blank', rel: 'noopener', style: 'color:inherit', text: 'pedacito.dev' }),
@@ -787,6 +767,33 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
       type: 'radio', name: 'which', checked: X.which === which, disabled: !!disabled,
       onchange: function () { X.which = which; X.pending = {}; X.profile = ''; X.target = ''; pickDefaults(); render(); },
     }), label);
+  }
+  // WP-9900 Slice 2B: single Show Advanced Settings switch. Toggling never
+  // clears X.pending / X.rawDraft, so unsaved edits survive the round-trip.
+  function advancedSwitch() {
+    var on = !!X.showAdvanced;
+    var lbl = on ? t('settings.advanced.hide', null, 'Hide Advanced Settings')
+      : t('settings.advanced.show', null, 'Show Advanced Settings');
+    return h('button', {
+      id: 'settingsShowAdvanced', type: 'button', role: 'switch',
+      'aria-checked': on ? 'true' : 'false', 'aria-pressed': on ? 'true' : 'false',
+      'data-show-advanced': on ? '1' : '0', 'data-testid': 'settingsShowAdvanced',
+      class: 'small' + (on ? ' primary' : ' ghost'),
+      title: t('settings.advanced.hint', null, 'Reveals every granular setting (profiles, all settings, Auto-Tune, API keys, MCP servers, updates) plus the raw TOML editor. Nothing is removed from the simple view.'),
+      text: (on ? '\u25CF ' : '\u25CB ') + lbl,
+      onclick: toggleAdvanced,
+    });
+  }
+  function toggleAdvanced() {
+    X.showAdvanced = !X.showAdvanced;
+    try { sessionStorage.setItem('pedacito_show_advanced', X.showAdvanced ? '1' : '0'); } catch (e) {}
+    if (X.showAdvanced) {
+      X.tab = (X.tab === 'essential' || !ADV_TAB_IDS[X.tab]) ? (X._advTab || 'discovery') : X.tab;
+    } else if (ADV_TAB_IDS[X.tab]) {
+      X._advTab = X.tab;
+      X.tab = 'essential';
+    }
+    render();
   }
   function trust() {
     var f = file();
@@ -803,6 +810,31 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
       applySavedData: function (j) { setSettingsData(j); X.pending = {}; pickDefaults(); render(); },
     });
   }
+  // WP-9900 Slice 2B: context handed to the Essential view module. X is read
+  // through getX() because openSettings() reassigns it on every open.
+  var ESSCTX = {
+    getX: function () { return X; },
+    t: t,
+    file: file,
+    fileProfileOrganization: fileProfileOrganization,
+    schemaItem: schemaItem,
+    universalValue: universalValue,
+    save: save,
+    commit: commit,
+    render: render,
+    scanner: scanner,
+    ratePill: ratePill,
+    gotoProfile: gotoProfile,
+    calibrate: calibrate,
+    calibrateAll: calibrateAll,
+    setDefaultProfile: setDefaultProfile,
+    renameProfileNamed: renameProfileNamed,
+    delProfileNamed: delProfileNamed,
+    newProfile: newProfile,
+    hcRender: hcRender,
+    trackRevisionWrite: trackRevisionWrite,
+    defaultLangs: DEFAULT_LANGS,
+  };
   function hcRefreshCatalog() {
     if (HC.refreshing) return;
     HC.refreshing = true; hcRender();
@@ -901,66 +933,12 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
   }
   function discoveryTab() {
     var f = file();
-    var org = fileProfileOrganization(f);
-    var names = [].concat(org.groups.local, org.groups.hosted, org.groups.image);
     var box = h('div', {});
     box.appendChild(h('div', { class: 'muted small-text', style: 'margin:0 0 6px',
       text: 'Local servers \u2014 scan the models running on this machine and import them:' }));
     box.appendChild(scanner());
     box.appendChild(h('div', { class: 'muted small-text', style: 'margin:14px 0 6px', text: 'Profiles in ' + (X.which === 'user' ? 'the user config' : 'this project') + ' \u2014 calibrate the ones you actually use:' }));
-    if (!names.length) {
-      box.appendChild(h('div', { class: 'tip', text: 'No profiles yet. Scan a local server above, add a hosted provider below, or create one manually \u2014 then import the models you want to use.' }));
-    } else {
-      var defName = (f.settings || {}).default_profile || '';
-      names.forEach(function (n) {
-        var p = f.profiles[n] || {};
-        var sub = (p.model || '(no model set)') + (p.base_url ? ' @ ' + p.base_url : '');
-        var cal = ((X.data && X.data.calibration) || {})[n] || {};
-        var hosted = !!cal.is_hosted;
-        var rescanHosted = hosted || String(p.tier || '').toLowerCase() === 'hosted';
-        var isImg = !!cal.is_image_model;
-        var calibrating = profileCalibrating(n);
-        var evInfo = benchmarkEvidenceInfo(benchmarkEvidenceForProfile(n, cal, p, X.data), t);
-        var row = h('div', { class: 'prow' },
-          h('div', { class: 'prow-main' },
-            h('div', { class: 'prow-head' },
-              h('b', { class: 'prow-name ellip', text: n, title: 'open this profile', style: 'cursor:pointer', onclick: function () { gotoProfile(n); } }),
-              n === X.data.active_profile ? h('span', { class: 'tag act', text: 'active' }) : null,
-              n === defName ? h('span', { class: 'tag', text: 'default' }) : null,
-              isImg ? h('span', { class: 'tag image', text: '\uD83C\uDFA8 image' }) : null,
-              hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null, ratePill(n)),
-            h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
-            h('div', { class: 'prow-chips' }, calChips(cal), benchmarkEvidenceChip(evInfo, h)),
-            evInfo ? h('div', { class: 'muted small-text', style: 'margin-top:2px;overflow-wrap:anywhere', text: benchmarkEvidenceLine(evInfo), title: evInfo.title }) : null,
-            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'), style: 'white-space:pre-wrap;overflow-wrap:anywhere',
-              text: calLine(cal), title: calTitle(cal) })),
-          h('span', { class: 'prow-actions' },
-            h('button', {
-              class: 'small',
-              text: calibrating ? t('settings.profile.calibrating', null, 'Calibrating\u2026')
-                : (isImg ? t('settings.profile.probe_image', null, 'Probe image') : t('settings.profile.calibrate', null, 'Calibrate')),
-              disabled: hosted || calibrating,
-              title: hosted ? t('gui.menu.calibrate_hosted_disabled', null, 'Calibration disabled for hosted models')
-                : (isImg ? t('settings.profile.probe_image_title', null, 'Run a fast 1-call image check to verify endpoint readiness and latency')
-                  : t('settings.profile.calibrate_title', null, 'Measure this model and store the scores in its model card')),
-              onclick: function () { calibrate(n, 'quick'); },
-            }),
-            calibrating ? h('span', { class: 'muted small-text', text: t('settings.profile.calibrating', null, 'Calibrating\u2026') }) : null,
-            n === defName ? h('button', { class: 'small ghost', disabled: true, text: t('settings.profile.default', null, 'Default') })
-              : h('button', { class: 'small', text: t('settings.profile.set_default', null, 'Set default'), onclick: function () { setDefaultProfile(n); } }),
-            rescanHosted ? hostedRescanButton(n, hcRender) : null,
-            h('button', { class: 'small', text: t('gui.rename', null, 'Rename'), title: t('settings.profile.rename_title', null, 'Rename this profile (the default-profile and role references follow it)'), onclick: function () { renameProfileNamed(n); } }),
-            h('button', { class: 'small danger', text: t('gui.delete', null, 'Delete'), onclick: function () { delProfileNamed(n); } })));
-        box.appendChild(row);
-      });
-    }
-    box.appendChild(h('div', { class: 'row', style: 'margin-top:10px' },
-      h('button', { class: 'small', text: t('settings.profile.new', null, '+ New profile'), onclick: newProfile }),
-      h('button', { class: 'small', text: t('settings.profile.add_hosted', null, '+ Add Hosted Provider\u2026'), onclick: function () { openHostedDialog(hcRender); },
-        title: t('settings.profile.add_hosted_title', null, 'Connect a hosted API key, verify it live, and import its models as profiles') }),
-      h('button', { class: 'small', text: t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026'), onclick: calibrateAll,
-        title: t('settings.profile.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)') }),
-      h('span', { class: 'muted small-text grow', text: t('settings.profile.calibrate_hint', null, 'Calibrating takes about a minute and streams to the Output tab.') })));
+    box.appendChild(profileListSection(ESSCTX, f));
     box.appendChild(policyPanel({ render: render, revision: function () { return fileRevision('user'); }, applyData: function (d) { setSettingsData(d); }, syncRevision: function (rev) { if (rev) { if (!X.revisions) X.revisions = {}; X.revisions.user = rev; } } }));
     return box;
   }
@@ -1113,7 +1091,7 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         .then(function (j) { if (j && j.ok) { if (X.profile === oldName) X.profile = name; render(); } });
     });
   }
-  function gotoProfile(name) { X.profile = name; X.pending = {}; X.tab = 'profiles'; render(); }
+  function gotoProfile(name) { X.showAdvanced = true; X._advTab = 'profiles'; X.profile = name; X.pending = {}; X.tab = 'profiles'; render(); }
   // ----- profiles ----------------------------------------------------------------------
   function scoutSection(f) {
     var org = fileProfileOrganization(f);
@@ -1359,6 +1337,16 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
     });
   }
   function pendingFor(key) { return X.pending[key]; }
+  // Rebuilt views must show the preserved pending count (the Show Advanced
+  // toggle round-trips without clearing X.pending).
+  function paintPendingBtn(btn) {
+    if (!btn) return;
+    var n = Object.keys(X.pending).length;
+    btn.disabled = !n;
+    var sem = n ? ('Save ' + n + ' change' + (n === 1 ? '' : 's')) : t('settings.no_changes', null, 'No changes');
+    btn.textContent = n ? picardText(sem) : sem;
+    btn.title = n ? picardTitle(sem) : '';
+  }
   function setPending(key, v, row) {
     if (v === undefined) delete X.pending[key]; else X.pending[key] = v;
     if (row) row.classList.toggle('mod', key in X.pending);
@@ -1419,6 +1407,8 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
     COMMON.forEach(function (key) { profileControl(form, key, body); });
     var result = h('div', { class: 'muted small-text', style: 'margin-top:8px' });
     var probeId = 0;
+    var savePendingBtn = h('button', { id: 'savePending', class: 'primary', text: 'No changes', disabled: true, onclick: function () { commit(name); } });
+    paintPendingBtn(savePendingBtn);
     var dl = form.querySelector('#modelOptions');
     form.addEventListener('input', function (e) {
       if (!['base_url', 'api_key'].includes(e.target.dataset.settingKey)) return;
@@ -1467,7 +1457,7 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         form),
       adv, result,
       h('div', { class: 'row', style: 'margin-top:12px' },
-        h('button', { id: 'savePending', class: 'primary', text: 'No changes', disabled: true, onclick: function () { commit(name); } }),
+        savePendingBtn,
         (cal.is_hosted || String(body.tier || '').toLowerCase() === 'hosted') && X.which === 'user' ? hostedRescanButton(name, hcRender) : null,
         h('button', { text: 'Test connection', onclick: function () {
           var url = X.pending.base_url !== undefined && X.pending.base_url !== null ? X.pending.base_url : (body.base_url || (X.data.resolved.base_url || {}).value || '');
@@ -1629,6 +1619,7 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
     var search = h('input', { type: 'text', placeholder: t('settings.search_ph', null, 'search settings\u2026'), value: X.search, class: 'grow' });
     var holder = h('div');
     var saveBtn = h('button', { id: 'savePending', class: 'primary', text: t('settings.no_changes', null, 'No changes'), disabled: true, onclick: function () { commit(X.target || null); } });
+    paintPendingBtn(saveBtn);
     var cur = X.target ? (f.profiles[X.target] || {}) : (f.settings || {});
     function fill() {
       PDC.clear(holder);
@@ -1646,6 +1637,7 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
           var cal = X.target ? calibratedChoice(it.name) : null;
           var src = set !== undefined ? 'set here' : (cal ? cal.label : ((res.source || 'default').replace(/\s*\(.*$/, '') || 'default'));
           var row = h('div', { class: 'set-row' });
+          if (pendingFor(it.name) !== undefined) row.classList.add('mod');
           row.appendChild(h('span', { class: 'name', text: it.name, title: it.help }));
           var pending = pendingFor(it.name);
           var shown = pending !== undefined ? (pending === null ? undefined : pending) : (X.target ? set : universalValue(it));

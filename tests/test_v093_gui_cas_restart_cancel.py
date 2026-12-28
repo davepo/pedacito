@@ -254,9 +254,13 @@ def test_restart_ui_and_settings_js_contracts():
     settings_js = (ROOT / "pedacito" / "gui" / "static"
                    / "settings.js").read_text(encoding="utf-8")
     assert "PDC.syncSettingsRevision = function" in settings_js
-    assert "trackRevisionWrite(PDC.setLang" in settings_js
-    assert "trackRevisionWrite(PDC.setHighContrast" in settings_js
     assert "waitForRevisionWrites()" in settings_js
+    # WP-9900B Slice 2B: the language / high-contrast widgets moved into the
+    # Essential settings module; the CAS-tracked writes live there now.
+    essential_js = (ROOT / "pedacito" / "gui" / "static" / "views"
+                    / "settings_essential.js").read_text(encoding="utf-8")
+    assert "trackRevisionWrite(PDC.setLang" in essential_js
+    assert "trackRevisionWrite(PDC.setHighContrast" in essential_js
 
 
 def test_update_restart_forced_exec_oserror_returns_500_and_keeps_server(

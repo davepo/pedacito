@@ -1265,6 +1265,16 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         config_mod.apply_safe_mode(cfg)
         apply = False
         review = False
+    if (apply or review):
+        from ...config.schema import capability_explicitly_disabled
+        if capability_explicitly_disabled(cfg, "allow_write"):
+            # WP-9900B: an explicit `allow_write = false` (Read-only preset)
+            # must also fail closed for the two-phase answer path and review
+            # staging, not only for live broker/gather tool calls.
+            print("  [writes refused: config allow_write = false]",
+                  file=sys.stderr)
+            apply = False
+            review = False
     blocked = _enforce_unified_escalation(
         root, cfg, task, idx=idx, pinned_mode="task",
         previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))

@@ -206,8 +206,11 @@ def test_modularized_gui_renders_themes_settings_dialogs_and_workspace_tabs(gui,
             # Open Settings modal and click through every tab (settings.js + providers + mcp)
             page.click("#settingsBtn")
             page.wait_for_selector(".modal.settings-modal .stabs button", state="visible", timeout=10000)
+            # WP-9900B Slice 2B: Settings opens on the Essential tab (2 tab
+            # buttons); Show Advanced Settings reveals the full legacy bar.
+            page.click("#settingsShowAdvanced")
             stab_count = page.locator(".modal.settings-modal .stabs button").count()
-            assert stab_count == 8, stab_count
+            assert stab_count == 9, stab_count
             for idx in range(stab_count):
                 page.locator(".modal.settings-modal .stabs button").nth(idx).click()
                 page.wait_for_timeout(80)

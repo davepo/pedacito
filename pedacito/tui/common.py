@@ -85,6 +85,7 @@ def _safe_glyph(unicode_ch: str, ascii_fallback: str) -> str:
 _TAB_PREFIX = {
     "/con": "/consolidate ",
     "/pro": "/profile ",
+    "/pre": "/preset ",
     "/pin": "/pin ",
     "/per": "/persona ",
     "/pic": "/picard ",
@@ -117,6 +118,7 @@ _SLASH_COMMANDS = [
     "/procs", "/campaign", "/security", "/bench",
     "/theme", "/lang", "/persona", "/picard", "/image", "/attach",
     "/pin", "/rules", "/hybrid", "/arena",
+    "/preset", "/presets", "/preajuste", "/preajustes",
     "/diff", "/btw", "/checkpoints", "/export", "/undo", "/checkout", "/run", "/fix", "/tools",
     "/tree", "/sessions", "/branch", "/switch", "/fork", "/clone", "/rewind",
     "/context", "/queue", "/worktree",

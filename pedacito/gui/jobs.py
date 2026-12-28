@@ -87,9 +87,15 @@ _BUDGET_REFUSAL_MARKERS = (
 )
 
 
+def _daily_cap(cfg) -> float:
+    from .. import billing
+    return billing.configured_daily_limit_usd(cfg)
+
+
 def _budget_settings(cfg) -> tuple[bool, float, str]:
     from .. import billing
-    strict = bool(getattr(cfg, "strict_cost_budget", False))
+    daily_cap = _daily_cap(cfg)
+    strict = bool(getattr(cfg, "strict_cost_budget", False) or daily_cap > 0.0)
     try:
         cap = max(0.0, float(getattr(cfg, "max_cost", 0.0) or 0.0))
     except (TypeError, ValueError):
@@ -150,6 +156,7 @@ class _JobBudgetScope:
                 None,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
+                daily_limit_usd=_daily_cap(self.cfg),
                 workspace_root=self.root,
                 budget_dir=(instance_paths.user_state_dir() / "billing"
                             if self.root is None else None),

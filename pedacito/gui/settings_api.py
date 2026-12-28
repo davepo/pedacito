@@ -27,7 +27,16 @@ from .. import providers
 from .. import themes as themes_mod
 from .._lazy import LazyModule
 from ..config import USER_CONFIG, ConfigError
-from ..config.schema import PROFILE_GROUPS, PROFILE_SORT_MODES
+from ..config.schema import (
+    CAPABILITY_PRESET_FIELDS,
+    CAPABILITY_PRESET_DEFAULT,
+    PROFILE_GROUPS,
+    PROFILE_SORT_MODES,
+    capability_preset_dicts,
+    capability_preset_fields,
+    capability_preset_state,
+    normalize_capability_preset,
+)
 from . import settings
 from .core import STATE
 
@@ -739,6 +748,63 @@ def save_profile_order(
     return payload()
 
 
+def _persisted_capability_fields(settings_map) -> dict:
+    """The five capability booleans present in one config file (None = unset)."""
+    settings_map = settings_map if isinstance(settings_map, dict) else {}
+    out: dict = {}
+    for key in CAPABILITY_PRESET_FIELDS:
+        value = settings_map.get(key)
+        out[key] = bool(value) if isinstance(value, bool) else None
+    return out
+
+
+def _capability_preset_payload(eff_cfg, out: dict) -> dict:
+    """Current preset + honest resolved/persisted views for GET /api/settings."""
+    state = capability_preset_state(eff_cfg)
+    user_settings = ((out.get("user") or {}).get("settings") or {})
+    project_settings = ((out.get("project") or {}).get("settings") or {})
+    persisted_layered: dict = {}
+    for key in CAPABILITY_PRESET_FIELDS:
+        if key in project_settings:
+            value = project_settings.get(key)
+        else:
+            value = user_settings.get(key)
+        persisted_layered[key] = bool(value) if isinstance(value, bool) else None
+    state["persisted_fields"] = persisted_layered
+    state["user_fields"] = _persisted_capability_fields(user_settings)
+    state["project_fields"] = _persisted_capability_fields(project_settings)
+    state["presets"] = capability_preset_dicts()
+    state["default"] = CAPABILITY_PRESET_DEFAULT
+    return state
+
+
+def apply_capability_preset(
+    which: str = "user",
+    preset: str = "",
+    *,
+    profile: str | None = None,
+    expected_revision: str | None = None,
+) -> dict:
+    """Atomically apply a capability preset through the CAS-protected path.
+
+    Synchronizes all five capability booleans via :func:`apply_changes` so a
+    stale ``expected_revision`` raises the existing conflict error and the
+    file is left untouched. Unknown presets raise ``ConfigError``.
+    """
+    canonical = normalize_capability_preset(preset)
+    if not canonical:
+        valid = ", ".join(p["id"] for p in capability_preset_dicts())
+        raise ConfigError(
+            f"Unknown capability preset {preset!r}; choose one of: {valid} "
+            "(aliases: standard-coding, full-dev-browser).")
+    fields = capability_preset_fields(canonical)
+    assert fields is not None
+    return apply_changes(
+        which, profile or None, fields, [],
+        expected_revision=expected_revision,
+    )
+
+
 def payload() -> dict:
     cfg = STATE.cfg
     project_opening = STATE.root is not None and cfg is None
@@ -782,6 +848,8 @@ def payload() -> dict:
                            for t, m in config_mod.SPECIALTIES.items()],
         "semantic_router": _semantic_router_status(cfg),
     }
+    out["capability_preset"] = _capability_preset_payload(eff_cfg, out)
+    out["capability_presets"] = list(out["capability_preset"]["presets"])
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
     out["thinking_specs"] = _thinking_specs(cfg, out)
@@ -959,6 +1027,22 @@ def apply_changes(which: str, profile: str | None, changes: dict,
                     setattr(STATE.cfg, k, bool(cleaned[k]))
                 elif k in removes:
                     setattr(STATE.cfg, k, getattr(config_mod.Config(), k))
+            cap_changed = False
+            for k in CAPABILITY_PRESET_FIELDS:
+                if k in cleaned:
+                    setattr(STATE.cfg, k, bool(cleaned[k]))
+                    cap_changed = True
+                elif k in removes:
+                    setattr(STATE.cfg, k,
+                            getattr(config_mod.Config(), k, False))
+                    cap_changed = True
+            if cap_changed and not isinstance(
+                    getattr(STATE.cfg, "sources", None), dict):
+                STATE.cfg.sources = {}
+            if cap_changed:
+                for k in CAPABILITY_PRESET_FIELDS:
+                    if k in cleaned or k in removes:
+                        STATE.cfg.sources[k] = f"{which} config"
             if "persona_pack" in cleaned:
                 STATE.cfg.persona_pack = str(cleaned["persona_pack"])
                 STATE.cfg.sources = dict(getattr(STATE.cfg, "sources", {}) or {})

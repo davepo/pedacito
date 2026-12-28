@@ -213,8 +213,11 @@ def _budget_mode_for_cfg(cfg) -> str:
         return "strict"
     try:
         cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+        daily = float(getattr(cfg, "daily_max_cost", 0.0) or 0.0)
     except (TypeError, ValueError):
-        cap = 0.0
+        cap = daily = 0.0
+    if daily > 0.0:
+        return "strict"
     return "advisory" if cap > 0.0 else "uncapped"
 
 

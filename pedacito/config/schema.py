@@ -1005,6 +1005,11 @@ class Config:
     # Stop before the next call once the estimated spend reaches this many
     # dollars (needs the price_* fields). 0 = no limit. `--max-cost` per run.
     max_cost: float = 0.0
+    # Daily USD spend cap across today's runs (UTC day; needs the price_*
+    # fields). 0 = no limit. Wired into the billing ledger's daily_limit_usd
+    # so billable calls are refused once today's committed spend reaches it,
+    # independently of the session/task `max_cost` cap.
+    daily_max_cost: float = 0.0
     # USD per million tokens, for cost reporting and max_cost.
     price_input_per_mtok: float = 0.0
     price_output_per_mtok: float = 0.0
@@ -1601,6 +1606,221 @@ class Config:
 # prompting. Direct Config(...) construction and headless/plan/unattended runs
 # keep the historical fail-closed behavior.
 PROMPTED_CAPABILITIES = ("allow_write", "allow_shell")
+
+
+# --- Capability Presets (WP-9900B) -------------------------------------------
+# One-click named capability profiles that deterministically synchronize the
+# five global capability booleans. Values match the Plan 02 checklist exactly:
+#   read-only  hard fail-closed (explicit false for write/shell, not unset)
+#   standard   prompted workspace-write coding defaults: write + shell on
+#              under the default approval/sandbox path, browser/screenshots/
+#              subagents off
+#   full-dev   standard + browser + screenshots + subagents
+# The real security boundary remains the policy engine/sandbox/approval
+# surface; a preset only synchronizes these five user-editable flags.
+CAPABILITY_PRESET_FIELDS = (
+    "allow_write",
+    "allow_shell",
+    "allow_browser",
+    "allow_screenshots",
+    "allow_subagents",
+)
+
+CAPABILITY_PRESET_DEFAULT = "standard"
+
+CAPABILITY_PRESETS: dict[str, dict] = {
+    "read-only": {
+        "id": "read-only",
+        "label": "Read-only",
+        "label_key": "settings.capability_preset.read-only.label",
+        "description": (
+            "Read-only: no file writes, shell commands, browser, screenshots "
+            "or subagents. Explicit fail-closed defaults."
+        ),
+        "description_key": "settings.capability_preset.read-only.description",
+        "aliases": (
+            "readonly", "read_only", "read only", "read-only mode",
+            "solo-lectura", "solo_lectura", "solo lectura", "sólo lectura",
+            "lectura",
+        ),
+        "fields": {
+            "allow_write": False,
+            "allow_shell": False,
+            "allow_browser": False,
+            "allow_screenshots": False,
+            "allow_subagents": False,
+        },
+    },
+    "standard": {
+        "id": "standard",
+        "label": "Standard Coding",
+        "label_key": "settings.capability_preset.standard.label",
+        "description": (
+            "Standard Coding: workspace-write + shell with approval prompts "
+            "by default (allow_write = true, allow_shell = true) while "
+            "browser, screenshots and subagents stay off."
+        ),
+        "description_key": "settings.capability_preset.standard.description",
+        "aliases": (
+            "standard-coding", "standard_coding", "standard coding",
+            "standard code", "coding", "estandar", "estándar",
+        ),
+        "fields": {
+            "allow_write": True,
+            "allow_shell": True,
+            "allow_browser": False,
+            "allow_screenshots": False,
+            "allow_subagents": False,
+        },
+    },
+    "full-dev": {
+        "id": "full-dev",
+        "label": "Full Dev + Browser",
+        "label_key": "settings.capability_preset.full-dev.label",
+        "description": (
+            "Full Dev + Browser: Standard Coding plus browser, screenshots "
+            "and subagents."
+        ),
+        "description_key": "settings.capability_preset.full-dev.description",
+        "aliases": (
+            "full-dev-browser", "full_dev_browser", "full dev browser",
+            "full dev + browser", "full-dev+ browser", "full dev",
+            "full_dev", "developer", "desarrollo-completo",
+            "desarrollo completo", "full-desarrollo",
+        ),
+        "fields": {
+            "allow_write": True,
+            "allow_shell": True,
+            "allow_browser": True,
+            "allow_screenshots": True,
+            "allow_subagents": True,
+        },
+    },
+}
+
+CAPABILITY_PRESET_IDS = tuple(CAPABILITY_PRESETS)
+
+
+def _normalize_capability_preset_key(value) -> str:
+    key = str(value or "").strip().lower()
+    if not key:
+        return ""
+    # Accept the display labels and underscore/space spellings too.
+    key = re.sub(r"[\s_]+", "-", key)
+    return re.sub(r"-+", "-", key).strip("-")
+
+
+def _build_capability_preset_aliases() -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for pid, preset in CAPABILITY_PRESETS.items():
+        aliases[_normalize_capability_preset_key(pid)] = pid
+        aliases[_normalize_capability_preset_key(preset["label"])] = pid
+        for alias in preset.get("aliases", ()):
+            aliases[_normalize_capability_preset_key(alias)] = pid
+    return aliases
+
+
+CAPABILITY_PRESET_ALIASES: dict[str, str] = _build_capability_preset_aliases()
+
+
+def normalize_capability_preset(value) -> str | None:
+    """Return the canonical preset id for an id/alias, or None if unknown."""
+    key = _normalize_capability_preset_key(value)
+    if not key:
+        return None
+    if key in CAPABILITY_PRESETS:
+        return key
+    return CAPABILITY_PRESET_ALIASES.get(key)
+
+
+def get_capability_preset(value) -> dict | None:
+    """Look up a capability preset by id, label or alias (alias accepted)."""
+    pid = normalize_capability_preset(value)
+    if not pid:
+        return None
+    preset = CAPABILITY_PRESETS[pid]
+    return {**preset, "fields": dict(preset["fields"]), "aliases": list(preset.get("aliases", ()))}
+
+
+def capability_preset_fields(value) -> dict | None:
+    """The five synchronized booleans for a preset id/alias, or None."""
+    preset = get_capability_preset(value)
+    return dict(preset["fields"]) if preset else None
+
+
+def detect_capability_preset(values) -> str:
+    """Return the matching preset id for a mapping of the five booleans.
+
+    Returns ``"custom"`` when the mapping is missing any of the five fields or
+    does not exactly match one of the canonical presets.
+    """
+    if not isinstance(values, dict):
+        try:
+            values = dict(values)
+        except (TypeError, ValueError):
+            return "custom"
+    for pid, preset in CAPABILITY_PRESETS.items():
+        target = preset["fields"]
+        if all(
+            key in values
+            and values.get(key) is not None
+            and bool(values.get(key)) == bool(target[key])
+            for key in CAPABILITY_PRESET_FIELDS
+        ):
+            return pid
+    return "custom"
+
+
+def capability_preset_state(cfg) -> dict:
+    """Current capability preset state for an effective config.
+
+    An unset ``allow_write``/``allow_shell`` (built-in ``default`` source, no
+    explicit false tracked by the loader) keeps its interactive prompted
+    default, so it is treated as enabled when matching a preset; an explicit
+    ``false`` hard fail-closed remains disabled. ``resolved_fields`` always
+    carries the raw effective booleans from ``cfg`` and ``fields`` carries the
+    preset-matching view, so callers can show Custom honestly.
+    """
+    resolved = {
+        key: bool(getattr(cfg, key, False))
+        for key in CAPABILITY_PRESET_FIELDS
+    }
+    matched = dict(resolved)
+    for key in PROMPTED_CAPABILITIES:
+        if not matched[key] and not capability_explicitly_disabled(cfg, key):
+            matched[key] = True
+    pid = detect_capability_preset(matched)
+    preset = CAPABILITY_PRESETS.get(pid)
+    return {
+        "id": pid,
+        "label": preset["label"] if preset else "Custom",
+        "label_key": (preset.get("label_key") if preset
+                      else "settings.capability_preset.custom.label"),
+        "custom": pid == "custom",
+        "fields": matched,
+        "resolved_fields": resolved,
+        "sources": {
+            key: _capability_source(cfg, key)
+            for key in CAPABILITY_PRESET_FIELDS
+        },
+    }
+
+
+def capability_preset_dicts() -> list[dict]:
+    """Serializable catalogue of the three canonical presets (GUI/CLI/TUI)."""
+    out: list[dict] = []
+    for pid in CAPABILITY_PRESET_IDS:
+        preset = CAPABILITY_PRESETS[pid]
+        out.append({
+            "id": preset["id"],
+            "label": preset["label"],
+            "label_key": preset["label_key"],
+            "description": preset["description"],
+            "description_key": preset["description_key"],
+            "aliases": list(preset.get("aliases", ())),
+            "fields": dict(preset["fields"]),
+        })
+    return out
 
 
 def _capability_source(cfg, key: str) -> str:

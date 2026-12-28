@@ -251,8 +251,14 @@ COMMAND_SPECS = [
         arg(("-t", "--task"), default="",
             help="rank the map for this task (as `ask` would see it)"),
     ]},
-    {"name": "config", "help": t_("cli.cmd.config"), "args": [
+    {"name": "config", "help": t_("cli.cmd.config"),
+     "description": "Inspect or edit the config. Capability preset: "
+                    "`pedacito config preset [read-only|standard|full-dev]` "
+                    "(aliases: standard-coding, full-dev-browser).",
+     "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+        arg(("--json",), action="store_true",
+            help="with `config preset`: print the current/applied preset as JSON"),
         arg(("--init",), action="store_true", help=cih_("write a starter config")),
         arg(("--path",), metavar="FILE", help="write --init here instead"),
         arg(("--force",), action="store_true", help="overwrite an existing file"),

@@ -124,6 +124,11 @@ def test_structured_settings_cas_two_tabs_and_theme_conflict(gui, tmp_path):
 
             # ---- structured universal setting CAS -------------------------
             for page in (page_a, page_b):
+                # WP-9900B Slice 2B: Settings opens on Essential; the All
+                # settings tab sits behind the Show Advanced Settings toggle.
+                if page.locator(".modal.settings-modal .stabs button",
+                                has_text="All settings").count() == 0:
+                    page.click("#settingsShowAdvanced")
                 page.locator(".modal.settings-modal .stabs button",
                              has_text="All settings").click()
                 page.wait_for_selector(".modal.settings-modal .set-row",
@@ -169,6 +174,9 @@ def test_structured_settings_cas_two_tabs_and_theme_conflict(gui, tmp_path):
             assert reload_resp.value.status == 200
             page_b.wait_for_selector("#settingsConflictBanner", state="detached",
                                      timeout=5000)
+            if page_b.locator(".modal.settings-modal .stabs button",
+                              has_text="All settings").count() == 0:
+                page_b.click("#settingsShowAdvanced")
             page_b.locator(".modal.settings-modal .stabs button",
                            has_text="All settings").click()
             page_b.wait_for_selector(".modal.settings-modal .set-row",
@@ -194,6 +202,9 @@ def test_structured_settings_cas_two_tabs_and_theme_conflict(gui, tmp_path):
             assert rev_after_b != rev_after_a
 
             # Revision is updated again after B's successful save.
+            if page_b.locator(".modal.settings-modal .stabs button",
+                              has_text="All settings").count() == 0:
+                page_b.click("#settingsShowAdvanced")
             page_b.locator(".modal.settings-modal .stabs button",
                            has_text="All settings").click()
             page_b.wait_for_selector(".modal.settings-modal .set-row",
@@ -210,6 +221,11 @@ def test_structured_settings_cas_two_tabs_and_theme_conflict(gui, tmp_path):
                 _dismiss_overlays(page)
                 page.click("#settingsBtn")
                 page.wait_for_selector(".modal.settings-modal .stabs", timeout=10000)
+                # The advanced toggle persists per page via sessionStorage;
+                # only flip it on when the Profiles tab is hidden.
+                if page.locator(".modal.settings-modal .stabs button",
+                                has_text="Profiles").count() == 0:
+                    page.click("#settingsShowAdvanced")
                 page.locator(".modal.settings-modal .stabs button",
                              has_text="Profiles").click()
                 page.wait_for_selector(".modal.settings-modal .pitem", timeout=10000)
@@ -372,9 +388,13 @@ def test_mobile_landscape_reachability_and_settings_overflow(gui):
             _dismiss_overlays(page)
             page.click("#settingsBtn")
             page.wait_for_selector(".modal.settings-modal .stabs", timeout=10000)
+            # WP-9900B Slice 2B: the default Essential view shows 2 tab
+            # buttons; reveal the full legacy bar so every tab keeps its
+            # zero-overflow guarantee at 375x812.
+            page.click("#settingsShowAdvanced")
             tabs = page.locator(".modal.settings-modal .stabs button")
             count = tabs.count()
-            assert count == 8, count
+            assert count == 9, count
             for idx in range(count):
                 tabs.nth(idx).click()
                 page.wait_for_timeout(120)

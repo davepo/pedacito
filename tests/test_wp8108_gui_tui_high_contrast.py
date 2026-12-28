@@ -478,11 +478,16 @@ def test_workspace_opens_with_a_progressive_state_not_no_project():
 def test_high_contrast_is_wired_through_app_settings_and_css():
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     settings_js = (STATIC / "settings.js").read_text(encoding="utf-8")
+    # WP-9900B Slice 2B: the high-contrast checkbox lives in the Essential
+    # settings module now; settings.js keeps the advanced-header label.
+    essential_js = (STATIC / "views"
+                    / "settings_essential.js").read_text(encoding="utf-8")
     css = (STATIC / "app.css").read_text(encoding="utf-8")
     assert "/api/themes/high-contrast" in app
     assert "function applyHighContrast" in app
     assert "data-high-contrast" in app
-    assert "PDC.setHighContrast" in app and "PDC.setHighContrast" in settings_js
+    assert "PDC.setHighContrast" in app
+    assert "PDC.setHighContrast" in essential_js
     assert "settings.high_contrast" in settings_js
     assert "gui.theme.high_contrast" in app
     block = css[css.index('html[data-high-contrast="true"] *,'):]

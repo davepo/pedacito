@@ -4313,15 +4313,174 @@ def _normalize_mislabeled_image_profiles(root: Path, cfg, args=None) -> list[str
     return notes
 
 
+def _preset_text(cfg, key: str, en: str, es: str = "", **kwargs) -> str:
+    """i18n lookup with an EN/ES inline fallback for `config preset`."""
+    lang = i18n.detect_lang(None, cfg)
+    try:
+        text = i18n.t(key, lang=lang, **kwargs)
+    except Exception:
+        text = key
+    if text != key:
+        return text
+    template = es if lang == "es" and es else en
+    try:
+        return template.format(**kwargs) if kwargs else template
+    except (KeyError, ValueError):
+        return template
+
+
+def _preset_label(cfg, preset: dict) -> str:
+    pid = str(preset.get("id") or "")
+    es_labels = {
+        "read-only": "Solo lectura",
+        "standard": "Código estándar",
+        "full-dev": "Desarrollo completo + navegador",
+        "custom": "Personalizado",
+    }
+    return _preset_text(
+        cfg, str(preset.get("label_key") or ""),
+        str(preset.get("label") or pid),
+        es_labels.get(pid, str(preset.get("label") or pid)),
+    )
+
+
+def _preset_description(cfg, preset: dict) -> str:
+    pid = str(preset.get("id") or "")
+    es_desc = {
+        "read-only": ("Solo lectura: sin escrituras de archivos, comandos de "
+                      "shell, navegador, capturas ni subagentes."),
+        "standard": ("Código estándar: escritura en el espacio de trabajo y "
+                     "shell con aprobación por defecto; navegador, capturas y "
+                     "subagentes desactivados."),
+        "full-dev": ("Desarrollo completo + navegador: Código estándar más "
+                     "navegador, capturas y subagentes."),
+    }
+    return _preset_text(
+        cfg, str(preset.get("description_key") or ""),
+        str(preset.get("description") or ""),
+        es_desc.get(pid, str(preset.get("description") or "")),
+    )
+
+
+def _cmd_config_preset(args, cfg, rest: list[str]) -> int:
+    """`pedacito config preset [read-only|standard|full-dev]` (WP-9900B)."""
+    from ..config.schema import (
+        CAPABILITY_PRESET_FIELDS,
+        CAPABILITY_PRESET_IDS,
+        CAPABILITY_PRESETS,
+        capability_preset_state,
+        normalize_capability_preset,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    if len(rest) > 1:
+        print(_preset_text(
+            cfg, "cli.preset.usage",
+            "Usage: pdc config preset [read-only|standard|full-dev]",
+            "Uso: pdc config preset [read-only|standard|full-dev]"),
+            file=sys.stderr)
+        return 2
+    if not rest:
+        state = capability_preset_state(cfg)
+        if as_json:
+            print(json.dumps({
+                "ok": True,
+                "action": "show",
+                "preset": state["id"],
+                "label": state["label"],
+                "custom": state["custom"],
+                "fields": state["fields"],
+                "resolved_fields": state["resolved_fields"],
+                "sources": state["sources"],
+                "presets": list(CAPABILITY_PRESET_IDS),
+            }, ensure_ascii=False, indent=2))
+            return 0
+        preset = CAPABILITY_PRESETS.get(state["id"]) or {
+            "id": "custom", "label": "Custom",
+            "label_key": "settings.capability_preset.custom.label",
+            "description": "Custom (manual capability overrides).",
+            "description_key": "settings.capability_preset.custom.description",
+        }
+        label = _preset_label(cfg, preset)
+        desc = _preset_description(cfg, preset)
+        print(_preset_text(
+            cfg, "cli.preset.header",
+            "Capability preset: {label} ({id})",
+            "Preset de capacidades: {label} ({id})",
+            label=label, id=state["id"]))
+        if desc:
+            print("  " + desc)
+        for key in CAPABILITY_PRESET_FIELDS:
+            value = "true" if state["fields"][key] else "false"
+            print(f"  {key} = {value}")
+        print(_preset_text(
+            cfg, "cli.preset.hint",
+            "Apply with: pdc config preset <read-only|standard|full-dev>",
+            "Aplica con: pdc config preset <read-only|standard|full-dev>"))
+        return 0
+
+    raw = rest[0]
+    canonical = normalize_capability_preset(raw)
+    if not canonical:
+        available = ", ".join(CAPABILITY_PRESET_IDS)
+        print(_preset_text(
+            cfg, "cli.preset.unknown",
+            "Unknown preset '{value}'. Choose one of: {available} "
+            "(aliases: standard-coding, full-dev-browser).",
+            "Preset desconocido '{value}'. Elige uno de: {available} "
+            "(alias: standard-coding, full-dev-browser).",
+            value=raw, available=available), file=sys.stderr)
+        return 2
+    try:
+        from ..gui import settings_api
+        path = settings_api.USER_CONFIG
+        revision = (settings_api._file_revision(path)
+                    if path.exists() else None)
+        settings_api.apply_capability_preset(
+            "user", canonical, expected_revision=revision)
+        new_revision = settings_api._file_revision(path)
+    except Exception as exc:
+        print(_preset_text(
+            cfg, "cli.preset.failed",
+            "Could not apply preset: {error}",
+            "No se pudo aplicar el preset: {error}", error=exc),
+            file=sys.stderr)
+        return 2
+    preset = CAPABILITY_PRESETS[canonical]
+    fields = dict(preset["fields"])
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "action": "apply",
+            "preset": canonical,
+            "label": preset["label"],
+            "fields": fields,
+            "config_path": str(path),
+            "revision": new_revision,
+        }, ensure_ascii=False, indent=2))
+        return 0
+    label = _preset_label(cfg, preset)
+    field_text = ", ".join(
+        f"{key}={'true' if fields[key] else 'false'}"
+        for key in CAPABILITY_PRESET_FIELDS)
+    print(_preset_text(
+        cfg, "cli.preset.applied",
+        "Capability preset set to {label} ({id}): {fields}",
+        "Preset de capacidades aplicado: {label} ({id}): {fields}",
+        label=label, id=canonical, fields=field_text))
+    return 0
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
     server connection and model, --doctor additionally probes which
     structured-output modes the server supports."""
+    paths = [str(p) for p in (getattr(args, "paths", None) or [])]
+    if paths and paths[0] == "preset":
+        return _cmd_config_preset(args, cfg, paths[1:])
     # `pdc config --keys` / `pdc config keys`: named credential slots.
-    if getattr(args, "keys", False) or (
-            getattr(args, "paths", None)
-            and str(getattr(args, "paths", None)[0]) == "keys"):
+    if getattr(args, "keys", False) or (paths and paths[0] == "keys"):
         return _cmd_config_keys(args, cfg)
     if getattr(args, "bundle", None) is not None:
         return _cmd_doctor_bundle(args, cfg)

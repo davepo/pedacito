@@ -225,10 +225,11 @@ def _rpc_budget_settings(cfg, params: dict, args=None):
     from . import billing
     strict_raw = params.get("strict_cost",
                             params.get("strict_cost_budget"))
+    cfg_daily = billing.configured_daily_limit_usd(cfg)
     cfg_strict = bool(getattr(cfg, "strict_cost_budget", False))
     req_strict = (_flag(strict_raw, default=False)
                   if strict_raw is not None else False)
-    strict = bool(cfg_strict or req_strict)
+    strict = bool(cfg_strict or req_strict or cfg_daily > 0.0)
     raw_max = params.get("max_cost", params.get("max_cost_usd"))
     if raw_max is None:
         try:
@@ -302,11 +303,13 @@ class _RpcRunBudget:
         except Exception:
             pass
         task_id = params.get("root_task_id") or params.get("task_id") or None
+        daily_cap = billing.configured_daily_limit_usd(cfg)
         try:
             self.ledger = billing.create_task_ledger(
                 task_id,
                 strict=bool(self.strict),
                 max_cost_usd=float(self.max_cost),
+                daily_limit_usd=daily_cap,
                 workspace_root=root,
             )
         except OSError:

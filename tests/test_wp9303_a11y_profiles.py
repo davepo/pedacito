@@ -511,6 +511,11 @@ def test_pw_profiles_grouping_sorting_reorder_and_pickers_consistency(gui, tmp_p
 
             # 1. Open Settings -> Profiles: verify Local, Hosted, Image separation
             page.click("#settingsBtn")
+            page.wait_for_selector('.modal.settings-modal .stabs', timeout=10000)
+            # WP-9900B Slice 2B: Settings opens on Essential; the profiles tab
+            # sits behind the Show Advanced Settings toggle.
+            if page.locator('.modal.settings-modal .stabs [data-stab="profiles"]').count() == 0:
+                page.click("#settingsShowAdvanced")
             page.wait_for_selector('.modal.settings-modal .stabs [data-stab="profiles"]', timeout=10000)
             page.click('.modal.settings-modal .stabs [data-stab="profiles"]')
             page.wait_for_selector('.pgroup[data-profile-group="local"]', timeout=5000)
@@ -680,6 +685,11 @@ def test_pw_profiles_grouping_sorting_reorder_and_pickers_consistency(gui, tmp_p
 
             for pg in (page, page2):
                 pg.click("#settingsBtn")
+                pg.wait_for_selector('.modal.settings-modal .stabs', timeout=10000)
+                # The advanced toggle persists per page via sessionStorage;
+                # only flip it on when the profiles tab is hidden.
+                if pg.locator('.modal.settings-modal .stabs [data-stab="profiles"]').count() == 0:
+                    pg.click("#settingsShowAdvanced")
                 pg.wait_for_selector('.modal.settings-modal .stabs [data-stab="profiles"]', timeout=10000)
                 pg.click('.modal.settings-modal .stabs [data-stab="profiles"]')
                 pg.wait_for_selector('.pgroup[data-profile-group="local"]', timeout=5000)
