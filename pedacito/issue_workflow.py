@@ -534,6 +534,23 @@ def _normalise_result(value: Any) -> dict[str, Any]:
     return {"ok": True, "output": str(value)}
 
 
+def _split_check_command(text: str) -> list[str]:
+    """Split a local check command without a shell, preserving Windows paths."""
+    try:
+        if os.name == "nt":
+            tokens = shlex.split(text, posix=False)
+            out: list[str] = []
+            for token in tokens:
+                if (len(token) >= 2 and token[0] == token[-1]
+                        and token[0] in ("'", '"')):
+                    token = token[1:-1]
+                out.append(token)
+            return out
+        return shlex.split(text)
+    except ValueError as exc:
+        raise IssueWorkflowError(f"invalid check command: {exc}") from exc
+
+
 def _run_local_check(root: Path, command: Any = None, *,
                      runner: Callable | None = None,
                      timeout: int = _TIMEOUT) -> dict[str, Any]:
@@ -573,10 +590,7 @@ def _run_local_check(root: Path, command: Any = None, *,
             raise IssueWorkflowError("check command must be a string, list or runner")
     elif command is not None and str(command).strip():
         cmd_text = str(command).strip()
-        try:
-            argv = shlex.split(cmd_text)
-        except ValueError as exc:
-            raise IssueWorkflowError(f"invalid check command: {exc}") from exc
+        argv = _split_check_command(cmd_text)
         if not argv:
             raise IssueWorkflowError("empty check command")
         try:

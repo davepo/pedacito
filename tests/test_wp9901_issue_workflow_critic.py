@@ -56,7 +56,10 @@ def _git_repo(tmp: Path) -> Path:
     """A tiny git repo so patch application and head SHAs are realistic."""
     for args in (["init", "-q"],
                  ["config", "user.email", "test@pedacito.test"],
-                 ["config", "user.name", "Pedacito Test"]):
+                 ["config", "user.name", "Pedacito Test"],
+                 ["config", "gc.auto", "0"],
+                 ["config", "gc.autoDetach", "false"],
+                 ["config", "maintenance.auto", "false"]):
         _REAL_GIT_RUN(["git", *args], cwd=str(tmp), check=True,
                       capture_output=True)
     (tmp / "app.py").write_text("def parse(value):\n    return value\n",
@@ -641,6 +644,7 @@ _CODE_DIFF = ("--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n"
 def _all_files(root: Path) -> dict:
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
         for name in filenames:
             p = Path(dirpath) / name
             st = p.stat()
