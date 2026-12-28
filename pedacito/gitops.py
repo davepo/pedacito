@@ -32,8 +32,9 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
-from . import security
+from . import fileio, security
 
 __all__ = [
     "GitOpsError",
@@ -53,7 +54,23 @@ __all__ = [
     "create_branch",
     "draft_pr",
     "create_pr",
+    "is_git_lfs_pointer",
+    "lfs_pointer_files",
+    "lfs_status",
+    "lfs_track",
+    "lfs_pull",
+    "submodule_status",
+    "list_submodules",
+    "submodule_add",
+    "submodule_init",
+    "submodule_update",
+    "submodule_sync",
+    "commit_signing_status",
 ]
+
+# W024: re-export the canonical Git-LFS pointer detector so git callers share
+# one byte-exact definition with fileio/index/edits.
+is_git_lfs_pointer = fileio.is_git_lfs_pointer
 
 _TIMEOUT = 60
 _MAX_DIFF_CHARS = 12000
@@ -819,21 +836,234 @@ def _restore_git_index(resolved: Path, data: bytes | None) -> None:
         pass
 
 
+def commit_signing_status(root) -> dict:
+    """Inspect Git commit-signing configuration (GPG/SSH) for `root`.
+
+    Reads `commit.gpgsign`, `gpg.format` (`openpgp` default, `ssh`, `x509`),
+    `user.signingkey`, `gpg.program` / `gpg.ssh.program`, and `user.name` /
+    `user.email` through argv-only `git config --get` calls. Reports whether
+    signing is enabled/configured and whether the configured program/key can
+    plausibly be used (never runs a signing operation itself).
+    """
+    resolved = _require_repo(root)
+
+    def cfg_get(key: str) -> str:
+        proc = _git(resolved, "config", "--get", key)
+        if proc.returncode != 0:
+            return ""
+        return (proc.stdout or "").strip()
+
+    raw_format = cfg_get("gpg.format").lower() or "openpgp"
+    if raw_format == "gpg":
+        raw_format = "openpgp"
+    if raw_format not in ("openpgp", "ssh", "x509"):
+        raw_format = raw_format or "openpgp"
+    signing_key = cfg_get("user.signingkey")
+    gpgsign_raw = cfg_get("commit.gpgsign").lower()
+    enabled = gpgsign_raw in ("true", "yes", "on", "1")
+    user_name = cfg_get("user.name")
+    user_email = cfg_get("user.email")
+    reasons: list[str] = []
+
+    if raw_format == "ssh":
+        program = cfg_get("gpg.ssh.program") or (shutil.which("ssh-keygen") or "")
+        program_available = _program_available(program)
+        key = signing_key
+        key_exists: bool | None = None
+        default_cmd = cfg_get("gpg.ssh.defaultKeyCommand")
+        if key and not key.startswith("key::"):
+            try:
+                p = Path(key).expanduser()
+                path_like = (p.is_absolute() or os.sep in key
+                             or (os.altsep and os.altsep in key)
+                             or key.startswith(("~", "./", "../")))
+                if path_like:
+                    key_exists = p.is_file()
+                    if not key_exists:
+                        reasons.append(f"SSH signing key not found: {key}")
+            except OSError:
+                key_exists = False
+                reasons.append(f"SSH signing key not readable: {key}")
+        if not program_available:
+            reasons.append("ssh-keygen / gpg.ssh.program is not available")
+        if not key and not default_cmd:
+            reasons.append("SSH signing requires user.signingkey or "
+                           "gpg.ssh.defaultKeyCommand")
+        available = bool(program_available and (key or default_cmd)
+                         and (key_exists is not False))
+    elif raw_format == "openpgp":
+        configured_prog = cfg_get("gpg.program")
+        program = configured_prog or (shutil.which("gpg")
+                                      or shutil.which("gpg2") or "")
+        program_available = _program_available(program)
+        if not program_available:
+            if configured_prog:
+                reasons.append(f"gpg.program not found: {configured_prog}")
+            else:
+                reasons.append("gpg executable is not available")
+        key = signing_key
+        key_exists = None
+        available = bool(program_available)
+        if available and not key:
+            reasons.append("user.signingkey is not set; git will use the "
+                           "default GPG key")
+    else:  # x509 / smimesign or custom
+        configured_prog = cfg_get("gpg.x509.program") or cfg_get("gpg.program")
+        program = configured_prog or (shutil.which("gpgsm") or "")
+        program_available = _program_available(program)
+        key = signing_key
+        key_exists = None
+        if not program_available:
+            reasons.append("x509 signing program is not available")
+        available = bool(program_available)
+
+    return {
+        "ok": True,
+        "root": str(resolved),
+        "enabled": enabled,
+        "configured": bool(signing_key or enabled),
+        "format": raw_format,
+        "gpg_format": raw_format,
+        "method": raw_format,
+        "signing_key": signing_key,
+        "user_signingkey": signing_key,
+        "key": signing_key,
+        "key_exists": key_exists,
+        "program": program,
+        "gpg_program": program,
+        "program_available": bool(program_available),
+        "available": bool(available),
+        "signing_available": bool(available),
+        "gpg_sign": enabled,
+        "commit_gpgsign": enabled,
+        "user_name": user_name,
+        "user_email": user_email,
+        "signed_off_by": (f"{user_name} <{user_email}>"
+                          if user_name and user_email else ""),
+        "reason": "; ".join(reasons),
+        "reasons": list(reasons),
+    }
+
+
+def _program_available(program: str) -> bool:
+    text = str(program or "").strip()
+    if not text:
+        return False
+    if os.path.isabs(text) or os.sep in text or (os.altsep and os.altsep in text):
+        return Path(text).expanduser().is_file()
+    return bool(shutil.which(text))
+
+
+def _resolve_commit_signing(root: Path, signing, gpg_sign,
+                            ) -> tuple[bool, str, str, dict]:
+    """Return (want_sign, key_arg, method, status) validating config/key.
+
+    `signing`/`gpg_sign` accept bool or string. A string in
+    ("gpg", "openpgp", "ssh", "x509") selects an explicit method; any other
+    non-empty string is treated as an explicit signing key id/path.
+    """
+    def _truthy(value) -> bool:
+        if value is None or value is False:
+            return False
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "false", "no", "0", "off",
+                                                 "none")
+        return bool(value)
+
+    want = _truthy(signing) or _truthy(gpg_sign)
+    if not want:
+        return False, "", "", {}
+    status = commit_signing_status(root)
+    methods = ("gpg", "openpgp", "ssh", "x509")
+    method = str(status.get("format") or "openpgp")
+    key_arg = ""
+    for value in (gpg_sign, signing):
+        if isinstance(value, str) and value.strip():
+            low = value.strip().lower()
+            if low in methods:
+                method = "openpgp" if low == "gpg" else low
+            elif not key_arg:
+                key_arg = value.strip()
+    configured_method = str(status.get("format") or "openpgp")
+    if method != configured_method:
+        # `gpg` is an alias for openpgp; otherwise git's gpg.format must match
+        # the explicitly requested method so we never silently sign with a
+        # different mechanism.
+        raise GitOpsError(
+            f"commit signing method {method!r} was requested but git "
+            f"gpg.format is {configured_method!r}; configure "
+            f"`git config gpg.format {method}` first.")
+    if method == "ssh":
+        program = str(status.get("program") or "")
+        if not status.get("program_available"):
+            raise GitOpsError(
+                "SSH commit signing is unavailable: ssh-keygen/gpg.ssh.program "
+                f"not found ({program or 'unset'}).")
+        effective_key = key_arg or str(status.get("signing_key") or "")
+        if key_arg and not key_arg.startswith("key::"):
+            try:
+                p = Path(key_arg).expanduser()
+                path_like = (p.is_absolute() or os.sep in key_arg
+                             or (os.altsep and os.altsep in key_arg)
+                             or key_arg.startswith(("~", "./", "../")))
+                if path_like and not p.is_file():
+                    raise GitOpsError(
+                        f"SSH signing key not found: {key_arg}")
+            except OSError as exc:
+                raise GitOpsError(
+                    f"SSH signing key could not be checked: {exc}") from exc
+        if not effective_key and not status.get("available"):
+            raise GitOpsError(
+                "SSH commit signing requires a configured user.signingkey.")
+    elif method == "openpgp":
+        if not status.get("program_available"):
+            raise GitOpsError(
+                "GPG commit signing is unavailable: gpg executable not found.")
+        if key_arg:
+            try:
+                p = Path(key_arg).expanduser()
+                # Only path-like explicit keys are filesystem-checked; a GPG
+                # key id/fingerprint/email is resolved by gpg itself.
+                if p.is_absolute() or key_arg.startswith(("~", "./", "../")):
+                    if not p.is_file():
+                        raise GitOpsError(
+                            f"GPG signing key file not found: {key_arg}")
+            except OSError as exc:
+                raise GitOpsError(
+                    f"GPG signing key could not be checked: {exc}") from exc
+    elif not status.get("program_available"):
+        raise GitOpsError(
+            f"{method} commit signing is unavailable: signing program not "
+            "found.")
+    return True, key_arg, method, status
+
+
 def create_commit(root, message, *, stage_all: bool = False,
                   allow_secrets: bool = False,
                   expected_tree: str | None = None,
-                  expected_branch: str | None = None) -> dict:
+                  expected_branch: str | None = None,
+                  signoff: bool = False, signing=None,
+                  gpg_sign=None) -> dict:
     """Commit locally after a secret pre-flight; never pushes.
 
     When an expected preview `(branch, staged_tree)` is supplied (W030),
     revalidate it before touching the index and again after `stage_all`
     staging; drift raises `CommitStaleError` without committing. Under
     `stage_all`, `expected_tree` is the projected post-stage tree.
+
+    `signoff=True` adds Git's DCO `--signoff` trailer (Signed-off-by).
+    `signing`/`gpg_sign` (bool or string key/method) sign the commit through
+    `--gpg-sign[=<key>]` for GPG or SSH (`gpg.format = ssh`), validating the
+    configured program/key where possible before touching the index. Results
+    report `signed`/`signoff`/`signing_method`/`signed_off_by` alongside the
+    existing keys.
     """
     resolved = _require_repo(root)
     text = str(message or "").strip()
     if not text:
         raise GitOpsError("a commit message is required.")
+    want_sign, key_arg, signing_method, signing_status = \
+        _resolve_commit_signing(resolved, signing, gpg_sign)
     has_expected = expected_tree is not None or expected_branch is not None
     if has_expected:
         if expected_tree is None or expected_branch is None:
@@ -892,17 +1122,38 @@ def create_commit(root, message, *, stage_all: bool = False,
                 "The staged change drifted before committing; re-review "
                 "before committing.", tree=actual_tree,
                 branch=actual_branch)
-    proc = _git(resolved, "commit", "-m", text)
+    commit_args = ["commit"]
+    if signoff:
+        commit_args.append("--signoff")
+    if want_sign:
+        commit_args.append(
+            f"--gpg-sign={key_arg}" if key_arg else "--gpg-sign")
+    commit_args.extend(["-m", text])
+    proc = _git(resolved, *commit_args)
     if proc.returncode != 0:
         raise GitOpsError(_output(proc) or "`git commit` failed.")
     sha_proc = _git(resolved, "rev-parse", "HEAD")
     sha = (sha_proc.stdout or "").strip() if sha_proc.returncode == 0 else ""
+    if not signing_status:
+        try:
+            signing_status = commit_signing_status(resolved)
+        except Exception:
+            signing_status = {}
     return {
         "ok": True,
         "commit": sha,
         "message": text,
         "secrets_allowed": bool(findings and allow_secrets),
         "findings": [finding.to_dict() for finding in findings],
+        "signoff": bool(signoff),
+        "signed": bool(want_sign),
+        "signing": bool(want_sign),
+        "signing_method": signing_method if want_sign else "",
+        "signing_key": (key_arg or str(signing_status.get("signing_key") or ""))
+        if want_sign else "",
+        "signing_status": signing_status,
+        "signed_off_by": (str(signing_status.get("signed_off_by") or "")
+                          if signoff else ""),
     }
 
 
@@ -1144,3 +1395,397 @@ def create_pr(root, title, body, *, base: str = "main",
         "base": base_name,
         "draft": bool(draft),
     }
+
+
+# --- Git-LFS pointer preservation / status / track / pull (W024) ---------------
+
+def lfs_pointer_files(root, paths=None) -> list[str]:
+    """Project-relative paths of Git-LFS pointer files (W024).
+
+    With `paths=None`, walks the repo tree (no symlink following, skipping
+    `.git/`) and returns every pointer file sorted. With `paths` given, every
+    path is validated through `security.resolve_safe_path` and only the
+    pointer files among them are returned. Can also be called with just an
+    iterable of existing files as `root=(...)`.
+    """
+    if paths is None and not isinstance(root, (str, Path)):
+        out: list[str] = []
+        try:
+            for raw in root:
+                p = Path(raw)
+                if fileio.is_git_lfs_pointer(p):
+                    out.append(str(p))
+        except (OSError, TypeError, ValueError):
+            return []
+        return sorted(dict.fromkeys(out))
+    resolved = _require_repo(root)
+    if paths is not None:
+        rels = _safe_paths(resolved, paths)
+        return sorted(
+            rel for rel in rels
+            if (resolved / rel).is_file()
+            and fileio.is_git_lfs_pointer(resolved / rel))
+    found: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(
+                resolved, topdown=True, followlinks=False):
+            base = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for name in sorted(filenames):
+                child = base / name
+                rel = child.relative_to(resolved).as_posix()
+                try:
+                    if child.is_symlink() or security.is_junction_or_reparse(
+                            child):
+                        continue
+                    if fileio.is_git_lfs_pointer(child):
+                        found.append(rel)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return sorted(dict.fromkeys(found))
+
+
+def lfs_status(root) -> dict:
+    """Honest Git-LFS availability/tracking status for a repository.
+
+    Never guesses: `available` is True only when `git lfs version` succeeds.
+    Reports pointer files (read-only, bytes untouched) for W024 visibility.
+    """
+    resolved = _require_repo(root)
+    proc = _git(resolved, "lfs", "version")
+    if proc.returncode != 0:
+        output = _output(proc)
+        return {
+            "ok": True,
+            "root": str(resolved),
+            "available": False,
+            "installed": False,
+            "version": "",
+            "pointer_files": lfs_pointer_files(resolved),
+            "reason": ("git-lfs is not installed or not available"
+                       + (f": {output}" if output else "")),
+        }
+    output = _output(proc)
+    version = ""
+    first = output.splitlines()[0] if output else ""
+    if first:
+        token = first.split()[0]
+        version = token.split("/")[-1] if "/" in token else token
+    tracked: list[str] = []
+    attrs = resolved / ".gitattributes"
+    if attrs.is_file():
+        try:
+            for line in attrs.read_text(encoding="utf-8",
+                                        errors="replace").splitlines():
+                if "filter=lfs" in line.replace(" ", ""):
+                    tracked.append(line.split("filter=lfs", 1)[0].strip())
+        except OSError:
+            tracked = []
+    return {
+        "ok": True,
+        "root": str(resolved),
+        "available": True,
+        "installed": True,
+        "version": version,
+        "output": output,
+        "tracked_patterns": tracked,
+        "pointer_files": lfs_pointer_files(resolved),
+        "reason": "",
+    }
+
+
+def _lfs_patterns(patterns) -> list[str]:
+    if isinstance(patterns, (str, Path)):
+        patterns = [patterns]
+    out: list[str] = []
+    for raw in patterns or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if (text.startswith("-") or "\x00" in text or "\n" in text
+                or "\r" in text or text.startswith(("/", "\\"))
+                or re.match(r"^[A-Za-z]:", text)
+                or ".." in re.split(r"[\\/]+", text)):
+            raise GitOpsError(f"refusing unsafe Git-LFS pattern: {raw!r}")
+        if text not in out:
+            out.append(text)
+    if not out:
+        raise GitOpsError("at least one Git-LFS pattern is required.")
+    return out
+
+
+def lfs_track(root, patterns) -> dict:
+    """Run `git lfs track` for validated patterns (never rewrites pointer
+    file content; never pushes). Requires `git lfs` to be installed."""
+    resolved = _require_repo(root)
+    status = lfs_status(resolved)
+    if not status.get("available"):
+        raise GitOpsError(status.get("reason") or "git-lfs is not installed.")
+    pats = _lfs_patterns(patterns)
+    proc = _git(resolved, "lfs", "track", *pats)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git lfs track` failed.")
+    return {
+        "ok": True,
+        "patterns": pats,
+        "tracked_patterns": lfs_status(resolved).get("tracked_patterns", []),
+        "pointer_files": lfs_pointer_files(resolved),
+        "output": _output(proc),
+    }
+
+
+def _lfs_opt_arg(raw, flag: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        raise GitOpsError(f"{flag} needs a non-empty value.")
+    if (text.startswith("-") or "\x00" in text or "\n" in text
+            or "\r" in text):
+        raise GitOpsError(f"refusing unsafe Git-LFS option value: {raw!r}")
+    return text
+
+
+def lfs_pull(root, *, include=None, exclude=None) -> dict:
+    """Run `git lfs pull` (argv-only, never pushes) when `git lfs` exists.
+
+    Pointer files are preserved exactly; the real objects are fetched into the
+    working tree by git-lfs itself. Honest error when git-lfs is unavailable.
+    """
+    resolved = _require_repo(root)
+    status = lfs_status(resolved)
+    if not status.get("available"):
+        raise GitOpsError(status.get("reason") or "git-lfs is not installed.")
+    args = ["lfs", "pull"]
+    if include:
+        args.extend(["--include", _lfs_opt_arg(include, "include")])
+    if exclude:
+        args.extend(["--exclude", _lfs_opt_arg(exclude, "exclude")])
+    proc = _git(resolved, *args, timeout=300)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git lfs pull` failed.")
+    return {
+        "ok": True,
+        "output": _output(proc),
+        "pointer_files": lfs_pointer_files(resolved),
+    }
+
+
+# --- Git submodules ------------------------------------------------------------
+
+_SUBMODULE_LINE_RE = re.compile(
+    r"^(?P<status>[ +\-U])(?P<sha>[0-9a-fA-F]{7,64})\s+(?P<path>.+?)"
+    r"(?:\s+\((?P<describe>.+)\))?$")
+
+
+def _parse_submodule_status(text: str) -> list[dict]:
+    out: list[dict] = []
+    for line in str(text or "").splitlines():
+        if not line.strip():
+            continue
+        m = _SUBMODULE_LINE_RE.match(line)
+        if not m:
+            continue
+        code = m.group("status")
+        label = {" ": "clean", "-": "uninitialized", "+": "modified",
+                 "U": "conflict"}.get(code, "unknown")
+        out.append({
+            "path": m.group("path").strip(),
+            "sha": m.group("sha"),
+            "commit": m.group("sha"),
+            "status": label,
+            "initialized": code != "-",
+            "describe": (m.group("describe") or "").strip(),
+        })
+    return out
+
+
+def _local_submodule_protocol_args(root: Path) -> list[str]:
+    """Allow local file-protocol clones only when `.gitmodules` explicitly
+    points at a local path/file URL (used by disposable local tests)."""
+    gitmodules = root / ".gitmodules"
+    if not gitmodules.is_file():
+        return []
+    try:
+        text = gitmodules.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.lower().startswith("url"):
+            continue
+        if "=" not in stripped:
+            continue
+        url = stripped.split("=", 1)[1].strip()
+        low = url.lower()
+        if low.startswith("file:") or low.startswith(("/", "./", "../")) \
+                or re.match(r"^[A-Za-z]:[\\/]", url):
+            return ["-c", "protocol.file.allow=always"]
+    return []
+
+
+def submodule_status(root, *, recursive: bool = False) -> dict:
+    """`git submodule status` parsed into structured rows (safe argv)."""
+    resolved = _require_repo(root)
+    args = ["submodule", "status"]
+    if recursive:
+        args.append("--recursive")
+    proc = _git(resolved, *args)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git submodule status` failed.")
+    rows = _parse_submodule_status(proc.stdout or "")
+    return {
+        "ok": True,
+        "root": str(resolved),
+        "recursive": bool(recursive),
+        "submodules": rows,
+        "output": proc.stdout or "",
+    }
+
+
+def list_submodules(root, *, recursive: bool = False) -> list[dict]:
+    """Structured list of submodules (same rows as `submodule_status`)."""
+    return list(submodule_status(root, recursive=recursive)["submodules"])
+
+
+def _validate_submodule_url(url) -> str:
+    text = str(url or "").strip()
+    if not text:
+        raise GitOpsError("a submodule URL is required.")
+    if (text.startswith("-") or any(ch in text for ch in ("\x00", "\n", "\r",
+                                                         "\t"))):
+        raise GitOpsError(f"refusing unsafe submodule URL: {url!r}")
+    if any(ch.isspace() for ch in text):
+        raise GitOpsError(f"refusing submodule URL with whitespace: {url!r}")
+    parsed = urlparse(text)
+    if parsed.scheme:
+        if parsed.scheme.lower() not in ("https", "http", "ssh", "git", "file"):
+            raise GitOpsError(
+                f"refusing unsupported submodule URL scheme: {parsed.scheme!r}")
+        if parsed.username or parsed.password:
+            raise GitOpsError(
+                "refusing submodule URL with embedded credentials; use a "
+                "credential helper or SSH agent instead.")
+    elif text.startswith("git@"):
+        pass
+    else:
+        # Plain local path: only an existing directory is accepted.
+        candidate = Path(text).expanduser()
+        if not candidate.is_dir():
+            raise GitOpsError(
+                f"submodule source is not a URL or existing directory: {url}")
+    try:
+        findings = security.scan_text_for_secrets(text, "<submodule url>")
+    except Exception:
+        findings = []
+    if findings:
+        raise GitOpsError(
+            "refusing submodule URL containing possible secret material.")
+    return text
+
+
+def _validate_submodule_name(name: str) -> str:
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", text):
+        raise GitOpsError(f"invalid submodule name: {name!r}")
+    return text
+
+
+def submodule_add(root, url, path, *, branch: str = "",
+                  name: str = "") -> dict:
+    """Add a submodule safely (`git submodule add`, argv-only, no push).
+
+    Validates the destination path via `security.resolve_safe_path`, refuses
+    Pedacito runtime artifacts, rejects option-like/credential-bearing URLs,
+    validates any branch/name, and reports the updated submodule status.
+    """
+    resolved = _require_repo(root)
+    clean_url = _validate_submodule_url(url)
+    rel = _safe_relative(resolved, path)
+    artifacts = find_pedacito_artifacts([rel])
+    if artifacts:
+        raise _artifact_refusal(artifacts, "add a submodule at")
+    clean_branch = _validate_branch(branch) if str(branch or "").strip() else ""
+    clean_name = _validate_submodule_name(name)
+    args: list[str] = []
+    if clean_url.startswith("file:") or (
+            not urlparse(clean_url).scheme
+            and not clean_url.startswith("git@")):
+        args.extend(["-c", "protocol.file.allow=always"])
+    args.extend(["submodule", "add"])
+    if clean_branch:
+        args.extend(["-b", clean_branch])
+    if clean_name:
+        args.extend(["--name", clean_name])
+    args.extend(["--", clean_url, rel])
+    proc = _git(resolved, *args, timeout=300)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git submodule add` failed.")
+    return {
+        "ok": True,
+        "path": rel,
+        "url": clean_url,
+        "branch": clean_branch,
+        "name": clean_name,
+        "submodules": list_submodules(resolved, recursive=True),
+    }
+
+
+def _submodule_update(root, paths=None, *, recursive: bool = False,
+                      init: bool = False, remote: bool = False) -> dict:
+    resolved = _require_repo(root)
+    rels = _safe_paths(resolved, paths) if paths else []
+    args = _local_submodule_protocol_args(resolved)
+    args.extend(["submodule", "update"])
+    if init:
+        args.append("--init")
+    if recursive:
+        args.append("--recursive")
+    if remote:
+        args.append("--remote")
+    if rels:
+        args.extend(["--", *rels])
+    proc = _git(resolved, *args, timeout=300)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git submodule update` failed.")
+    return {
+        "ok": True,
+        "initialized": bool(init),
+        "updated": rels or ["."],
+        "recursive": bool(recursive),
+        "remote": bool(remote),
+        "submodules": list_submodules(resolved, recursive=recursive),
+    }
+
+
+def submodule_init(root, paths=None, *, recursive: bool = False,
+                   update: bool = False) -> dict:
+    """Initialize submodules (`git submodule update --init [--recursive]`)."""
+    result = _submodule_update(root, paths, recursive=recursive, init=True)
+    result["init"] = True
+    result["update_requested"] = bool(update)
+    return result
+
+
+def submodule_update(root, paths=None, *, recursive: bool = False,
+                     init: bool = False, remote: bool = False) -> dict:
+    """Update submodules safely (never pushes; optional `init`/`remote`)."""
+    return _submodule_update(root, paths, recursive=recursive, init=init,
+                             remote=remote)
+
+
+def submodule_sync(root, paths=None, *, recursive: bool = False) -> dict:
+    """Run `git submodule sync` for validated optional paths."""
+    resolved = _require_repo(root)
+    rels = _safe_paths(resolved, paths) if paths else []
+    args = ["submodule", "sync"]
+    if recursive:
+        args.append("--recursive")
+    if rels:
+        args.extend(["--", *rels])
+    proc = _git(resolved, *args)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git submodule sync` failed.")
+    return {"ok": True, "synced": rels or ["."], "recursive": bool(recursive)}

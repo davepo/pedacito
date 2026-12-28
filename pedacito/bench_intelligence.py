@@ -1525,7 +1525,13 @@ def _resource_probe() -> dict:
         "platform": sys.platform,
         "readers": [],
         "unified_memory": False,
+        "apple_unified_memory": None,
     }
+    try:
+        from . import resources as _resources
+        out["apple_unified_memory"] = _resources.detect_apple_unified_memory()
+    except Exception:
+        out["apple_unified_memory"] = None
     try:
         from . import profiler
         snap = profiler.snapshot()

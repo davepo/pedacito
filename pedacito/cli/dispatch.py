@@ -1041,12 +1041,187 @@ class _CliTtyBroker:
         except Exception:
             return False
 
+    @staticmethod
+    def _external_denied_paths(info: dict) -> list[str]:
+        from .. import security
+        hits: list[str] = []
+        raw_hits = info.get("denylist_hits")
+        if isinstance(raw_hits, (list, tuple)):
+            hits.extend(str(h) for h in raw_hits if str(h or "").strip())
+        candidates: list[str] = []
+        target_path = str(info.get("target_path") or "")
+        key = str(info.get("key") or "")
+        if target_path:
+            candidates.append(target_path)
+        if key:
+            candidates.append(key)
+        canonical = info.get("canonical_paths")
+        if isinstance(canonical, (list, tuple)):
+            candidates.extend(str(p) for p in canonical if str(p or "").strip())
+        targets = info.get("targets")
+        if isinstance(targets, (list, tuple)):
+            for row in targets:
+                if isinstance(row, dict):
+                    for field in ("src", "dst", "path", "from", "to"):
+                        val = row.get(field)
+                        if isinstance(val, (str, Path)) and str(val).strip():
+                            candidates.append(str(val))
+        for candidate in candidates:
+            try:
+                blocked, reason = security.protected_host_target(candidate)
+            except Exception:
+                blocked, reason = True, "path could not be classified"
+            if blocked:
+                hits.append(f"{candidate} ({reason or 'protected path'})")
+        return list(dict.fromkeys(hits))
+
+    def _external_two_step(self, info: dict,
+                           category: str) -> tuple[bool, str]:
+        """CLI two-step cautionary gate for `external_move`/`external_delete`.
+
+        Step 1 is blocked by default (Enter/EOF keep it blocked) and only an
+        explicit review choice reveals Step 2. Step 2 lists every exact target
+        and asks a strictly one-shot y/N approval (default N) -- there is no
+        Always Allow, session, project, or wildcard option. Hard-denylisted /
+        protected targets are refused with zero override.
+        """
+        from .. import security
+        label = security.CATEGORY_LABELS.get(category, category)
+        operation = "move" if category == security.CAT_EXTERNAL_MOVE else "delete"
+        op_label = "Move" if operation == "move" else "Delete"
+        review_label = str(info.get("review_label") or "").strip() \
+            or f"Review External {op_label}..."
+        target_path = str(info.get("target_path") or "")
+        key = str(info.get("key") or target_path)
+        targets = info.get("targets")
+        rows: list[dict] = []
+        if isinstance(targets, (list, tuple)):
+            for row in targets:
+                if isinstance(row, dict):
+                    rows.append(row)
+                elif isinstance(row, str) and row.strip():
+                    rows.append({"path": row.strip()})
+        if not rows:
+            canonical = info.get("canonical_paths")
+            if isinstance(canonical, (list, tuple)):
+                for p in canonical:
+                    if str(p or "").strip():
+                        rows.append({"path": str(p).strip()})
+        if not rows and (target_path or key):
+            rows.append({"path": target_path or key})
+        try:
+            item_count = int(info.get("item_count") or len(rows))
+        except (TypeError, ValueError):
+            item_count = len(rows)
+        if item_count < 0:
+            item_count = len(rows)
+        try:
+            total_size = int(info.get("total_size") or 0)
+        except (TypeError, ValueError):
+            total_size = 0
+        if total_size < 0:
+            total_size = 0
+        permanent_delete = bool(info.get("permanent_delete"))
+        warning = str(info.get("warning") or "")
+        if permanent_delete and not warning:
+            warning = security.PERMANENT_DELETE_WARNING
+
+        # Hard-denylisted / protected payload: refuse outright, ZERO override.
+        hard_denied = bool(
+            info.get("hard_denied") or info.get("protected_host")
+            or info.get("zero_override"))
+        denylist_hits = self._external_denied_paths(info)
+        if hard_denied or denylist_hits:
+            why = (str(info.get("always_allow_block_reason") or "")
+                   or (denylist_hits[0] if denylist_hits
+                       else "protected host path"))
+            refusal = (
+                f"ERROR: refusing external {operation} of a protected system "
+                f"path ({why}). Protected host paths are refused outright and "
+                "cannot be overridden.")
+            print(f"\n[Permission refused: {category} ({label})]",
+                  file=sys.stderr)
+            print(f"  {refusal}", file=sys.stderr)
+            return False, refusal
+
+        def _line_for(row: dict) -> str:
+            src = str(row.get("src") or row.get("path") or row.get("from")
+                      or "").strip()
+            dst = str(row.get("dst") or row.get("to") or "").strip()
+            if operation == "move" and dst:
+                return f"{src} -> {dst}"
+            return src or dst
+
+        lines = [_line_for(r) for r in rows if _line_for(r)]
+
+        # --- Step 1: blocked-by-default interstitial -------------------------
+        print(f"\n[Permission required: {category} ({label})]",
+              file=sys.stderr)
+        print("  BLOCKED BY DEFAULT: the model wants to "
+              f"{operation} path(s) outside the project. Nothing has "
+              "happened yet.", file=sys.stderr)
+        print(f"  exact canonical paths ({item_count} item(s), "
+              f"{total_size} bytes):", file=sys.stderr)
+        for line in lines[:40]:
+            print(f"    {line}", file=sys.stderr)
+        if len(lines) > 40:
+            print(f"    ... ({len(lines) - 40} more)", file=sys.stderr)
+        if (sys.stdin is None or getattr(sys.stdin, "closed", False)):
+            return False, (f"{security.DENIED_MESSAGE} "
+                           f"(missing interactive capability: stdin is closed "
+                           f"for {category})")
+        try:
+            raw = input(
+                f"  Keep Blocked [Enter] / [{review_label}] (r): "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt, OSError, ValueError,
+                RuntimeError):
+            return False, (f"{security.DENIED_MESSAGE} "
+                           f"(missing interactive capability: stdin "
+                           f"unavailable for {category})")
+        first = (raw.split() or [""])[0]
+        if first not in ("r", "review") and raw != review_label.lower():
+            return False, security.DENIED_MESSAGE
+
+        # --- Step 2: full preview + strictly one-shot approval ---------------
+        print(f"\n[Broker preview: {category} ({label})]", file=sys.stderr)
+        print("  Every affected target:", file=sys.stderr)
+        for line in lines:
+            print(f"    {line}", file=sys.stderr)
+        print(f"  count: {item_count} item(s) | total size: {total_size} bytes",
+              file=sys.stderr)
+        if permanent_delete or warning:
+            print(f"  {warning or security.PERMANENT_DELETE_WARNING}",
+                  file=sys.stderr)
+        elif info.get("undo_available"):
+            print("  /undo can reverse this after it runs.", file=sys.stderr)
+        if operation == "delete":
+            opts = "Approve ONE-SHOT Delete? [y/N]"
+        else:
+            opts = "Approve ONE-TIME Move? [y/N]"
+        try:
+            answer = input(f"  {opts}: ").strip().lower()
+        except (EOFError, KeyboardInterrupt, OSError, ValueError,
+                RuntimeError):
+            return False, security.DENIED_MESSAGE
+        first = (answer.split() or ["n"])[0]
+        if first in ("y", "yes", "once"):
+            return True, f"Allowed once ({label})."
+        return False, security.DENIED_MESSAGE
+
     def __call__(self, info: dict):
+        from .. import security
         category = str(info.get("category") or security.CAT_SHELL)
         label = security.CATEGORY_LABELS.get(category, category)
         detail = (str(info.get("detail") or "")
                   or str(info.get("action_summary") or "")).strip()
         key = str(info.get("key") or category)
+        # WP-9906B: brokered external move/delete use the two-step cautionary
+        # CLI gate with one-shot approval only (no cached/session/always
+        # options, hard denylist refused with zero override).
+        if category in (security.CAT_EXTERNAL_MOVE,
+                        security.CAT_EXTERNAL_DELETE):
+            return self._external_two_step(info, category)
         target_path = str(info.get("target_path") or "")
         diff_preview = str(info.get("diff_preview") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
@@ -1202,6 +1377,7 @@ def _install_tty_broker(args, cfg) -> None:
     `--json`/`--jsonl` machine modes (which own stdout).
     """
     global _cli_broker, _cli_broker_prev
+    from .. import security
     if _cli_broker is not None:
         return
     if args.cmd not in ("ask", "chat", "auto"):
@@ -1232,6 +1408,7 @@ def _install_tty_broker(args, cfg) -> None:
 
 def _restore_tty_broker() -> None:
     global _cli_broker, _cli_broker_prev
+    from .. import security
     if _cli_broker is None:
         return
     security.set_permission_handler(_cli_broker_prev)

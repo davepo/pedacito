@@ -71,6 +71,7 @@ COMMITTED_TEST_SELECTION_THRESHOLD = 0.5
 REQUIRED_JOBS: tuple[str, ...] = (
     "preflight",
     "test",
+    "test-fast",
     "browser-layout",
     "security-audit",
     "quality-gates",
@@ -1456,6 +1457,104 @@ def validate_browser_wiring(job: Mapping[str, Any] | None) -> list[str]:
     return errors
 
 
+def _validate_ci_triggers(data: Mapping[str, Any], errors: list[str]) -> None:
+    """Validate the WP-9906B CI triggers: push branches + workflow_dispatch."""
+    on_block = _workflow_on_block(data)
+    if not isinstance(on_block, Mapping):
+        errors.append("ci.yml: missing or invalid 'on' trigger block")
+        return
+    push = on_block.get("push")
+    branches: list[str] = []
+    if isinstance(push, Mapping):
+        raw = push.get("branches")
+        if isinstance(raw, list):
+            branches = [str(b) for b in raw]
+        elif isinstance(raw, str):
+            branches = [raw]
+    for required in ("main", "dev/*", "release/*"):
+        if required not in branches:
+            errors.append(
+                f"ci.yml: push.branches must include {required!r} for the "
+                "full/fast CI tier split")
+    dispatch = on_block.get("workflow_dispatch")
+    if not isinstance(dispatch, Mapping):
+        errors.append("ci.yml: missing workflow_dispatch trigger")
+        return
+    inputs = dispatch.get("inputs")
+    if not isinstance(inputs, Mapping):
+        errors.append("ci.yml: workflow_dispatch must declare inputs")
+        return
+    full = inputs.get("full_matrix")
+    if not isinstance(full, Mapping):
+        errors.append(
+            "ci.yml: workflow_dispatch must declare the boolean "
+            "`full_matrix` input")
+        return
+    kind = str(full.get("type") or "").strip().lower()
+    if kind != "boolean":
+        errors.append(
+            "ci.yml: workflow_dispatch.inputs.full_matrix must have "
+            "type: boolean")
+    default = full.get("default")
+    if not (default is True or str(default).strip().lower() in
+            ("true", "yes", "on", "1")):
+        errors.append(
+            "ci.yml: workflow_dispatch.inputs.full_matrix default must be "
+            "true")
+
+
+_JOB_IF_CONTEXT_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\.")
+
+
+def _validate_job_if(job_id: str, job: Mapping[str, Any],
+                     errors: list[str], *, mode: str) -> None:
+    """Validate a job-level `if` uses only GitHub-valid contexts.
+
+    GitHub Actions does NOT expose the `matrix` context in
+    `jobs.<job_id>.if` (only github, needs, vars and inputs are available).
+    The full `test` job runs on non-fast events; `test-fast` runs on dev/*
+    pushes and workflow_dispatch(full_matrix=false).
+    """
+    expr = str(job.get("if") or "").strip()
+    if not expr:
+        errors.append(f"ci.yml: {job_id} job must have a job-level `if`")
+        return
+    if "matrix." in expr:
+        errors.append(
+            f"ci.yml: {job_id} job-level `if` must not reference `matrix` "
+            "(not available in jobs.<job_id>.if)")
+    contexts = set(_JOB_IF_CONTEXT_RE.findall(expr))
+    invalid = sorted(c for c in contexts
+                     if c not in ("github", "needs", "vars", "inputs"))
+    if invalid:
+        errors.append(
+            f"ci.yml: {job_id} job-level `if` uses unavailable context(s): "
+            + ", ".join(invalid))
+    if mode == "full":
+        for token in ("github.event_name", "refs/heads/dev/",
+                      "workflow_dispatch", "full_matrix"):
+            if token not in expr:
+                errors.append(
+                    f"ci.yml: {job_id} job-level `if` must run the full matrix "
+                    f"on PR/main/release/*/v*-dev and workflow_dispatch "
+                    f"(missing {token!r})")
+        if "'push'" not in expr and '"push"' not in expr:
+            errors.append(
+                f"ci.yml: {job_id} job-level `if` must distinguish push "
+                "events for the dev/* split")
+    elif mode == "fast":
+        for token in ("github.event_name", "refs/heads/dev/",
+                      "workflow_dispatch", "inputs.", "full_matrix"):
+            if token not in expr:
+                errors.append(
+                    f"ci.yml: {job_id} job-level `if` must run the fast tier "
+                    f"only on dev/* pushes and workflow_dispatch(false) "
+                    f"(missing {token!r})")
+        if "'push'" not in expr and '"push"' not in expr:
+            errors.append(
+                f"ci.yml: {job_id} job-level `if` must check the push event")
+
+
 def _validate_ci_workflow(
     data: Mapping[str, Any],
     root: Path,
@@ -1471,9 +1570,17 @@ def _validate_ci_workflow(
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             errors.append(f"ci.yml: job {job_id!r} must be a mapping")
+        elif job_id not in ("test", "test-fast"):
+            job_if = str(job.get("if") or "")
+            if "matrix." in job_if:
+                errors.append(
+                    f"ci.yml: job {job_id!r} job-level `if` must not reference "
+                    "`matrix`")
+    _validate_ci_triggers(data, errors)
 
     test_job = jobs.get("test")
     if isinstance(test_job, dict):
+        _validate_job_if("test", test_job, errors, mode="full")
         matrix = (test_job.get("strategy", {}) or {}).get("matrix", {})
         combos = _matrix_combinations(matrix)
         if not combos:
@@ -1523,6 +1630,17 @@ def _validate_ci_workflow(
         if not macos:
             errors.append("ci.yml: expected at least one macOS matrix job, got 0")
         else:
+            macos_names = sorted({name for name, _ in macos})
+            if "macos-26" not in macos_names:
+                errors.append(
+                    "ci.yml: macOS matrix must run on macos-26; got "
+                    f"{macos_names}")
+            older = [name for name in macos_names if name != "macos-26"]
+            if older:
+                errors.append(
+                    "ci.yml: macOS matrix must use macos-26 only; got "
+                    f"{older}")
+        if macos:
             macos_totals = {int(combo.get("total_shards", -1)) for _, combo in macos}
             if len(macos_totals) != 1 or next(iter(macos_totals)) < 1:
                 errors.append("ci.yml: macOS jobs must share a single valid total_shards >= 1")
@@ -1618,6 +1736,117 @@ def _validate_ci_workflow(
         manifest = shard_manifest(root, windows_total=3)
         if not manifest["ok"]:
             errors.extend(f"test selection: {msg}" for msg in manifest["errors"])
+
+    fast_job = jobs.get("test-fast")
+    if isinstance(fast_job, dict):
+        _validate_job_if("test-fast", fast_job, errors, mode="fast")
+        matrix = (fast_job.get("strategy", {}) or {}).get("matrix", {})
+        combos = _matrix_combinations(matrix)
+        expected_fast = (
+            {("ubuntu-latest", "3.12", s, 3) for s in (1, 2, 3)}
+            | {("windows-latest", "3.12", s, 3) for s in (1, 2, 3)}
+        )
+        actual_fast = {
+            (str(c.get("os")), str(c.get("python-version")),
+             int(c.get("shard", -1)), int(c.get("total_shards", -1)))
+            for c in combos
+        }
+        if not combos or actual_fast != expected_fast:
+            errors.append(
+                "ci.yml: test-fast matrix must be exactly Ubuntu/Windows "
+                "3.12 shards 1..3 with total_shards 3 (no macOS or other "
+                "Python versions)")
+        steps = _job_steps(fast_job)
+        all_run = "\n".join(_step_run(step) for step in steps)
+        if "ruff check pedacito/ tests/ scripts/" not in all_run:
+            errors.append(
+                "ci.yml: test-fast job must keep the full ruff lint check")
+        if "pedacito-tests" not in all_run or "TEMP=" not in all_run \
+                or not any("runner.os == 'Windows'" in str(step.get("if") or "")
+                           for step in steps):
+            errors.append(
+                "ci.yml: test-fast job must keep the Windows scratch TEMP "
+                "isolation step")
+        if "glob.glob(\"tests/test_*.py\")" in all_run:
+            errors.append(
+                "ci.yml: test-fast job: inline test globbing is forbidden; "
+                "use the shared ci_preflight selection")
+        if "files[shard - 1::total]" in all_run:
+            errors.append("ci.yml: test-fast job: inline shard slicing is forbidden")
+        shard_steps = [
+            step for step in steps
+            if "select-shard" in _step_run(step)
+            and "scripts/ci_preflight.py" in _step_run(step)
+        ]
+        if len(shard_steps) != 1:
+            errors.append(
+                "ci.yml: test-fast job must select shards through "
+                "`python scripts/ci_preflight.py select-shard`")
+        if shard_steps:
+            shard_run = _step_run(shard_steps[0])
+            for serial in SERIAL_ONLY_TESTS:
+                if serial in shard_run:
+                    errors.append(
+                        "ci.yml: test-fast job serial-only module listed in "
+                        f"sharded test step: {serial}")
+            for node in SERIAL_ONLY_NODES:
+                if f"--deselect {node}" not in shard_run:
+                    errors.append(
+                        "ci.yml: test-fast job sharded test step must deselect "
+                        f"serial-only wall-clock node: {node}")
+            env = shard_steps[0].get("env")
+            if not isinstance(env, dict) or "SHARD" not in env \
+                    or "TOTAL_SHARDS" not in env:
+                errors.append(
+                    "ci.yml: test-fast sharded test step must pass SHARD and "
+                    "TOTAL_SHARDS")
+        serial_steps = [
+            step for step in steps
+            if "select-serial" in _step_run(step)
+            and "scripts/ci_preflight.py" in _step_run(step)
+        ]
+        if len(serial_steps) != 1:
+            errors.append(
+                "ci.yml: test-fast job must have one serial-only step invoking "
+                "`python scripts/ci_preflight.py select-serial`")
+        if serial_steps:
+            step = serial_steps[0]
+            run = _step_run(step)
+            if "-n 0" not in run:
+                errors.append(
+                    "ci.yml: test-fast serial-only step must run with `-n 0`")
+            if "python -m pytest" not in run:
+                errors.append(
+                    "ci.yml: test-fast serial-only step must invoke "
+                    "python -m pytest")
+            try:
+                counts: dict[str, int] = {}
+                for combo in combos:
+                    if evaluate_condition(step.get("if"), {"matrix": combo}):
+                        os_name = str(combo.get("os"))
+                        counts[os_name] = counts.get(os_name, 0) + 1
+            except ValueError as exc:
+                errors.append(
+                    f"ci.yml: cannot evaluate test-fast serial step condition: "
+                    f"{exc}")
+            else:
+                for os_name in {str(c.get("os")) for c in combos}:
+                    if counts.get(os_name, 0) != 1:
+                        errors.append(
+                            "ci.yml: test-fast serial-only step must run "
+                            f"exactly once on {os_name}, ran "
+                            f"{counts.get(os_name, 0)} times")
+        redteam = next(
+            (step for step in steps
+             if "pedacito redteam --mode deterministic" in _step_run(step)),
+            None,
+        )
+        if redteam is None:
+            errors.append(
+                "ci.yml: test-fast deterministic prompt-injection redteam "
+                "step is missing")
+    elif "test-fast" in jobs:
+        errors.append("ci.yml: test-fast job must be a mapping")
 
     browser = jobs.get("browser-layout")
     if isinstance(browser, dict):

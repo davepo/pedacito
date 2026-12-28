@@ -55,6 +55,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import fileio
 from . import i18n
 from . import kvcache as kv_cache_mod
 from . import servers
@@ -660,6 +661,14 @@ def snapshot(*, meminfo_path=None, drm_root=None, platform: str | None = None,
     ram_source = "drm-sysfs" if ram_total > 0 else ""
     ram_free_source = ram_source
     unified = False
+    apple_telemetry: dict = {}
+    if platform != "darwin":
+        try:
+            from . import resources as _resources
+            apple_telemetry = _resources.detect_apple_unified_memory(
+                platform=platform)
+        except Exception:
+            apple_telemetry = {}
     readers: list[str] = []
 
     if ram_total > 0:
@@ -682,7 +691,13 @@ def snapshot(*, meminfo_path=None, drm_root=None, platform: str | None = None,
                 ram_used = max(0.0, _round(ram_total - ram_free))
                 ram_free_source = "vm_stat"
             ram_source = "vm_stat"
-            unified = True
+            try:
+                from . import resources as _resources
+                apple_telemetry = _resources.detect_apple_unified_memory(
+                    platform="darwin", run=runner, which=find)
+            except Exception:
+                apple_telemetry = {}
+            unified = bool(apple_telemetry.get("unified_memory", True))
             readers.append("vm_stat")
 
     # Windows: kernel32, no vendor-specific path.
@@ -795,6 +810,7 @@ def snapshot(*, meminfo_path=None, drm_root=None, platform: str | None = None,
         "sources": sources,
         "platform": platform,
         "unified_memory": unified,
+        "apple_unified_memory": apple_telemetry,
         "readers": list(dict.fromkeys(readers)),
         "time": now,
         "measured_at": now,
@@ -1372,7 +1388,7 @@ def _write_store(data: dict) -> Path:
                                    dir=str(path.parent))
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(data, indent=1, sort_keys=True))
-        os.replace(tmp, path)
+        fileio._os_replace(tmp, path)
     except OSError:
         if tmp is not None:
             try:

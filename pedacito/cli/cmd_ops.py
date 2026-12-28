@@ -654,7 +654,10 @@ def _cmd_commit(args) -> int:
             print("Commit cancelled.", file=sys.stderr)
             return 1
         result = gitops.create_commit(
-            root, message, allow_secrets=getattr(args, "allow_secrets", False))
+            root, message,
+            allow_secrets=getattr(args, "allow_secrets", False),
+            signoff=bool(getattr(args, "signoff", False)),
+            gpg_sign=getattr(args, "gpg_sign", None))
     except gitops.GitOpsError as e:
         print(f"commit: {e}", file=sys.stderr)
         return 1

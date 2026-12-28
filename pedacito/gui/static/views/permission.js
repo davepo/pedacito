@@ -17,6 +17,8 @@ const PERM_LABELS = {
   shell: 'Shell Command', sensitive_file: 'Sensitive File Read',
   external_read: 'External Folder Read',
   external_write: 'External File Write',
+  external_move: 'External Move',
+  external_delete: 'External Delete',
   local_service: 'Local Service Access',
   mode_escalation: 'Mode Escalation',
 };
@@ -82,6 +84,73 @@ function renderPermDiff(diffText) {
   return wrap;
 }
 
+// ------------------------------------------------ external move/delete -----
+// WP-9906B: brokered external move/delete use a strictly two-step cautionary
+// gate. Step 1 is a blocked-by-default interstitial (safe "Keep Blocked"
+// primary; the red "Review..." button only reveals the broker preview).
+// Step 2 lists every exact target and offers ONE-SHOT approval only — there
+// is deliberately no Allow-Always / Allow-for-Session / Allow-Folder tier and
+// NO keyboard shortcut approves: Y/S/P are inert here by design.
+const EXT_PREVIEW_CLIP = 12;
+
+function fmtExtBytes(n) {
+  const size = Number(n);
+  if (!isFinite(size) || size < 0) return '';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let v = size;
+  for (let i = 0; i < units.length; i++) {
+    if (v < 1024 || i === units.length - 1) {
+      return (units[i] === 'B' ? String(Math.round(v)) : v.toFixed(1))
+        + ' ' + units[i];
+    }
+    v /= 1024;
+  }
+  return '';
+}
+
+// Normalized target rows: accepts the structured `targets` payload (move:
+// {src,dst,size,is_dir}; delete: {path,size,is_dir}) and falls back to the
+// flat `canonical_paths` list when `targets` is absent.
+function extBrokerTargets(pp) {
+  const rows = [];
+  const raw = Array.isArray(pp.targets) ? pp.targets : [];
+  raw.forEach((t) => {
+    if (typeof t === 'string') {
+      if (t.trim()) rows.push({ src: t.trim(), dst: '', isDir: false });
+      return;
+    }
+    if (!t || typeof t !== 'object') return;
+    let src = String(t.src || t.path || t.from || '');
+    let dst = String(t.dst || t.to || '');
+    if (!src && dst) { src = dst; dst = ''; }
+    if (src) rows.push({ src: src, dst: dst, isDir: !!t.is_dir });
+  });
+  if (!rows.length && Array.isArray(pp.canonical_paths)) {
+    pp.canonical_paths.forEach((p) => {
+      const text = String(p || '').trim();
+      if (text) rows.push({ src: text, dst: '', isDir: false });
+    });
+  }
+  return rows;
+}
+
+// Hard-denylisted / protected targets get ZERO override: the backend refuses
+// them before prompting, and it flags the refusal in the payload. `one-shot`
+// approvals also set `always_allow_blocked`, so a bare flag alone is NOT a
+// hard denial — only an explicit marker (or `override_allowed: false`) is.
+// The GUI has no filesystem access, so the host denylist itself is enforced
+// server-side; this only honours the backend's marker fields defensively.
+function extBrokerHardDenied(pp) {
+  if (pp.hard_denied === true || pp.zero_override === true
+    || pp.protected_host === true || pp.denylist_hit === true
+    || pp.denylisted === true) return true;
+  if (Array.isArray(pp.denylist_hits) && pp.denylist_hits.length) return true;
+  if (pp.always_allow_blocked && pp.override_allowed === false) return true;
+  return false;
+}
+
+let extStep = 1;
+
 function decidePermission(id, decision) {
   const key = permShownId;
   if (!key || answered.has(key)) return;
@@ -139,6 +208,243 @@ function standardButtons(pp, btn) {
   return buttons;
 }
 
+// Step renderer for the external move/delete two-step gate. `step` is the
+// module-level `extStep` (1 = interstitial, 2 = broker preview); advancing
+// re-opens the modal in place against the SAME pending request without
+// sending any server decision.
+function showExtBrokerModal(pp, s, key) {
+  const cat = pp.category || '';
+  const isMove = cat === 'external_move';
+  const opVerb = isMove ? 'move' : 'delete';
+  const opLabel = PDC.t(isMove ? 'gui.perm.external_move' : 'gui.perm.external_delete',
+    null, PERM_LABELS[cat] || cat);
+  const rows = extBrokerTargets(pp);
+  const hardDenied = extBrokerHardDenied(pp);
+  const itemCount = (Number.isInteger(pp.item_count) && pp.item_count >= 0)
+    ? pp.item_count : rows.length;
+  const sizeText = fmtExtBytes(pp.total_size);
+  const permanent = pp.permanent_delete === true;
+  const warning = String(pp.warning || '');
+  const undoOk = pp.undo_available === true;
+  let resolved = false;
+
+  const pathLine = (r) => (isMove && r.dst)
+    ? (r.src + ' \u2192 ' + r.dst) : r.src;
+
+  const statLine = () => {
+    const parts = [PDC.t('gui.perm.ext.items', { count: itemCount },
+      itemCount + ' item(s)')];
+    if (sizeText) {
+      parts.push(PDC.t('gui.perm.ext.total_size', { size: sizeText },
+        'total size ' + sizeText));
+    }
+    return parts.join(' \u00B7 ');
+  };
+
+  const targetList = (clip) => {
+    const list = h('div', { class: 'perm-target perm-ext-targets' });
+    const shown = clip > 0 ? rows.slice(0, clip) : rows;
+    shown.forEach((r) => list.appendChild(
+      h('div', { class: 'perm-ext-path' }, h('code', { text: pathLine(r) }))));
+    if (clip > 0 && rows.length > clip) {
+      list.appendChild(h('div', { class: 'perm-ext-more muted small-text',
+        text: PDC.t('gui.perm.ext.more', { count: rows.length - clip },
+          '\u2026 (+' + (rows.length - clip) + ' more)') }));
+    }
+    if (!shown.length) {
+      list.appendChild(h('div', { class: 'perm-ext-path' },
+        h('code', { text: pp.target_path || pp.detail || '(no target shown)' })));
+    }
+    return list;
+  };
+
+  const step1Children = () => [
+    h('div', { class: 'perm-badge pb-' + cat, text: opLabel }),
+    h('p', { class: 'perm-sum',
+      text: pp.action_summary || 'The model requests this action.' }),
+    pp.reason ? h('p', { class: 'perm-why' }, h('b', { text: 'Why: ' }), pp.reason) : null,
+    h('p', { class: 'perm-risk perm-ext-risk',
+      text: PDC.t('gui.perm.ext.blocked_note', null,
+        'This action is blocked by default: it would ' + opVerb
+        + ' files outside the project. Nothing has happened yet.') }),
+    h('p', { class: 'perm-why',
+      text: PDC.t('gui.perm.ext.scope_line', null,
+        'Exact canonical paths \u2014 ') + statLine() }),
+    targetList(EXT_PREVIEW_CLIP),
+  ];
+
+  const step2Children = () => {
+    const kids = [
+      h('div', { class: 'perm-badge pb-' + cat, text: opLabel }),
+      h('p', { class: 'perm-sum',
+        text: pp.action_summary || 'The model requests this action.' }),
+      h('p', { class: 'perm-why', text: PDC.t('gui.perm.ext.preview_head', null,
+        'Broker preview \u2014 every affected path:') }),
+      h('p', { class: 'perm-why', text: statLine() }),
+      targetList(0),
+    ];
+    if (warning) {
+      kids.push(h('p', { class: 'perm-risk perm-ext-warning', text: warning }));
+    } else if (permanent) {
+      kids.push(h('p', { class: 'perm-risk perm-ext-warning', text:
+        PDC.t('gui.perm.ext.permanent', null,
+          'Permanent delete \u2014 cannot be undone with /undo') }));
+    }
+    if (undoOk && !permanent) {
+      kids.push(h('p', { class: 'perm-why', text:
+        PDC.t('gui.perm.ext.undo_note', null,
+          '/undo can reverse this after it runs.') }));
+    }
+    if (hardDenied) {
+      const why = pp.always_allow_block_reason || 'protected host path';
+      kids.push(h('p', { class: 'perm-blocked-note', text:
+        PDC.t('gui.perm.ext.refusal', { why: why },
+          'Protected host path (' + why
+          + '): refusal is final \u2014 no override is available.') }));
+    } else {
+      kids.push(h('p', { class: 'perm-risk', text: PDC.t(
+        isMove ? 'gui.perm.ext.move_risk' : 'gui.perm.ext.delete_risk', null,
+        isMove
+          ? 'One-time approval only: this exact move runs once and is recorded so /undo can reverse it.'
+          : 'Strictly one-shot: this approves this exact delete once. No Always Allow or session grant exists for external deletes.') }));
+    }
+    return kids;
+  };
+
+  const choose = (decision) => {
+    if (resolved || permShownId !== key) return;
+    if (decision !== 'deny' && decision !== 'allow_once') return;
+    resolved = true;
+    stopPermExtras();
+    PDC.decidePermission(pp.id, decision);
+  };
+  const btn = (label, decision, extra) => Object.assign(
+    { label: label, stay: true, noPicard: true, noPersona: true,
+      onclick: () => { if (decision) choose(decision); return false; } },
+    extra || {});
+
+  const keepBlockedBtn = () => btn(
+    PDC.t('gui.perm.ext.keep_blocked', null, 'Keep Blocked'), 'deny',
+    { primary: true, title: 'Shortcut: Enter or Esc' });
+
+  const buttonsFor = () => {
+    if (extStep !== 2) {
+      return [
+        keepBlockedBtn(),
+        btn(PDC.t(isMove ? 'gui.perm.ext.review_move' : 'gui.perm.ext.review_delete',
+          null, isMove ? 'Review External Move\u2026' : 'Review External Delete\u2026'),
+          null, { danger: true, onclick: () => { advance(); return false; } }),
+      ];
+    }
+    if (hardDenied) return [keepBlockedBtn()];   // zero override
+    return [
+      keepBlockedBtn(),
+      btn(PDC.t(isMove ? 'gui.perm.ext.approve_move' : 'gui.perm.ext.approve_delete',
+        null, isMove ? 'Approve One-Time Move' : 'Approve One-Shot Delete'),
+        'allow_once', { danger: true }),
+    ];
+  };
+
+  const titleFor = () => {
+    if (extStep !== 2) return PDC.t('gui.perm.ext.step1_title', null,
+      'Blocked by default \u2014 external ' + opVerb);
+    return hardDenied
+      ? PDC.t('gui.perm.ext.refusal_title', null, 'External ' + opVerb + ' refused')
+      : PDC.t('gui.perm.ext.step2_title', null, 'Review external ' + opVerb);
+  };
+
+  const buildBody = () => {
+    const children = extStep === 2 ? step2Children() : step1Children();
+    const totalPending = Math.max(1, Number(s.pending_permission_count) || 1);
+    const shortcutHint = extStep === 2
+      ? PDC.t('gui.perm.ext.hint_step2', null, 'Enter / Esc / N = Keep Blocked')
+      : PDC.t('gui.perm.ext.hint_step1', null,
+          'Enter / Esc = Keep Blocked \u00B7 R = Review');
+    const queueLine = h('div',
+      { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:11.5px' },
+      h('span', { style: 'color:var(--muted)', class: 'perm-countdown', text: '' }),
+      totalPending > 1 ? h('span', { style: 'color:var(--muted)', text: ' \u00B7 '
+        + PDC.t('gui.perm.queue_count', { current: 1, total: totalPending },
+            '1 of ' + totalPending + ' pending') }) : null,
+      h('span', { style: 'color:var(--muted);margin-left:auto', text: shortcutHint }));
+    return h('div', { class: 'perm' }, children, queueLine);
+  };
+
+  const advance = () => {
+    if (resolved || extStep !== 1) return;
+    extStep = 2;
+    const m = permModal;
+    permModal = null;
+    if (m) m.close();                 // clears identity via onClose
+    permShownId = key;                // same pending request, still unanswered
+    openStep();
+  };
+
+  function openStep() {
+    stopPermExtras();
+    if (permModal) { const prev = permModal; permModal = null; prev.close(); }
+    permShownId = key;
+    const body = buildBody();
+    permModal = PDC.modal(titleFor(), body, buttonsFor(),
+      { narrow: true, locked: true,
+        onClose: () => { permModal = null; permShownId = ''; stopPermExtras(); } });
+    // The safe default always gets initial focus: Enter (native button
+    // activation) keeps the action blocked. Deliberately NO Y/S/P shortcut
+    // exists for these categories — one-shot approval is click-only.
+    const primaryBtn = permModal && permModal.box
+      && permModal.box.querySelector('.modal-foot button.primary');
+    if (primaryBtn && primaryBtn.focus) primaryBtn.focus();
+    // Mark the red cautionary actions (Review… / Approve One-Shot…) so they
+    // render visually distinct from both the safe primary and a plain deny.
+    if (permModal && permModal.box) {
+      permModal.box.querySelectorAll('.modal-foot button.danger')
+        .forEach((b) => b.classList.add('perm-caution'));
+    }
+
+    permKeydown = (e) => {
+      if (resolved || !permModal || !permModal.box || !permModal.box.isConnected) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.repeat || e.isComposing || e.keyCode === 229) return;
+      const target = e.target;
+      const t = (target && target.tagName) || '';
+      if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT'
+        || (target && target.isContentEditable)) return;
+      const k = (e.key || '').toLowerCase();
+      if (k === 'n' || k === 'escape') { e.preventDefault(); e.stopPropagation(); choose('deny'); }
+      else if (k === 'r' && extStep === 1) { e.preventDefault(); e.stopPropagation(); advance(); }
+      // Y / S / P are intentionally inert for external move/delete.
+    };
+    document.addEventListener('keydown', permKeydown, true);
+
+    // 120s countdown, shared deadline with the standard modal (W012).
+    if (permDeadlineId !== key || !permDeadlineMs) {
+      permDeadlineId = key;
+      permDeadlineMs = pp.expires_at ? Number(pp.expires_at) * 1000
+        : Date.now() + PERM_TIMEOUT_S * 1000;
+    }
+    let remaining = Math.max(0, Math.ceil((permDeadlineMs - Date.now()) / 1000));
+    const writeCountdown = () => {
+      const el = permModal && permModal.box
+        && permModal.box.querySelector('.perm-countdown');
+      if (el) {
+        el.textContent = PDC.t('gui.perm.countdown', { seconds: remaining },
+          'Time left: ' + remaining + 's');
+      }
+    };
+    writeCountdown();
+    permCountdownTimer = setInterval(() => {
+      remaining = Math.max(0, remaining - 1);
+      writeCountdown();
+      if (remaining <= 0 && permModal) {
+        const m = permModal; permModal = null; permShownId = '';
+        stopPermExtras(); m.close();
+      }
+    }, 1000);
+  }
+
+  openStep();
+}
+
 function showPermissionModal(pp, s) {
   const key = requestKey(pp);
   if (answered.has(key) || permShownId === key) return;
@@ -146,6 +452,14 @@ function showPermissionModal(pp, s) {
   if (permModal) { const prev = permModal; permModal = null; prev.close(); }
   permShownId = key;
   const cat = pp.category || '';
+  // WP-9906B: brokered external move/delete use their own two-step gate
+  // (blocked-by-default interstitial -> one-shot broker preview). A replayed
+  // request (poll replay after timeout/close) always restarts at step 1.
+  if (cat === 'external_move' || cat === 'external_delete') {
+    extStep = 1;
+    showExtBrokerModal(pp, s, key);
+    return;
+  }
   const isExtWrite = cat === 'external_write';
   const blocked = isExtWrite && pp.always_allow_blocked;
   const isMode = cat === 'mode_escalation';

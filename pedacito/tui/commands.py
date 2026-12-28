@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import difflib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -469,7 +470,7 @@ Pedacito TUI commands
   /diff                     git status and working-tree diff
   /diff pane|live|off       live fullscreen diff pane (width >= 100)
   /btw QUESTION             ephemeral side question; /btw reopens, /btw clear
-  /git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]
+  /git [status|stage PATH|unstage PATH|commit [MSG] [--signoff] [--sign gpg|ssh]|branch NAME]
                             guided local git: stage, scan for secrets and
                             commit (never pushes), or create a branch
   /checkpoints [N|--all]    last 10 checkpoints (N for more, --all for every one)
@@ -748,7 +749,7 @@ Comandos de Pedacito TUI
   /diff                     estado de git y diff del árbol de trabajo
   /diff pane|live|off       panel de diff en vivo a pantalla completa (ancho >= 100)
   /btw PREGUNTA             pregunta lateral efímera; /btw reabre, /btw clear
-  /git [status|stage RUTA|unstage RUTA|commit [MSG]|branch NOMBRE]
+  /git [status|stage RUTA|unstage RUTA|commit [MSG] [--signoff] [--sign gpg|ssh]|branch NOMBRE]
                             git local guiado: preparar, escanear secretos y
                             confirmar (nunca hace push) o crear una rama
   /checkpoints [N|--all]    últimos 10 checkpoints (N para más, --all para todos)
@@ -9746,11 +9747,15 @@ class CommandsMixin:
                 if not st["dirty"]:
                     self._append(f"git: branch {st['branch'] or '?'} is clean "
                                  "(nothing to commit)", "system")
-                    return
-                self._append(f"git: branch {st['branch'] or '?'}", "system")
-                for label in ("staged", "unstaged", "untracked", "conflicts"):
-                    for path in st[label]:
-                        self._append(f"  {label:<9} {path}", "diff")
+                else:
+                    self._append(f"git: branch {st['branch'] or '?'}", "system")
+                    for label in ("staged", "unstaged", "untracked",
+                                  "conflicts"):
+                        for path in st[label]:
+                            self._append(f"  {label:<9} {path}", "diff")
+                # WP-9906B: read-only Git depth status (submodules / LFS);
+                # shown only when the backend payload carries the fields.
+                self._show_git_depth_status(st)
                 return
             if sub in ("stage", "add", "unstage", "reset"):
                 if not rest:
@@ -9776,11 +9781,58 @@ class CommandsMixin:
                             f"  {finding.kind} {finding.file}:{finding.line} "
                             f"{finding.masked_preview}", "error")
                     return
-                message = rest or gitops.draft_commit_message(self.root)
-                result = gitops.create_commit(self.root, message)
+                # WP-9906B: DCO sign-off and commit-signing flags
+                # (--signoff, --sign gpg|ssh) forwarded to gitops.create_commit
+                # when the backend supports them.
+                words = rest.split()
+                flags: list[str] = []
+                msg_words: list[str] = []
+                for word in words:
+                    low = word.lower()
+                    if low in ("--signoff", "--sign-off", "-s"):
+                        flags.append("signoff")
+                    elif low in ("--sign-gpg", "--gpg-sign"):
+                        flags.append("gpg")
+                    elif low in ("--sign-ssh", "--ssh-sign"):
+                        flags.append("ssh")
+                    elif low.startswith("--sign="):
+                        val = low.split("=", 1)[1]
+                        if val in ("gpg", "ssh"):
+                            flags.append(val)
+                        elif val in ("none", "off"):
+                            pass
+                    else:
+                        msg_words.append(word)
+                message = " ".join(msg_words) \
+                    or gitops.draft_commit_message(self.root)
+                extra: dict = {}
+                try:
+                    params = inspect.signature(
+                        gitops.create_commit).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if params:
+                    if "signoff" in params and "signoff" in flags:
+                        extra["signoff"] = True
+                    signing = "gpg" if "gpg" in flags else (
+                        "ssh" if "ssh" in flags else "")
+                    if signing:
+                        if "signing" in params:
+                            extra["signing"] = signing
+                        if "gpg_sign" in params and signing == "gpg":
+                            extra["gpg_sign"] = True
+                result = gitops.create_commit(self.root, message, **extra)
                 sha = str(result.get("commit") or "")[:12]
                 self._append(f"git: committed {sha} {result['message']}",
                              "system")
+                if "signoff" in flags:
+                    self._append("git: Signed-off-by (DCO) trailer added",
+                                 "system")
+                if ("gpg" in flags or "ssh" in flags) and not result.get(
+                        "signed"):
+                    self._append("git: note — commit signing was requested; "
+                                 "verify the backend applied it (git log "
+                                 "--show-signature).", "system")
                 self._append("Nothing was pushed; push when ready.",
                              "system")
                 return
@@ -9793,9 +9845,45 @@ class CommandsMixin:
                              + result["branch"], "system")
                 return
             self._append("Usage: /git [status|stage PATH|unstage PATH|"
-                         "commit [MSG]|branch NAME]", "error")
+                         "commit [MSG] [--signoff] [--sign gpg|ssh]|"
+                         "branch NAME]", "error")
         except (gitops.GitOpsError, OSError) as exc:
             self._append(f"git: {exc}", "error")
+
+    def _show_git_depth_status(self, st: dict) -> None:
+        """WP-9906B: read-only Git depth status — submodule and Git LFS
+        summary lines. Strictly defensive: rows are printed only when the
+        backend `status_hunks` payload carries the fields, so a backend
+        without the git-depth work simply prints nothing."""
+        if not isinstance(st, dict):
+            return
+        submodules = st.get("submodules")
+        if isinstance(submodules, (list, tuple)) and submodules:
+            names: list[str] = []
+            for entry in list(submodules)[:5]:
+                if isinstance(entry, str):
+                    names.append(entry)
+                elif isinstance(entry, dict):
+                    name = str(entry.get("path") or entry.get("name") or "")
+                    if name:
+                        names.append(name)
+            if names:
+                self._append(f"  {'submodules':<9} "
+                             f"{len(submodules)}: {', '.join(names)}", "system")
+        lfs = st.get("lfs")
+        if isinstance(lfs, dict):
+            installed = lfs.get("available")
+            count = lfs.get("files", lfs.get("pointer_count"))
+            text = "  lfs       "
+            if installed is False:
+                text += "not installed"
+            else:
+                text += "detected"
+                if isinstance(count, int) and count:
+                    text += f" ({count} pointer(s))"
+            self._append(text, "system")
+        elif lfs is True:
+            self._append("  lfs       detected", "system")
 
     def _checkpoints(self, arg: str = "") -> None:
         """`/checkpoints` shows the last 10 entries; `/checkpoints N` shows the

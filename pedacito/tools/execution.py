@@ -35,6 +35,8 @@ from .schema import (
     BROWSER_ACTION as BROWSER_ACTION,
     CODEMOD_ACTION as CODEMOD_ACTION,
     DELETE_ACTION as DELETE_ACTION,
+    EXTERNAL_MOVE_ACTION as EXTERNAL_MOVE_ACTION,
+    EXTERNAL_DELETE_ACTION as EXTERNAL_DELETE_ACTION,
     DIAGNOSE_ACTION as DIAGNOSE_ACTION,
     DIFF_ACTION as DIFF_ACTION,
     FETCH_URL_ACTION as FETCH_URL_ACTION,
@@ -4369,6 +4371,16 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
                              step.get("to", ""))
         if action == DELETE_ACTION:
             return tool_delete(index, cfg, step.get("file", ""))
+        if action == EXTERNAL_MOVE_ACTION:
+            from .write import tool_external_move
+            return tool_external_move(
+                index, cfg, _as_text(step.get("file", "")),
+                _as_text(step.get("to", "")) or _as_text(
+                    step.get("pattern", "")))
+        if action == EXTERNAL_DELETE_ACTION:
+            from .write import tool_external_delete
+            return tool_external_delete(
+                index, cfg, _as_text(step.get("file", "")))
         # An oversized payload is not a refusal: split it deterministically
         # into the same `write` + `append` calls the prompt teaches, so a
         # complete file the model composed is never thrown away. The actual

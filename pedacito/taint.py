@@ -32,7 +32,8 @@ TAINT_MODES = ("off", "warn", "strict")
 # auto-approve them.
 _MUTATING_CAPABILITIES = frozenset({
     "write", "delete", "run", "hook", "mcp", "network", "subagent",
-    "sensitive_write", "external_write", "local_service",
+    "sensitive_write", "external_write", "external_move", "external_delete",
+    "local_service",
 })
 
 

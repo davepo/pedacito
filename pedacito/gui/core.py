@@ -4754,6 +4754,16 @@ class State:
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        # WP-9906B: brokered external move/delete payload forwarding so the
+        # two-step GUI gate can render exact canonical targets, item count,
+        # total size and the hard-denylist refusal markers.
+        ext_broker = category in ("external_move", "external_delete")
+        ext_targets = info.get("targets")
+        if not isinstance(ext_targets, (list, tuple)):
+            ext_targets = ()
+        ext_canonical = info.get("canonical_paths")
+        if not isinstance(ext_canonical, (list, tuple)):
+            ext_canonical = ()
         # W074: revalidate policy & expire session grants before checking cache.
         self.revalidate_policy_grants(root=project_root or None)
         with self.lock:
@@ -4775,7 +4785,12 @@ class State:
             return False, security.DENIED_MESSAGE
 
         with self.lock:
-            if category == security.CAT_EXTERNAL_WRITE:
+            if ext_broker:
+                # WP-9906B: strictly one-shot — cached run/session grants are
+                # never honoured for external move/delete (and are never
+                # created for these categories in the first place).
+                pass
+            elif category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
                 if not _taint_quarantined("external_write", check_target):
                     if (not always_allow_blocked
@@ -4818,6 +4833,44 @@ class State:
                    "always_allow_block_reason": always_allow_block_reason,
                    "service_ports": list(service_ports),
                    "service_cli": service_cli}
+            if ext_broker:
+                # WP-9906B: two-step cautionary gate payload (exact targets,
+                # counts, sizes, reversibility and hard-denylist markers).
+                req.update({
+                    "two_step": True,
+                    "one_shot": bool(info.get("one_shot")),
+                    "operation": ("move" if category == "external_move"
+                                  else "delete"),
+                    "targets": [
+                        dict(t) if isinstance(t, dict)
+                        else {"src": str(t)} for t in ext_targets],
+                    "canonical_paths": [str(p) for p in ext_canonical],
+                    "item_count": info.get("item_count")
+                    if isinstance(info.get("item_count"), int)
+                    and not isinstance(info.get("item_count"), bool)
+                    else (len(ext_targets) or len(ext_canonical)),
+                    "total_size": info.get("total_size")
+                    if isinstance(info.get("total_size"), (int, float))
+                    and not isinstance(info.get("total_size"), bool)
+                    else None,
+                    "permanent_delete": bool(info.get("permanent_delete")),
+                    "undo_available": bool(info.get("undo_available")),
+                    "warning": str(info.get("warning") or ""),
+                    "review_label": str(info.get("review_label") or ""),
+                    "hard_denied": bool(info.get("hard_denied")),
+                    "protected_host": bool(info.get("protected_host")),
+                    "zero_override": bool(info.get("zero_override")),
+                    "denylist_hits": [
+                        str(h) for h in info.get("denylist_hits")
+                        if isinstance(h, (str, Path))]
+                    if isinstance(info.get("denylist_hits"), (list, tuple))
+                    else [],
+                    "override_allowed": info.get("override_allowed"),
+                    "entry_count": info.get("entry_count")
+                    if isinstance(info.get("entry_count"), int)
+                    and not isinstance(info.get("entry_count"), bool)
+                    else 0,
+                })
             slot = {"event": threading.Event(), "decision": "", "req": req}
             slot_key = (self.session_id, pid)
             self._perm_slots[slot_key] = slot
@@ -4860,11 +4913,26 @@ class State:
             if self.job is not None and self.job.active:
                 self.job.stall_reset_at = time.time()
         if decision == "allow_once":
+            if ext_broker and (
+                    req.get("hard_denied") or req.get("protected_host")
+                    or req.get("zero_override")
+                    or (isinstance(req.get("denylist_hits"), list)
+                        and req.get("denylist_hits"))
+                    or req.get("override_allowed") is False):
+                # WP-9906B: hard-denylisted/protected targets are never
+                # approvable, even once (fail closed).
+                self.bus.publish("status")
+                return False, security.DENIED_MESSAGE
             if category == security.CAT_LOCAL_SERVICE:
                 self._record_local_service_ports(service_ports)
             self.bus.publish("status")
             return True, ""
         if decision in ("allow_run", "allow_session"):
+            if ext_broker:
+                # WP-9906B: strictly one-shot — session/run grants are never
+                # created for external move/delete (fail closed).
+                self.bus.publish("status")
+                return False, security.DENIED_MESSAGE
             if category == security.CAT_EXTERNAL_WRITE:
                 if not _is_external_write_blocked(
                         key, target_path, always_allow_blocked):
@@ -4889,6 +4957,11 @@ class State:
             self.bus.publish("status")
             return True, ""
         if decision == "allow_always":
+            if ext_broker:
+                # WP-9906B: no Always Allow exists for external move/delete
+                # (fail closed, never persist or flip a config knob).
+                self.bus.publish("status")
+                return False, security.DENIED_MESSAGE
             if category == security.CAT_EXTERNAL_WRITE:
                 if not _is_external_write_blocked(
                         key, target_path, always_allow_blocked):
@@ -4920,6 +4993,9 @@ class State:
             self.bus.publish("status")
             return True, ""
         if decision == "allow_project":
+            if ext_broker:
+                self.bus.publish("status")
+                return False, security.DENIED_MESSAGE
             self._allow_project_pattern(req)
             self.bus.publish("status")
             return True, ""

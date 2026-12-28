@@ -124,6 +124,33 @@ _REDACT_RES = tuple(re.compile(pattern) for pattern in (
     r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}",
 ))
 
+_OS_REPLACE_DELAYS = (0.0, 0.02, 0.05, 0.1, 0.2)
+
+
+def _os_replace(src, dst) -> None:
+    """Atomic replace with a bounded retry on transient Windows errors.
+
+    Stdlib-only helper (mirrors ``pedacito.fileio._os_replace``): retries
+    ``os.replace`` on ``PermissionError`` / transient WinError 5/32 (file in
+    use by another process during an atomic swap) before propagating.
+    """
+    for attempt, delay in enumerate(_OS_REPLACE_DELAYS):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            transient = (
+                isinstance(exc, PermissionError)
+                or winerror in (5, 32)
+                or getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM)
+            )
+            if not transient or attempt == len(_OS_REPLACE_DELAYS) - 1:
+                raise
+            if delay:
+                time.sleep(delay)
+
+
 # Independently reviewed expected inventory of the CI workflow as of
 # 5eb40df (base v0.9.6-dev). Override with --inventory <file.json>. The
 # inventory is data for drift detection; it is never executed.
@@ -147,6 +174,16 @@ EXPECTED_WORKFLOW_INVENTORY: dict[str, Any] = {
                 "Prompt-injection redteam (deterministic)",
             ],
             "python_versions": ["3.11", "3.12", "3.13", "3.14"],
+        },
+        "test-fast": {
+            "steps": [
+                "Install (with dev extras)",
+                "Lint (ruff)",
+                "Scale and subprocess checks (isolated from parallel workers)",
+                "Unit + fake-server end-to-end tests",
+                "Prompt-injection redteam (deterministic)",
+            ],
+            "python_versions": ["3.12"],
         },
         "browser-layout": {
             "steps": [
@@ -1593,7 +1630,7 @@ class CacheStore:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._entries, indent=1, ensure_ascii=False,
                                  default=str), encoding="utf-8")
-        tmp.replace(self.path)
+        _os_replace(tmp, self.path)
 
     def __len__(self) -> int:
         return len(self._entries)

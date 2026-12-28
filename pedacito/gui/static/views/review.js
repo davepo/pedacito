@@ -1423,6 +1423,47 @@ function attemptComparePanel() {
 }
 
 
+// WP-9906B: read-only Git depth panel — commit signing status, submodule list
+// and Git LFS availability, served by GET /api/git/depth (each section
+// degrades independently; a missing/empty section renders no row).
+function gitDepthPanel(depth) {
+  if (!depth || typeof depth !== 'object') return null;
+  const lines = [];
+  const signing = depth.signing;
+  if (signing && typeof signing === 'object') {
+    if (signing.enabled) {
+      lines.push(PDC.t('gui.git.signing_status', { status: signing.format || 'enabled' },
+        'commit signing: enabled (' + (signing.format || 'enabled') + ')'
+        + (signing.available === false ? ' \u2014 program/key not ready' : '')));
+    } else if (signing.available) {
+      lines.push(PDC.t('gui.git.signing_available', { format: signing.format },
+        'commit signing: configured (' + (signing.format || '') + ') but off'));
+    }
+  }
+  const subs = depth.submodules;
+  if (Array.isArray(subs) && subs.length) {
+    const names = subs.slice(0, 3).map((x) => (typeof x === 'string'
+      ? x : String((x && (x.path || x.name)) || ''))).filter(Boolean);
+    const dirty = subs.filter((x) => x && typeof x === 'object'
+      && x.initialized === false).length;
+    lines.push(PDC.t('gui.git.submodules', { count: subs.length, names: names.join(', ') },
+      'submodules: ' + subs.length
+        + (names.length ? ' (' + names.join(', ') + ')' : '')
+        + (dirty ? ' \u00B7 ' + dirty + ' uninitialized' : '')));
+  }
+  const lfs = depth.lfs;
+  if (lfs && typeof lfs === 'object') {
+    lines.push(lfs.available
+      ? PDC.t('gui.git.lfs_on', { version: lfs.version || '', count: lfs.pointer_files || 0 },
+          'Git LFS: detected' + (lfs.version ? ' (' + lfs.version + ')' : '')
+            + (lfs.pointer_files ? ' \u00B7 ' + lfs.pointer_files + ' pointer file(s)' : ''))
+      : PDC.t('gui.git.lfs_off', null, 'Git LFS: not installed'));
+  }
+  if (!lines.length) return null;
+  return h('div', { class: 'muted small-text', style: 'margin:2px 0 6px' },
+    lines.map((l) => h('div', { text: l })));
+}
+
 function openGitDialog() {
   const body = h('div', { class: 'git-dialog' });
   const msg = h('textarea', {
@@ -1437,6 +1478,12 @@ function openGitDialog() {
   });
   const stageAll = h('input', { type: 'checkbox' });
   const draftPr = h('input', { type: 'checkbox', id: 'gitDraftPr' });
+  // WP-9906B: DCO sign-off and commit-signing selection for local commits.
+  const signoff = h('input', { type: 'checkbox', id: 'gitSignoff' });
+  const signing = h('select', { class: 'cp-name', style: 'max-width:11em' },
+    h('option', { value: '', text: PDC.t('gui.git.signing_none', null, 'Signing: none') }),
+    h('option', { value: 'gpg', text: PDC.t('gui.git.signing_gpg', null, 'Signing: GPG') }),
+    h('option', { value: 'ssh', text: PDC.t('gui.git.signing_ssh', null, 'Signing: SSH') }));
   const banner = h('div', { class: 'note-box err', style: 'display:none' });
   let status = null;
   let previewTree = null;
@@ -1446,6 +1493,8 @@ function openGitDialog() {
   let prBusy = false;
   let notGit = false;
   let initBusy = false;
+  // WP-9906B: read-only Git depth payload (signing / submodules / LFS).
+  let depth = null;
 
   const showBanner = (findings) => {
     const list = Array.isArray(findings) ? findings : [];
@@ -1476,6 +1525,16 @@ function openGitDialog() {
   };
 
   const statusUrl = () => '/api/git/status' + (stageAll.checked ? '?stage_all=1' : '');
+
+  // WP-9906B: fetch the read-only Git depth payload (signing, submodules,
+  // LFS) once per dialog open; failures simply leave the panel hidden.
+  const loadDepth = () => PDC.api('/api/git/depth').then((j) => {
+    if (j && j.ok) {
+      depth = j;
+      render();
+    }
+    return j;
+  }, () => null);
 
   const reload = (opts) => PDC.api(statusUrl()).then((j) => {
     if (j) {
@@ -1549,6 +1608,8 @@ function openGitDialog() {
       message: message,
       allow_secrets: !!allowSecrets,
       stage_all: !!stageAll.checked,
+      signoff: !!signoff.checked,
+      signing: String(signing.value || '') || null,
       staged_tree: previewTree,
       branch: previewBranch,
     };
@@ -1728,6 +1789,11 @@ function openGitDialog() {
         text: status.dirty ? 'uncommitted changes' : 'clean' }),
       h('button', { class: 'small', text: '\u21BB', title: 'reload git status',
         onclick: reload })));
+    // WP-9906B: read-only Git depth status (commit signing, submodules, LFS).
+    // Rendered only when the /api/git/depth payload is loaded; until then
+    // (or when the repo reports none of it) nothing extra is rendered.
+    const depthPanel = gitDepthPanel(depth);
+    if (depthPanel) body.appendChild(depthPanel);
     if (driftWarning) {
       body.appendChild(h('div', {
         class: 'note-box err',
@@ -1778,6 +1844,10 @@ function openGitDialog() {
       : PDC.picardText('Commit');
     const tools = h('div', { class: 'row', style: 'margin-top:6px' },
       h('label', { class: 'chk' }, stageAll, 'stage all'),
+      h('label', { class: 'chk', title: PDC.t('gui.git.signoff_title', null,
+          'Add a Signed-off-by trailer (DCO) to the commit message') },
+        signoff, ' ' + PDC.t('gui.git.signoff', null, 'Sign off (DCO)')),
+      signing,
       h('button', { class: 'small', id: 'gitDraftBtn', text: 'Draft message', onclick: draft }),
       h('button', { class: 'small primary', id: 'gitCommitBtn', text: commitLabel,
         title: PDC.picardTitle('Commit') || null,
@@ -1814,6 +1884,7 @@ function openGitDialog() {
 
   render();
   reload();
+  loadDepth();
   PDC.modal('Git \u2014 commit & pull request', body,
     [{ label: 'Close' }], { wide: true });
 }

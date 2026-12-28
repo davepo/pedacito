@@ -66,7 +66,10 @@ from urllib.parse import urlparse
 from . import fileio, proc, safety, session_ctx
 
 __all__ = [
+    "CATEGORY_HINTS",
     "CATEGORY_LABELS",
+    "CAT_EXTERNAL_DELETE",
+    "CAT_EXTERNAL_MOVE",
     "CAT_EXTERNAL_READ",
     "CAT_EXTERNAL_WRITE",
     "CAT_LOCAL_SERVICE",
@@ -79,12 +82,16 @@ __all__ = [
     "CAT_WEB",
     "CAT_WEB_ACCESS",
     "DENIED_MESSAGE",
+    "EXTERNAL_DELETE_DENIED_MESSAGE",
+    "EXTERNAL_MOVE_DENIED_MESSAGE",
     "EXTERNAL_READ_DENIED_MESSAGE",
     "EXTERNAL_WRITE_DENIED_MESSAGE",
     "LOCAL_SERVICE_DENIED_MESSAGE",
     "MCP_DENIED_MESSAGE",
     "NEVER_AUTO_APPROVE_CATEGORIES",
+    "ONE_SHOT_CATEGORIES",
     "OUTBOUND_MODES",
+    "PERMANENT_DELETE_WARNING",
     "PermissionRequest",
     "REDACTED_SECRET",
     "SensitiveFileFinding",
@@ -662,6 +669,8 @@ CAT_MCP_TOOL = "mcp_tool"
 CAT_IMAGE_GENERATION = "image_generation"
 CAT_EXTERNAL_READ = "external_read"
 CAT_EXTERNAL_WRITE = "external_write"
+CAT_EXTERNAL_MOVE = "external_move"
+CAT_EXTERNAL_DELETE = "external_delete"
 # A command that targets a local admin CLI or an explicit loopback service
 # (WP-8502b): `lemonade config set`, `ollama list`, `docker ps`, or a
 # `http://localhost:13305/...` URL. Reaching a local service is a deliberate
@@ -684,9 +693,46 @@ CATEGORY_LABELS = {
     CAT_IMAGE_GENERATION: "Image Generation",
     CAT_EXTERNAL_READ: "External Folder Read",
     CAT_EXTERNAL_WRITE: "External File Write",
+    CAT_EXTERNAL_MOVE: "External Move",
+    CAT_EXTERNAL_DELETE: "External Delete",
     CAT_LOCAL_SERVICE: "Local Service Access",
     CAT_MODE_ESCALATION: "Mode Escalation",
 }
+
+# Short broker-facing hints for each category (paired with CATEGORY_LABELS in
+# CLI/GUI/TUI prompt copy and tests).
+CATEGORY_HINTS = {
+    CAT_WEB: "Outbound web request from a gated web tool.",
+    CAT_WEB_ACCESS: "Fetch or search the public web.",
+    CAT_PACKAGE_INSTALL: "Install a package into the environment.",
+    CAT_SHELL: "Run a shell command inside the sandbox.",
+    CAT_SENSITIVE_FILE: "Read or write secret/credential material.",
+    CAT_TEST_EXECUTION: "Run the project test suite.",
+    CAT_MCP_TOOL: "Call a configured MCP tool.",
+    CAT_IMAGE_GENERATION: "Generate and save an image.",
+    CAT_EXTERNAL_READ: "Read files outside the project root.",
+    CAT_EXTERNAL_WRITE:
+        "Diff-gated write outside the project root; a preimage backup lets "
+        "/undo revert it.",
+    CAT_EXTERNAL_MOVE:
+        "Two-step, one-shot move of files outside the project root; the move "
+        "is recorded so /undo can reverse it. No Always Allow or session "
+        "grant exists.",
+    CAT_EXTERNAL_DELETE:
+        "Two-step, one-shot delete outside the project root; small deletes "
+        "are backed up for /undo while large recursive deletes are permanent "
+        "and cannot be undone. No Always Allow or session grant exists.",
+    CAT_LOCAL_SERVICE: "Reach a local admin CLI or loopback service.",
+    CAT_MODE_ESCALATION: "Escalate from read-only to a mutating tool.",
+}
+
+# Strictly one-shot broker categories: no run/session/project/always grant is
+# ever cached or persisted, wildcards are ignored, and the decision API only
+# accepts a one-time approval.
+ONE_SHOT_CATEGORIES = frozenset({CAT_EXTERNAL_MOVE, CAT_EXTERNAL_DELETE})
+
+# Exact warning shown for deletes that cannot be restored by /undo.
+PERMANENT_DELETE_WARNING = "Permanent delete \u2014 cannot be undone with /undo"
 
 # Broker category -> policy capability, so the taint quarantine gate can judge
 # the broker's low-risk auto-approval (e.g. `test_execution` is a mutating
@@ -702,6 +748,8 @@ _CATEGORY_CAPABILITY = {
     CAT_IMAGE_GENERATION: "write",
     CAT_EXTERNAL_READ: "external_read",
     CAT_EXTERNAL_WRITE: "external_write",
+    CAT_EXTERNAL_MOVE: "external_move",
+    CAT_EXTERNAL_DELETE: "external_delete",
     CAT_LOCAL_SERVICE: "local_service",
     CAT_MODE_ESCALATION: "write",
 }
@@ -717,6 +765,8 @@ _CAPABILITY_CATEGORY = {
     "network": CAT_WEB_ACCESS,
     "sensitive_write": CAT_SENSITIVE_FILE,
     "external_write": CAT_EXTERNAL_WRITE,
+    "external_move": CAT_EXTERNAL_MOVE,
+    "external_delete": CAT_EXTERNAL_DELETE,
     "local_service": CAT_LOCAL_SERVICE,
 }
 
@@ -763,8 +813,8 @@ def resolve_quarantine_ask(decision, capability: str, target: str) -> str:
 # loopback service grant widens the network/write boundary -- so none is ever
 # a "safe" auto-approval.
 NEVER_AUTO_APPROVE_CATEGORIES = frozenset({
-    CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_SENSITIVE_FILE,
-    CAT_LOCAL_SERVICE,
+    CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_EXTERNAL_MOVE,
+    CAT_EXTERNAL_DELETE, CAT_SENSITIVE_FILE, CAT_LOCAL_SERVICE,
 })
 
 # The exact text a gated tool returns when the human says no (or nobody is
@@ -782,6 +832,7 @@ DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: Do not retry this action. "
 _FILE_MUTATION_ACTIONS = frozenset({
     "write", "append", "create", "create_file", "write_file", "edit",
     "delete", "move", "rename", "rename_symbol", "codemod",
+    "external_move", "external_delete",
 })
 
 
@@ -1060,6 +1111,18 @@ EXTERNAL_WRITE_DENIED_MESSAGE = (
     "`allowed_write_roots` entry or an interactive approval. Proceed using "
     "files inside the project only.]")
 
+# Refusals for the brokered external move/delete gates (WP-9906B): these are
+# always strictly one-shot and interactive -- there is no pre-approved root,
+# session grant, or Always-Allow fallback.
+EXTERNAL_MOVE_DENIED_MESSAGE = (
+    "[PERMISSION DENIED: moving files outside the project root requires "
+    "one-shot interactive approval and is never permitted in unattended "
+    "runs. Proceed using files inside the project only.]")
+EXTERNAL_DELETE_DENIED_MESSAGE = (
+    "[PERMISSION DENIED: deleting files outside the project root requires "
+    "one-shot interactive approval and is never permitted in unattended "
+    "runs. Proceed using files inside the project only.]")
+
 # The redirect a gated local-service command returns when there is no broker to
 # ask (plain CLI / headless / `approval_policy == "never"` / a tainted turn
 # without explicit human approval). Reaching a local admin CLI or loopback
@@ -1069,6 +1132,32 @@ LOCAL_SERVICE_DENIED_MESSAGE = (
     "[PERMISSION DENIED: reaching a local admin CLI or loopback service "
     "requires an interactive approval. Proceed using local project files and "
     "the standard library only.]")
+
+def _coerce_target_payload(targets) -> tuple[dict[str, Any], ...]:
+    """Normalize a broker `targets` list into immutable JSON-safe dict rows."""
+    rows: list[dict[str, Any]] = []
+    if not isinstance(targets, (list, tuple)):
+        return ()
+    for item in targets:
+        if isinstance(item, dict):
+            rows.append({str(k): v for k, v in item.items()})
+        elif isinstance(item, str) and item.strip():
+            rows.append({"path": item.strip()})
+    return tuple(rows)
+
+
+def _coerce_str_payload(values) -> tuple[str, ...]:
+    if isinstance(values, (str, Path)):
+        values = (values,)
+    if not isinstance(values, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
+
 
 @dataclass
 class PermissionRequest:
@@ -1101,6 +1190,26 @@ class PermissionRequest:
     # every existing caller stays 100% compatible.
     service_ports: tuple[int, ...] = ()
     service_cli: str = ""
+    # Two-step cautionary gate payload for `CAT_EXTERNAL_MOVE` /
+    # `CAT_EXTERNAL_DELETE` (WP-9906B). Defaulted so every existing caller is
+    # 100% compatible.
+    two_step: bool = False
+    one_shot: bool = False
+    targets: tuple[dict[str, Any], ...] = ()
+    item_count: int = 0
+    total_size: int = 0
+    canonical_paths: tuple[str, ...] = ()
+    operation: str = ""
+    permanent_delete: bool = False
+    undo_available: bool = True
+    warning: str = ""
+    review_label: str = ""
+    hard_denied: bool = False
+    protected_host: bool = False
+    zero_override: bool = False
+    denylist_hits: tuple[str, ...] = ()
+    override_allowed: bool = True
+    entry_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         deadline = float(self.deadline or 0.0)
@@ -1127,6 +1236,23 @@ class PermissionRequest:
             "always_allow_block_reason": self.always_allow_block_reason,
             "service_ports": list(self.service_ports),
             "service_cli": self.service_cli,
+            "two_step": self.two_step,
+            "one_shot": self.one_shot,
+            "targets": [dict(t) for t in self.targets],
+            "item_count": self.item_count,
+            "total_size": self.total_size,
+            "canonical_paths": list(self.canonical_paths),
+            "operation": self.operation,
+            "permanent_delete": self.permanent_delete,
+            "undo_available": self.undo_available,
+            "warning": self.warning,
+            "review_label": self.review_label,
+            "hard_denied": self.hard_denied,
+            "protected_host": self.protected_host,
+            "zero_override": self.zero_override,
+            "denylist_hits": list(self.denylist_hits),
+            "override_allowed": self.override_allowed,
+            "entry_count": self.entry_count,
         }
 
     @classmethod
@@ -1155,6 +1281,18 @@ class PermissionRequest:
             if isinstance(port, int) and not isinstance(port, bool) \
                     and 1 <= port <= 65535 and port not in ports:
                 ports.append(port)
+        try:
+            item_count = max(0, int(data.get("item_count") or 0))
+        except (TypeError, ValueError):
+            item_count = 0
+        try:
+            total_size = max(0, int(data.get("total_size") or 0))
+        except (TypeError, ValueError):
+            total_size = 0
+        try:
+            entry_count = max(0, int(data.get("entry_count") or 0))
+        except (TypeError, ValueError):
+            entry_count = 0
         return cls(
             session_id=session_id,
             request_id=request_id,
@@ -1176,6 +1314,23 @@ class PermissionRequest:
                 data.get("always_allow_block_reason") or ""),
             service_ports=tuple(ports),
             service_cli=str(data.get("service_cli") or ""),
+            two_step=bool(data.get("two_step")),
+            one_shot=bool(data.get("one_shot")),
+            targets=_coerce_target_payload(data.get("targets")),
+            item_count=item_count,
+            total_size=total_size,
+            canonical_paths=_coerce_str_payload(data.get("canonical_paths")),
+            operation=str(data.get("operation") or ""),
+            permanent_delete=bool(data.get("permanent_delete")),
+            undo_available=bool(data.get("undo_available", True)),
+            warning=str(data.get("warning") or ""),
+            review_label=str(data.get("review_label") or ""),
+            hard_denied=bool(data.get("hard_denied")),
+            protected_host=bool(data.get("protected_host")),
+            zero_override=bool(data.get("zero_override")),
+            denylist_hits=_coerce_str_payload(data.get("denylist_hits")),
+            override_allowed=bool(data.get("override_allowed", True)),
+            entry_count=entry_count,
         )
 
 
@@ -1349,6 +1504,11 @@ class SessionPermissionBroker:
         """
         category = req.category
         key = req.key
+        # Strictly one-shot categories never cache or persist any grant (no
+        # run/session/project/always tier), even if a legacy caller passes a
+        # broader decision through.
+        if category in ONE_SHOT_CATEGORIES:
+            return
         if decision in ("allow", "allow_once", "once"):
             self._record_local_service_ports(req.service_ports)
             return
@@ -1621,6 +1781,49 @@ class SessionPermissionBroker:
         service_ports = tuple(int(p) for p in (_raw_ports or ())
                               if isinstance(p, int) and not isinstance(p, bool)
                               and 1 <= int(p) <= 65535)
+        # Two-step external move/delete payload (WP-9906B). Invalid/missing
+        # values normalize to safe empty defaults; strict one-shot policy is
+        # forced below regardless of what the caller sent.
+        two_step = bool(info.get("two_step"))
+        one_shot = bool(info.get("one_shot"))
+        targets = _coerce_target_payload(info.get("targets"))
+        canonical_paths = _coerce_str_payload(info.get("canonical_paths"))
+        operation = str(info.get("operation") or "")
+        permanent_delete = bool(info.get("permanent_delete"))
+        undo_available = bool(info.get("undo_available", True))
+        warning = str(info.get("warning") or "")
+        review_label = str(info.get("review_label") or "")
+        hard_denied = bool(info.get("hard_denied"))
+        protected_host = bool(info.get("protected_host"))
+        zero_override = bool(info.get("zero_override"))
+        denylist_hits = _coerce_str_payload(info.get("denylist_hits"))
+        override_allowed = bool(info.get("override_allowed", True))
+        entry_count = int(info.get("entry_count") or 0) \
+            if isinstance(info.get("entry_count"), int) \
+            and not isinstance(info.get("entry_count"), bool) else 0
+        raw_item_count = info.get("item_count")
+        item_count = raw_item_count if isinstance(raw_item_count, int) \
+            and not isinstance(raw_item_count, bool) and raw_item_count >= 0 \
+            else len(targets)
+        raw_total_size = info.get("total_size")
+        total_size = raw_total_size if isinstance(raw_total_size, int) \
+            and not isinstance(raw_total_size, bool) and raw_total_size >= 0 \
+            else 0
+
+        strict_external = category in ONE_SHOT_CATEGORIES
+        if strict_external:
+            two_step = True
+            one_shot = True
+            if not operation:
+                operation = ("move" if category == CAT_EXTERNAL_MOVE
+                             else "delete")
+            # One-shot approval is mandatory: there is no persistent grant or
+            # "Always Allow" tier for external move/delete.
+            always_allow_blocked = True
+            if not always_allow_block_reason:
+                always_allow_block_reason = (
+                    "One-shot approval is mandatory; external move/delete "
+                    "cannot be remembered or allowed always.")
 
         # Protected-host policy is decided BEFORE any cached grant is
         # consulted or any interactive prompt is emitted. A protected target
@@ -1640,6 +1843,79 @@ class SessionPermissionBroker:
                     reason="protected_host_path",
                 )
                 return False, refusal
+        if strict_external:
+            candidates: list[str] = [target_path, key]
+            candidates.extend(canonical_paths)
+            for row in targets:
+                for field_name in ("src", "dst", "path", "from", "to"):
+                    value = row.get(field_name)
+                    if isinstance(value, (str, Path)) and str(value).strip():
+                        candidates.append(str(value))
+            candidates.extend(denylist_hits)
+            refusal = protected_host_write_refusal(
+                *candidates, verb=operation or category)
+            if refusal or hard_denied or zero_override or denylist_hits:
+                if not refusal:
+                    reason = (always_allow_block_reason
+                              or "protected host path")
+                    refusal = (
+                        f"ERROR: refusing {operation} of a protected system "
+                        f"path ({reason}). Protected host paths are refused "
+                        "outright and can never be approved, granted, or "
+                        "Always-Allowed.")
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="deny",
+                    reason="protected_host_path",
+                )
+                return False, refusal
+            # Unattended runs and taint-quarantined turns can NEVER prompt or
+            # approve an external move/delete -- refuse outright, no prompt.
+            cfg_for_policy = self._cfg
+            if cfg_for_policy is None:
+                sess_cfg = session_ctx.current_session()
+                cfg_for_policy = getattr(sess_cfg, "cfg", None) \
+                    if sess_cfg is not None else None
+            if is_external_write_unattended(cfg_for_policy):
+                msg = (f"ERROR: refusing external {operation or category}: "
+                       "this run is unattended, so external move/delete is "
+                       "refused (no one can approve the one-shot gate).")
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="deny",
+                    reason="unattended",
+                )
+                return False, msg
+            tainted, taint_reason = False, ""
+            try:
+                from . import taint as _taint_mod
+                tainted, taint_reason = _taint_mod.quarantine_gate(
+                    _CATEGORY_CAPABILITY.get(category, category),
+                    target_path or key or detail)
+            except Exception:
+                tainted = False
+            if tainted:
+                msg = (f"ERROR: external {operation or category} blocked: "
+                       f"{taint_reason} (a quarantined turn cannot approve "
+                       "external move/delete).")
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="deny",
+                    reason="taint_quarantined",
+                )
+                return False, msg
 
         self.revalidate_policy(root=project_root or None)
 
@@ -1679,7 +1955,9 @@ class SessionPermissionBroker:
             return False, str(timed_out.get("message") or DENIED_MESSAGE)
 
         with self._lock:
-            if (category, key) in self._run_grants or (category, key) in self._session_grants:
+            if (category not in ONE_SHOT_CATEGORIES and (
+                    (category, key) in self._run_grants
+                    or (category, key) in self._session_grants)):
                 # A cached grant is still refused while the turn is
                 # taint-quarantined: a prior shell/test/mcp/web/install allow
                 # must never silently auto-approve a later quarantined mutating
@@ -1779,6 +2057,23 @@ class SessionPermissionBroker:
                 always_allow_block_reason=always_allow_block_reason,
                 service_ports=service_ports,
                 service_cli=service_cli,
+                two_step=two_step,
+                one_shot=one_shot,
+                targets=targets,
+                item_count=item_count,
+                total_size=total_size,
+                canonical_paths=canonical_paths,
+                operation=operation,
+                permanent_delete=permanent_delete,
+                undo_available=undo_available,
+                warning=warning,
+                review_label=review_label,
+                hard_denied=hard_denied,
+                protected_host=protected_host,
+                zero_override=zero_override,
+                denylist_hits=denylist_hits,
+                override_allowed=override_allowed,
+                entry_count=entry_count,
             )
             slot_key = (self.session_id, request_id)
             slot: dict[str, Any] = {
@@ -1862,6 +2157,14 @@ class SessionPermissionBroker:
             decision = str(slot.get("decision") or "").strip().lower()
             message = str(slot.get("message") or "")
 
+        if category in ONE_SHOT_CATEGORIES and decision and decision not in (
+                "allow", "allow_once", "once", "deny"):
+            # Defensive: only a one-shot approval (or deny) is valid for
+            # external move/delete; a broader decision can never cache.
+            decision = "deny"
+            message = (f"ERROR: external {req.operation or category} requires "
+                       "one-shot approval; session/project/always grants are "
+                       "not permitted.")
         if decision in ("allow", "allow_once", "once"):
             self._apply_grant_for_decision(req, decision)
             self._resolve_durable(request_id, decision, "user")
@@ -2000,6 +2303,33 @@ class SessionPermissionBroker:
                 slot["decision"] = normalized
                 self._slots.pop(slot_key, None)
                 recovered = bool(slot.get("recovered"))
+        if (not expired and req is not None
+                and req.category in ONE_SHOT_CATEGORIES
+                and normalized in ("allow_run", "run", "allow_session",
+                                   "session", "allow_always", "allow_project",
+                                   "always")):
+            # Strictly one-shot: reject any broader grant decision, release
+            # the worker as denied, and never cache/persist a grant.
+            refusal = (
+                f"ERROR: external {req.operation or req.category} requires "
+                "one-shot approval; session, project and Always Allow grants "
+                "are not permitted.")
+            with self._lock:
+                slot["decision"] = "deny"
+                slot["message"] = refusal
+                slot["event"].set()
+            self._resolve_durable(
+                req.request_id, "deny", "one_shot_required", explicit=True)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=req.request_id,
+                category=req.category,
+                key=req.key,
+                decision="deny",
+                reason="one_shot_required",
+            )
+            return False, refusal
         if expired:
             self._resolve_durable(
                 req.request_id, "deny", "timeout", explicit=True)
@@ -2314,7 +2644,24 @@ def request_permission(category: str, action_summary: str, detail: str = "",
                        always_allow_blocked: bool = False,
                        always_allow_block_reason: str = "",
                        service_ports: tuple[int, ...] = (),
-                       service_cli: str = "") -> tuple[bool, str]:
+                       service_cli: str = "",
+                       two_step: bool = False,
+                       one_shot: bool = False,
+                       targets=None,
+                       item_count: int = 0,
+                       total_size: int = 0,
+                       canonical_paths=None,
+                       operation: str = "",
+                       permanent_delete: bool = False,
+                       undo_available: bool = True,
+                       warning: str = "",
+                       review_label: str = "",
+                       hard_denied: bool = False,
+                       protected_host: bool = False,
+                       zero_override: bool = False,
+                       denylist_hits=None,
+                       override_allowed: bool = True,
+                       entry_count: int = 0) -> tuple[bool, str]:
     """Ask the human. Returns `(allowed, message_for_model)`.
 
     `setting_key` optionally names the Config field an "Always Allow" should
@@ -2354,12 +2701,45 @@ def request_permission(category: str, action_summary: str, detail: str = "",
         _ports = (service_ports,)
     else:
         _ports = tuple(service_ports or ())
+    _targets = _coerce_target_payload(targets)
+    _canonical = _coerce_str_payload(canonical_paths)
+    _hits = _coerce_str_payload(denylist_hits)
+    try:
+        _item_count = max(0, int(item_count or 0))
+    except (TypeError, ValueError):
+        _item_count = 0
+    try:
+        _total_size = max(0, int(total_size or 0))
+    except (TypeError, ValueError):
+        _total_size = 0
+    try:
+        _entry_count = max(0, int(entry_count or 0))
+    except (TypeError, ValueError):
+        _entry_count = 0
+    strict_external = cat in ONE_SHOT_CATEGORIES
+    if strict_external:
+        two_step = True
+        one_shot = True
+        if not operation:
+            operation = "move" if cat == CAT_EXTERNAL_MOVE else "delete"
+        always_allow_blocked = True
+        if not always_allow_block_reason:
+            always_allow_block_reason = (
+                "One-shot approval is mandatory; external move/delete cannot "
+                "be remembered or allowed always.")
+        if _item_count <= 0:
+            _item_count = len(_targets)
+    if cat in (CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_EXTERNAL_MOVE,
+               CAT_EXTERNAL_DELETE, CAT_LOCAL_SERVICE):
+        key_for_info = norm_key
+    else:
+        key_for_info = norm_key
     info = {"category": cat,
             "action_summary": str(action_summary or ""),
             "detail": str(detail or "")[:4000],
             "risk_level": str(risk_level or "medium"),
             "reason": str(reason or ""),
-            "key": norm_key,
+            "key": key_for_info,
             "setting_key": str(setting_key or ""),
             "suggested_pattern": pattern,
             "project_root": norm_root,
@@ -2368,7 +2748,24 @@ def request_permission(category: str, action_summary: str, detail: str = "",
             "always_allow_blocked": bool(always_allow_blocked),
             "always_allow_block_reason": str(always_allow_block_reason or ""),
             "service_ports": _ports,
-            "service_cli": str(service_cli or "")}
+            "service_cli": str(service_cli or ""),
+            "two_step": bool(two_step),
+            "one_shot": bool(one_shot),
+            "targets": [dict(t) for t in _targets],
+            "item_count": _item_count,
+            "total_size": _total_size,
+            "canonical_paths": list(_canonical),
+            "operation": str(operation or ""),
+            "permanent_delete": bool(permanent_delete),
+            "undo_available": bool(undo_available),
+            "warning": str(warning or ""),
+            "review_label": str(review_label or ""),
+            "hard_denied": bool(hard_denied),
+            "protected_host": bool(protected_host),
+            "zero_override": bool(zero_override),
+            "denylist_hits": list(_hits),
+            "override_allowed": bool(override_allowed),
+            "entry_count": _entry_count}
     # Central protected-target decision: refuse protected host paths outright
     # before dispatching to a session broker or the legacy interactive hook,
     # so no approval tier (once/session/always) can ever prompt for them.
@@ -2377,6 +2774,43 @@ def request_permission(category: str, action_summary: str, detail: str = "",
             info.get("target_path"), info.get("key"), verb="write")
         if refusal:
             return False, refusal
+    if strict_external:
+        candidates: list[str] = [info.get("target_path"), info.get("key")]
+        candidates.extend(_canonical)
+        for row in _targets:
+            for field_name in ("src", "dst", "path", "from", "to"):
+                value = row.get(field_name)
+                if isinstance(value, (str, Path)) and str(value).strip():
+                    candidates.append(str(value))
+        candidates.extend(_hits)
+        refusal = protected_host_write_refusal(
+            *candidates, verb=str(operation or cat))
+        if refusal or hard_denied or zero_override or _hits:
+            if not refusal:
+                refusal = (
+                    f"ERROR: refusing {operation or cat} of a protected "
+                    "system path. Protected host paths are refused outright "
+                    "and can never be approved, granted, or Always-Allowed.")
+            return False, refusal
+        sess_check = session_ctx.current_session()
+        cfg_check = getattr(sess_check, "cfg", None) \
+            if sess_check is not None else None
+        if is_external_write_unattended(cfg_check):
+            return False, (
+                f"ERROR: refusing external {operation or cat}: this run is "
+                "unattended, so external move/delete is refused (no one can "
+                "approve the one-shot gate).")
+        try:
+            from . import taint as _taint_mod
+            tainted, taint_reason = _taint_mod.quarantine_gate(
+                _CATEGORY_CAPABILITY.get(cat, cat),
+                str(target_path or norm_key or detail or ""))
+        except Exception:
+            tainted, taint_reason = False, ""
+        if tainted:
+            return False, (
+                f"ERROR: external {operation or cat} blocked: {taint_reason} "
+                "(a quarantined turn cannot approve external move/delete).")
     sess = session_ctx.current_session()
     if sess is not None and sess.permission_broker is not None:
         try:
@@ -2592,8 +3026,12 @@ _DENYLIST_DIRS = (
     ("~/.config/gcloud", "Google Cloud credentials"),
     ("~/.config/gh", "GitHub CLI credentials"),
     ("~/.config/pedacito", "Pedacito config"),
+    ("~/.config/pedacito.toml", "Pedacito config"),
+    ("~/.config/git", "Git config"),
     ("~/.config/fish/conf.d", "fish config drop-ins"),
     ("~/.config/autostart", "desktop autostart"),
+    ("/etc", "critical system configuration"),
+    ("/root", "system administrator home"),
     ("/etc/sudoers.d", "sudoers drop-ins"),
     ("/etc/pam.d", "PAM configuration"),
     ("/etc/cron.d", "cron drop-ins"),
@@ -2620,6 +3058,11 @@ _DENYLIST_DIRS = (
 )
 
 _DENYLIST_FILES = (
+    ("~/.gitconfig", "Git config"),
+    ("~/.git-credentials", "Git credentials"),
+    ("~/.netrc", "netrc credentials"),
+    ("~/.npmrc", "npm credentials"),
+    ("~/.pypirc", "PyPI credentials"),
     ("~/.bashrc", "shell startup profile"),
     ("~/.bash_profile", "shell startup profile"),
     ("~/.bash_login", "shell startup profile"),
@@ -2707,6 +3150,36 @@ def is_host_denylisted(path) -> tuple[bool, str]:
         from . import isolation as _isolation
         if _isolation.protected_config_blocked(raw):
             return True, "protected configuration"
+    except Exception:
+        pass
+    # The exact machine-managed policy file(s) are never writable, and the
+    # canonical system managed-policy directory (/etc/pedacito or
+    # %PROGRAMDATA%\pedacito) stays blocked. An env-overridden
+    # PEDACITO_MANAGED_POLICY file is blocked by exact path only -- never its
+    # arbitrary parent directory (tests/other projects may live there).
+    try:
+        from . import team_policy as _team_policy
+        managed_files = {
+            _denylist_normalize(_team_policy.managed_policy_path()),
+            _denylist_normalize(_team_policy.system_managed_policy_path()),
+        }
+        system_path = _team_policy.system_managed_policy_path()
+        # Only the canonical `.../pedacito` system managed-policy directory
+        # stays directory-blocked; a monkeypatched/env override parent is not.
+        system_dir = (
+            _denylist_normalize(system_path.parent)
+            if system_path.parent.name.lower() == "pedacito" else "")
+        raw_key = _denylist_normalize(raw)
+        resolved_raw = _denylist_normalize(
+            Path(os.path.realpath(Path(raw).expanduser())))
+        for candidate_key in (raw_key, resolved_raw):
+            if not candidate_key:
+                continue
+            if any(mp and candidate_key == mp for mp in managed_files):
+                return True, "managed policy"
+            if system_dir and (candidate_key == system_dir
+                               or candidate_key.startswith(system_dir + "/")):
+                return True, "managed policy"
     except Exception:
         pass
     norm_raw = raw.replace("\\", "/").strip()

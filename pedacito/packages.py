@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass, replace
@@ -21,6 +22,9 @@ from urllib.parse import urlparse
 from . import fileio, pkg_manifest, safety, security
 
 LOCK_FILENAME = "packages.lock.json"
+PINS_FILENAME = "packages.pins.json"
+_PIN_FIELDS = ("version", "sha256", "commit")
+_STAGED_SOURCE_COMMITS: dict[str, str] = {}
 STARTER_PACKS_DIRNAME = "starter_packs"
 AGENTS_DIRNAME = "agents"
 WORKFLOWS_DIRNAME = "workflows"
@@ -435,27 +439,77 @@ def _write_lock(packages_root: Path, data: dict) -> None:
 
 
 def _tree_sha256(root: Path) -> str:
+    """Deterministic content hash of a package tree (single walk, one read).
+
+    Each file is opened once and streamed into the digest in chunks while the
+    same bytes feed the secret/UTF-8 check, so large trees are never read
+    twice. Symlink/junction/reparse points and sensitive or secret-bearing
+    files are rejected fail-closed. Paths are processed in sorted POSIX order
+    so the hash is identical across platforms and directory enumeration order.
+    """
+    root = Path(root)
+    rel_paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name == ".git":
+                continue
+            child = base / name
+            rel = child.relative_to(root).as_posix()
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                raise ValueError(
+                    f"package contains a link/reparse point: {rel}")
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        for name in sorted(filenames):
+            if name == ".git":
+                continue
+            child = base / name
+            rel = child.relative_to(root).as_posix()
+            if ".git" in Path(rel).parts:
+                continue
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                raise ValueError(
+                    f"package contains a link/reparse point: {rel}")
+            try:
+                if child.is_file():
+                    rel_paths.append(rel)
+            except OSError:
+                continue
+    rel_paths.sort()
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
-        if path.name == ".git" or ".git" in path.relative_to(root).parts:
-            continue
-        rel = path.relative_to(root).as_posix()
-        if path.is_symlink() or security.is_junction_or_reparse(path):
-            raise ValueError(f"package contains a link/reparse point: {rel}")
-        if not path.is_file():
-            continue
+    for rel in rel_paths:
         if security.is_sensitive_path(rel):
             raise ValueError(f"package contains a sensitive file: {rel}")
+        path = root / rel
         try:
-            payload = path.read_bytes()
-            text = payload.decode("utf-8")
-        except (UnicodeDecodeError, OSError):
+            lstat = path.lstat()
+        except OSError as exc:
+            raise ValueError(f"package file could not be inspected: {rel}: {exc}")
+        if stat.S_ISLNK(lstat.st_mode) \
+                or security.is_junction_or_reparse(path):
+            raise ValueError(f"package contains a link/reparse point: {rel}")
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\x00")
+        collected = bytearray()
+        try:
+            with path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    collected.extend(chunk)
+        except OSError as exc:
+            raise ValueError(f"package file could not be read: {rel}: {exc}")
+        try:
+            text = bytes(collected).decode("utf-8")
+        except UnicodeDecodeError:
             text = ""
         if text and security.scan_text_for_secrets(text, rel):
             raise ValueError(f"package contains a credential-like secret: {rel}")
-        digest.update(rel.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(path.read_bytes())
         digest.update(b"\x00")
     return digest.hexdigest()
 
@@ -505,6 +559,16 @@ def _stage_source(source: str, staging: Path) -> tuple[Path, str]:
             raise ValueError(f"git clone failed with exit code {result.returncode}")
         git_dir = staging / ".git"
         if git_dir.exists():
+            try:
+                head = subprocess.run(
+                    [_git_executable(), "rev-parse", "HEAD"], cwd=str(staging),
+                    shell=False, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=30)
+                if head.returncode == 0 and (head.stdout or "").strip():
+                    _STAGED_SOURCE_COMMITS[str(staging.resolve())] = \
+                        (head.stdout or "").strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
             _remove_tree(git_dir)
         return staging, _safe_source(source)
 
@@ -526,12 +590,23 @@ def _stage_source(source: str, staging: Path) -> tuple[Path, str]:
 
 def install_package(
     source, *, scope="user", root=None, trust=False, dry_run=False,
-    source_label=None,
+    source_label=None, pin=None, expected_pin=None, pins=None,
+    pin_manifest=None, version=None, sha256=None, commit=None,
+    expected_version=None, expected_sha256=None, expected_commit=None,
 ) -> InstalledPackage:
     """Validate and install a local directory or Git URL; package code is inert.
 
     `source_label` replaces the recorded source (the registry installer passes
     `registry:<origin>` so the lockfile never shows its temporary staging path).
+
+    Pinning (backward-compatible, offline/inert): `pin` / `expected_pin` may be
+    a dict with any of `version`, `sha256` (64-hex tree digest) and `commit`
+    (Git hex commit); `pins` may be a dict manifest (`{name: pin}` or
+    `{"packages": {name: pin}}` or a single pin dict) or a JSON manifest path;
+    `version`/`sha256`/`commit` are explicit expected fields. Any mismatch is
+    refused with ValueError (fail-closed) before anything is installed, and a
+    successful pinned install records `pinned`/`pin` (plus `commit` when
+    known) on the schema-v1 lock entry. Unpinned installs are unchanged.
     """
     source_text = str(source)
     packages_root = _packages_root(scope, root)
@@ -553,6 +628,43 @@ def install_package(
         if not _NAME_RE.fullmatch(manifest.name):
             raise ValueError(f"invalid package name: {manifest.name}")
         digest = _tree_sha256(package_dir)
+        actual_commit = _STAGED_SOURCE_COMMITS.pop(
+            str(staged.resolve()), "")
+        expected = _merge_expected_pin(
+            manifest.name, pin=pin, expected_pin=expected_pin,
+            pins=pin_manifest if pin_manifest is not None else pins,
+            version=version, sha256=sha256, commit=commit,
+            expected_version=expected_version,
+            expected_sha256=expected_sha256,
+            expected_commit=expected_commit)
+        if expected:
+            mismatch: list[str] = []
+            if expected.get("version") \
+                    and str(manifest.version) != expected["version"]:
+                mismatch.append(
+                    f"version mismatch (got {manifest.version!r}, pinned "
+                    f"{expected['version']!r})")
+            if expected.get("sha256") \
+                    and digest != expected["sha256"].lower():
+                mismatch.append(
+                    f"sha256 mismatch (got {digest}, pinned "
+                    f"{expected['sha256']})")
+            if expected.get("commit"):
+                if not actual_commit:
+                    mismatch.append(
+                        "commit pin cannot be verified for this source "
+                        f"(pinned {expected['commit']!r})")
+                elif not actual_commit.lower().startswith(
+                        expected["commit"].lower()) \
+                        and not expected["commit"].lower().startswith(
+                            actual_commit.lower()):
+                    mismatch.append(
+                        f"commit mismatch (got {actual_commit}, pinned "
+                        f"{expected['commit']!r})")
+            if mismatch:
+                raise ValueError(
+                    f"package pin mismatch for {manifest.name}: "
+                    + "; ".join(mismatch))
         target = packages_root / manifest.name
         if target.exists():
             raise ValueError(f"package is already installed: {manifest.name}")
@@ -573,12 +685,12 @@ def install_package(
                     prefix=".pdc-stage-", dir=packages_root) as install_tmp:
                 install_stage = Path(install_tmp) / "package"
                 shutil.copytree(package_dir, install_stage)
-                os.replace(install_stage, target)
+                fileio._os_replace(install_stage, target)
             if trust:
                 pkg_manifest.trust_manifest(target)
                 installed_trusted = pkg_manifest.is_manifest_trusted(target)
             lock = _read_lock(packages_root)
-            lock["packages"][manifest.name] = {
+            entry = {
                 "version": manifest.version,
                 "kind": manifest.kind,
                 "path": target.relative_to(packages_root).as_posix(),
@@ -587,6 +699,12 @@ def install_package(
                 "trusted": installed_trusted,
                 "capabilities": list(manifest.capabilities),
             }
+            if expected:
+                entry["pinned"] = True
+                entry["pin"] = dict(expected)
+                if actual_commit:
+                    entry["commit"] = actual_commit
+            lock["packages"][manifest.name] = entry
             _write_lock(packages_root, lock)
         except Exception:
             pkg_manifest.untrust_manifest(target)
@@ -599,14 +717,274 @@ def install_package(
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove package data, retrying read-only files on Windows."""
+    """Remove package data robustly, clearing read-only bits on Windows.
+
+    Uses `onexc` on Python 3.12+ and falls back to `onerror` on older
+    versions; a read-only file/directory gets a writable mode before the
+    removal callback retries. Missing paths are a harmless no-op.
+    """
+    path = Path(path)
+    if not path.exists() and not path.is_symlink():
+        return
+
     def repair_and_retry(function, filename, _exc):
         try:
             os.chmod(filename, 0o700)
             function(filename)
         except OSError:
             pass
-    shutil.rmtree(path, onerror=repair_and_retry)
+
+    try:
+        shutil.rmtree(path, onexc=repair_and_retry)
+    except TypeError:
+        shutil.rmtree(path, onerror=repair_and_retry)
+
+
+def _normalize_pin(pin, *, require_any: bool = False) -> dict:
+    if not isinstance(pin, dict):
+        raise ValueError("package pin must be an object with version/sha256/"
+                         "commit fields")
+    out: dict[str, str] = {}
+    for key in _PIN_FIELDS:
+        raw = pin.get(key)
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        if key == "sha256":
+            text = text.lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", text):
+                raise ValueError(
+                    "pinned sha256 must be a 64-character hex digest")
+        elif key == "commit":
+            if not re.fullmatch(r"[0-9a-fA-F]{4,64}", text):
+                raise ValueError("pinned commit must be a hex commit id")
+        elif any(ch in text for ch in ("\x00", "\n", "\r")):
+            raise ValueError("pinned version contains control characters")
+        out[key] = text
+    if require_any and not out:
+        raise ValueError(
+            "a package pin needs at least one of version, sha256 or commit")
+    return out
+
+
+def _load_pins_manifest(pins) -> dict | None:
+    """Load a pins manifest from a dict or a UTF-8 JSON file path."""
+    if pins is None:
+        return None
+    if isinstance(pins, (str, Path)):
+        path = Path(pins).expanduser()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise ValueError(f"invalid pins manifest {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("pins manifest root must be a JSON object")
+        return data
+    if isinstance(pins, dict):
+        return dict(pins)
+    raise ValueError("pins manifest must be a dict or JSON file path")
+
+
+def _pin_for_package(package_name: str, pin_spec) -> dict:
+    """Resolve one package's expected pin from a dict/manifest structure."""
+    if pin_spec is None:
+        return {}
+    manifest = _load_pins_manifest(pin_spec)
+    if not manifest:
+        return {}
+    packages = manifest.get("packages") if isinstance(
+        manifest.get("packages"), dict) else None
+    if packages is not None:
+        entry = packages.get(package_name)
+        return _normalize_pin(entry) if isinstance(entry, dict) else {}
+    entry = manifest.get(package_name)
+    if isinstance(entry, dict):
+        return _normalize_pin(entry)
+    if any(key in manifest for key in _PIN_FIELDS):
+        return _normalize_pin(manifest)
+    # Unknown mapping shape: fail closed if this package is named with a
+    # non-object pin, otherwise there is no pin for it.
+    if package_name in manifest:
+        raise ValueError(f"invalid pin for package {package_name!r}")
+    return {}
+
+
+def _merge_expected_pin(package_name: str, *, pin=None, expected_pin=None,
+                        pins=None, version=None, sha256=None,
+                        commit=None, expected_version=None,
+                        expected_sha256=None, expected_commit=None) -> dict:
+    merged: dict[str, str] = {}
+    for spec in (pin, expected_pin):
+        if spec is None:
+            continue
+        if isinstance(spec, str) and not spec.strip().endswith(".json"):
+            # A bare string passed as pin/expected_pin is a version pin.
+            merged.update(_normalize_pin({"version": spec}))
+            continue
+        resolved = _pin_for_package(package_name, spec)
+        if isinstance(spec, dict) and any(k in spec for k in _PIN_FIELDS):
+            resolved = _normalize_pin(spec)
+        merged.update(resolved)
+    if pins is not None:
+        resolved = _pin_for_package(package_name, pins)
+        if isinstance(pins, dict) and any(k in pins for k in _PIN_FIELDS):
+            resolved = _normalize_pin(pins)
+        merged.update(resolved)
+    explicit = {}
+    for key, value in (("version", version), ("sha256", sha256),
+                       ("commit", commit),
+                       ("version", expected_version),
+                       ("sha256", expected_sha256),
+                       ("commit", expected_commit)):
+        if value is not None and str(value).strip():
+            explicit[key] = value
+    if explicit:
+        merged.update(_normalize_pin(explicit))
+    return _normalize_pin(merged)
+
+
+def pin_package(name, *, scope="user", root=None, version=None,
+                sha256=None, commit=None) -> dict:
+    """Pin an installed package in the lockfile (backward-compatible).
+
+    Stores `pinned=True` and a `pin` object (`version`, `sha256`, `commit`)
+    on the existing schema-v1 lock entry. Any omitted pin field first falls
+    back to the lock entry's recorded value (and current tree digest/version
+    when none is supplied); supplied fields are validated. Later
+    :func:`verify_pinned_packages` refuses drift fail-closed.
+    """
+    packages_root = _packages_root(scope, root)
+    key = str(name or "").strip()
+    if not _NAME_RE.fullmatch(key):
+        raise ValueError("invalid package name")
+    lock = _read_lock(packages_root)
+    entry = lock["packages"].get(key)
+    if not isinstance(entry, dict):
+        raise ValueError(f"package is not installed: {key}")
+    target = security.resolve_safe_path(
+        packages_root, str(entry.get("path") or key))
+    if not target.is_dir():
+        raise ValueError(f"installed package directory is missing: {key}")
+    manifest = pkg_manifest.load_manifest(target)
+    current_digest = _tree_sha256(target)
+    resolved_version = version if version is not None else manifest.version
+    resolved_sha = sha256 if sha256 is not None else current_digest
+    resolved_commit = commit if commit is not None else entry.get("commit")
+    pin = _normalize_pin({
+        "version": resolved_version,
+        "sha256": resolved_sha,
+        **({"commit": resolved_commit} if resolved_commit else {}),
+    }, require_any=True)
+    entry["pinned"] = True
+    entry["pin"] = pin
+    lock["packages"][key] = entry
+    _write_lock(packages_root, lock)
+    return {
+        "ok": True,
+        "name": key,
+        "pinned": True,
+        "pin": dict(pin),
+        "version": pin.get("version", ""),
+        "sha256": pin.get("sha256", ""),
+        "commit": pin.get("commit", ""),
+    }
+
+
+def verify_pinned_packages(root=None, *, scope: str | None = "user") -> dict:
+    """Verify every pinned package in the requested store(s).
+
+    For each lock entry carrying a pin, the installed tree digest, manifest
+    version and recorded commit are compared against the pin. Returns
+    ``{ok, checked, pins, errors, mismatches}``; any drift is fail-closed
+    (never silently ignores a mismatched pin). Unpinned packages are skipped
+    so older lockfiles stay 100% compatible.
+    """
+    records: list[dict] = []
+    errors: list[str] = []
+    checked = 0
+    for store_scope, packages_root in _package_stores(scope, root):
+        lock = _read_lock(packages_root)
+        for name, entry in sorted(lock["packages"].items()):
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                continue
+            raw_pin = entry.get("pin")
+            pinned = bool(entry.get("pinned")) or isinstance(raw_pin, dict)
+            if not pinned:
+                continue
+            checked += 1
+            row_errors: list[str] = []
+            try:
+                pin = _normalize_pin(raw_pin if isinstance(raw_pin, dict)
+                                     else {}, require_any=True)
+            except ValueError as exc:
+                pin = {}
+                row_errors.append(f"{name}: invalid pin: {exc}")
+            target = None
+            try:
+                target = security.resolve_safe_path(
+                    packages_root, str(entry.get("path") or name))
+            except (security.SecurityError, ValueError, OSError) as exc:
+                row_errors.append(f"{name}: unsafe package path: {exc}")
+            manifest_version = ""
+            digest = ""
+            if target is not None:
+                if not target.is_dir():
+                    row_errors.append(
+                        f"{name}: mismatch — installed package is missing")
+                else:
+                    try:
+                        manifest = pkg_manifest.load_manifest(target)
+                        manifest_version = str(manifest.version or "")
+                    except (ValueError, OSError, security.SecurityError) as exc:
+                        row_errors.append(
+                            f"{name}: manifest unreadable ({exc})")
+                    try:
+                        digest = _tree_sha256(target)
+                    except (ValueError, OSError) as exc:
+                        row_errors.append(f"{name}: tree invalid ({exc})")
+            if pin.get("version") and manifest_version \
+                    and manifest_version != pin["version"]:
+                row_errors.append(
+                    f"{name}: version mismatch — installed "
+                    f"{manifest_version!r}, pinned {pin['version']!r}")
+            if pin.get("sha256") and digest \
+                    and digest != pin["sha256"].lower():
+                row_errors.append(
+                    f"{name}: sha256 mismatch — installed {digest}, pinned "
+                    f"{pin['sha256']}")
+            if pin.get("commit"):
+                actual_commit = str(entry.get("commit") or "").strip()
+                if not actual_commit:
+                    row_errors.append(
+                        f"{name}: commit mismatch — no installed commit "
+                        f"recorded to verify pinned {pin['commit']}")
+                elif not actual_commit.lower().startswith(
+                        pin["commit"].lower()) \
+                        and not pin["commit"].lower().startswith(
+                            actual_commit.lower()):
+                    row_errors.append(
+                        f"{name}: commit mismatch — installed {actual_commit}, "
+                        f"pinned {pin['commit']}")
+            ok_row = not row_errors
+            records.append({
+                "name": name,
+                "scope": store_scope,
+                "ok": ok_row,
+                "version": manifest_version,
+                "sha256": digest,
+                "pin": dict(pin),
+                "errors": list(row_errors),
+            })
+            errors.extend(row_errors)
+    return {
+        "ok": not errors,
+        "checked": checked,
+        "pins": records,
+        "errors": errors,
+        "mismatches": list(errors),
+    }
 
 
 def _package_stores(scope: str | None, root) -> list[tuple[str, Path]]:
@@ -972,7 +1350,9 @@ def expand_command(template, arguments, root) -> str:
 __all__ = [
     "AuditReport", "InstalledPackage", "StarterPack", "audit_package",
     "expand_command", "install_package", "list_packages", "list_starter_packs",
-    "package_asset_paths", "reload_packages", "scaffold_package_manifest",
+    "package_asset_paths", "pin_package", "PINS_FILENAME",
+    "reload_packages", "scaffold_package_manifest",
     "starter_pack_agents_dir", "starter_pack_path",
     "starter_pack_workflows_dir", "uninstall_package",
+    "verify_pinned_packages",
 ]

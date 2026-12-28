@@ -802,3 +802,230 @@ def test_gui_static_renders_external_write_diff_and_local_service():
         ".perm-blocked-note",
     ):
         assert cls in app_css, f"app.css missing {cls!r}"
+
+
+# ------------------------------- 6. WP-9906B ext move/delete two-step gate ---
+
+def _ext_broker_info(category: str, targets: list[dict], **extra) -> dict:
+    info = {
+        "category": category,
+        "action_summary": "Brokered external operation",
+        "detail": "external operation outside the project root",
+        "risk_level": "high",
+        "reason": "model requested it",
+        "key": str(targets[0].get("src") or targets[0].get("path") or ""),
+        "setting_key": "",
+        "suggested_pattern": "",
+        "project_root": "",
+        "diff_preview": "",
+        "target_path": "",
+        "always_allow_blocked": True,
+        "always_allow_block_reason": (
+            "One-shot approval is mandatory; external move/delete cannot "
+            "be remembered or allowed always."),
+        "service_ports": (),
+        "service_cli": "",
+        "two_step": True,
+        "one_shot": True,
+        "targets": targets,
+        "item_count": len(targets),
+        "total_size": sum(int(t.get("size") or 0) for t in targets),
+        "canonical_paths": [
+            str(t.get("src") or t.get("path") or "") for t in targets],
+        "operation": "move" if category == "external_move" else "delete",
+        "permanent_delete": category == "external_delete",
+        "undo_available": category == "external_move",
+        "warning": ("Permanent delete \u2014 cannot be undone with /undo"
+                    if category == "external_delete" else ""),
+        "review_label": "",
+        "hard_denied": False,
+        "protected_host": False,
+        "zero_override": False,
+        "denylist_hits": [],
+        "override_allowed": True,
+        "entry_count": len(targets),
+    }
+    info.update(extra)
+    return info
+
+
+def test_gui_forwards_ext_move_delete_payload_and_fails_closed(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "user_state")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    state = gui_core.State("test-gui-ext-broker", load_global_threads=False)
+    state.root = proj
+
+    targets = [{"src": str(tmp_path / "ext" / "a.log"), "dst": "", "size": 2048,
+                "is_dir": False}]
+    info = _ext_broker_info("external_delete", targets)
+
+    # The full two-step payload is forwarded to the browser modal verbatim.
+    res, pending = _run_with_gui_decision(state, info, "allow_once")
+    assert res == (True, "")
+    assert pending["two_step"] is True
+    assert pending["one_shot"] is True
+    assert pending["operation"] == "delete"
+    assert pending["targets"] == targets
+    assert pending["canonical_paths"] == [targets[0]["src"]]
+    assert pending["item_count"] == 1
+    assert pending["total_size"] == 2048
+    assert pending["permanent_delete"] is True
+    assert pending["undo_available"] is False
+    assert pending["warning"] == (
+        "Permanent delete \u2014 cannot be undone with /undo")
+    assert pending["hard_denied"] is False
+
+    # Strictly one-shot: no session/run grant is ever created.
+    assert (security.CAT_EXTERNAL_DELETE, info["key"]) \
+        not in state.session_allow
+    assert (security.CAT_EXTERNAL_DELETE, info["key"]) not in state.run_allow
+    assert not any(
+        str(k).startswith("external_delete")
+        for k, _cat in list(state.session_allow) + list(state.run_allow))
+
+    # Crafted session/always/project decisions fail closed (deny), and no
+    # grant or config knob is ever created for these categories.
+    res2, _ = _run_with_gui_decision(state, info, "allow_session")
+    assert res2[0] is False
+    res3, _ = _run_with_gui_decision(state, info, "allow_always")
+    assert res3[0] is False
+    assert (security.CAT_EXTERNAL_DELETE, info["key"]) \
+        not in state.session_allow
+
+    # A hard-denylisted payload (zero_override marker) refuses even allow_once.
+    hard = _ext_broker_info(
+        "external_delete", targets, zero_override=True,
+        always_allow_block_reason="SSH keys/config")
+    res4, _ = _run_with_gui_decision(state, hard, "allow_once")
+    assert res4[0] is False
+
+
+def test_tui_ext_move_delete_two_step_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "user_state")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    targets = [{"src": str(tmp_path / "ext" / "a.log"), "dst": "",
+                "size": 2048, "is_dir": False},
+               {"src": str(tmp_path / "ext" / "b.log"), "dst": "",
+                "size": 3072, "is_dir": False}]
+
+    # Enter/EOF at step 1 keeps the action blocked; step 2 is never shown.
+    out = io.StringIO()
+    sess = TuiSession(proj, Config(), client=_FakeClient(), headless=True,
+                      stdin=io.StringIO(""), stdout=out)
+    try:
+        allowed, _msg = sess._permission_hook(
+            _ext_broker_info("external_delete", targets))
+        assert allowed is False
+        rendered = out.getvalue()
+        assert "Approve One-Shot Delete" not in rendered
+        assert "Keep Blocked" in rendered
+    finally:
+        sess.close()
+
+    # Explicit review then y: one-shot approval, exact warning, exact paths,
+    # and no cached grant/wildcard of any kind.
+    out = io.StringIO()
+    sess = TuiSession(proj, Config(), client=_FakeClient(), headless=True,
+                      stdin=io.StringIO("r\ny\n"), stdout=out)
+    try:
+        allowed, msg = sess._permission_hook(
+            _ext_broker_info("external_delete", targets))
+        assert allowed is True
+        assert "Allowed once" in msg
+        rendered = re.sub(r"\s+", " ", out.getvalue())
+        assert "Approve One-Shot Delete" in rendered
+        assert "Permanent delete" in rendered
+        assert "a.log" in rendered and "b.log" in rendered
+        assert "5.0 KiB" in rendered or "5120" in rendered
+        assert not sess._session_allows and not sess._run_allows
+        assert not sess._external_write_allows
+    finally:
+        sess.close()
+
+    # Hard-denylisted payload (backend marker): zero override — the [y]
+    # approve option is never offered and the answer is a refusal.
+    out = io.StringIO()
+    sess = TuiSession(proj, Config(), client=_FakeClient(), headless=True,
+                      stdin=io.StringIO("r\ny\n"), stdout=out)
+    try:
+        allowed, msg = sess._permission_hook(_ext_broker_info(
+            "external_delete", targets, hard_denied=True,
+            always_allow_block_reason="SSH keys/config"))
+        assert allowed is False
+        assert msg.startswith("ERROR:") or "refus" in msg.lower() \
+            or msg == security.DENIED_MESSAGE
+        rendered = out.getvalue()
+        assert "Approve One-Shot Delete" not in rendered
+        assert "no override" in rendered
+        assert not sess._session_allows
+    finally:
+        sess.close()
+
+    # External move: one-time approval, src -> dst pairs, /undo hint.
+    move_targets = [{"src": str(tmp_path / "ext" / "a"),
+                     "dst": str(tmp_path / "bkp" / "a"), "size": 4096,
+                     "is_dir": True}]
+    out = io.StringIO()
+    sess = TuiSession(proj, Config(), client=_FakeClient(), headless=True,
+                      stdin=io.StringIO("r\ny\n"), stdout=out)
+    try:
+        allowed, _msg = sess._permission_hook(
+            _ext_broker_info("external_move", move_targets))
+        assert allowed is True
+        rendered = re.sub(r"\s+", " ", out.getvalue())
+        assert "Approve One-Time Move" in rendered
+        assert f"{move_targets[0]['src']} -> {move_targets[0]['dst']}" \
+            in rendered
+        assert "/undo" in rendered
+        assert "Always Allow" not in rendered.replace("cannot be remembered",
+                                                      "")
+        assert not sess._session_allows
+    finally:
+        sess.close()
+
+
+def test_gui_static_ext_move_delete_two_step_assets():
+    perm_js = (
+        ROOT / "pedacito" / "gui" / "static" / "views" / "permission.js"
+    ).read_text(encoding="utf-8")
+    # WP-9906B styles live in the modularized stylesheet (app.css keeps its
+    # <1000 LOC budget from WP-9022a).
+    css = (ROOT / "pedacito" / "gui" / "static" / "styles"
+           / "components.css").read_text(encoding="utf-8")
+
+    for needle in (
+        "external_move: 'External Move'",
+        "external_delete: 'External Delete'",
+        "function showExtBrokerModal(",
+        "gui.perm.ext.keep_blocked",
+        "Keep Blocked",
+        "Review External Move",
+        "Review External Delete",
+        "Approve One-Shot Delete",
+        "Approve One-Time Move",
+        "Permanent delete",
+        "pp.canonical_paths",
+        "pp.targets",
+        "pp.item_count",
+        "pp.total_size",
+        "extBrokerHardDenied",
+    ):
+        assert needle in perm_js, f"views/permission.js missing {needle!r}"
+
+    # The two-step gate never renders persistent approval tiers.
+    broker_slice = perm_js[perm_js.index("function showExtBrokerModal("):
+                           perm_js.index("function showPermissionModal(")]
+    assert "'allow_session'" not in broker_slice
+    assert "'allow_always'" not in broker_slice
+    assert "'allow_project'" not in broker_slice
+
+    for cls in (
+        ".pb-external_move",
+        ".pb-external_delete",
+        ".perm-ext-targets",
+        ".perm-caution",
+    ):
+        assert cls in css, f"styles/components.css missing {cls!r}"

@@ -2157,6 +2157,264 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             local_service_ports=self.active_local_service_ports,
         )
 
+    # --- WP-9906B: two-step brokered external move/delete gate ---------------
+    EXT_BROKER_PATH_CLIP = 40
+
+    @staticmethod
+    def _ext_broker_targets(info: dict) -> list[dict]:
+        """Normalized target rows for the broker preview. Accepts the
+        structured `targets` payload (move: ``{src, dst, size, is_dir}``;
+        delete: ``{path, size, is_dir}``) and falls back to the flat
+        `canonical_paths` list when `targets` is absent."""
+        rows: list[dict] = []
+        raw = info.get("targets")
+        if isinstance(raw, (list, tuple)):
+            for t in raw:
+                if isinstance(t, dict):
+                    src = str(t.get("src") or t.get("path") or t.get("from")
+                              or "")
+                    dst = str(t.get("dst") or t.get("to") or "")
+                    if not src and dst:
+                        src, dst = dst, ""
+                    if src:
+                        rows.append({"src": src, "dst": dst,
+                                     "size": t.get("size"),
+                                     "is_dir": bool(t.get("is_dir"))})
+                elif isinstance(t, str) and t.strip():
+                    rows.append({"src": t.strip(), "dst": "", "size": None,
+                                 "is_dir": False})
+        if not rows:
+            paths = info.get("canonical_paths")
+            if isinstance(paths, (list, tuple)):
+                for p in paths:
+                    text = str(p or "").strip()
+                    if text:
+                        rows.append({"src": text, "dst": "", "size": None,
+                                     "is_dir": False})
+        return rows
+
+    @staticmethod
+    def _ext_broker_hard_denied(info: dict, rows: list[dict]) -> bool:
+        """Hard-denylisted / protected targets get ZERO override. The backend
+        refuses them before prompting and flags the refusal in the payload;
+        one-shot approvals also set `always_allow_blocked`, so a bare flag
+        alone is NOT a hard denial — only an explicit marker (or
+        `override_allowed: False`) is. The host denylist itself is re-checked
+        defensively so a denylisted target can never be approved even if the
+        marker fields are missing from the payload."""
+        for flag in ("hard_denied", "zero_override", "protected_host",
+                     "denylist_hit", "denylisted"):
+            if info.get(flag) is True:
+                return True
+        hits = info.get("denylist_hits")
+        if isinstance(hits, (list, tuple)) and len(hits) > 0:
+            return True
+        if info.get("always_allow_blocked") \
+                and info.get("override_allowed") is False:
+            return True
+        for row in rows:
+            for cand in (str(row.get("src") or ""), str(row.get("dst") or "")):
+                if not cand:
+                    continue
+                try:
+                    path = Path(cand)
+                    if path.is_absolute() and \
+                            security.is_external_always_allow_blocked(
+                                path)[0]:
+                        return True
+                except (OSError, ValueError, RuntimeError):
+                    return True
+        return False
+
+    @staticmethod
+    def _fmt_broker_bytes(n) -> str:
+        """Human-readable byte size (``1.5 MiB``); empty for unusable input."""
+        try:
+            size = float(n)
+        except (TypeError, ValueError):
+            return ""
+        if size < 0:
+            return ""
+        for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+            if size < 1024 or unit == "TiB":
+                if unit == "B":
+                    return f"{int(size)} {unit}"
+                return f"{size:.1f} {unit}"
+            size /= 1024.0
+        return ""
+
+    def _external_broker_permission(self, info: dict, category: str,
+                                    raw_key: str) -> tuple[bool, str]:
+        """Two-step cautionary gate for `external_move` / `external_delete`
+        (WP-9906B).
+
+        Step 1 is a blocked-by-default interstitial: Enter/EOF keep the
+        action blocked; only an explicit review choice reveals the broker
+        preview (Step 2), where approval is strictly one-shot — no session
+        grant, no Always Allow and no wildcard is ever cached. Hard-denylisted
+        or protected targets surface a refusal with ZERO override option."""
+        label = {"external_move": "External Move",
+                 "external_delete": "External Delete"}.get(
+            category, category)
+        label = security.CATEGORY_LABELS.get(category, label)
+        detail = (str(info.get("detail") or "")
+                  or str(info.get("action_summary") or "")).strip()
+        rows = self._ext_broker_targets(info)
+        op = "move" if category == "external_move" else "delete"
+        op_label = label
+        item_count = info.get("item_count")
+        if not isinstance(item_count, int) or isinstance(item_count, bool) \
+                or item_count < 0:
+            item_count = len(rows)
+        size_text = self._fmt_broker_bytes(info.get("total_size"))
+        permanent_delete = bool(info.get("permanent_delete"))
+        undo_available = bool(info.get("undo_available"))
+        warning = str(info.get("warning") or "")
+        hard_denied = self._ext_broker_hard_denied(info, rows)
+        allow_cue = personas_mod.persona_label(
+            self.cfg, "permission_cue", "Allow?", lang=self.lang)
+
+        # Defensive taint quarantine refusal (the backend enforces this too).
+        try:
+            from .. import taint as taint_mod
+            # Map to a capability the current taint table treats as mutating,
+            # so this defensive gate stays effective even if the taint table
+            # has not grown external_move/external_delete entries yet (the
+            # backend enforces the authoritative gate regardless).
+            capability = {"external_move": "write",
+                          "external_delete": "delete"}.get(category) \
+                or security._CATEGORY_CAPABILITY.get(category) \
+                or "external_write"
+            tainted, _ = taint_mod.quarantine_gate(capability,
+                                                   raw_key or detail)
+        except Exception:
+            tainted = False
+        if tainted:
+            self._append("permission: refused under taint quarantine", "warn")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
+        def _fmt_targets() -> list[str]:
+            lines: list[str] = []
+            for row in rows:
+                src = str(row.get("src") or "")
+                dst = str(row.get("dst") or "")
+                if op == "move" and dst:
+                    lines.append(f"{src} -> {dst}")
+                else:
+                    lines.append(src)
+            return lines
+
+        def _banner(opts_text: str) -> str:
+            return self._tt(
+                "tui.perm.banner",
+                "[Permission Required: {category} ({label}) \u2014 "
+                "{detail}] {cue} ({opts}):",
+                category=category, label=label, detail=detail[:160],
+                cue=allow_cue, opts=opts_text)
+
+        def _ask(opts_text: str, choices: tuple) -> str:
+            banner = _banner(opts_text)
+            self._set_banner(banner)
+            self._append(banner, "activity")
+            self._redraw(force=True)
+            ring = getattr(self, "_ring_bell", None)
+            if callable(ring):
+                ring()
+            self._perm_waiting = True
+            try:
+                if self.interactive and not self.screen_reader:
+                    answer = self._await_tui_answer(banner, single=True,
+                                                    choices=choices)
+                else:
+                    answer = self._read_answer_line()
+            finally:
+                self._perm_waiting = False
+            self._set_banner("")
+            text = (answer or "").strip().lower()
+            return text.split()[0] if text else ""
+
+        # --- Step 1: blocked-by-default interstitial -------------------------
+        self._append(self._tt(
+            "tui.ext.blocked_note",
+            "Blocked by default: the model wants to {op} files outside the "
+            "project. Nothing has happened yet.", op=op), "warn")
+        size_part = (self._tt("tui.ext.total_size", "total size {size}",
+                              size=size_text) if size_text else "")
+        self._append(self._tt(
+            "tui.ext.targets_header",
+            "Exact canonical paths ({count}{sep}{size}):",
+            count=self._tt("tui.ext.items", "{count} item(s)",
+                           count=item_count),
+            sep=" \u00B7 " if size_part else "",
+            size=size_part), "activity")
+        lines = _fmt_targets()
+        for line in lines[:self.EXT_BROKER_PATH_CLIP]:
+            self._append(f"  {line}", "activity")
+        if len(lines) > self.EXT_BROKER_PATH_CLIP:
+            self._append(f"  ... ({len(lines) - self.EXT_BROKER_PATH_CLIP}"
+                         " more)", "activity")
+        opts = self._tt(
+            "tui.ext.opts_step1",
+            "[n] Keep Blocked (Enter/EOF = keep blocked) / [r] Review "
+            "{op}...",
+            op=op_label)
+        first = _ask(opts, ("r", "n"))
+        if first not in ("r", "review"):
+            self._append("permission: kept blocked", "warn")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+
+        # --- Step 2: broker preview & one-shot approval ----------------------
+        self._append(self._tt(
+            "tui.ext.preview_head",
+            "Broker preview \u2014 every affected {op} target:", op=op),
+            "warn")
+        for line in lines:
+            self._append(f"  {line}", "diff")
+        if warning:
+            self._append(warning, "warn")
+        elif permanent_delete:
+            self._append(self._tt(
+                "tui.ext.permanent",
+                "Permanent delete \u2014 cannot be undone with /undo"), "warn")
+        if undo_available and not permanent_delete:
+            self._append(self._tt(
+                "tui.ext.undo_note",
+                "/undo can reverse this {op} afterwards.", op=op), "activity")
+        if hard_denied:
+            why_blk = str(info.get("always_allow_block_reason")
+                          or "protected host path")
+            self._append(self._tt(
+                "tui.ext.refusal",
+                "Protected host path ({why}): refusal is final \u2014 no "
+                "override is available.", why=why_blk), "warn")
+            opts = self._tt(
+                "tui.ext.opts_blocked",
+                "[n] Keep Blocked (Enter/EOF = keep blocked)")
+            _ask(opts, ("n",))
+            self._append("permission: denied (protected host path)", "warn")
+            self._dirty = True
+            return False, security.DENIED_MESSAGE
+        if op == "delete":
+            opts = self._tt(
+                "tui.ext.opts_delete",
+                "[y] Approve One-Shot Delete / [n] Keep Blocked (Enter)")
+        else:
+            opts = self._tt(
+                "tui.ext.opts_move",
+                "[y] Approve One-Time Move / [n] Keep Blocked (Enter)")
+        first = _ask(opts, ("y", "n"))
+        if first in ("y", "yes", "once"):
+            # Strictly one-shot: NO grant is cached and no config knob is
+            # flipped — the same request would prompt again from scratch.
+            self._append("permission: allowed once (one-shot)", "receipt")
+            self._dirty = True
+            return True, f"Allowed once ({label})."
+        self._append("permission: kept blocked", "warn")
+        self._dirty = True
+        return False, security.DENIED_MESSAGE
+
     def _permission_hook(self, info: dict) -> tuple[bool, str]:
         # WP-9107: a stale `_perm_cancel` left by a previously cancelled turn
         # must not silently auto-deny a fresh main-thread escalation. Only
@@ -2199,6 +2457,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     return False, security.DENIED_MESSAGE
         except Exception:
             return False, security.DENIED_MESSAGE
+        # WP-9906B: brokered external move/delete use a strictly two-step
+        # cautionary gate with one-shot approval only — no session grants, no
+        # Always Allow, no wildcard caching, ever.
+        if category in ("external_move", "external_delete"):
+            return self._external_broker_permission(info, category, raw_key)
         if category == security.CAT_EXTERNAL_WRITE:
             tainted = False
             try:

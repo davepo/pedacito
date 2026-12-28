@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from . import get, post
 from ._context import *  # noqa: F403
 
@@ -163,6 +165,45 @@ def _git_status(q, body=None):
             }
         return 400, {"ok": False, "detail": str(e)}
 
+@get("/api/git/depth")
+def _git_depth(q, body=None):
+    """WP-9906B: read-only Git depth status for the Git dialog — commit
+    signing (GPG/SSH) configuration, submodules and Git LFS availability.
+    Never mutates anything; each section degrades independently so a repo
+    without submodules/LFS still reports the rest."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    payload: dict = {"ok": True, "root": str(root)}
+    try:
+        signing = gitops.commit_signing_status(root)
+        payload["signing"] = {
+            "enabled": bool(signing.get("enabled")),
+            "available": bool(signing.get("available")),
+            "format": str(signing.get("format") or ""),
+            "key": str(signing.get("key") or signing.get("signing_key") or ""),
+            "reasons": [str(r) for r in (signing.get("reasons") or ())][:4],
+        }
+    except (gitops.GitOpsError, OSError):
+        pass
+    try:
+        subs = gitops.submodule_status(root)
+        payload["submodules"] = subs.get("submodules") or []
+    except (gitops.GitOpsError, OSError):
+        payload["submodules"] = []
+    try:
+        lfs = gitops.lfs_status(root)
+        payload["lfs"] = {
+            "available": bool(lfs.get("available")),
+            "installed": bool(lfs.get("installed")),
+            "version": str(lfs.get("version") or ""),
+            "pointer_files": len(lfs.get("pointer_files") or []),
+            "tracked": list(lfs.get("tracked") or [])[:6],
+        }
+    except (gitops.GitOpsError, OSError):
+        payload["lfs"] = {"available": False, "installed": False}
+    return 200, payload
+
 @post("/api/git/init")
 @post("/api/git/initialize")
 def _git_init(q, body):
@@ -316,12 +357,29 @@ def _git_commit(q, body):
                 client, cfg = _git_draft_client()
                 message = gitops.draft_commit_message(
                     root, client=client, cfg=cfg, stage_all=stage_all)
+            # WP-9906B: forward DCO sign-off and commit-signing selection
+            # (GPG/SSH) when the backend supports them, so a GUI commit can be
+            # signed off/signed without any shell git invocation.
+            extra: dict = {}
+            signing = str(body.get("signing") or "").strip().lower()
+            try:
+                params = inspect.signature(gitops.create_commit).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if params:
+                if "signoff" in params and body.get("signoff"):
+                    extra["signoff"] = True
+                if signing in ("gpg", "ssh"):
+                    if "signing" in params:
+                        extra["signing"] = signing
+                    if "gpg_sign" in params and signing == "gpg":
+                        extra["gpg_sign"] = True
             result = gitops.create_commit(
                 root, message,
                 stage_all=stage_all,
                 allow_secrets=bool(body.get("allow_secrets")),
                 expected_tree=expected_tree,
-                expected_branch=expected_branch)
+                expected_branch=expected_branch, **extra)
             status = _git_status_payload(root, stage_all=stage_all)
             return 200, {**status, **result,
                          "findings": status["findings"],

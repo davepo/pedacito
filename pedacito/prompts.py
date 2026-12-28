@@ -302,6 +302,8 @@ def _compact_tool_help(cfg) -> str:
                  "an oversized payload)",
         "append": "append file content - add to the END of a file",
         "move": "move file to - rename a file",
+        "external_move": "external_move file to - one-shot brokered move outside the project (approved per-action)",
+        "external_delete": "external_delete file - one-shot brokered delete outside the project (approved per-action)",
         "rename": "rename symbol to - rename ONE definition + its references",
         "rename_symbol": "rename_symbol symbol to [file] - deterministic "
                          "multi-file identifier rename (strings/comments "

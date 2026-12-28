@@ -465,20 +465,6 @@ def _is_safe_to_relabel(path: Path) -> bool:
     return True
 
 
-def _entry_is_reparse(entry) -> bool:
-    """True when a scandir entry is a symlink / junction / reparse point."""
-    try:
-        st = entry.stat(follow_symlinks=False)
-    except OSError:
-        return True              # cannot inspect -> skip (fail closed)
-    if bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
-        return True
-    try:
-        return bool(entry.is_symlink())
-    except OSError:
-        return True
-
-
 _SE_FILE_OBJECT = 1
 _LABEL_SECURITY_INFORMATION = 0x00000010
 _SDDL_REVISION_1 = 1
@@ -489,15 +475,40 @@ _SDDL_REVISION_1 = 1
 _LABELED_CACHE: dict[tuple, str] = {}
 _LABELED_LOCK = threading.Lock()
 _SACL_CACHE: dict[str, tuple[ctypes.c_void_p, ctypes.c_void_p]] = {}
+# Thread-local single-pass stat hints: the relabel walker already obtained a
+# scandir stat for each entry, so `_icacls_setintegrity` reuses it instead of
+# calling os.stat again for the cache key.
+_STAT_HINTS = threading.local()
 
 
-def _label_cache_key(target: str) -> tuple:
+def _remember_stat_hint(target: str, st) -> None:
+    if st is None:
+        return
+    hints = getattr(_STAT_HINTS, "by_path", None)
+    if hints is None:
+        hints = {}
+        _STAT_HINTS.by_path = hints
+    if len(hints) > 64:
+        hints.clear()
+    hints[os.path.normcase(str(target))] = st
+
+
+def _pop_stat_hint(target: str):
+    hints = getattr(_STAT_HINTS, "by_path", None)
+    if not hints:
+        return None
+    return hints.pop(os.path.normcase(str(target)), None)
+
+
+def _label_cache_key(target: str, stat_result=None) -> tuple:
     """A cache key that changes when the file's identity changes."""
     key = os.path.normcase(str(target))
-    try:
-        st = os.stat(target)
-    except OSError:
-        return (key, None, None)
+    st = stat_result if stat_result is not None else _pop_stat_hint(target)
+    if st is None:
+        try:
+            st = os.stat(target)
+        except OSError:
+            return (key, None, None)
     identity = getattr(st, "st_ino", 0) or getattr(st, "st_file_index", 0)
     return (key, identity, getattr(st, "st_mtime_ns", 0))
 
@@ -604,6 +615,11 @@ def _label_low_integrity(path: Path, *, guarded=None) -> list[str]:
         return []
     guarded = set(guarded if guarded is not None else GUARDED)
     relabeled: list[str] = []
+    try:
+        root_st = path.lstat()
+    except OSError:
+        root_st = None
+    _remember_stat_hint(str(path), root_st)
     if _icacls_setintegrity(str(path), "L"):
         relabeled.append(str(path))
     budget = _MAX_RELABEL_ENTRIES
@@ -611,32 +627,47 @@ def _label_low_integrity(path: Path, *, guarded=None) -> list[str]:
     while stack and budget > 0:
         d = stack.pop()
         try:
-            entries = list(os.scandir(d))
+            scandir_iter = os.scandir(d)
         except OSError:
             continue
-        for entry in entries:
-            budget -= 1
-            if budget <= 0:
-                break
-            if entry.name in guarded:
-                # Keep `.git`, `.pedacito`, `.pedacito.toml`, ... Medium so a
-                # Low-Integrity child cannot rewrite hooks/policy/config.
-                if not _entry_is_reparse(entry):
-                    _icacls_setintegrity(entry.path, "M")
-                continue
-            if _entry_is_reparse(entry):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if _stat.S_ISDIR(st.st_mode):
-                if _icacls_setintegrity(entry.path, "L"):
-                    relabeled.append(str(entry.path))
-                stack.append(Path(entry.path))
-            elif _stat.S_ISREG(st.st_mode):
-                if _icacls_setintegrity(entry.path, "L"):
-                    relabeled.append(str(entry.path))
+        try:
+            iterator = iter(scandir_iter)
+            for entry in iterator:
+                budget -= 1
+                if budget <= 0:
+                    break
+                # One lstat per entry, reused for reparse detection, mode and
+                # the cache key (no redundant os.stat / entry.is_symlink()).
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                is_reparse = bool(
+                    getattr(st, "st_file_attributes", 0)
+                    & FILE_ATTRIBUTE_REPARSE_POINT) \
+                    or _stat.S_ISLNK(st.st_mode)
+                if entry.name in guarded:
+                    # Keep `.git`, `.pedacito`, `.pedacito.toml`, ... Medium so
+                    # a Low-Integrity child cannot rewrite hooks/policy/config.
+                    if not is_reparse:
+                        _remember_stat_hint(entry.path, st)
+                        _icacls_setintegrity(entry.path, "M")
+                    continue
+                if is_reparse:
+                    continue
+                if _stat.S_ISDIR(st.st_mode):
+                    _remember_stat_hint(entry.path, st)
+                    if _icacls_setintegrity(entry.path, "L"):
+                        relabeled.append(str(entry.path))
+                    stack.append(Path(entry.path))
+                elif _stat.S_ISREG(st.st_mode):
+                    _remember_stat_hint(entry.path, st)
+                    if _icacls_setintegrity(entry.path, "L"):
+                        relabeled.append(str(entry.path))
+        finally:
+            close = getattr(scandir_iter, "close", None)
+            if callable(close):
+                close()
     return relabeled
 
 
@@ -665,26 +696,43 @@ def _restore_medium_integrity(path: Path) -> None:
     would silently leak Low-Integrity labels."""
     if not _is_safe_to_relabel(path):
         return
+    try:
+        root_st = path.lstat()
+    except OSError:
+        root_st = None
+    _remember_stat_hint(str(path), root_st)
     _icacls_setintegrity(str(path), "M")
     stack = [path]
     while stack:
         d = stack.pop()
         try:
-            entries = list(os.scandir(d))
+            scandir_iter = os.scandir(d)
         except OSError:
             continue
-        for entry in entries:
-            if _entry_is_reparse(entry):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if _stat.S_ISDIR(st.st_mode):
-                _icacls_setintegrity(entry.path, "M")
-                stack.append(Path(entry.path))
-            elif _stat.S_ISREG(st.st_mode):
-                _icacls_setintegrity(entry.path, "M")
+        try:
+            iterator = iter(scandir_iter)
+            for entry in iterator:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                is_reparse = bool(
+                    getattr(st, "st_file_attributes", 0)
+                    & FILE_ATTRIBUTE_REPARSE_POINT) \
+                    or _stat.S_ISLNK(st.st_mode)
+                if is_reparse:
+                    continue
+                if _stat.S_ISDIR(st.st_mode):
+                    _remember_stat_hint(entry.path, st)
+                    _icacls_setintegrity(entry.path, "M")
+                    stack.append(Path(entry.path))
+                elif _stat.S_ISREG(st.st_mode):
+                    _remember_stat_hint(entry.path, st)
+                    _icacls_setintegrity(entry.path, "M")
+        finally:
+            close = getattr(scandir_iter, "close", None)
+            if callable(close):
+                close()
 
 
 def _restore_medium_integrity_paths(paths) -> None:

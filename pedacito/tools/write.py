@@ -387,6 +387,8 @@ _TAINT_CATEGORY = {
     "network": security.CAT_WEB_ACCESS,
     "sensitive_write": security.CAT_SENSITIVE_FILE,
     "external_write": security.CAT_EXTERNAL_WRITE,
+    "external_move": security.CAT_EXTERNAL_MOVE,
+    "external_delete": security.CAT_EXTERNAL_DELETE,
     "local_service": security.CAT_LOCAL_SERVICE,
 }
 
@@ -401,7 +403,8 @@ def _policy_denied(cfg, capability: str, target: str, root=None) -> str:
         # FAIL CLOSED: a policy evaluation error is a denial, never "".
         return (f"ERROR: denied by policy: policy evaluation error: {exc}")
     if d is not None and d.decision == "deny":
-        if capability in ("write", "delete"):
+        if capability in ("write", "delete", "external_move",
+                          "external_delete"):
             _note_refusal(cfg, target)
         return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
     if d is not None and d.decision == "ask" \
@@ -939,6 +942,635 @@ def apply_external_edit(index, cfg, file: str, text: str, *,
                                verb="write", dry_run=dry_run)
 
 
+# --- brokered external move/delete (CAT_EXTERNAL_MOVE/DELETE, WP-9906B) -------
+
+_EXTERNAL_LINK_SYSTEM_ALIASES = frozenset({"tmp", "var", "etc", "private"})
+
+
+def _external_session_id() -> str:
+    try:
+        from .. import session_ctx as _session_ctx
+        sess = _session_ctx.current_session()
+        if sess is not None:
+            return str(getattr(sess, "session_id", "") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _external_path_link_refusal(raw: str, root: Path, verb: str) -> str:
+    """Refuse when any component of the requested raw path (target or a
+    parent directory) is a symlink / Windows junction / reparse point.
+
+    The raw spelling is inspected lexically (without following links) so a
+    symlinked parent cannot smuggle a path into or out of a protected location.
+    Well-known depth-1 system aliases (`/tmp`, `/var`, `/etc`, `/private` on
+    macOS) are skipped because they are OS-managed; every deeper component is
+    checked. The final resolved target is also checked by callers.
+    """
+    text = str(raw or "").strip().strip("`\"'")
+    if not text:
+        return f"ERROR: refusing to {verb}: empty path."
+    try:
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            p = Path(root) / p
+        p_abs = Path(os.path.abspath(str(p)))
+    except (OSError, ValueError, TypeError) as exc:
+        return f"ERROR: refusing to {verb}: path could not be inspected: {exc}"
+    parts = p_abs.parts
+    start = 1 if p_abs.anchor else 0
+    cur = Path(p_abs.anchor) if p_abs.anchor else Path("")
+    for idx, part in enumerate(parts[start:], 1):
+        cur = cur / part
+        try:
+            is_link = cur.is_symlink() or security.is_junction_or_reparse(cur)
+        except OSError:
+            return (f"ERROR: refusing to {verb}: could not inspect path "
+                    f"component {cur}.")
+        if not is_link:
+            continue
+        if (os.name != "nt" and idx == 1
+                and part.lower() in _EXTERNAL_LINK_SYSTEM_ALIASES):
+            continue
+        kind = "symlink/junction" if cur.is_dir() else "symlink"
+        return (f"ERROR: refusing to {verb}: path contains a {kind} "
+                f"component ({cur}); symlink and junction escapes are refused.")
+    return ""
+
+
+def _external_hash_file(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+    return total, digest.hexdigest()
+
+
+def _external_tree_stats(path: Path) -> dict:
+    """(size, entry_count, sha256, is_dir) for one external target.
+
+    Walks single-pass with ``followlinks=False`` and refuses any symlink /
+    junction / reparse point anywhere in the target tree (never follows it).
+    """
+    if path.is_symlink() or security.is_junction_or_reparse(path):
+        raise ValueError(f"{path} is a symlink/junction")
+    if path.is_file():
+        size, sha = _external_hash_file(path)
+        return {"size": size, "entry_count": 1, "sha256": sha,
+                "is_dir": False}
+    if not path.is_dir():
+        raise ValueError(f"{path} is not a regular file or directory")
+    size = 0
+    entries = 0
+    digest = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True,
+                                               followlinks=False):
+        base = Path(dirpath)
+        rel = base.relative_to(path).as_posix()
+        entries += 1
+        digest.update(b"D" + rel.encode("utf-8", "replace") + b"\x00")
+        for name in list(dirnames):
+            child = base / name
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                raise ValueError(f"{child} is a symlink/junction")
+        for name in sorted(filenames):
+            child = base / name
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                raise ValueError(f"{child} is a symlink/junction")
+            child_rel = child.relative_to(path).as_posix()
+            child_size, child_sha = _external_hash_file(child)
+            size += child_size
+            entries += 1
+            digest.update(b"F" + child_rel.encode("utf-8", "replace")
+                          + b"\x00")
+            digest.update(bytes.fromhex(child_sha))
+        dirnames.sort()
+    return {"size": size, "entry_count": entries,
+            "sha256": digest.hexdigest(), "is_dir": True}
+
+
+def _external_policy_denied(cfg, capability: str, targets, root) -> str:
+    seen: set[str] = set()
+    for target in targets:
+        text = str(target or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        err = _pkg_call("_policy_denied", cfg, capability, text, root=root)
+        if err:
+            return err
+    return ""
+
+
+def _external_rmtree(path: Path) -> None:
+    def _retry(function, filename, _exc):
+        try:
+            os.chmod(filename, 0o700)
+            function(filename)
+        except OSError:
+            raise
+    try:
+        shutil.rmtree(path, onexc=_retry)
+    except TypeError:
+        shutil.rmtree(path, onerror=_retry)
+
+
+def _external_move_result(ok: bool, message: str, **extra) -> dict:
+    result = {"ok": ok, "message": message, "diff": "", "before": "",
+              "after": "", "sha": "", "kind": "external_move"}
+    result.update(extra)
+    return result
+
+
+def _external_delete_result(ok: bool, message: str, **extra) -> dict:
+    result = {"ok": ok, "message": message, "diff": "", "before": "",
+              "after": "", "sha": "", "kind": "external_delete"}
+    result.update(extra)
+    return result
+
+
+def _external_move(index, cfg, file: str, to: str, *,
+                   dry_run: bool = False) -> str:
+    """String wrapper over `_external_move_run` (observation text)."""
+    return _external_move_run(index, cfg, file, to, dry_run=dry_run)["message"]
+
+
+def _external_delete(index, cfg, file: str, *, dry_run: bool = False) -> str:
+    """String wrapper over `_external_delete_run` (observation text)."""
+    return _external_delete_run(index, cfg, file, dry_run=dry_run)["message"]
+
+
+def _external_move_run(index, cfg, file: str, to: str, *,
+                       dry_run: bool = False) -> dict:
+    """Two-step, one-shot Python-brokered external move pipeline.
+
+    Strict order: unified policy check -> `resolve_external_write_path` ->
+    symlink/junction component refusal -> hard host denylist BEFORE any prompt
+    or grant -> source/destination validation -> taint/unattended refusal ->
+    `CAT_EXTERNAL_MOVE` request with complete cautionary metadata -> record
+    move in `external_backups/` (fail closed) -> atomic rename / fallback
+    move -> verify. Never touches the OS shell sandbox and never writes to the
+    project index.
+    """
+    from .. import taint as taint_mod
+    from .. import external_backups
+
+    raw_src = str(file or "").strip().strip("`\"'")
+    raw_dst = str(to or "").strip().strip("`\"'")
+    if not raw_src:
+        return _external_move_result(False, "ERROR: external_move needs `file`.")
+    if not raw_dst:
+        return _external_move_result(False, "ERROR: external_move needs `to`.")
+    root_path = Path(index.root)
+    try:
+        root_resolved = root_path.resolve()
+    except OSError:
+        root_resolved = root_path
+
+    policy_err = _external_policy_denied(
+        cfg, "external_move", (raw_src, raw_dst), index.root)
+    if policy_err:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(False, policy_err)
+
+    try:
+        src, _matched = security.resolve_external_write_path(
+            index.root, raw_src, approved_roots=())
+        dst, _matched = security.resolve_external_write_path(
+            index.root, raw_dst, approved_roots=())
+    except security.SecurityError as exc:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(False, f"ERROR: {exc}")
+
+    policy_err = _external_policy_denied(
+        cfg, "external_move", (str(src), str(dst)), index.root)
+    if policy_err:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(False, policy_err)
+
+    for raw_path in (raw_src, raw_dst):
+        link_err = _external_path_link_refusal(raw_path, root_resolved, "move")
+        if link_err:
+            _note_refusal(cfg, raw_src, raw_dst)
+            return _external_move_result(False, link_err)
+    for candidate in (src, dst):
+        if candidate.is_symlink() or security.is_junction_or_reparse(candidate):
+            _note_refusal(cfg, raw_src, raw_dst)
+            return _external_move_result(
+                False, f"ERROR: refusing to move: {candidate} is a "
+                       "symlink/junction.")
+
+    # Central protected host policy BEFORE any prompt or grant. Both raw and
+    # canonical spellings are judged; denylisted paths have zero override.
+    protected = security.protected_host_write_refusal(
+        src, raw_src, dst, raw_dst, verb="move")
+    if protected:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False, protected, hard_denied=True, protected_host=True,
+            zero_override=True, override_allowed=False,
+            canonical_paths=[str(src), str(dst)])
+    for candidate in (src, dst):
+        blocked, reason = security.protected_host_target(candidate)
+        if blocked:
+            _note_refusal(cfg, raw_src, raw_dst)
+            return _external_move_result(
+                False, security.protected_host_write_refusal(
+                    candidate, verb="move"),
+                hard_denied=True, protected_host=True, zero_override=True,
+                override_allowed=False,
+                canonical_paths=[str(src), str(dst)])
+    # Never move the project root or one of its ancestors out from under the
+    # workspace.
+    for candidate in (src, dst):
+        try:
+            if candidate == root_resolved \
+                    or root_resolved.is_relative_to(candidate):
+                return _external_move_result(
+                    False, "ERROR: refusing to move the project root or its "
+                           "parent directory.")
+        except (OSError, ValueError):
+            pass
+
+    if src == dst:
+        return _external_move_result(
+            False, "ERROR: source and destination are the same path.")
+    if not src.exists():
+        return _external_move_result(
+            False, f"ERROR: {raw_src} is not an existing file or directory.")
+    if dst.exists() or dst.is_symlink():
+        try:
+            same = os.path.samefile(src, dst)
+        except OSError:
+            same = False
+        if same:
+            return _external_move_result(
+                False, "ERROR: source and destination are the same file.")
+        return _external_move_result(
+            False, f"ERROR: destination already exists: {raw_dst}. Choose "
+                   "another path; external moves never overwrite.")
+    if src.is_dir():
+        try:
+            if dst == src or dst.is_relative_to(src):
+                return _external_move_result(
+                    False, "ERROR: cannot move a directory into itself.")
+        except (OSError, ValueError):
+            pass
+    try:
+        stats = _external_tree_stats(src)
+    except (OSError, ValueError) as exc:
+        _note_refusal(cfg, raw_src)
+        return _external_move_result(
+            False, f"ERROR: refusing to move {raw_src}: {exc}")
+    size = int(stats["size"])
+    is_dir = bool(stats["is_dir"])
+    entry_count = int(stats["entry_count"])
+    sha = str(stats["sha256"])
+    targets = [{"src": str(src), "dst": str(dst), "size": size,
+                "is_dir": is_dir}]
+    canonical_paths = [str(src), str(dst)]
+    detail = f"{src} -> {dst} ({size} bytes)"
+    review_label = "Review External Move..."
+    shared = dict(
+        targets=targets, item_count=1, total_size=size,
+        canonical_paths=canonical_paths, operation="move",
+        permanent_delete=False, undo_available=True, warning="",
+        review_label=review_label, two_step=True, one_shot=True,
+        always_allow_blocked=True,
+        always_allow_block_reason=(
+            "One-shot approval is mandatory; external move cannot be "
+            "remembered or allowed always."),
+        entry_count=entry_count, override_allowed=True)
+
+    # Taint quarantine: refuse outright (never prompt or auto-approve).
+    tainted, taint_reason = False, ""
+    try:
+        tainted, taint_reason = taint_mod.quarantine_gate(
+            "external_move", str(src))
+        if not tainted:
+            tainted, taint_reason = taint_mod.quarantine_gate(
+                "external_move", str(dst))
+    except Exception:
+        tainted = False
+    if tainted:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False,
+            f"ERROR: external move blocked: {taint_reason} (a quarantined "
+            "turn cannot approve external move/delete).",
+            **shared)
+
+    if dry_run:
+        return _external_move_result(
+            True, f"would move external path {src} -> {dst} ({size} bytes) "
+                  "(dry run)", **shared)
+
+    if security.is_external_write_unattended(cfg):
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False, ("ERROR: refusing external move: this run is unattended "
+                    "(`/goal`, Campaign, or headless/non-interactive), so "
+                    "moving outside the project root is refused."),
+            **shared)
+    if not security.permission_broker_active():
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False, security.EXTERNAL_MOVE_DENIED_MESSAGE, **shared)
+
+    allowed, msg = security.request_permission(
+        category=security.CAT_EXTERNAL_MOVE,
+        action_summary=f"Move external path `{raw_src}` -> `{raw_dst}`",
+        detail=detail,
+        risk_level="high",
+        reason="moving paths outside the project root requires one-shot approval",
+        key=str(src),
+        project_root=str(index.root),
+        target_path=str(src),
+        **shared)
+    if not allowed:
+        refusal = msg or security.EXTERNAL_MOVE_DENIED_MESSAGE
+        security.record_permission_denial(
+            cfg, action="external_move", target=raw_src, root=index.root,
+            category=security.CAT_EXTERNAL_MOVE, key=str(src),
+            message=refusal)
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(False, refusal, **shared)
+
+    # Record the move BEFORE touching the filesystem (fail closed if undo
+    # bookkeeping cannot be written).
+    try:
+        backup = external_backups.record_external_move(
+            index.root, src, dst, size=size, sha256=sha, is_dir=is_dir,
+            item_count=entry_count, session_id=_external_session_id())
+    except Exception as exc:
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False, f"ERROR: could not record external move for {raw_src}: "
+                   f"{exc}. Nothing was moved.", **shared)
+    backup_id = str((backup or {}).get("backup_id") or "")
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(src, dst)
+        except OSError:
+            shutil.move(str(src), str(dst))
+    except OSError as exc:
+        try:
+            if backup_id:
+                external_backups.discard_external_entry(index.root, backup_id)
+        except Exception:
+            pass
+        _note_refusal(cfg, raw_src, raw_dst)
+        return _external_move_result(
+            False, f"ERROR: could not move {raw_src} -> {raw_dst}: {exc}",
+            **shared)
+    if not dst.exists() or src.exists():
+        try:
+            if backup_id:
+                external_backups.discard_external_entry(index.root, backup_id)
+        except Exception:
+            pass
+        return _external_move_result(
+            False, f"ERROR: external move verification failed for "
+                   f"{raw_src} -> {raw_dst}.", **shared)
+    message = (f"MOVED external path {raw_src} -> {raw_dst} "
+               f"({entry_count} item(s), {size} bytes). [Approved one-shot; "
+               "recorded in external_backups so /undo reverses it.]")
+    return _external_move_result(
+        True, message, backup_id=backup_id, **shared)
+
+
+def _external_delete_run(index, cfg, file: str, *,
+                         dry_run: bool = False) -> dict:
+    """Two-step, one-shot Python-brokered external delete pipeline.
+
+    Supports files and recursive directories with a symlink-safe walk that
+    rejects symlink/junction components anywhere in the target tree. Small
+    deletes (<= `MAX_REVERSIBLE_DELETE_BYTES` and
+    <= `MAX_REVERSIBLE_DELETE_ITEMS`) are copied into `external_backups/`
+    before deletion (backup failure refuses the delete, fail closed) and can
+    be restored by `/undo`; larger recursive deletes are permanent and carry
+    the exact `Permanent delete — cannot be undone with /undo` warning.
+    """
+    from .. import taint as taint_mod
+    from .. import external_backups
+
+    raw = str(file or "").strip().strip("`\"'")
+    if not raw:
+        return _external_delete_result(
+            False, "ERROR: external_delete needs a `file` path.")
+    root_path = Path(index.root)
+    try:
+        root_resolved = root_path.resolve()
+    except OSError:
+        root_resolved = root_path
+
+    policy_err = _external_policy_denied(
+        cfg, "external_delete", (raw,), index.root)
+    if policy_err:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(False, policy_err)
+
+    try:
+        target, _matched = security.resolve_external_write_path(
+            index.root, raw, approved_roots=())
+    except security.SecurityError as exc:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(False, f"ERROR: {exc}")
+
+    policy_err = _external_policy_denied(
+        cfg, "external_delete", (str(target),), index.root)
+    if policy_err:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(False, policy_err)
+
+    link_err = _external_path_link_refusal(raw, root_resolved, "delete")
+    if link_err:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(False, link_err)
+    if target.is_symlink() or security.is_junction_or_reparse(target):
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, f"ERROR: refusing to delete: {target} is a "
+                   "symlink/junction.")
+    try:
+        if target == root_resolved or root_resolved.is_relative_to(target):
+            return _external_delete_result(
+                False, "ERROR: refusing to delete the project root or a "
+                       "parent directory of the workspace.")
+    except (OSError, ValueError):
+        pass
+
+    protected = security.protected_host_write_refusal(
+        target, raw, verb="delete")
+    if protected:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, protected, hard_denied=True, protected_host=True,
+            zero_override=True, override_allowed=False,
+            canonical_paths=[str(target)])
+    blocked, reason = security.protected_host_target(target)
+    if blocked:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, security.protected_host_write_refusal(
+                target, verb="delete"),
+            hard_denied=True, protected_host=True, zero_override=True,
+            override_allowed=False, canonical_paths=[str(target)])
+
+    if not target.exists():
+        return _external_delete_result(
+            False, f"ERROR: {raw} is not an existing file or directory.")
+    try:
+        stats = _external_tree_stats(target)
+    except (OSError, ValueError) as exc:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, f"ERROR: refusing to delete {raw}: {exc}")
+    size = int(stats["size"])
+    is_dir = bool(stats["is_dir"])
+    entry_count = int(stats["entry_count"])
+    sha = str(stats["sha256"])
+    reversible = (
+        size <= external_backups.MAX_REVERSIBLE_DELETE_BYTES
+        and entry_count <= external_backups.MAX_REVERSIBLE_DELETE_ITEMS)
+    permanent = not reversible
+    warning = "" if reversible else external_backups.PERMANENT_DELETE_WARNING
+    targets = [{"path": str(target), "size": size, "is_dir": is_dir}]
+    canonical_paths = [str(target)]
+    detail_lines = [str(target)]
+    if warning:
+        detail_lines.append(warning)
+    detail = "\n".join(detail_lines)
+    review_label = "Review External Delete..."
+    shared = dict(
+        targets=targets, item_count=1, total_size=size,
+        canonical_paths=canonical_paths, operation="delete",
+        permanent_delete=permanent, undo_available=reversible,
+        warning=warning, review_label=review_label, two_step=True,
+        one_shot=True, always_allow_blocked=True,
+        always_allow_block_reason=(
+            "One-shot approval is mandatory; external delete cannot be "
+            "remembered or allowed always."),
+        entry_count=entry_count, override_allowed=True)
+
+    tainted, taint_reason = False, ""
+    try:
+        tainted, taint_reason = taint_mod.quarantine_gate(
+            "external_delete", str(target))
+    except Exception:
+        tainted = False
+    if tainted:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False,
+            f"ERROR: external delete blocked: {taint_reason} (a quarantined "
+            "turn cannot approve external move/delete).",
+            **shared)
+
+    if dry_run:
+        note = (f"would delete external path {target} "
+                f"({entry_count} item(s), {size} bytes) (dry run)")
+        if warning:
+            note += f"\n{warning}"
+        return _external_delete_result(True, note, **shared)
+
+    if security.is_external_write_unattended(cfg):
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, ("ERROR: refusing external delete: this run is unattended "
+                    "(`/goal`, Campaign, or headless/non-interactive), so "
+                    "deleting outside the project root is refused."),
+            **shared)
+    if not security.permission_broker_active():
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, security.EXTERNAL_DELETE_DENIED_MESSAGE, **shared)
+
+    allowed, msg = security.request_permission(
+        category=security.CAT_EXTERNAL_DELETE,
+        action_summary=f"Delete external path `{raw}`",
+        detail=detail,
+        risk_level="high",
+        reason=("deleting paths outside the project root requires one-shot "
+                "approval"),
+        key=str(target),
+        project_root=str(index.root),
+        target_path=str(target),
+        **shared)
+    if not allowed:
+        refusal = msg or security.EXTERNAL_DELETE_DENIED_MESSAGE
+        security.record_permission_denial(
+            cfg, action="external_delete", target=raw, root=index.root,
+            category=security.CAT_EXTERNAL_DELETE, key=str(target),
+            message=refusal)
+        _note_refusal(cfg, raw)
+        return _external_delete_result(False, refusal, **shared)
+
+    # Record (and for small targets, copy into the reversible backup/trash)
+    # BEFORE deleting. Any backup failure refuses the delete (fail closed).
+    try:
+        backup = external_backups.record_external_delete(
+            index.root, target, size=size, sha256=sha, is_dir=is_dir,
+            item_count=entry_count, reversible=reversible,
+            session_id=_external_session_id())
+    except Exception as exc:
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, f"ERROR: could not create delete backup for {raw}: {exc}. "
+                   "The path was not deleted.", **shared)
+    backup_id = str((backup or {}).get("backup_id") or "")
+    try:
+        if is_dir:
+            _external_rmtree(target)
+        else:
+            target.unlink()
+    except OSError as exc:
+        try:
+            if backup_id:
+                external_backups.discard_external_entry(index.root, backup_id)
+        except Exception:
+            pass
+        _note_refusal(cfg, raw)
+        return _external_delete_result(
+            False, f"ERROR: could not delete {raw}: {exc}", **shared)
+    if target.exists() or target.is_symlink():
+        return _external_delete_result(
+            False, f"ERROR: external delete verification failed for {raw}: "
+                   "the path still exists.", **shared)
+    if reversible:
+        message = (f"DELETED external path {raw} ({entry_count} item(s), "
+                   f"{size} bytes). [Backed up in external_backups; use "
+                   "`pedacito undo` or /undo to restore it.]")
+    else:
+        message = (f"DELETED external path {raw} ({entry_count} item(s), "
+                   f"{size} bytes). {external_backups.PERMANENT_DELETE_WARNING}")
+    return _external_delete_result(
+        True, message, backup_id=backup_id, **shared)
+
+
+def tool_external_move(index, cfg, file: str, to: str, *,
+                       dry_run: bool = False) -> str:
+    """`external_move` action: move one external file/directory after the
+    two-step one-shot broker gate. Args: `file` (source) and `to`/pattern
+    (destination). Returns the observation message."""
+    return _external_move(index, cfg, file, to, dry_run=dry_run)
+
+
+def tool_external_delete(index, cfg, file: str, *,
+                         dry_run: bool = False) -> str:
+    """`external_delete` action: delete one external file/directory after the
+    two-step one-shot broker gate. Args: `file` (exact target path). Returns
+    the observation message."""
+    return _external_delete(index, cfg, file, dry_run=dry_run)
+
+
 def tool_write(index, cfg, file: str, content: str,
                append: bool = False, chunked: bool = False) -> str:
     """Replace a whole file with `content` (or append it when `append` is
@@ -1145,6 +1777,22 @@ def tool_move(index, cfg, file: str, to: str) -> str:
         return "ERROR: move needs `file` (the old path)."
     if not dst_name:
         return "ERROR: move needs `to` (the new path)."
+    # An explicit external absolute/`..` path that escapes the project root is
+    # routed to the two-step Python-brokered CAT_EXTERNAL_MOVE pipeline; an
+    # absolute path that stays INSIDE the root keeps the normal in-root flow.
+    if _is_external_write_candidate(src_name) \
+            or _is_external_write_candidate(dst_name):
+        escaped = False
+        for candidate in (src_name, dst_name):
+            if not _is_external_write_candidate(candidate):
+                continue
+            try:
+                security.resolve_safe_path(index.root, candidate)
+            except security.SecurityError:
+                escaped = True
+                break
+        if escaped:
+            return _external_move(index, cfg, src_name, dst_name)
     src_rel = index.resolve_file(src_name) or _root_rel(index, src_name)
     dst_rel = _root_rel(index, dst_name)
     if src_rel is None or dst_rel is None:
@@ -1270,6 +1918,14 @@ def tool_delete(index, cfg, file: str) -> str:
     name = _as_text(file).strip()
     if not name:
         return "ERROR: delete needs a `file` path."
+    # An explicit external absolute/`..` escaping path routes to the two-step
+    # Python-brokered CAT_EXTERNAL_DELETE pipeline; an absolute path inside
+    # the root keeps the normal in-root (file-only) flow.
+    if _is_external_write_candidate(name):
+        try:
+            security.resolve_safe_path(index.root, name)
+        except security.SecurityError:
+            return _external_delete(index, cfg, name)
     rel = index.resolve_file(name) or _root_rel(index, name)
     if rel is None:
         return f"ERROR: refusing to delete outside the project root: {file}"

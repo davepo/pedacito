@@ -534,6 +534,11 @@ COMMAND_SPECS = [
         arg(("--allow-secrets",), dest="allow_secrets", action="store_true",
             help="commit even when the staged diff matches a "
                  "secret pattern (explicit override)"),
+        arg(("--signoff", "-s"), dest="signoff", action="store_true",
+            help="add a DCO Signed-off-by trailer (git commit --signoff)"),
+        arg(("--gpg-sign", "--sign"), dest="gpg_sign", nargs="?",
+            const=True, default=None, metavar="KEY",
+            help="sign the commit with GPG or SSH (-S[<key>]); key optional"),
         arg(("--config",), metavar="FILE", help="use this config file as well"),
         arg(("--profile",), metavar="NAME",
             help="apply a [profiles.NAME] block from your config"),

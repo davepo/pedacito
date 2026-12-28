@@ -152,7 +152,8 @@ STEP_SCHEMA = {
             "enum": ["read", "grep", "find", "callers", "context", "outline",
                      "usages", "sessions", "diff", "git", "git_diff",
                      "diagnose", "write", "append",
-                     "move", "delete", "rename", "rename_symbol", "run",
+                     "move", "delete", "external_move", "external_delete",
+                     "rename", "rename_symbol", "run",
                      "run_test",
                      "screenshot", "browser",
                      "todo",
@@ -262,9 +263,9 @@ STEP_SCHEMA = {
                                   "otherwise.",
                    "maxLength": 120},
         "to": {"type": "string",
-               "description": "For move: the new path. For rename or "
-                                "rename_symbol: the new "
-                                "name. Empty otherwise.",
+               "description": "For move/external_move: new path. For "
+                                "rename/rename_symbol: new name. Empty "
+                                "otherwise.",
                "maxLength": 200},
         "command": {"type": "string",
                     "description": "For run/screenshot: executable and "
@@ -372,6 +373,8 @@ WRITE_ACTION = "write"
 APPEND_ACTION = "append"
 MOVE_ACTION = "move"
 DELETE_ACTION = "delete"
+EXTERNAL_MOVE_ACTION = "external_move"
+EXTERNAL_DELETE_ACTION = "external_delete"
 UNDO_ACTION = "undo"
 RUN_ACTION = "run"
 RUN_TEST_ACTION = "run_test"
@@ -391,7 +394,9 @@ GENERATE_IMAGE_ACTION = "generate_image"
 API_ACTION = "api"
 CODEMOD_ACTION = "codemod"
 WRITE_ACTIONS = (WRITE_ACTION, APPEND_ACTION)
-MUTATING_ACTIONS = WRITE_ACTIONS + (MOVE_ACTION, DELETE_ACTION, UNDO_ACTION)
+MUTATING_ACTIONS = WRITE_ACTIONS + (
+    MOVE_ACTION, DELETE_ACTION, EXTERNAL_MOVE_ACTION,
+    EXTERNAL_DELETE_ACTION, UNDO_ACTION)
 
 # Binary asset extensions a text `write`/`append` can never legitimately
 # produce (WP-8103): a model writing "placeholder text" into a .png/.wasm/.pdf
@@ -751,11 +756,11 @@ def reasoning_first(cfg) -> bool:
 _FIELD_ACTION_FRAGMENTS = {
     "file": [
         (("read",), "For read."),
-        (("write", "append", "move", "delete", "undo"),
-         "For write/append/move/delete/undo."),
+        (("write", "append", "move", "delete", "undo",
+          "external_move", "external_delete"),
+         "For write/append/move/delete/undo/external_move/external_delete."),
         (("rename_symbol",),
-         "For rename_symbol, optionally one file to scope the rename to "
-         "(that file and the files importing it)."),
+         "For rename_symbol, optionally scope to that file and importers."),
         (("outline",), "For outline, a file OR a directory/glob."),
         (("grep",), "For grep, optionally a file, directory, or glob."),
         (("diff",), "For diff, optionally one file."),
@@ -810,8 +815,7 @@ _FIELD_ACTION_FRAGMENTS = {
     ],
     "content": [
         (("write", "append"),
-         "For write/append: file text. A payload over the step budget is "
-         "chunked by the harness; never minify code to fit."),
+         "For write/append: file text; oversized payloads are chunked."),
         (("todo",), "For todo: the full checklist, one '- [ ]'/'- [x]' line "
                     "per step."),
         (("remember",), "For remember: the fact."),
@@ -893,7 +897,8 @@ def build_gather_json_schema(allowed_actions: list[str],
     schema["properties"]["action"]["enum"] = actions
     if drop is None:
         drop = set()
-        if not enabled & {"move", "rename", "rename_symbol"}:
+        if not enabled & {"move", "rename", "rename_symbol",
+                          "external_move"}:
             drop.add("to")
         if not enabled & {"run", "diagnose", "serve", "screenshot",
                           "browser"}:
@@ -1090,7 +1095,8 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     gate(RUN_TEST_ACTION, _run_test_offered(cfg), "not_relevant")
     gate("serve", bool(getattr(cfg, "allow_serve", False)))
     allow_write = bool(getattr(cfg, "allow_write", False)) or broker
-    for action in ("write", "append", "move", "delete"):
+    for action in ("write", "append", "move", "delete",
+                   EXTERNAL_MOVE_ACTION, EXTERNAL_DELETE_ACTION):
         gate(action, allow_write)
     # On tiny/small tiers keep the deterministic AST-gated `rename_symbol`
     # and drop the overlapping legacy `rename` alias.
@@ -1617,7 +1623,8 @@ ACTION_PERMISSION = {
     "run_test": "enable_run_test_in_gather or broker",
     "serve": "allow_serve",
     "write": "allow_write", "append": "allow_write", "move": "allow_write",
-    "delete": "allow_write", "rename": "allow_write",
+    "delete": "allow_write", "external_move": "allow_write",
+    "external_delete": "allow_write", "rename": "allow_write",
     "rename_symbol": "allow_write", "undo": "allow_write",
     "screenshot": "allow_screenshots", "browser": "allow_browser",
     "remember": "use_memory", "skill": "use_skills", "recipe": "use_skills",
@@ -1755,7 +1762,8 @@ _PLAIN_SHORTHAND_VERBS = frozenset({
     "read", "grep", "find", "symbol", "callers", "context", "outline",
     "usages", "sessions", "diff", "git", "git_diff", "diagnose",
     "write", "append",
-    "move", "delete", "undo", "rename", "rename_symbol", "run", "run_test",
+    "move", "delete", "external_move", "external_delete", "undo", "rename",
+    "rename_symbol", "run", "run_test",
     "screenshot", "browser", "todo", "remember", "skill", "task", "fetch",
     "fetch_url", "web_search", "question", "mcp", "mcp_call", "mcp_code",
     "serve",
@@ -1777,6 +1785,7 @@ _PLAIN_SHORTHAND_FIELD = {
     "task": "content", "question": "content",
     "fetch": "pattern", "fetch_url": "url", "web_search": "query",
     "write": "file", "append": "file", "move": "file", "delete": "file",
+    "external_move": "file", "external_delete": "file",
     "undo": "file", "generate_image": "prompt",
 }
 

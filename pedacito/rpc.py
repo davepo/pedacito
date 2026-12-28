@@ -2451,6 +2451,58 @@ class RpcServer:
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        strict_ext = category in (getattr(security, "CAT_EXTERNAL_MOVE",
+                                          "external_move"),
+                                  getattr(security, "CAT_EXTERNAL_DELETE",
+                                          "external_delete"))
+        ext_fields: dict = {}
+        if strict_ext:
+            targets = info.get("targets")
+            targets = [dict(t) for t in targets
+                       if isinstance(t, dict)] \
+                if isinstance(targets, (list, tuple)) else []
+            canonical = info.get("canonical_paths")
+            canonical = [str(p) for p in canonical
+                         if str(p or "").strip()] \
+                if isinstance(canonical, (list, tuple)) else []
+            hits = info.get("denylist_hits")
+            hits = [str(h) for h in hits if str(h or "").strip()] \
+                if isinstance(hits, (list, tuple)) else []
+            try:
+                item_count = int(info.get("item_count") or len(targets))
+            except (TypeError, ValueError):
+                item_count = len(targets)
+            try:
+                total_size = int(info.get("total_size") or 0)
+            except (TypeError, ValueError):
+                total_size = 0
+            ext_fields = {
+                "two_step": True,
+                "one_shot": True,
+                "targets": targets,
+                "item_count": max(0, item_count),
+                "total_size": max(0, total_size),
+                "canonical_paths": canonical,
+                "operation": str(info.get("operation") or (
+                    "move" if "move" in category else "delete")),
+                "permanent_delete": bool(info.get("permanent_delete")),
+                "undo_available": bool(info.get("undo_available", True)),
+                "warning": str(info.get("warning") or ""),
+                "review_label": str(info.get("review_label") or ""),
+                "hard_denied": bool(info.get("hard_denied")),
+                "protected_host": bool(info.get("protected_host")),
+                "zero_override": bool(info.get("zero_override")),
+                "denylist_hits": hits,
+                "override_allowed": bool(info.get("override_allowed", True)),
+            }
+            # One-shot approval is mandatory: no Always Allow / session tier.
+            always_allow_blocked = True
+            if not always_allow_block_reason:
+                always_allow_block_reason = (
+                    "One-shot approval is mandatory; external move/delete "
+                    "cannot be remembered or allowed always.")
+            ext_fields["always_allow_blocked"] = True
+            ext_fields["always_allow_block_reason"] = always_allow_block_reason
         with self._mu:
             cached_timeout = self._perm_timed_out.get(key)
         if cached_timeout is not None:
@@ -2472,7 +2524,11 @@ class RpcServer:
                 cached_timeout.get("message") or security.DENIED_MESSAGE)
         with self._mu:
             granted = self._allowed | self._run_allowed
-            if category == security.CAT_EXTERNAL_WRITE:
+            if strict_ext:
+                # Strictly one-shot: cached run/session grants are never
+                # consulted for external move/delete.
+                pass
+            elif category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
                 if not self._taint_quarantined("external_write", check_target):
                     if (not always_allow_blocked
@@ -2524,6 +2580,7 @@ class RpcServer:
             "timeout_seconds": self._perm_timeout,
             "deadline": wall_deadline,
             "expires_at": wall_deadline,
+            **ext_fields,
         })
         deadline = time.monotonic() + self._perm_timeout
         timed_out = False
@@ -2588,12 +2645,22 @@ class RpcServer:
                 "deadline": wall_deadline, "expires_at": wall_deadline,
                 "timeout_seconds": float(self._perm_timeout),
             })
-        if decision == "allow_once":
+        if strict_ext and decision and decision not in (
+                "allow_once", "allow", "once", "deny"):
+            return False, (
+                f"ERROR: external {ext_fields.get('operation') or category} "
+                "requires one-shot approval; session/project/always grants "
+                "are not permitted.")
+        if decision in ("allow_once", "allow", "once"):
             if category == security.CAT_LOCAL_SERVICE:
                 self._record_local_service_ports(service_ports)
             return True, ""
         if decision in ("allow_run", "allow_session",
                         "allow_always", "always_allow"):
+            if strict_ext:
+                return False, (
+                    "ERROR: external move/delete requires one-shot approval; "
+                    "session/project/always grants are not permitted.")
             # `allow_run` grants are run-scoped and cleared between runs;
             # `allow_session`/`allow_always` persist for the session.
             run_scope = decision == "allow_run"

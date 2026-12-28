@@ -48,21 +48,24 @@ _SANDBOX_MODE_STRICTNESS = {
 # local admin CLI / loopback service, so both are mutating too.
 _MUTATING_CAPABILITIES = (
     "write", "delete", "run", "hook", "mcp", "network", "subagent",
-    "sensitive_write", "external_write", "local_service",
+    "sensitive_write", "external_write", "external_move", "external_delete",
+    "local_service",
 )
 
 # Workspace-mutating capabilities denied outright by `sandbox_mode =
 # "read-only"` (edit/move/codemod funnel into `write`/`delete`). An external
 # write or a local-service reach is refused by the same read-only ceiling.
 _WORKSPACE_MUTATING = ("write", "delete", "sensitive_write",
-                       "external_write", "local_service")
+                       "external_write", "external_move", "external_delete",
+                       "local_service")
 
 # Every capability the engine knows. Anything else is refused outright
 # (`policy:unknown_capability`) -- never silently downgraded to "read".
 _KNOWN_CAPABILITIES = (
     "read", "write", "delete", "run", "hook", "mcp", "network", "subagent",
     "sensitive_write", "sensitive_read",
-    "external_read", "external_write", "local_service",
+    "external_read", "external_write", "external_move", "external_delete",
+    "local_service",
 )
 
 # Subagent roles that are read-only by construction.
@@ -516,6 +519,43 @@ def _path_match(rel: str, pattern: str, root: Path | str | None = None) -> bool:
         basename = nf.rsplit("/", 1)[-1]
         if fnmatch.fnmatchcase(basename, pf):
             return True
+    return False
+
+
+def _external_pattern_match(target: str, pattern: str,
+                            root: Path | str | None = None) -> bool:
+    """Match an external absolute path against a policy path pattern.
+
+    `_path_match` requires a root-relative path, so external targets outside
+    the project root would never match `[paths].deny` / managed deny rules.
+    This matcher compares against the normalized absolute path AND suffix
+    segments / basename globs, preserving the same case-insensitive fnmatch
+    semantics without weakening containment (the capability is already
+    external-broker gated).
+    """
+    raw = str(target or "").strip().strip("`\"'")
+    p = str(pattern or "").strip().replace("\\", "/")
+    if not raw or not p:
+        return False
+    norm = posixpath.normpath(raw.replace("\\", "/"))
+    candidates = [norm.casefold()]
+    rel = _norm_path(raw, root)
+    if rel is not None:
+        candidates.append(rel.casefold())
+    pf = p.lstrip("/").casefold()
+    for cand in candidates:
+        if fnmatch.fnmatchcase(cand, pf) or fnmatch.fnmatchcase(cand, p.casefold()):
+            return True
+        if p.startswith("**/") and fnmatch.fnmatchcase(cand, p[3:].casefold()):
+            return True
+        if "/" not in p:
+            if fnmatch.fnmatchcase(cand.rsplit("/", 1)[-1], pf):
+                return True
+        else:
+            parts = cand.split("/")
+            for i in range(len(parts)):
+                if fnmatch.fnmatchcase("/".join(parts[i:]), pf):
+                    return True
     return False
 
 
@@ -1303,6 +1343,9 @@ class PolicyEngine:
         denied_capabilities = {
             "write": ("allow_write",),
             "delete": ("allow_write",),
+            "external_write": ("allow_write",),
+            "external_move": ("allow_write",),
+            "external_delete": ("allow_write",),
             "sensitive_write": ("allow_write",),
             "run": ("allow_shell",),
             "hook": ("allow_package_hooks",),
@@ -1318,18 +1361,22 @@ class PolicyEngine:
                 f"managed team policy disables {req.capability}", False)
 
         if req.capability in ("write", "delete", "sensitive_write",
-                              "sensitive_read"):
+                              "sensitive_read", "external_write",
+                              "external_move", "external_delete"):
             paths = self._managed_table("paths")
             denied = tuple(paths.get("deny") or ())
             allowed = tuple(paths.get("allow") or ())
+            is_external = req.capability in (
+                "external_write", "external_move", "external_delete")
+            matcher = _external_pattern_match if is_external else _path_match
             for i, pattern in enumerate(denied):
-                if isinstance(pattern, str) and _path_match(
+                if isinstance(pattern, str) and matcher(
                         req.target, pattern, root=self.root):
                     return PolicyDecision(
                         "deny", f"managed_policy:paths.deny[{i}]",
                         "path denied by managed team policy", False)
             if allowed and not any(
-                    isinstance(pattern, str) and _path_match(
+                    isinstance(pattern, str) and matcher(
                         req.target, pattern, root=self.root)
                     for pattern in allowed):
                 return PolicyDecision(
@@ -1599,6 +1646,16 @@ class PolicyEngine:
 
     def _explicit_deny(self, req: PolicyRequest) -> PolicyDecision | None:
         cap = req.capability
+        if cap in ("external_write", "external_move", "external_delete"):
+            # External targets live outside the project root; apply explicit
+            # `[paths].deny` patterns only (never the workspace path_escape
+            # rule, which is the expected shape for this capability).
+            for i, pattern in enumerate(self._paths_deny):
+                if isinstance(pattern, str) and _external_pattern_match(
+                        req.target, pattern, root=self.root):
+                    return PolicyDecision(
+                        "deny", f"policy.toml:paths.deny[{i}]",
+                        f"path denied by policy: {req.target}", False)
         if cap in ("write", "delete"):
             denied, rule = self._paths_denied(req.target)
             if denied:
