@@ -188,16 +188,29 @@ def _shard_index(shard: int, total: int) -> int:
     return shard
 
 
+def _file_shard_weight(rel_path: str, root: Path) -> int:
+    """Deterministic file weight (byte size) for balanced LPT sharding."""
+    candidate = root / rel_path
+    try:
+        if candidate.is_file():
+            return max(1, int(candidate.stat().st_size))
+    except OSError:
+        pass
+    return 1
+
+
 def select_shard(
     test_files: Iterable[str],
     shard: int,
     total: int,
+    root: str | Path = REPO_ROOT,
 ) -> list[str]:
     """Return the normalized test files assigned to one shard.
 
     Non-test paths and the serial-only modules are excluded. The partition is
-    deterministic (sorted), disjoint across shards and exhaustive over all
-    sharded test files.
+    deterministic, disjoint across shards, exhaustive over all sharded test
+    files, and balanced by file size using Longest-Processing-Time (LPT)
+    greedy bin packing so no shard becomes a straggler.
     """
     selected_shard = _shard_index(shard, total)
     total = int(total)
@@ -206,7 +219,20 @@ def select_shard(
         normalize_path(f) for f in test_files
         if normalize_path(f) and normalize_path(f) not in serial
     })
-    return files[selected_shard - 1::total]
+    if total == 1:
+        return files
+    base = Path(root).resolve()
+    weighted = sorted(
+        ((_file_shard_weight(f, base), f) for f in files),
+        key=lambda item: (-item[0], item[1]),
+    )
+    buckets: list[list[str]] = [[] for _ in range(total)]
+    loads = [0] * total
+    for weight, rel in weighted:
+        target = min(range(total), key=lambda idx: (loads[idx], idx))
+        buckets[target].append(rel)
+        loads[target] += weight
+    return sorted(buckets[selected_shard - 1])
 
 
 def serial_only_tests(root: str | Path = REPO_ROOT) -> list[str]:
@@ -1456,19 +1482,26 @@ def _validate_ci_workflow(
         for combo in combos:
             by_os.setdefault(str(combo.get("os")), []).append(combo)
         ubuntu = by_os.get("ubuntu-latest", [])
-        ubuntu_versions = {
-            str(combo.get("python-version")) for combo in ubuntu
-        }
+        ubuntu_by_ver: dict[str, list[dict[str, Any]]] = {}
+        for combo in ubuntu:
+            ubuntu_by_ver.setdefault(str(combo.get("python-version")), []).append(combo)
         expected_versions = {"3.11", "3.12", "3.13", "3.14"}
-        if ubuntu_versions != expected_versions:
+        if set(ubuntu_by_ver) != expected_versions:
             errors.append(
                 "ci.yml: ubuntu python-version matrix must stay "
-                f"{sorted(expected_versions)}, got {sorted(ubuntu_versions)}")
-        for combo in ubuntu:
-            if int(combo.get("total_shards", 0)) != 1 or int(combo.get("shard", -1)) not in (0, 1):
+                f"{sorted(expected_versions)}, got {sorted(ubuntu_by_ver)}")
+        for ver, items in sorted(ubuntu_by_ver.items()):
+            totals = {int(c.get("total_shards", -1)) for c in items}
+            if len(totals) != 1 or next(iter(totals)) < 1:
                 errors.append(
-                    "ci.yml: ubuntu matrix must use shard 0 / total_shards 1")
-                break
+                    f"ci.yml: ubuntu python {ver} must have a single valid total_shards >= 1")
+                continue
+            expected_total = next(iter(totals))
+            shards = sorted(int(c.get("shard", -1)) for c in items)
+            valid_shards = [0] if expected_total == 1 and shards == [0] else list(range(1, expected_total + 1))
+            if shards != valid_shards:
+                errors.append(
+                    f"ci.yml: ubuntu python {ver} shards must be {valid_shards}, got {shards}")
         windows = by_os.get("windows-latest", [])
         windows_shards = sorted(
             int(combo.get("shard", -1)) for combo in windows)
@@ -1487,15 +1520,26 @@ def _validate_ci_workflow(
             (name, combo) for name, items in by_os.items()
             if name.startswith("macos") for combo in items
         ]
-        if len(macos) != 1:
-            errors.append(
-                f"ci.yml: expected exactly one macOS matrix job, got {len(macos)}")
+        if not macos:
+            errors.append("ci.yml: expected at least one macOS matrix job, got 0")
         else:
-            _, combo = macos[0]
-            if int(combo.get("total_shards", -1)) != 1:
-                errors.append("ci.yml: macOS total_shards must be 1")
-            if str(combo.get("python-version")) != "3.12":
-                errors.append("ci.yml: macOS job must run python 3.12")
+            macos_totals = {int(combo.get("total_shards", -1)) for _, combo in macos}
+            if len(macos_totals) != 1 or next(iter(macos_totals)) < 1:
+                errors.append("ci.yml: macOS jobs must share a single valid total_shards >= 1")
+            else:
+                expected_macos_total = next(iter(macos_totals))
+                macos_shards = sorted(int(combo.get("shard", -1)) for _, combo in macos)
+                valid_macos = (
+                    [0] if expected_macos_total == 1 and macos_shards == [0]
+                    else list(range(1, expected_macos_total + 1))
+                )
+                if macos_shards != valid_macos:
+                    errors.append(
+                        f"ci.yml: macOS shards must be {valid_macos}, got {macos_shards}")
+            for _, combo in macos:
+                if str(combo.get("python-version")) != "3.12":
+                    errors.append("ci.yml: macOS jobs must run python 3.12")
+                    break
 
         steps = _job_steps(test_job)
         runs = [_step_run(step) for step in steps]

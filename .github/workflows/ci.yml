@@ -38,21 +38,19 @@ jobs:
 
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-26' && 55 || 25 }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        # Full cross-platform & Python 3.11-3.14 coverage on every branch,
+        # sharded across all three OSes so every job finishes in ~7-8 min:
+        #   - Ubuntu 3.11/3.13/3.14: 2 shards each
+        #   - Ubuntu 3.12, Windows 3.12, macOS 15 (Apple Silicon) 3.12: 3 shards each
         os: [ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
-        # One job per other supported OS keeps the platform branches honest
-        # without tripling the whole Python matrix. Windows unit/E2E tests are
-        # sharded into three parallel jobs; Linux and macOS use shard 0.
-        # macOS uses a single pinned macos-26 job to avoid runner-label
-        # drift while keeping the platform branch honest.
+        python-version: ["3.11", "3.13", "3.14"]
+        shard: [1, 2]
+        total_shards: [2]
         include:
-          - os: ubuntu-latest
-            shard: 0
-            total_shards: 1
           - os: windows-latest
             python-version: "3.12"
             shard: 1
@@ -65,10 +63,30 @@ jobs:
             python-version: "3.12"
             shard: 3
             total_shards: 3
-          - os: macos-26
+          - os: ubuntu-latest
             python-version: "3.12"
-            shard: 0
-            total_shards: 1
+            shard: 1
+            total_shards: 3
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 2
+            total_shards: 3
+          - os: ubuntu-latest
+            python-version: "3.12"
+            shard: 3
+            total_shards: 3
+          - os: macos-15
+            python-version: "3.12"
+            shard: 1
+            total_shards: 3
+          - os: macos-15
+            python-version: "3.12"
+            shard: 2
+            total_shards: 3
+          - os: macos-15
+            python-version: "3.12"
+            shard: 3
+            total_shards: 3
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -88,7 +106,7 @@ jobs:
           "TMP=$scratch" >> $env:GITHUB_ENV
           "TMPDIR=$scratch" >> $env:GITHUB_ENV
       - name: Lint (ruff)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' && matrix.shard == 1
         run: ruff check pedacito/ tests/ scripts/
       - name: Scale and subprocess checks (isolated from parallel workers)
         if: matrix.python-version == '3.12' && matrix.shard <= 1
