@@ -149,23 +149,58 @@ function attentionBadge(state) {
 }
 
 function SessionTabItem({ row, active, onSwitch, onClose }) {
+  ensureOrgState();
   const st = sessionStatusMeta(row.status || row.attention_state);
   const urgentBadge = (row.attention_state === 'waiting_permission' || row.attention_state === 'waiting_review')
     ? attentionBadge(row.attention_state) : null;
+  const sid = row.session_id;
+  const renaming = S.ui.renamingGuiTab === sid;
+  // WP-9902: a double-click (click `detail` >= 2) starts the inline rename and
+  // must never re-trigger the tab switch; a single plain click still switches.
+  const switchOnce = (e) => {
+    if (e && e.detail > 1) return;
+    onSwitch(sid);
+  };
+  const stop = (e) => e.stopPropagation();
   return html`
-    <div class=${'sess-tab' + (active ? ' on' : '')}>
+    <div class=${'sess-tab' + (active ? ' on' : '')} data-session-id=${sid}
+         data-rename-active=${renaming ? 'true' : null}>
+      ${renaming ? html`
+        <input type="text" class="sess-tab-rename-input" data-session-id=${sid}
+               value=${S.ui.guiTabRenameDraft}
+               aria-label=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
+               title=${PDC.t('gui.session.rename_hint', null, 'Enter saves · Escape cancels')}
+               onInput=${(e) => { S.ui.guiTabRenameDraft = e.target.value; emit(); }}
+               onKeyDown=${(e) => {
+                 if (e.key === 'Enter') { e.preventDefault(); saveGuiTabRename(row); }
+                 else if (e.key === 'Escape') { e.preventDefault(); cancelGuiTabRename(); }
+                 stop(e);
+               }}
+               onDblClick=${stop}
+               onBlur=${() => {
+                 const draft = String(S.ui.guiTabRenameDraft || '').trim();
+                 if (draft && draft !== (row.title || sid)) saveGuiTabRename(row);
+                 else cancelGuiTabRename();
+               }} />`
+      : html`
       <button class="sess-tab-main" role="tab" aria-selected=${active ? 'true' : 'false'}
               tabIndex=${active ? 0 : -1}
-              title=${(row.root || row.title) + ' \u2014 ' + st.label}
-              onClick=${() => onSwitch(row.session_id)}>
+              title=${(row.root || row.title) + ' \u2014 ' + st.label + '\n'
+                      + PDC.t('gui.session.rename_dblclick', null, 'Double-click to rename')}
+              onClick=${switchOnce}
+              onDblClick=${() => startGuiTabRename(row)}>
         <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
         ${urgentBadge}
-        <span class="sess-tab-title">${row.title || row.session_id}</span>
+        <span class="sess-tab-title">${row.title || sid}</span>
       </button>
-      ${row.session_id !== GUI_DEFAULT_SESSION ? html`
+      <button class="sess-tab-rename" data-session-id=${sid}
+              title=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
+              aria-label=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
+              onClick=${(e) => { stop(e); startGuiTabRename(row); }}>\u270e</button>
+      ${sid !== GUI_DEFAULT_SESSION ? html`
         <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
                 aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
-                onClick=${() => onClose(row.session_id)}>\u00d7</button>` : null}
+                onClick=${(e) => { stop(e); onClose(sid); }}>\u00d7</button>` : null}`}
     </div>`;
 }
 
@@ -195,6 +230,8 @@ function ensureOrgState() {
   if (!u.sessionFolderOpen) u.sessionFolderOpen = {};
   if (u.renamingSession === undefined) u.renamingSession = '';
   if (u.sessionRenameDraft === undefined) u.sessionRenameDraft = '';
+  if (u.renamingGuiTab === undefined) u.renamingGuiTab = '';
+  if (u.guiTabRenameDraft === undefined) u.guiTabRenameDraft = '';
   if (!u.sessionTagDrafts) u.sessionTagDrafts = {};
   if (u.linkedSessionId === undefined) u.linkedSessionId = '';
   if (u.linkedData === undefined) u.linkedData = null;
@@ -838,9 +875,12 @@ function sessionExport(row, format) {
 
 function startSessionRename(row) {
   ensureOrgState();
+  S.ui.renamingGuiTab = '';
+  S.ui.guiTabRenameDraft = '';
   S.ui.renamingSession = row.session_id;
   S.ui.sessionRenameDraft = row.title || '';
   emit();
+  focusRenameEditor('.sess-rename-input', row.session_id);
 }
 
 function cancelSessionRename() {
@@ -861,6 +901,66 @@ function saveSessionRename(row) {
     cancelSessionRename();
     refreshSessions();
   }, () => PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true));
+}
+
+// ---- WP-9902 Part A: inline rename right on the session tab bar -------------
+// Tab rows are GUI SessionRegistry tabs (`gui-*` ids), a different id space
+// from SessionStore rows, so they persist through their own additive route
+// (`POST /api/sessions/gui-tab/<id>/rename`) instead of the store rename.
+function startGuiTabRename(row) {
+  if (!row || !row.session_id) return;
+  ensureOrgState();
+  S.ui.renamingSession = '';
+  S.ui.sessionRenameDraft = '';
+  S.ui.renamingGuiTab = row.session_id;
+  S.ui.guiTabRenameDraft = row.title || row.session_id || '';
+  emit();
+  focusRenameEditor('.sess-tab-rename-input', row.session_id);
+}
+
+function cancelGuiTabRename() {
+  S.ui.renamingGuiTab = '';
+  S.ui.guiTabRenameDraft = '';
+  emit();
+}
+
+function saveGuiTabRename(row) {
+  const title = String(S.ui.guiTabRenameDraft || '').trim();
+  if (!title || title === row.title) { cancelGuiTabRename(); return; }
+  const sid = encodeURIComponent(row.session_id);
+  PDC.api(`/api/sessions/gui-tab/${sid}/rename`, { title }).then((j) => {
+    if (!j || !j.ok) {
+      PDC.toast((j && j.detail) || PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+      cancelGuiTabRename();
+      return;
+    }
+    S.ui.renamingGuiTab = '';
+    S.ui.guiTabRenameDraft = '';
+    // Server truth (registry State title) — a reload keeps showing it.
+    if (Array.isArray(j.sessions)) S.guiSessions = j.sessions;
+    else {
+      const i = S.guiSessions.findIndex((r) => r.session_id === row.session_id);
+      if (i >= 0) S.guiSessions = S.guiSessions.map((r, k) => (
+        k === i ? { ...r, title } : r));
+    }
+    emit();
+  }, () => {
+    PDC.toast(PDC.t('gui.session.action_error', null, 'Could not update that session.'), true);
+    cancelGuiTabRename();
+  });
+}
+
+function focusRenameEditor(selector, sid) {
+  setTimeout(() => {
+    try {
+      const safe = String(sid || '').replace(/[^A-Za-z0-9_.-]/g, '');
+      const el = document.querySelector(
+        selector + '[data-session-id="' + safe + '"]');
+      if (!el) return;
+      el.focus();
+      el.select();
+    } catch (err) {}
+  }, 0);
 }
 
 function sessionSetFolder(row, folder) {
@@ -1311,8 +1411,14 @@ function renderChildRow(row, depth, childrenByParent) {
          data-session-id=${row.session_id}
          data-nesting-depth=${level}>
       <div class="sess-row-main" role="button" tabIndex="0"
-           title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
-           onClick=${() => sessionOpen(row)}
+           title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')
+                  + '\n' + PDC.t('gui.session.rename_dblclick', null, 'Double-click to rename')}
+           onClick=${(e) => { if (e && e.detail > 1) return; sessionOpen(row); }}
+           onDblClick=${(e) => {
+             if (e && e.target && e.target.closest &&
+                 e.target.closest('button, input, select')) return;
+             startSessionRename(row);
+           }}
            onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
         <div class="sess-row-title">
           <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
@@ -1357,8 +1463,14 @@ function renderSessionRow(row, children, childrenByParent) {
   const rowMain = html`
     <div class="sess-row-main" role="button" tabIndex="0"
          aria-current=${active ? 'true' : null}
-         title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')}
-         onClick=${() => sessionOpen(row)}
+         title=${PDC.t('gui.session.open_title', null, 'Open this session in the chat')
+                + '\n' + PDC.t('gui.session.rename_dblclick', null, 'Double-click to rename')}
+         onClick=${(e) => { if (e && e.detail > 1) return; sessionOpen(row); }}
+         onDblClick=${(e) => {
+           if (e && e.target && e.target.closest &&
+               e.target.closest('button, input, select, .sess-tag-remove')) return;
+           startSessionRename(row);
+         }}
          onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sessionOpen(row); } }}>
       <div class="sess-row-title">
         <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>

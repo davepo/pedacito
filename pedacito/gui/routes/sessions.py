@@ -997,6 +997,31 @@ def _sessions_rename(sid: str, body: dict):
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
+
+def _gui_tab_rename(sid: str, body: dict):
+    """`POST /api/sessions/gui-tab/<id>/rename`: `{"title": "..."}`.
+
+    WP-9902 Part A: inline rename for the horizontal session tab bar. GUI tab
+    ids live in the in-memory GUI SessionRegistry (`gui-*`), a different id
+    space from SessionStore sessions, so they get their own additive route
+    instead of being 404'd by the store rename. The title is kept on the
+    registry State, so `/api/gui/sessions` keeps serving it across page
+    reloads (browser and the PySide6 desktop webview share this route)."""
+    title = str((body or {}).get("title") or "").strip()[:120]
+    if not sid:
+        return 400, {"ok": False, "detail": "A session id is required."}
+    if not title:
+        return 400, {"ok": False, "detail": "A title is required."}
+    if not _agent_sid_ok(sid):
+        return 400, {"ok": False, "detail": "bad session id"}
+    st = REGISTRY.get(sid, create=False)
+    if st is None:
+        return 404, {"ok": False, "detail": f"no such open tab {sid!r}"}
+    st.title = title
+    return 200, {"ok": True, "session_id": sid, "title": title,
+                 "active_session_id": REGISTRY.active_id(),
+                 "sessions": REGISTRY.list_summaries()}
+
 def _sessions_pin(sid: str, body: dict):
     """`POST /api/sessions/<id>/pin`: `{"pinned": true|false}`."""
     from .. import session_store
@@ -1696,6 +1721,11 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_export(parts[2], query)
         return 404, {"ok": False, "detail": "not found"}
     if method == "POST":
+        # WP-9902: inline rename of an open GUI tab (`gui-*` registry id),
+        # mounted under /api/sessions/gui-tab/<id>/rename.
+        if (len(parts) == 5 and parts[2] == "gui-tab"
+                and parts[4] == "rename"):
+            return _gui_tab_rename(parts[3], body or {})
         if len(parts) == 3:
             if parts[2] == "handoff":
                 return _sessions_handoff(

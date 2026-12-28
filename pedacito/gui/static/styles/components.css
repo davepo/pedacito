@@ -520,9 +520,19 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 .attn-waiting_permission { color: var(--warning); }
 .attn-done { color: var(--success); }
 .attn-failed { color: var(--danger); }
-.sess-side { display: flex; flex-direction: column; gap: 6px; max-height: 40vh; padding: 6px 8px 8px; border-top: 1px solid var(--border); }
+.sess-side { display: flex; flex-direction: column; gap: 6px; max-height: 60vh; min-height: 0; padding: 6px 8px 8px; border-top: 1px solid var(--border); }
 .sess-search { width: 100%; }
-.sess-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+/* WP-9902: the sidebar column is capped by max-height, so the list must be
+   allowed to shrink (min-height:0) before its own overflow-y can scroll all
+   20+ seeded sessions; without it the rows simply overflow unscrollably.
+   The list grows into the capped column and its section children keep their
+   intrinsic height (`flex: 0 0 auto`) instead of collapsing to 0px. */
+.sess-list { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.sess-list > * { flex: 0 0 auto; }
+.sess-list::-webkit-scrollbar { width: 10px; }
+.sess-list::-webkit-scrollbar-track { background: transparent; }
+.sess-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 5px; }
+.sess-list::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 .sess-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; }
 .sess-row.archived { opacity: 0.6; }
 .sess-row-main { flex: 1; min-width: 0; }
@@ -531,6 +541,33 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 .sess-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 .sess-pill { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; background: var(--surface-alt); color: var(--muted); white-space: nowrap; }
 .sess-row-actions { display: flex; flex: none; gap: 4px; }
+/* WP-9902: inline rename editor rendered right on the tab (double-click the
+   tab title or the compact ✎ button; Enter saves, Escape cancels, blur is
+   save-when-changed). */
+.sess-tab-rename { flex: none; border: 0; background: transparent; padding: 0 5px;
+  color: var(--muted); font-size: 12px; line-height: 1; cursor: pointer; }
+.sess-tab-rename:hover { color: var(--accent); }
+.sess-tab-rename-input { flex: 1 1 auto; min-width: 6ch; max-width: 14ch; height: 22px;
+  padding: 1px 6px; font-size: 12px; border: 1px solid var(--accent);
+  border-radius: 5px; background: var(--surface); color: var(--text); }
+.sess-rename-input { min-width: 0; }
+/* WP-9902: live running token/USD telemetry strip under the telemetry bar
+   (shared DOM by browser GUI and the PySide6 desktop webview). */
+.live-tele { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px;
+  min-width: 0; padding: 2px 10px; border-top: 1px solid var(--border);
+  background: var(--surface-alt); font-size: 12px; color: var(--muted); }
+.live-tele.final { opacity: .8; }
+.live-tele-flag { flex: none; color: var(--accent); font-weight: 700;
+  letter-spacing: .6px; text-transform: uppercase; }
+.live-tele.final .live-tele-flag { color: var(--muted); }
+.live-tele-item { min-width: 0; white-space: nowrap; }
+.live-tele-headroom { color: var(--warning); }
+.live-tele-turn, .live-usage-turn { color: var(--text); }
+.live-usage-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px;
+  min-width: 0; padding: 2px 10px 3px; border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); }
+.live-usage-chip { min-width: 0; white-space: nowrap; }
+.live-usage-headroom { color: var(--warning); }
 
 /* ------------------------------------------- mobile & narrow viewport (R3-NEW-02, W050) -- */
 @media (max-width: 720px), (max-height: 500px) {

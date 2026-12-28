@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, liveTelemetryOf, liveTokenText, liveCostText, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { scopeKey } from './sessions.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
@@ -1029,6 +1029,36 @@ function SubagentTree({ items, liveAgents }) {
     </div>`;
 }
 
+// WP-9902 Part A: live running token/USD usage inside the running turn card.
+// Shares the defensive reader with the footer strip so both stay in sync and
+// CDP dogfood can assert mid-run updates via the data-live-* hooks.
+function LiveUsageLine() {
+  const lt = liveTelemetryOf();
+  if (!lt.running || !lt.hasData) return null;
+  return html`
+    <div class="live-usage-line" id="liveUsageLine" data-live-usage="1"
+         data-live-running="true"
+         title=${PDC.t('gui.tele.live_title', null, 'Live tokens and USD spend for the running execution')}>
+      <span class="live-usage-chip live-usage-tokens" data-live-tokens=${lt.total}>
+        ${PDC.t('gui.tele.live', null, 'LIVE')} \u00B7 ${liveTokenText(lt)}
+      </span>
+      <span class="live-usage-chip live-usage-cost" data-live-cost=${lt.inclusive.toFixed(4)}>
+        ${liveCostText(lt)}
+      </span>
+      ${lt.hasCap ? html`
+        <span class="live-usage-chip live-usage-headroom"
+              data-live-headroom=${lt.remaining.toFixed(4)}>
+          $${lt.remaining.toFixed(4)} ${PDC.t('gui.tele.live_headroom', null, 'cap left')}</span>` : null}
+      ${(lt.turnIn || lt.turnOut || lt.turnCost) ? html`
+        <span class="live-usage-chip live-usage-turn" data-live-turn="1">
+          ${PDC.t('gui.tele.live_turn', null, 'turn')}
+          ${PDC.fmtTokens(lt.turnIn)} ${PDC.t('gui.tele.live_in', null, 'in')} /
+          ${PDC.fmtTokens(lt.turnOut)} ${PDC.t('gui.tele.live_out', null, 'out')}${lt.turnCost
+            ? ' \u00B7 $' + lt.turnCost.toFixed(4) : ''}
+        </span>` : null}
+    </div>`;
+}
+
 function LiveInlineActivity() {
   const j = job();
   const liveAgents = S.liveAgents || [];
@@ -1059,6 +1089,7 @@ function LiveInlineActivity() {
   return html`
     <div class="msg assistant live-inline-card" id="liveInlineCard" aria-live="off" aria-busy="true">
       <div class="bubble">
+        <${LiveUsageLine} />
         <${ReasoningBlock} text=${rText} ms=${rMs} live=${!!(j && j.stream_phase === 'reasoning')} />
         <${ToolTimelineList} items=${tl} />
         <${SubagentTree} items=${subs} liveAgents=${liveAgents} />

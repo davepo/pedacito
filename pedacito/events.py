@@ -57,9 +57,57 @@ _PATH_PRESERVING_EVENT_KEYS = frozenset({
     "accepted_external_effects",
 })
 
+# WP-9902: local operational event logs (`.pedacito/events/*.jsonl`) scrub
+# secrets but preserve literal workspace/reference paths so local inspection,
+# trace diagnostics and effect audits never see `[REDACTED]` path corruption.
+# Shareable surfaces (debug-report / exports) re-redact BOTH paths and secrets
+# on read via `safety.redact_for_export` / autopsy.redact_debug_text.
+_LOCAL_EVENT_REDACT_PATHS = False
+
+
+def _ensure_event_identity(kind: str, fields: dict[str, Any]) -> dict[str, Any]:
+    """Ensure delegated lifecycle events carry a non-empty ``run_id``.
+
+    Callers may emit a child event outside the GUI run bus (e.g. a parallel
+    scheduler thread); fall back to the current session run/bus id, the parent
+    session id, or the child id so consumers never see an empty run id.
+    """
+    out = dict(fields or {})
+    if str(kind or "") not in (
+            "subagent_start", "subagent_step", "subagent_finished",
+            "subagent_swap", "subagent_conflict", "subagent_evidence",
+            "subagent_patchback", "subagent_failed"):
+        return out
+    if str(out.get("run_id") or "").strip():
+        return out
+    candidate = ""
+    try:
+        sess = session_ctx.current_session()
+        if sess is not None:
+            bus = getattr(sess, "event_bus", None)
+            candidate = str(
+                getattr(bus, "session_id", "")
+                or getattr(sess, "session_id", "")
+                or ""
+            ).strip()
+    except Exception:
+        candidate = ""
+    if not candidate:
+        candidate = str(
+            out.get("parent_session_id")
+            or out.get("child_id")
+            or out.get("session_id")
+            or ""
+        ).strip()
+    if not candidate:
+        candidate = f"run-{os.getpid()}"
+    out["run_id"] = candidate
+    return out
+
 
 def _clean_value(
-    v: Any, *, redact: bool, cap: int, redact_paths: bool = True
+    v: Any, *, redact: bool, cap: int,
+    redact_paths: bool = _LOCAL_EVENT_REDACT_PATHS,
 ) -> Any:
     if isinstance(v, str):
         return (
@@ -118,11 +166,13 @@ class SessionEventBus:
         *,
         cap: int = 4000,
         redact: bool = True,
+        redact_paths: bool = _LOCAL_EVENT_REDACT_PATHS,
     ) -> None:
         self.session_id = str(session_id)
         self._sink = sink
         self._cap = max(1, int(cap))
         self.redact = bool(redact)
+        self.redact_paths = bool(redact_paths)
         self._cond = threading.Condition()
         self._events: deque[EventEnvelope] = deque(maxlen=self._cap)
         self._seq = 0
@@ -138,12 +188,16 @@ class SessionEventBus:
 
     def emit(self, kind: str, _full: bool = False, **fields: Any) -> EventEnvelope:
         cap = 60000 if _full else 4000
+        fields = _ensure_event_identity(str(kind), fields)
         cleaned = {
-            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): _clean_value(
+            (
+                safety.scrub(str(k), redact_paths=self.redact_paths)[:cap]
+                if self.redact else str(k)[:cap]
+            ): _clean_value(
                 v,
                 redact=self.redact,
                 cap=cap,
-                redact_paths=str(k) not in _PATH_PRESERVING_EVENT_KEYS,
+                redact_paths=self.redact_paths,
             )
             for k, v in fields.items()
         }
@@ -238,10 +292,11 @@ class EventLog:
     no-ops, and a write error disables the log rather than the run."""
 
     def __init__(self, root, enabled: bool = True, redact: bool = True,
-                 keep: int = 20):
+                 keep: int = 20, redact_paths: bool = _LOCAL_EVENT_REDACT_PATHS):
         self.root = Path(root)
         self.enabled = bool(enabled)
         self.redact = bool(redact)
+        self.redact_paths = bool(redact_paths)
         self.keep = int(keep or 0)
         self.path: Path | None = None
         self._lock = threading.Lock()
@@ -288,9 +343,13 @@ class EventLog:
         """Write one event directly to listeners/tee/JSONL without re-entering
         a SessionEventBus."""
         cap = 60000 if _full else 600
+        fields = _ensure_event_identity(str(kind), fields)
         cleaned_fields = {
-            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): self._clean(
-                v, cap, redact_paths=str(k) not in _PATH_PRESERVING_EVENT_KEYS
+            (
+                safety.scrub(str(k), redact_paths=self.redact_paths)[:cap]
+                if self.redact else str(k)[:cap]
+            ): self._clean(
+                v, cap, redact_paths=self.redact_paths
             )
             for k, v in fields.items()
         }
@@ -306,6 +365,29 @@ class EventLog:
                 pass
         if not self.enabled:
             return
+        if str(kind) in ("subagent_start", "subagent_finished"):
+            now_t = time.monotonic()
+            try:
+                root_key = str(Path(self.root).resolve())
+            except Exception:
+                root_key = str(self.root)
+            key = (
+                root_key,
+                str(kind),
+                str(fields.get("run_id") or ""),
+                str(fields.get("child_id") or fields.get("session_id") or ""),
+                str(fields.get("parent_session_id") or ""),
+                str(fields.get("attempt_id") or ""),
+            )
+            with _lifecycle_dedup_lock:
+                if len(_lifecycle_dedup) > 512:
+                    for old_key, ts in list(_lifecycle_dedup.items()):
+                        if now_t - ts > 2.5:
+                            _lifecycle_dedup.pop(old_key, None)
+                prev_t = _lifecycle_dedup.get(key)
+                if prev_t is not None and (now_t - prev_t) <= 2.0:
+                    return
+                _lifecycle_dedup[key] = now_t
         try:
             rec: dict[str, Any] = {"t": round(time.time() - self._t0, 3), "kind": kind}
             if session_id:
@@ -390,9 +472,11 @@ class EventLog:
             kind, _full=_full, session_id=eff_sid, seq=eff_seq, **fields
         )
 
-    def _clean(self, v, cap: int = 600, *, redact_paths: bool = True):
+    def _clean(self, v, cap: int = 600, *,
+               redact_paths: bool | None = None):
+        eff = self.redact_paths if redact_paths is None else bool(redact_paths)
         return _clean_value(
-            v, redact=self.redact, cap=cap, redact_paths=redact_paths
+            v, redact=self.redact, cap=cap, redact_paths=eff
         )
 
     def count(self, kind: str) -> int:
@@ -469,6 +553,11 @@ class _SessionEventAdapter:
 _NULL = EventLog(".", enabled=False)
 _registry: dict[str, EventLog] = {}
 _registry_lock = threading.Lock()
+# WP-9902: process-wide lifecycle dedup across EventLog instances that target
+# the same project events file (a custom sink and the registry log share the
+# same `<stamp>-<pid>.jsonl` path).
+_lifecycle_dedup: dict[tuple, float] = {}
+_lifecycle_dedup_lock = threading.Lock()
 # WP-8102: bounded global registry + retry budget for the JSONL writer.
 _REGISTRY_MAX = 256
 _WRITE_RETRIES = 3

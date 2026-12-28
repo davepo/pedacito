@@ -25,7 +25,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, focusThemePill, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, syncModalChrome, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
 
 import { openDiagnostics } from './views/diagnostics.js';
 
@@ -571,6 +571,7 @@ const S = {
            q: '', kind: 'all', seq: 0, liveSeq: 0, reloadTimer: 0, mounted: false,
            collapsed: new Set(), open: new Set() },
   liveAgents: [],
+  liveTelemetry: null,
 };
 S.ui.paletteOpen = false;
 S.ui.slashSuggest = null;
@@ -910,6 +911,9 @@ RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
   on('job', (e) => {
     if (e && e.state === 'start') {
       if (!e.job || !RT.lastEndedJob || e.job !== RT.lastEndedJob.id) RT.lastEndedJob = null;
+      // WP-9902: a fresh run starts from zero — drop the last run's cached
+      // live payload so the strip never mixes old spend into the new run.
+      if (S.liveTelemetry) { S.liveTelemetry = null; }
     }
     if (e && e.state === 'end') {
       RT.lastEndedJob = {
@@ -917,39 +921,16 @@ RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
         terminal_status: e.terminal_status || '',
         error: e.error || '',
       };
+      // WP-9902: the run ended — mark any cached live payload final so the
+      // strip can never keep advertising a stale "running" state.
+      if (S.liveTelemetry && typeof S.liveTelemetry === 'object') {
+        S.liveTelemetry = { ...S.liveTelemetry, running: false };
+      }
       if (e.kind === 'new' && e.project_root) adoptNewProject(e.project_root);
     }
     refreshState();
   });
 };
-
-function resolveTerminalStatus(s, prevJob) {
-  if (!s || typeof s !== 'object') return 'done';
-  const refId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
-  const ended = (!s.job && RT.lastEndedJob && (!RT.lastEndedJob.id || !refId || RT.lastEndedJob.id === refId))
-    ? RT.lastEndedJob : null;
-  const raw = String(
-    s.terminal_status
-    || (ended && ended.terminal_status)
-    || (s.last_turn_failure && s.last_turn_failure.terminal_status)
-    || ''
-  ).trim().toLowerCase();
-  if (raw) {
-    if (raw === 'canceled' || raw === 'stopped') return 'cancelled';
-    if (raw === 'error' || raw === 'budget' || raw === 'budget_exceeded') return 'failed';
-    if (raw === 'failed' || raw === 'cancelled' || raw === 'partial' || raw === 'blocked') return raw;
-    if (raw === 'done' || raw === 'completed' || raw === 'success' || raw === 'ok') {
-      if (!s.error && !s.last_job_error && !(ended && ended.error)
-          && !(prevJob && prevJob.cancelled) && !s.cancelled && s.last_job_done !== false) return 'done';
-    }
-  }
-  if ((prevJob && prevJob.cancelled) || s.cancelled) return 'cancelled';
-  if (s.error || s.last_job_error || (ended && ended.error)) return 'failed';
-  if (s.last_job_done === false) return 'failed';
-  return 'done';
-}
-
-
 
 function _saveScopeState(id) {
   if (!id) return;
@@ -1224,7 +1205,8 @@ function applyStatus(s) {
   const endedAlert = endedTermStatus ? terminalStatusAlert(endedTermStatus) : null;
   if (justEnded) {
     if (endedJobId) RT.handledEndedJobId = endedJobId;
-    if (!s.error && (endedTermStatus === 'failed' || endedTermStatus === 'partial' || endedTermStatus === 'blocked')) {
+    if (!s.error && (endedTermStatus === 'failed' || endedTermStatus === 'partial'
+        || endedTermStatus === 'blocked' || s.last_job_done === false)) {
       PDC.toast(endedAlert.title, true);
     }
   }
@@ -1393,6 +1375,16 @@ function scrollSessionTabs(dir) {
   track.scrollBy({ left: dir * 180, behavior: reduce ? 'auto' : 'smooth' });
 }
 
+// WP-9902 Part A: keyboard tab cycling (ArrowLeft/Right/Home/End via
+// handleTablistKeyDown) must also bring the focused tab into view.
+function sessionBarKeyDown(e) {
+  handleTablistKeyDown(e);
+  const el = document.activeElement;
+  if (el && el.classList && el.classList.contains('sess-tab-main')) {
+    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (err) {}
+  }
+}
+
 function SessionTabBar() {
   const open = !!S.ui.sessionsOpen;
   const rows = S.guiSessions.length ? S.guiSessions : [{
@@ -1403,10 +1395,10 @@ function SessionTabBar() {
   return html`
     <nav id="sessionArea" aria-label=${PDC.t('gui.a11y.sessions_nav', null, 'Sessions navigation')}>
       <div class="session-bar" id="sessionBar" role="tablist"
-           onKeyDown=${(e) => handleTablistKeyDown(e)}>
+           onKeyDown=${(e) => sessionBarKeyDown(e)}>
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
-        <div class="session-tabs" id="sessionTabs">
+        <div class="session-tabs" id="sessionTabs" onWheel=${wheelSessionTabs}>
           ${rows.map((row) => html`
             <${SessionTabItem} key=${row.session_id} row=${row} active=${row.session_id === S.activeSessionId}
                                onSwitch=${switchGuiSession} onClose=${closeGuiSession} />`)}
@@ -3216,6 +3208,7 @@ function App() {
       </div>
       </main>
       <${TelemetryBar}><${HardwareBadge} /><//>
+      <${LiveTelemetryStrip} />
       <nav id="mobileTabs" role="tablist"
            onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" aria-selected=${S.ui.view === 'chat' ? 'true' : 'false'}
@@ -3395,4 +3388,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

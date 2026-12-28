@@ -135,6 +135,109 @@ _CURRENT_LEDGER: contextvars.ContextVar["BillingLedger | None"] = contextvars.Co
     "pedacito_billing_ledger", default=None
 )
 
+# WP-9902: per-execution child attribution for delegated subagent calls.
+# Context-local so parallel/nested children never corrupt a sibling or the
+# parent coordinator's ledger entries.
+_CURRENT_CHILD_ATTRIBUTION: contextvars.ContextVar[tuple[str, str]] = (
+    contextvars.ContextVar("pedacito_billing_child_attribution", default=("", ""))
+)
+_WORKER_ROLE_ALIASES = frozenset({
+    "coordinator", "lead", "root", "orchestrator",
+})
+
+
+def _resolve_child_attribution(
+    cfg: Any = None, *, child_id: str = "", role: str = ""
+) -> tuple[str, str]:
+    """Resolve ``(child_id, role)`` from explicit args, context, then ``cfg``.
+
+    Delegated worker calls must never persist ``child_id=""`` or
+    ``role="coordinator"``: when a child id is known and the effective role is
+    blank/coordinator-like, fall back to the conservative ``"worker"`` label.
+    Parent coordinator calls (no child id) are left untouched.
+    """
+    ctx_cid, ctx_role = _CURRENT_CHILD_ATTRIBUTION.get()
+    # The active execution context is authoritative: a reused/shared client
+    # config may still carry the parent (or a sibling's) attribution.
+    cid = str(ctx_cid or "").strip() or str(child_id or "").strip()
+    rl = str(ctx_role or "").strip() or str(role or "").strip()
+    if not cid or not rl or rl.lower() in _WORKER_ROLE_ALIASES:
+        try:
+            from . import session_ctx as _session_ctx
+            _sess = _session_ctx.current_session()
+            _scfg = getattr(_sess, "cfg", None) if _sess is not None else None
+            if _scfg is not None:
+                _sid_cid = str(
+                    getattr(_scfg, "_child_task_id", "")
+                    or getattr(_scfg, "_action_child_id", "")
+                    or ""
+                ).strip()
+                _sid_rl = str(
+                    getattr(_scfg, "_subagent_role", "")
+                    or getattr(_scfg, "_action_role", "")
+                    or ""
+                ).strip()
+                _lineage = getattr(_scfg, "_usage_lineage", None)
+                if isinstance(_lineage, Mapping):
+                    _sid_cid = _sid_cid or str(
+                        _lineage.get("child_id") or "").strip()
+                    _sid_rl = _sid_rl or str(
+                        _lineage.get("role") or _lineage.get("actor")
+                        or "").strip()
+                if _sid_cid:
+                    if not cid:
+                        cid = _sid_cid
+                    if (not rl or rl.lower() in _WORKER_ROLE_ALIASES) \
+                            and _sid_rl:
+                        rl = _sid_rl
+        except Exception:
+            pass
+    if cfg is not None and (not cid or not rl):
+        if not cid:
+            cid = str(
+                getattr(cfg, "_child_task_id", "")
+                or getattr(cfg, "_action_child_id", "")
+                or ""
+            ).strip()
+        if not cid:
+            lineage = getattr(cfg, "_usage_lineage", None)
+            if isinstance(lineage, Mapping):
+                cid = str(lineage.get("child_id") or "").strip()
+        if not rl:
+            rl = str(
+                getattr(cfg, "_subagent_role", "")
+                or getattr(cfg, "_action_role", "")
+                or ""
+            ).strip()
+        if not rl:
+            lineage = getattr(cfg, "_usage_lineage", None)
+            if isinstance(lineage, Mapping):
+                rl = str(
+                    lineage.get("role") or lineage.get("actor") or ""
+                ).strip()
+    if cid and (not rl or rl.lower() in _WORKER_ROLE_ALIASES):
+        rl = "worker"
+    return cid, rl
+
+
+def current_child_attribution(
+    cfg: Any = None, *, child_id: str = "", role: str = ""
+) -> tuple[str, str]:
+    """Return the active child attribution ``(child_id, role)`` (may be empty)."""
+    return _resolve_child_attribution(cfg, child_id=child_id, role=role)
+
+
+@contextlib.contextmanager
+def use_child_attribution(*, child_id: str = "", role: str = ""):
+    """Bind child billing attribution for the current execution context."""
+    token = _CURRENT_CHILD_ATTRIBUTION.set((
+        str(child_id or "").strip(), str(role or "").strip(),
+    ))
+    try:
+        yield
+    finally:
+        _CURRENT_CHILD_ATTRIBUTION.reset(token)
+
 
 class BillingError(RuntimeError):
     """Base error for billing, quoting, and durable ledger failures."""
@@ -2742,6 +2845,8 @@ def quote_attempt(
     the advisory chars/4 heuristic. Any unproven component marks the quote
     ``count_confidence='unknown'`` so strict mode refuses before dispatch.
     """
+    child_id, role = current_child_attribution(
+        cfg, child_id=child_id, role=role)
     now = time.time()
     canon_payload, canon_messages, initial_unknown, payload_is_dict = (
         _prepare_billing_inputs(payload, messages))
@@ -6281,6 +6386,142 @@ class BillingLedger:
                 ),
             },
         }
+
+    def live_usage_summary(
+        self,
+        *,
+        root_task_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Live own/subagent token + USD breakdown for the running job.
+
+        WP-9902 additive read-only helper used by the GUI live telemetry bar.
+        It reads the durable ledger without mutating it and splits settled
+        entries into coordinator (own) and delegated child (subagent) buckets,
+        preserving cached/reasoning token attribution when present.
+        """
+        scope_root = str(root_task_id or "").strip()
+        with self._locked_state(mutate=False) as state:
+            own = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+            child = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+            own_cost = Decimal("0")
+            child_cost = Decimal("0")
+            seen: set[str] = set()
+            for ent in state.get("entries") or ():
+                if not isinstance(ent, dict):
+                    continue
+                if scope_root and str(ent.get("root_task_id") or "") != scope_root:
+                    continue
+                eid = str(ent.get("entry_id") or "")
+                if eid and eid in seen:
+                    continue
+                if eid:
+                    seen.add(eid)
+                status = str(ent.get("status") or "")
+                if status not in ("settled", "ambiguous_retained"):
+                    continue
+                bucket = child if not _is_coordinator_entry(ent) else own
+                bucket["input"] += int(ent.get("prompt_tokens") or 0)
+                bucket["cached"] += int(ent.get("cached_tokens") or 0)
+                bucket["output"] += int(ent.get("completion_tokens") or 0)
+                bucket["reasoning"] += int(ent.get("reasoning_tokens") or 0)
+                amt = ent.get("actual_usd")
+                if amt is None:
+                    amt = (ent.get("estimated_usd")
+                           if status == "settled"
+                           else ent.get("retained_liability_usd"))
+                amt_d = _dec(amt)
+                if amt_d < 0:
+                    amt_d = Decimal("0")
+                if bucket is child:
+                    child_cost += amt_d
+                else:
+                    own_cost += amt_d
+            strict = _state_is_strict(state)
+            cap_val = float(state.get("max_cost_usd") or 0.0)
+            cap_usd = cap_val if strict and cap_val > 0 else None
+            own_f = _f_usd(own_cost)
+            child_f = _f_usd(child_cost)
+            inclusive_f = _f_usd(own_cost + child_cost)
+            remaining = (
+                max(0.0, round(cap_usd - inclusive_f, 9))
+                if cap_usd is not None else None
+            )
+            totals = self._compute_totals(
+                state, root_task_id=scope_root or None)
+            return {
+                "own_tokens": {
+                    **own, "total": own["input"] + own["output"],
+                },
+                "subagent_tokens": {
+                    **child, "total": child["input"] + child["output"],
+                },
+                "cost_usd": own_f,
+                "subagent_cost_usd": child_f,
+                "inclusive_cost_usd": inclusive_f,
+                "cap_usd": cap_usd,
+                "remaining_usd": remaining,
+                "strict": strict,
+                "budget_mode": str(state.get("budget_mode") or BUDGET_MODE_ADVISORY),
+                "committed_usd": float(totals.get("total_committed_usd") or 0.0),
+                "attempts": int(totals.get("attempts") or 0),
+                "revision": int(state.get("revision") or 0),
+                "poisoned": bool(state.get("poisoned")),
+            }
+
+    def usage_for_child(
+        self,
+        child_id: str,
+        *,
+        root_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Token/cost totals recorded for one delegated child id (or all)."""
+        cid = str(child_id or "").strip()
+        scope_root = str(root_task_id or "").strip()
+        if not cid:
+            return {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0,
+                    "calls": 0, "matched": False}
+        with self._locked_state(mutate=False) as state:
+            tokens_in = 0
+            tokens_out = 0
+            cost = Decimal("0")
+            calls = 0
+            matched = False
+            seen: set[str] = set()
+            for ent in state.get("entries") or ():
+                if not isinstance(ent, dict):
+                    continue
+                if scope_root and str(ent.get("root_task_id") or "") != scope_root:
+                    continue
+                if str(ent.get("child_id") or "").strip() != cid:
+                    continue
+                eid = str(ent.get("entry_id") or "")
+                if eid and eid in seen:
+                    continue
+                if eid:
+                    seen.add(eid)
+                status = str(ent.get("status") or "")
+                if status not in ("settled", "ambiguous_retained"):
+                    continue
+                matched = True
+                calls += 1
+                tokens_in += int(ent.get("prompt_tokens") or 0)
+                tokens_out += int(ent.get("completion_tokens") or 0)
+                amt = ent.get("actual_usd")
+                if amt is None:
+                    amt = (ent.get("estimated_usd")
+                           if status == "settled"
+                           else ent.get("retained_liability_usd"))
+                amt_d = _dec(amt)
+                if amt_d > 0:
+                    cost += amt_d
+            return {
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "cost_usd": _f_usd(cost),
+                "calls": calls,
+                "matched": matched,
+            }
 
     def snapshot(
         self,

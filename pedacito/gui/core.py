@@ -1102,6 +1102,17 @@ class Job:
         # The run's aggregated LLM telemetry (events.end_run), filled when
         # the worker finishes: tokens, elapsed, speed, model, provider.
         self.telemetry: dict = {}
+        # WP-9902 live running token/USD telemetry (own + inclusive subagent
+        # spend + strict-cap headroom), streamed mid-run.
+        self.live_telemetry: dict = {}
+        self._live_telemetry: dict = {}
+        self._live_turn: dict = {
+            "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
+        self._live_own_usage: dict = {
+            "input": 0, "cached": 0, "output": 0, "reasoning": 0,
+            "total": 0, "cost_usd": 0.0}
+        self._live_subagent_usage: dict = {
+            "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
         # Per-run trace key (H3): every turn gets its own event-log session key
         # so the Execution Trace Inspector shows one run per turn.
         self.run_id = ""
@@ -3098,7 +3109,7 @@ class State:
                 if rec is None:
                     return
                 max_id = int(rec.get("mirrored_max_id") or 0)
-                new_turns: list[tuple[int, str, str]] = []
+                new_turns: list[tuple] = []
                 highest_id = max_id
                 for m in rec["messages"]:
                     mid = int(m.get("id", 0) or 0)
@@ -3108,7 +3119,28 @@ class State:
                     if role not in ("user", "assistant") or not text:
                         continue
                     if mid > max_id and not m.get("turn_id"):
-                        new_turns.append((mid, role, text))
+                        # WP-9902: carry real metered token/cost usage onto the
+                        # persisted assistant turn (user turns stay unmetered).
+                        tokens_in = tokens_out = 0
+                        cost_usd = 0.0
+                        if role == "assistant":
+                            stats = m.get("stats")
+                            if isinstance(stats, dict):
+                                try:
+                                    tokens_in = int(
+                                        stats.get("tokens_in")
+                                        or stats.get("prompt_tokens") or 0)
+                                    tokens_out = int(
+                                        stats.get("tokens_out")
+                                        or stats.get("completion_tokens") or 0)
+                                    cost_usd = float(
+                                        stats.get("cost")
+                                        or stats.get("cost_usd") or 0.0)
+                                except (TypeError, ValueError):
+                                    tokens_in = tokens_out = 0
+                                    cost_usd = 0.0
+                        new_turns.append(
+                            (mid, role, text, tokens_in, tokens_out, cost_usd))
                 if not new_turns:
                     return
                 # WP-9704: every mirrored turn records the effective model and
@@ -3167,12 +3199,15 @@ class State:
                         branch_name = str(sess.active_branch or "main")
                     if _is_store_session_deleted(root, sid):
                         return
-                    for mid, role, text in new_turns:
+                    for mid, role, text, tok_in, tok_out, cost_usd in new_turns:
                         turn = store.append_turn(
                             sid, role, text,
                             branch_name=branch_name or None,
                             model=eff_model,
                             profile=eff_profile,
+                            tokens_in=int(tok_in or 0),
+                            tokens_out=int(tok_out or 0),
+                            cost_usd=float(cost_usd or 0.0),
                         )
                         created_turns.append((mid, turn.turn_id))
             except Exception as exc:
@@ -3984,6 +4019,15 @@ class State:
         """Fold one harness event (the agent's EventLog listener) into the
         activity telemetry: the live phase and a recent tool-action feed.
         Only a phase change or a recorded action pings the page."""
+        if kind in ("llm_start", "call", "subagent_start", "subagent_step",
+                    "subagent_finished", "subagent_failed"):
+            try:
+                from . import jobs as _jobs_mod
+                _jobs_mod.update_live_telemetry_event(self, kind, f)
+                if kind in ("llm_start", "call"):
+                    _jobs_mod.publish_live_telemetry(self)
+            except Exception:
+                pass
         if kind == "llm_stream":
             self.note_llm_stream(f)
             return
@@ -5756,6 +5800,12 @@ class State:
             self._monorepo_cache = (root_key, sig, info)
         return dict(info)
 
+    def live_telemetry(self, job: Job | None = None) -> dict:
+        """WP-9902 live running token/USD telemetry snapshot (additive)."""
+        from . import jobs as _jobs_mod
+        target = job if job is not None else self.job
+        return _jobs_mod.live_telemetry_snapshot(self, target)
+
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
         with self.lock:
@@ -5919,6 +5969,25 @@ class State:
         persona_fields = self._persona_state_fields(
             cfg, lang, include_packs=not lite)
         check_updates = update_mod.updates_enabled(cfg)
+        # WP-9902 live running token/USD telemetry computed OUTSIDE the state
+        # lock (ledger/client reads must never block or deadlock state ops).
+        try:
+            from . import jobs as _jobs_mod
+            live_tel = _jobs_mod.live_telemetry_snapshot(
+                self, getattr(self, "job", None))
+        except Exception:
+            live_tel = {
+                "running": bool(getattr(self, "job", None) is not None
+                                and getattr(getattr(self, "job", None), "active", False)),
+                "tokens": {"input": 0, "cached": 0, "output": 0,
+                           "reasoning": 0, "total": 0},
+                "subagent_tokens": {"input": 0, "cached": 0, "output": 0,
+                                    "reasoning": 0, "total": 0},
+                "cost_usd": 0.0, "subagent_cost_usd": 0.0,
+                "inclusive_cost_usd": 0.0, "cap_usd": None,
+                "remaining_usd": None,
+                "turn": {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0},
+            }
         with self.lock:
             meta = self.index_meta
             indexed = idx is not None or meta["indexed"]
@@ -6051,6 +6120,8 @@ class State:
                     }
             else:
                 job_payload = None
+            if isinstance(job_payload, dict):
+                job_payload["live_telemetry"] = live_tel
             out = {
                 "session_id": self.session_id,
                 "root": str(self.root) if self.root else "",
@@ -6241,6 +6312,9 @@ class State:
                 # telemetry footer + drawer, calibration badges, and the
                 # planner profile the topbar's orchestrator badge names
                 "telemetry": telemetry,
+                # WP-9902 stable additive live running tokens/USD contract
+                # (own + inclusive subagent spend + strict-cap headroom).
+                "live_telemetry": live_tel,
                 # hosted cost pill (WP-8006): warm/cold cache TTL plus live
                 # session/subagent dollar spend, all in-memory.
                 "cache_ttl": cost_fields["cache_ttl"],

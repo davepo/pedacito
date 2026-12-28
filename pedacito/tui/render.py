@@ -1131,6 +1131,52 @@ class RenderMixin:
             "cost_evidence": evidence.get("cost_evidence", "unknown"),
             "token_evidence": evidence.get("token_evidence", "unknown"),
         })
+        # WP-9902 Part A: live running usage while a task executes. Client
+        # `stats` are session-cumulative and update as calls settle; the
+        # per-event counters (`_event_*`) fill the gaps for lightweight test
+        # doubles that never expose a client. Inclusive subagent spend and the
+        # remaining strict-cap headroom come from the same usage report
+        # revision already fetched above — never a second read, never a guess.
+        headroom = result.get("usage_headroom")
+        headroom = headroom if isinstance(headroom, dict) else {}
+        constraints = [c for c in (headroom.get("constraints") or [])
+                       if isinstance(c, dict)]
+        remaining_usd = headroom.get("amount_usd")
+        if remaining_usd is None:
+            caps = [c for c in constraints
+                    if c.get("remaining_usd") is not None]
+            if caps:
+                try:
+                    remaining_usd = min(float(c.get("remaining_usd") or 0.0)
+                                        for c in caps)
+                except (TypeError, ValueError):
+                    remaining_usd = None
+        inclusive_usd = None
+        for c in constraints:
+            if str(c.get("name") or "").startswith("task_cap"):
+                try:
+                    inclusive_usd = float(c.get("committed_usd") or 0.0)
+                except (TypeError, ValueError):
+                    inclusive_usd = None
+                break
+        live_prompt = (_as_int(stats.get("prompt_tokens"))
+                       or self._event_session_prompt)
+        live_completion = (_as_int(stats.get("completion_tokens"))
+                           or self._event_session_completion)
+        result.update({
+            "live_running": bool(getattr(self, "_task_running", False)),
+            "live_tokens_in": live_prompt,
+            "live_tokens_cached": (_as_int(stats.get("cached_tokens"))
+                                   or self._event_cached),
+            "live_tokens_out": live_completion,
+            "live_tokens_reasoning": _as_int(stats.get("reasoning_tokens")),
+            "live_tokens_total": (_as_int(stats.get("total_tokens"))
+                                  or (live_prompt + live_completion)),
+            "live_cost_usd": float(_as_float(stats.get("cost"))
+                                   or self._event_cost),
+            "live_inclusive_cost_usd": inclusive_usd,
+            "live_headroom_usd": remaining_usd,
+        })
         return result
 
     def _usage_token_text(self, tokens: dict, evidence: str,
@@ -1704,6 +1750,40 @@ class RenderMixin:
                       if state == "warn" else "")
         active_text = self._style(active, "accent")
         label = lambda text: self._style(text, "muted")  # noqa: E731
+        # WP-9902 Part A: live running usage segments — only while a task
+        # executes, width-budgeted so narrow terminals fall back to the
+        # compact variant or none (never overflow, never clipped mid-glyph).
+        def _live_segments():
+            if not t.get("live_running"):
+                return []
+            t_in = t.get("live_tokens_in") or 0
+            t_out = t.get("live_tokens_out") or 0
+            t_cached = t.get("live_tokens_cached") or 0
+            t_reason = t.get("live_tokens_reasoning") or 0
+            t_total = t.get("live_tokens_total") or 0
+            t_cost = float(t.get("live_cost_usd") or 0.0)
+            if not (t_total or t_out):
+                return []
+            headroom = t.get("live_headroom_usd")
+            head = (f" left ${headroom:.4f}"
+                    if isinstance(headroom, (int, float)) and headroom > 0
+                    else "")
+            inclusive = t.get("live_inclusive_cost_usd")
+            cost = f"${t_cost:.4f}"
+            if (isinstance(inclusive, (int, float)) and inclusive > t_cost):
+                cost += f" (incl ${inclusive:.4f})"
+            full = (f"{t_in:,}" + (f"+{t_cached:,}c" if t_cached else "")
+                    + f"/{t_out:,}o" + (f"+{t_reason:,}r" if t_reason else ""))
+            live_lbl = self._tt("tui.footer.live", "Live")
+            compact = (
+                f"{live_lbl} {_compact_tokens(t_total)} tok "
+                f"${t_cost:.4f}"
+                + (f"/${inclusive:.4f}"
+                   if isinstance(inclusive, (int, float)) and inclusive > 0
+                   else "")
+                + head)
+            return [f"{live_lbl} {full} {cost}" + head, compact]
+
         turn_label = label(i18n.t("tui.footer.turn", lang=self.lang))
         session_label = label(i18n.t("tui.footer.session", lang=self.lang))
         sess_label = label(i18n.t("tui.footer.sess", lang=self.lang))
@@ -1728,6 +1808,13 @@ class RenderMixin:
             if width - _display_width(fixed) < 17:
                 fixed = f"{remaining}{state_note} {shown_cost} {status} "
             more = "  /status"
+            # Live running usage only when it fits without squeezing the
+            # identity column below 12 cells.
+            for seg in _live_segments():
+                cand = f"{fixed}{self._style(seg, 'muted')} | "
+                if width - _display_width(cand + more) >= 12:
+                    fixed = cand
+                    break
             room = width - _display_width(fixed + more)
             identity = self.profile
             if active and _display_width(f"{identity} · {active}") <= room:
@@ -1739,7 +1826,12 @@ class RenderMixin:
             line1 = (f"{ctx_label} {pct:.1f}%{state_note} | "
                      f"{turn_label} +{prompt:,}/+{completion:,} | "
                      f"{active_text}")
-            return [line1]
+            for seg in _live_segments():
+                cand = f"{line1} | {self._style(seg, 'muted')}"
+                if _display_width(cand) <= width:
+                    line1 = cand
+                    break
+            return [_ellipsis_cell(line1, width)]
 
         if width >= 120:
             loop_badge = self._loop_badge()
@@ -1759,6 +1851,11 @@ class RenderMixin:
                 f"{folds_label} {folds} | {active_label_t} "
                 f"{active_text}"
                 + (f" | {loop_badge}" if loop_badge else ""))
+            for seg in _live_segments():
+                cand = f"{line1} | {self._style(seg, 'muted')}"
+                if _display_width(cand) <= width:
+                    line1 = cand
+                    break
         else:
             line1 = (f"{ctx_label} {prompt:,} / {context:,} ({pct:.1f}%) "
                      f"{painted} {speed:.1f} tok/s{state_note}")
@@ -1767,6 +1864,11 @@ class RenderMixin:
                      f"{_compact_tokens(t['session_prompt_tokens'])}/"
                      f"{_compact_tokens(t['session_completion_tokens'])} | "
                      f"{kv_short} {cache:.0f}% | {active_text}")
+            for seg in _live_segments():
+                cand = f"{line2} | {self._style(seg, 'muted')}"
+                if _display_width(cand) <= width:
+                    line2 = cand
+                    break
         return [line1, line2]
 
     def _hardware_snapshot(self) -> dict:

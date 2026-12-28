@@ -2287,6 +2287,67 @@ class _MirrorIndex:
         return [], []
 
 
+def _child_event_run_id(parent_cfg, run_id: str = "", child_id: str = "") -> str:
+    """Resolve a non-empty run id for delegated child lifecycle events."""
+    rid = str(run_id or "").strip()
+    if rid:
+        return rid
+    try:
+        from .. import session_ctx
+        sess = session_ctx.current_session()
+        if sess is not None:
+            bus = getattr(sess, "event_bus", None)
+            rid = str(
+                getattr(bus, "session_id", "")
+                or getattr(sess, "session_id", "")
+                or ""
+            ).strip()
+    except Exception:
+        rid = ""
+    if rid:
+        return rid
+    job = getattr(parent_cfg, "_gui_job_run", None) if parent_cfg is not None else None
+    if job is not None:
+        rid = str(getattr(job, "run_id", "") or "").strip()
+    if not rid and parent_cfg is not None:
+        rid = str(getattr(parent_cfg, "_run_id", "") or "").strip()
+    if not rid:
+        rid = str(child_id or "").strip()
+    return rid or "run"
+
+
+def _usage_snapshot(client) -> dict:
+    """Thread-safe copy of a client's cumulative token/cost counters."""
+    if client is None:
+        return {"tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0}
+    lock = getattr(client, "_stats_lock", None) or threading.RLock()
+    try:
+        with lock:
+            stats = dict(getattr(client, "stats", None) or {})
+    except Exception:
+        stats = {}
+    return {
+        "tokens_in": int(stats.get("prompt_tokens") or 0),
+        "tokens_out": int(stats.get("completion_tokens") or 0),
+        "cost_usd": float(stats.get("cost") or 0.0),
+        "cached_tokens": int(stats.get("cached_tokens") or 0),
+        "reasoning_tokens": int(stats.get("reasoning_tokens") or 0),
+        "calls": int(stats.get("calls") or 0),
+    }
+
+
+def _usage_delta(before: dict, after: dict) -> dict:
+    return {
+        "tokens_in": max(0, int(after.get("tokens_in") or 0)
+                         - int(before.get("tokens_in") or 0)),
+        "tokens_out": max(0, int(after.get("tokens_out") or 0)
+                          - int(before.get("tokens_out") or 0)),
+        "cost_usd": max(0.0, round(
+            float(after.get("cost_usd") or 0.0)
+            - float(before.get("cost_usd") or 0.0), 9)),
+    }
+
+
 def _emit_subagent_event(
     root: Path | None,
     cfg,
@@ -2296,30 +2357,66 @@ def _emit_subagent_event(
     parent_agent=None,
     **fields,
 ) -> None:
-    emitted_buses: set[int] = set()
+    """Emit one delegated lifecycle event on the single canonical bus/log.
+
+    WP-9902: avoid double-emission when the current session bus, ``parent_bus``
+    and ``parent_agent.events`` are adapters over the same ``SessionEventBus``
+    or root ``EventLog``. Prefer a live bus (it fans out to GUI/TUI listeners
+    and writes the JSONL sink once); only fall back to the root log when no
+    bus is available.
+    """
     try:
-        sess = None
-        try:
-            from .. import session_ctx
-            sess = session_ctx.current_session()
-        except Exception:
-            sess = None
-        if sess is not None and getattr(sess, "event_bus", None) is not None:
-            emitted_buses.add(id(sess.event_bus))
         from .. import events as events_mod
-        events_mod.get(root, cfg).emit(kind, **fields)
-    except Exception:
-        pass
-    for bus in (parent_bus, getattr(parent_agent, "events", None)):
-        if bus is None or id(bus) in emitted_buses:
-            continue
-        emit = getattr(bus, "emit", None)
-        if callable(emit):
-            emitted_buses.add(id(bus))
+        from .. import session_ctx
+
+        fields = dict(fields)
+        if not str(fields.get("run_id") or "").strip():
+            fields["run_id"] = _child_event_run_id(
+                cfg, child_id=str(fields.get("child_id") or ""))
+
+        sess_bus = None
+        try:
+            sess = session_ctx.current_session()
+            if sess is not None:
+                sess_bus = getattr(sess, "event_bus", None)
+        except Exception:
+            sess_bus = None
+        agent_events = getattr(parent_agent, "events", None)
+        candidates = [
+            parent_bus,
+            sess_bus,
+            getattr(agent_events, "_bus", None),
+        ]
+        if agent_events is not None and callable(
+                getattr(agent_events, "add_listener", None)):
+            candidates.append(agent_events)
+
+        buses = []
+        seen_ids: set[int] = set()
+        for bus in candidates:
+            if bus is None:
+                continue
+            emit = getattr(bus, "emit", None)
+            if not callable(emit) or getattr(bus, "closed", False):
+                continue
+            if id(bus) in seen_ids:
+                continue
+            seen_ids.add(id(bus))
+            buses.append(bus)
+        if buses:
             try:
-                emit(kind, **fields)
+                buses[0].emit(kind, **fields)
+                return
             except Exception:
                 pass
+
+        # No live SessionEventBus: emit exactly once through the root log.
+        log = events_mod.get(root, cfg)
+        emit = getattr(log, "emit", None)
+        if callable(emit):
+            emit(kind, **fields)
+    except Exception:
+        pass
 
 
 def _create_profile_client(derived_cfg, parent_client=None):
@@ -2494,6 +2591,9 @@ def _persist_child_session_turns(
     reply: str,
     evidence_scope: tuple[str, ...] | list[str] = (),
     status: str = "",
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    cost_usd: float = 0.0,
 ) -> None:
     if root is None or not session_id:
         return
@@ -2546,6 +2646,15 @@ def _persist_child_session_turns(
             store.append_turn(
                 session_id, "assistant", str(reply or ""),
                 model=model_id, profile=profile_name,
+                tokens_in=max(0, int(tokens_in or 0)),
+                tokens_out=max(0, int(tokens_out or 0)),
+                cost_usd=max(0.0, float(cost_usd or 0.0)),
+                metadata=({
+                    "role": str(role or ""),
+                    "tokens_in": max(0, int(tokens_in or 0)),
+                    "tokens_out": max(0, int(tokens_out or 0)),
+                    "cost_usd": max(0.0, float(cost_usd or 0.0)),
+                } if (tokens_in or tokens_out or cost_usd) else None),
             )
     except Exception:
         pass
@@ -3029,6 +3138,7 @@ def _run_prepared_child(
     run_id: str = "",
     parent_session_id: str = "",
     worktree_branch: str = "",
+    emit_lifecycle: bool = True,
 ) -> dict:
     """Execute one pre-validated child item using interleaved or two_phase."""
     import uuid as _uuid
@@ -3131,8 +3241,22 @@ def _run_prepared_child(
     try:
         child_cfg._action_role = str(role or "subagent")
         child_cfg._action_child_id = str(sid)
+        child_cfg._child_task_id = str(sid)
         child_cfg._action_source = "subagent"
         child_cfg._action_source_override = ""
+        child_cfg._subagent_role = str(role or "subagent")
+        try:
+            from .. import session_ctx as _session_ctx
+            _session_ctx.apply_usage_lineage(
+                child_cfg,
+                child_id=str(sid),
+                role=str(role or "subagent"),
+                actor=str(role or "subagent"),
+                site="subagent",
+                session_id=str(sid),
+            )
+        except Exception:
+            pass
         if getattr(parent_cfg, "_action_parent_action_id", None) is not None:
             child_cfg._action_parent_action_id = getattr(
                 parent_cfg, "_action_parent_action_id", None)
@@ -3140,22 +3264,25 @@ def _run_prepared_child(
         pass
     use_interleaved = _child_uses_interleaved(child_cfg, item_client)
     t0 = time.monotonic()
+    event_run_id = _child_event_run_id(parent_cfg, run_id, sid)
+    usage_before = _usage_snapshot(item_client)
 
-    _emit_subagent_event(
-        child_root, parent_cfg, "subagent_start",
-        parent_bus=parent_bus,
-        parent_agent=parent_agent,
-        run_id=run_id,
-        parent_session_id=parent_session_id,
-        child_id=sid,
-        role=role,
-        brief=brief[:200],
-        profile=prof_res.profile_name,
-        model=prof_res.model_id,
-        is_hosted=bool(prof_res.is_hosted),
-        evidence_scope=list(prepared["evidence_scope"]),
-        status="running",
-    )
+    if emit_lifecycle:
+        _emit_subagent_event(
+            child_root, parent_cfg, "subagent_start",
+            parent_bus=parent_bus,
+            parent_agent=parent_agent,
+            run_id=event_run_id,
+            parent_session_id=parent_session_id,
+            child_id=sid,
+            role=role,
+            brief=brief[:200],
+            profile=prof_res.profile_name,
+            model=prof_res.model_id,
+            is_hosted=bool(prof_res.is_hosted),
+            evidence_scope=list(prepared["evidence_scope"]),
+            status="running",
+        )
 
     ok = False
     digest = ""
@@ -3168,15 +3295,15 @@ def _run_prepared_child(
 
     def _emit_step(action_name: str, summary_text: str, *, status: str = "running") -> None:
         step_counter[0] += 1
-        usage = getattr(item_client, "usage", None)
-        tok_in = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
-        tok_out = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
-        cost_usd = float(getattr(usage, "cost_usd", 0.0) or 0.0) if usage is not None else 0.0
+        usage = _usage_delta(usage_before, _usage_snapshot(item_client))
+        tok_in = int(usage.get("tokens_in") or 0)
+        tok_out = int(usage.get("tokens_out") or 0)
+        cost_usd = float(usage.get("cost_usd") or 0.0)
         _emit_subagent_event(
             child_root, parent_cfg, "subagent_step",
             parent_bus=parent_bus,
             parent_agent=parent_agent,
-            run_id=run_id,
+            run_id=event_run_id,
             parent_session_id=parent_session_id,
             child_id=sid,
             step_index=step_counter[0],
@@ -3304,7 +3431,29 @@ def _run_prepared_child(
             ]
         ok = True
 
+    proxy_ledger = None
+    _ledger_ctx = None
     try:
+        from .. import billing as _billing
+        _attribution = _billing.use_child_attribution(
+            child_id=sid, role=str(role or "subagent"))
+        try:
+            proxy_ledger = _billing.current_ledger(parent_cfg)
+            if proxy_ledger is None and item_client is not None:
+                proxy_ledger = _billing.current_ledger(
+                    getattr(item_client, "cfg", None))
+        except Exception:
+            proxy_ledger = None
+        if proxy_ledger is not None:
+            _ledger_ctx = _billing.use_ledger(proxy_ledger, None)
+    except Exception:
+        _billing = None
+        _attribution = None
+    try:
+        if _ledger_ctx is not None:
+            _ledger_ctx.__enter__()
+        if _attribution is not None:
+            _attribution.__enter__()
         try:
             item_client.site = "subagent"
         except Exception:
@@ -3327,12 +3476,40 @@ def _run_prepared_child(
             item_client.site = prev_site
         except Exception:
             pass
+        if _attribution is not None:
+            try:
+                _attribution.__exit__(None, None, None)
+            except Exception:
+                pass
+        if _ledger_ctx is not None:
+            try:
+                _ledger_ctx.__exit__(None, None, None)
+            except Exception:
+                pass
 
     if not ok:
         independent = False
 
     if ok and len(digest) > subagent.DIGEST_MAX_CHARS:
         digest = digest[:subagent.DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
+
+    child_usage = _usage_delta(usage_before, _usage_snapshot(item_client))
+    if proxy_ledger is not None:
+        try:
+            led_usage = proxy_ledger.usage_for_child(
+                sid, root_task_id=str(getattr(proxy_ledger, "root_task_id", "") or ""))
+            if led_usage.get("matched") and (
+                int(led_usage.get("tokens_in") or 0)
+                or int(led_usage.get("tokens_out") or 0)
+                or float(led_usage.get("cost_usd") or 0.0)
+            ):
+                child_usage = {
+                    "tokens_in": int(led_usage.get("tokens_in") or 0),
+                    "tokens_out": int(led_usage.get("tokens_out") or 0),
+                    "cost_usd": float(led_usage.get("cost_usd") or 0.0),
+                }
+        except Exception:
+            pass
 
     session_store_root = persist_root or child_root
     child_status = "done" if ok else ("stopped" if error == "cancelled" else "failed")
@@ -3349,29 +3526,36 @@ def _run_prepared_child(
         reply=digest or error,
         evidence_scope=prepared.get("evidence_scope") or (),
         status=child_status,
+        tokens_in=int(child_usage.get("tokens_in") or 0),
+        tokens_out=int(child_usage.get("tokens_out") or 0),
+        cost_usd=float(child_usage.get("cost_usd") or 0.0),
     )
 
-    _emit_subagent_event(
-        child_root, parent_cfg, "subagent_finished",
-        parent_bus=parent_bus,
-        parent_agent=parent_agent,
-        run_id=run_id,
-        parent_session_id=parent_session_id,
-        child_id=sid,
-        role=role,
-        profile=prof_res.profile_name,
-        model=prof_res.model_id,
-        is_hosted=bool(prof_res.is_hosted),
-        ok=ok,
-        status=("done" if ok else ("cancelled" if error == "cancelled" else "failed")),
-        files_touched=files_touched,
-        duration_s=round(time.monotonic() - t0, 3),
-        worktree_branch=worktree_branch,
-        cross_family=independent,
-        independent_verification=independent,
-        error=error,
-        digest_preview=(digest or error)[:240],
-    )
+    if emit_lifecycle:
+        _emit_subagent_event(
+            child_root, parent_cfg, "subagent_finished",
+            parent_bus=parent_bus,
+            parent_agent=parent_agent,
+            run_id=event_run_id,
+            parent_session_id=parent_session_id,
+            child_id=sid,
+            role=role,
+            profile=prof_res.profile_name,
+            model=prof_res.model_id,
+            is_hosted=bool(prof_res.is_hosted),
+            ok=ok,
+            status=("done" if ok else ("cancelled" if error == "cancelled" else "failed")),
+            files_touched=files_touched,
+            duration_s=round(time.monotonic() - t0, 3),
+            worktree_branch=worktree_branch,
+            cross_family=independent,
+            independent_verification=independent,
+            error=error,
+            digest_preview=(digest or error)[:240],
+            tokens_in=int(child_usage.get("tokens_in") or 0),
+            tokens_out=int(child_usage.get("tokens_out") or 0),
+            cost_usd=float(child_usage.get("cost_usd") or 0.0),
+        )
 
     return {
         "ok": ok,
@@ -3574,8 +3758,9 @@ def make_subagent_runner(
                 parent_bus=parent_bus,
                 ws=ws,
                 cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
-                run_id=run_id,
+                run_id=run_id or str(getattr(parent_cfg, "_run_id", "") or ""),
                 parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
+                emit_lifecycle=False,
             )
             if outcomes_meta is not None:
                 with queue_lock:
@@ -3802,6 +3987,11 @@ def tool_task_dispatch(
         try:
             outcomes = subagent.run_parallel_subagents(
                 parent_ctx, specs, runner=runner, client_factory=client_factory,
+                run_id=_child_event_run_id(
+                    cfg,
+                    str(getattr(getattr(parent_ctx, "event_bus", None),
+                                "session_id", "") or ""),
+                ),
             )
         finally:
             if wrapped_sess and cur_sess is not None:
@@ -3882,6 +4072,11 @@ def tool_task_dispatch(
         try:
             out = subagent.run_parallel_subagents(
                 parent_ctx, [spec], runner=runner, client_factory=client_factory,
+                run_id=_child_event_run_id(
+                    cfg,
+                    str(getattr(getattr(parent_ctx, "event_bus", None),
+                                "session_id", "") or ""),
+                ),
             )[0]
         finally:
             if wrapped_sess and cur_sess is not None:
@@ -3918,7 +4113,13 @@ def tool_task_dispatch(
             parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
             ws=ws,
             cancel_event=cancel_ev,
+            run_id=_child_event_run_id(
+                cfg,
+                str(getattr(getattr(cur_sess, "event_bus", None),
+                            "session_id", "") or "") if cur_sess is not None else "",
+            ),
             parent_session_id=parent_sid,
+            emit_lifecycle=True,
         )
     finally:
         if _eco_fan is not None:

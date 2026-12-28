@@ -582,7 +582,19 @@ function connect(seq) {
   on('msgs_clear', () => { S.msgs = []; S.msgTick++; S.loop = null; emit(); });
   on('term', (e) => RT.termFeed(e.text));
   on('term_clear', () => { if (RT.term) RT.term.reset(''); });
-  on('usage', () => refreshState());
+  const onLiveTelemetry = (e) => {
+    const cand = e && (typeof e.live_telemetry === 'object' ? e.live_telemetry
+      : (e.tokens != null || e.cost_usd != null ? e : null));
+    if (cand && typeof cand === 'object') {
+      S.liveTelemetry = cand;
+      emit();
+    }
+  };
+  on('live_telemetry', onLiveTelemetry);
+  on('usage', (e) => {
+    onLiveTelemetry(e);
+    refreshState();
+  });
   if (RT.bindCoreSseHandlers) RT.bindCoreSseHandlers(on);
   on('stream', (e) => {
     const j = S.status.job;
@@ -1890,8 +1902,217 @@ function ShellAlerts({ dm, isNarrow }) {
   return html`<div id="shellAlerts" class="shell-alerts">${alerts}</div>`;
 }
 
+// ---- WP-9902 Part A: live running token/USD telemetry helpers ---------------
+// Defensive reader for the additive backend `live_telemetry` contract:
+//   {running, tokens:{input, cached, output, reasoning, total},
+//    subagent_tokens, cost_usd, subagent_cost_usd, inclusive_cost_usd,
+//    cap_usd, remaining_usd, turn:{tokens_in, tokens_out, cost_usd}}
+// Older status shapes (flat `usage` counters, job-carried payloads, SSE
+// `usage`/`live_telemetry` events cached in `S.liveTelemetry`) are tolerated;
+// a missing field is never an error and never renders a fake number.
+function liveTelemetryOf() {
+  const s = S.status || {};
+  // Pick the richest snapshot across the SSE cache and the latest status/job
+  // poll (own call updates arrive via SSE; subagent ledger spend arrives via
+  // the active-job status refresh, so neither source may shadow the other
+  // with a smaller/older mid-run total).
+  const liveScore = (c) => {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return -1;
+    const tk = (c.tokens && typeof c.tokens === 'object') ? c.tokens : {};
+    const st = c.subagent_tokens;
+    const total = Number(tk.total || (Number(tk.input || 0) + Number(tk.output || 0)) || 0);
+    const subt = (st && typeof st === 'object')
+      ? Number(st.total || (Number(st.input || 0) + Number(st.output || 0)) || 0)
+      : Number(st || 0);
+    const cost = Number(c.inclusive_cost_usd != null ? c.inclusive_cost_usd
+      : (Number(c.cost_usd || 0) + Number(c.subagent_cost_usd || 0))) || 0;
+    return total + subt + Math.round(cost * 1000000) + (c.running ? 0.5 : 0);
+  };
+  const cands = [S.liveTelemetry, s.live_telemetry, s.job && s.job.live_telemetry];
+  let raw = null;
+  let bestScore = -1;
+  for (const c of cands) {
+    const sc = liveScore(c);
+    if (sc > bestScore) { raw = c; bestScore = sc; }
+  }
+  const num = (v) => {
+    if (v == null || v === '') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const tk = (raw && raw.tokens && typeof raw.tokens === 'object') ? raw.tokens : {};
+  const pick = (src, keys) => {
+    for (const k of keys) { const v = src ? src[k] : null; if (num(v)) return num(v); }
+    return 0;
+  };
+  const usage = (s.usage && typeof s.usage === 'object') ? s.usage : {};
+  const input = pick(tk, ['input', 'prompt_tokens', 'tokens_in'])
+    || pick(raw, ['input_tokens', 'tokens_in']) || num(usage.tokens_in);
+  const cached = pick(tk, ['cached', 'cached_tokens'])
+    || pick(raw, ['cached_tokens']) || num(usage.cached_tokens);
+  const output = pick(tk, ['output', 'completion_tokens', 'tokens_out'])
+    || pick(raw, ['output_tokens', 'tokens_out']) || num(usage.tokens_out);
+  const reasoning = pick(tk, ['reasoning', 'reasoning_tokens'])
+    || pick(raw, ['reasoning_tokens']);
+  const total = pick(tk, ['total', 'total_tokens'])
+    || pick(raw, ['total_tokens']) || (input + output + reasoning);
+  // Slice 5A contract: `subagent_tokens` is a token bucket object
+  // ({input, cached, output, reasoning, total}); a bare number is tolerated.
+  const subRaw = raw && raw.subagent_tokens;
+  const subagentTokens = subRaw && typeof subRaw === 'object'
+    ? (num(subRaw.total) || (num(subRaw.input) + num(subRaw.output)))
+    : (num(subRaw) || num(raw && raw.subagent_token_total));
+  const costUsd = num(raw && raw.cost_usd) || num(usage.cost_usd);
+  const subagentCost = num(raw && raw.subagent_cost_usd);
+  const inclusive = num(raw && raw.inclusive_cost_usd) || (costUsd + subagentCost);
+  const cap = num(raw && raw.cap_usd);
+  const hasCap = !!(cap > 0 && raw && raw.cap_usd != null);
+  const remaining = (raw && raw.remaining_usd != null)
+    ? Math.max(0, Number(raw.remaining_usd) || 0)
+    : (hasCap ? Math.max(0, cap - inclusive) : 0);
+  const turn = (raw && raw.turn && typeof raw.turn === 'object') ? raw.turn : {};
+  const turnIn = num(turn.tokens_in);
+  const turnOut = num(turn.tokens_out);
+  const turnCost = num(turn.cost_usd);
+  const running = raw && raw.running != null ? !!raw.running : !!(s.job);
+  const hasData = !!(total || inclusive || turnIn + turnOut || subagentTokens);
+  return { running, input, cached, output, reasoning, total, subagentTokens,
+    costUsd, subagentCost, inclusive, cap, hasCap, remaining, turnIn, turnOut,
+    turnCost, hasData };
+}
+
+function liveTokenText(lt) {
+  const parts = [
+    PDC.fmtTokens(lt.input) + ' ' + PDC.t('gui.tele.live_in', null, 'in'),
+    PDC.fmtTokens(lt.cached) + ' ' + PDC.t('gui.tele.live_cached', null, 'cached'),
+    PDC.fmtTokens(lt.output) + ' ' + PDC.t('gui.tele.live_out', null, 'out'),
+  ];
+  if (lt.reasoning) parts.push(PDC.fmtTokens(lt.reasoning) + ' '
+    + PDC.t('gui.tele.live_reasoning', null, 'reasoning'));
+  return parts.join(' \u00B7 ');
+}
+
+function liveCostText(lt) {
+  let own = '$' + lt.costUsd.toFixed(4);
+  if (lt.subagentCost) own += ' + $' + lt.subagentCost.toFixed(4) + ' '
+    + PDC.t('gui.tele.live_agents', null, 'agents');
+  return own + ' \u00B7 $' + lt.inclusive.toFixed(4) + ' '
+    + PDC.t('gui.tele.live_inclusive', null, 'incl.');
+}
+
+// WP-9902 Part A: a vertical mouse wheel over the horizontal tab track must
+// scroll the tabs (native horizontal scrollers ignore deltaY), but only when
+// the track can actually scroll — the page keeps its own vertical scroll.
+function wheelSessionTabs(e) {
+  const el = e && e.currentTarget;
+  if (!el || !el.scrollWidth) return;
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+  const max = el.scrollWidth - el.clientWidth;
+  if (max <= 0) return;
+  e.preventDefault();
+  el.scrollLeft += e.deltaY;
+}
+
+// The strip subscribes to the live SSE stream itself so a mid-run update
+// paints without a full refreshState round-trip (never blind mid-run).
+function LiveTelemetryStrip() {
+  useEffect(() => {
+    const es = RT.es;
+    if (!es || typeof es.addEventListener !== 'function') return undefined;
+    const fn = (e) => {
+      try {
+        const d = JSON.parse(e.data);
+        const cand = d && (typeof d.live_telemetry === 'object' ? d.live_telemetry
+          : (d.tokens != null || d.cost_usd != null ? d : null));
+        if (cand && typeof cand === 'object') {
+          if (JSON.stringify(cand) !== JSON.stringify(S.liveTelemetry || {})) {
+            S.liveTelemetry = cand;
+            emit();
+          }
+        }
+      } catch (err) {}
+    };
+    es.addEventListener('live_telemetry', fn);
+    es.addEventListener('usage', fn);
+    return () => {
+      try { es.removeEventListener('live_telemetry', fn); } catch (err) {}
+      try { es.removeEventListener('usage', fn); } catch (err) {}
+    };
+  }, [RT.es]);
+  const lt = liveTelemetryOf();
+  // While a job is running, keep the cumulative/subagent ledger projection
+  // fresh even when the only new spend happened inside a delegated child
+  // (parent status polls otherwise run every 2.5s).
+  useEffect(() => {
+    if (!lt.running) return undefined;
+    const id = setInterval(() => { if (!document.hidden) refreshState(); }, 1000);
+    return () => clearInterval(id);
+  }, [lt.running]);
+  if (S.ui && S.ui.popout) return null; // pop-out windows hide the main footer
+  if (!lt.hasData) return null;
+  const final = !lt.running;
+  return html`
+    <div class=${'live-tele' + (final ? ' final' : '')} id="liveTelemetryStrip"
+         data-live-usage="1" data-live-running=${final ? 'false' : 'true'}
+         role="status" aria-live="off"
+         title=${PDC.t('gui.tele.live_title', null, 'Live tokens and USD spend for the running execution')}>
+      <span class="live-tele-flag">${final
+        ? PDC.t('gui.tele.live_final', null, 'Final')
+        : PDC.t('gui.tele.live', null, 'LIVE')}</span>
+      <span class="live-tele-item" data-live-tokens=${lt.total}
+            title=${PDC.t('gui.tele.live_tokens_title', null, 'Running input / cached / output tokens')}>
+        ${liveTokenText(lt)}
+      </span>
+      ${lt.subagentTokens ? html`
+        <span class="live-tele-item" data-live-subagent-tokens=${lt.subagentTokens}>
+          ${PDC.fmtTokens(lt.subagentTokens)} ${PDC.t('gui.tele.live_agents', null, 'agents')}</span>` : null}
+      <span class="live-tele-item" data-live-cost=${lt.inclusive.toFixed(4)}>
+        ${liveCostText(lt)}
+      </span>
+      ${lt.hasCap ? html`
+        <span class="live-tele-item live-tele-headroom" data-live-headroom=${lt.remaining.toFixed(4)}
+              title=${PDC.t('gui.tele.live_headroom_title', null, 'Remaining strict spend cap')}>
+          $${lt.remaining.toFixed(4)} ${PDC.t('gui.tele.live_headroom', null, 'cap left')}</span>` : null}
+      ${(lt.turnIn || lt.turnOut || lt.turnCost) ? html`
+        <span class="live-tele-item live-tele-turn" data-live-turn="1"
+              title=${PDC.t('gui.tele.live_turn_title', null, 'Running turn usage')}>
+          ${PDC.t('gui.tele.live_turn', null, 'turn')}
+          ${PDC.fmtTokens(lt.turnIn)} ${PDC.t('gui.tele.live_in', null, 'in')} /
+          ${PDC.fmtTokens(lt.turnOut)} ${PDC.t('gui.tele.live_out', null, 'out')}${lt.turnCost
+            ? ' \u00B7 $' + lt.turnCost.toFixed(4) : ''}
+        </span>` : null}
+    </div>`;
+}
+
+function resolveTerminalStatus(s, prevJob) {
+  if (!s || typeof s !== 'object') return 'done';
+  const refId = RT.lastJobId || (RT.lastEndedJob && RT.lastEndedJob.id) || 0;
+  const ended = (!s.job && RT.lastEndedJob && (!RT.lastEndedJob.id || !refId || RT.lastEndedJob.id === refId))
+    ? RT.lastEndedJob : null;
+  const raw = String(
+    s.terminal_status
+    || (ended && ended.terminal_status)
+    || (s.last_turn_failure && s.last_turn_failure.terminal_status)
+    || ''
+  ).trim().toLowerCase();
+  if (raw) {
+    if (raw === 'canceled' || raw === 'stopped') return 'cancelled';
+    if (raw === 'error' || raw === 'budget' || raw === 'budget_exceeded') return 'failed';
+    if (raw === 'failed' || raw === 'cancelled' || raw === 'partial' || raw === 'blocked') return raw;
+    if (raw === 'done' || raw === 'completed' || raw === 'success' || raw === 'ok') {
+      if (!s.error && !s.last_job_error && !(ended && ended.error)
+          && !(prevJob && prevJob.cancelled) && !s.cancelled && s.last_job_done !== false) return 'done';
+    }
+  }
+  if ((prevJob && prevJob.cancelled) || s.cancelled) return 'cancelled';
+  if (s.error || s.last_job_error || (ended && ended.error)) return 'failed';
+  if (s.last_job_done === false) return 'failed';
+  return 'done';
+}
+
 export {
-  LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab,
+  LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab,
+  liveCostText, liveTelemetryOf, liveTokenText, resolveTerminalStatus, wheelSessionTabs,
   WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
   collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, deliverSteer, dragChat,
   dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,

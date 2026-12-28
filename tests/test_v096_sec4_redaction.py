@@ -51,9 +51,10 @@ def test_cli_logs_exports_and_summary_cache_mask_secret_and_private_path(
     for name, body in surfaces.items():
         assert normal in body, name
         assert secret not in body, name
-        if name in ("session", "log"):
-            # WP-9704: local transcripts/log keep the user's own filesystem
-            # paths readable; only shareable/outbound surfaces mask them.
+        if name in ("session", "log", "events"):
+            # WP-9704/WP-9902: local transcripts/logs/events keep the user's
+            # own filesystem paths readable; only shareable/outbound surfaces
+            # mask them.
             assert private in body, name
         else:
             assert private not in body, name
@@ -118,7 +119,8 @@ def test_persisted_state_preserves_local_paths_while_scrubbing_secrets(tmp_path)
     ext_path = str((tmp_path / "ext" / "settings.txt").resolve())
     wt_path = str((tmp_path / "wt-login").resolve())
 
-    # 1. EventLog preserves structured effect paths, scrubs secrets & prose paths.
+    # 1. EventLog preserves local workspace/reference paths and scrubs secrets
+    # (WP-9902 extends WP-9704 path preservation to local events/*.jsonl).
     log = events.EventLog(root, keep=5)
     log.emit(
         "two_phase_status",
@@ -130,7 +132,7 @@ def test_persisted_state_preserves_local_paths_while_scrubbing_secrets(tmp_path)
     assert row["accepted_effects"] == [ext_path]
     assert row["external_effects"][0] == ext_path
     assert secret not in row["external_effects"][1]
-    assert ext_path not in row["note"]
+    assert ext_path in row["note"]
     assert secret not in row["note"]
 
     # 2. SessionStore preserves RootTaskRecord.worktree_path and scrubs secrets.

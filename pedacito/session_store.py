@@ -2065,7 +2065,8 @@ class SessionStore(SQLiteStore):
             finally:
                 dst.close()
             os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, backup_path)
+            from .fileio import _os_replace
+            _os_replace(tmp_path, backup_path)
             os.chmod(backup_path, 0o600)
             return backup_path
         finally:
@@ -4038,6 +4039,33 @@ class SessionStore(SQLiteStore):
                 if not profile_s:
                     profile_s = str(_meta.get("profile") or "")
             except Exception:
+                pass
+        # WP-9902: if a caller attached usage stats in metadata but did not
+        # pass explicit columns, populate the durable turn metrics from them.
+        if role == "assistant" and not (tokens_in or tokens_out or cost_usd):
+            try:
+                _meta_obj = dict(metadata) if isinstance(metadata, dict) else {}
+                _candidates = []
+                for _cand in (_meta_obj.get("stats"), _meta_obj.get("usage"),
+                              _meta_obj):
+                    if isinstance(_cand, dict):
+                        _candidates.append(_cand)
+                for _st in _candidates:
+                    if not tokens_in:
+                        tokens_in = int(
+                            _st.get("tokens_in")
+                            or _st.get("prompt_tokens") or 0)
+                    if not tokens_out:
+                        tokens_out = int(
+                            _st.get("tokens_out")
+                            or _st.get("completion_tokens") or 0)
+                    if not cost_usd:
+                        cost_usd = float(
+                            _st.get("cost_usd")
+                            or _st.get("cost") or 0.0)
+                    if tokens_in or tokens_out or cost_usd:
+                        break
+            except (TypeError, ValueError, AttributeError):
                 pass
         self._conn.execute(
             "INSERT INTO turns"
