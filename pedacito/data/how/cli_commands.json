@@ -2095,6 +2095,59 @@
     ]
   },
   {
+    "name": "project",
+    "usage": "pedacito project [PROJECT] [--json] [--root DIR]",
+    "summary": "Zero-config offline project auto-detection: identifies the test runner (pytest, vitest, cargo, go test or existing test files), locally present linters and type-checkers, git branch/status (dirty or clean, ahead/behind) and running local inference servers (Lemonade, Ollama, LM Studio, llama.cpp). Probes are loopback-only with zero downloads, installs or external network calls; --json prints the structured detection result.",
+    "keywords": [
+      "project",
+      "project detection",
+      "detect project",
+      "auto-detect",
+      "zero-config",
+      "test runner",
+      "test command",
+      "pytest",
+      "vitest",
+      "cargo",
+      "go test",
+      "linter",
+      "type checker",
+      "git status",
+      "git branch",
+      "local servers",
+      "inference servers",
+      "ollama",
+      "lm studio",
+      "lemonade",
+      "llama.cpp",
+      "loopback",
+      "offline"
+    ],
+    "examples": [
+      "pedacito project .",
+      "pedacito project . --json",
+      "pedacito project ~/code/app"
+    ],
+    "flags": [
+      {
+        "flag": "PROJECT",
+        "help": "project directory (default: current directory)"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root"
+      },
+      {
+        "flag": "--json",
+        "help": "print the structured detection result as JSON"
+      },
+      {
+        "flag": "--lang en|es|fr|de|pt-br|ja|zh",
+        "help": "interface language"
+      }
+    ]
+  },
+  {
     "name": "recipe",
     "usage": "pedacito recipe list|show|run NAME [PROJECT] [--var K=V ...] [--dry-run] [--json]",
     "summary": "Prompt recipes are parameterised tasks saved as TOML. `list` shows the bundled review-pr, add-tests, fix-lint and explain-arch recipes plus your own; `show` prints one prompt; `run` renders it with repeatable --var values and runs the result through the ordinary ask engine unless --dry-run prints it offline. Project recipes live in .pedacito/recipes/*.toml and user recipes in the user config's recipes/ folder; a project recipe wins over a user recipe and both win over a bundled one.",

@@ -2528,3 +2528,314 @@ def discover_monorepo_packages(root: Path | str | None) -> dict[str, Any]:
         "packages": packages,
         "workspaces": workspaces_seen,
     }
+
+
+# ---------------------------------------------------------------------------
+# Zero-config project auto-detection on project open
+# ---------------------------------------------------------------------------
+
+# Loopback-only inference-server ports probed by project detection. No LAN,
+# env-injected external URL, or internet host is ever contacted.
+PROJECT_DETECT_INFERENCE_PORTS = (1234, 11434, 8000, 8080)
+
+# Fast, read-only local checks (zero downloads): reported only when the binary
+# is actually present locally (project venv / node_modules/.bin / PATH).
+_FAST_CHECK_SPECS = (
+    ("ruff", "linter", "ruff check ."),
+    ("mypy", "type_checker", "mypy ."),
+    ("ty", "type_checker", "ty check ."),
+    ("tsc", "type_checker", "npx --no-install tsc --noEmit"),
+    ("eslint", "linter", "npx --no-install eslint ."),
+)
+
+
+def _local_check_binary(root: Path, name: str) -> str:
+    """Path string for a locally present checker binary, else "" (no installs)."""
+    import shutil
+    candidates = []
+    if name == "tsc" or name == "eslint":
+        candidates += [root / "node_modules" / ".bin" / name,
+                       root / "node_modules" / ".bin" / f"{name}.cmd"]
+    for base in (root / ".venv", root / "venv"):
+        candidates += [base / "bin" / name, base / "Scripts" / f"{name}.exe"]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    found = shutil.which(name)
+    return str(found) if found else ""
+
+
+def _detect_project_checks(root: Path) -> list[dict]:
+    """Locally present fast linters/type-checkers (offline, zero downloads)."""
+    checks: list[dict] = []
+    for name, kind, command in _FAST_CHECK_SPECS:
+        binary = _local_check_binary(root, name)
+        if not binary:
+            continue
+        # tsc/eslint via npx --no-install only when the project-local package
+        # is present; a bare PATH npx is not enough to avoid surprise
+        # resolution/download attempts.
+        if name in ("tsc", "eslint") and not (
+                root / "node_modules" / ".bin" / name).is_file() and not (
+                root / "node_modules" / ".bin" / f"{name}.cmd").is_file():
+            continue
+        checks.append({
+            "name": name,
+            "kind": kind,
+            "command": command,
+            "path": binary,
+            "available": True,
+            "source": "local",
+        })
+    return checks
+
+
+def _detect_test_runner(root: Path) -> dict:
+    """Detect the project's test runner (`pytest`/`vitest`/`cargo`/`go test`
+    and existing testsel fallbacks) without executing anything."""
+    command = ""
+    try:
+        from . import testsel
+        command = str(testsel.detect_test_command(root) or "")
+    except Exception:
+        command = ""
+    low = command.lower()
+    runner = ""
+    source = ""
+    vitest_signal = False
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            import json as _json
+            data = _json.loads(pkg.read_text(encoding="utf-8"))
+            scripts = data.get("scripts") or {}
+            deps = {**(data.get("dependencies") or {}),
+                    **(data.get("devDependencies") or {})}
+            if "vitest" in str(scripts.get("test") or "").lower() \
+                    or "vitest" in deps:
+                vitest_signal = True
+        except (OSError, ValueError, TypeError):
+            pass
+    for marker in ("vitest.config.ts", "vitest.config.js", "vitest.config.mjs",
+                   "vitest.config.cjs", "vitest.config.mts", "vite.config.ts",
+                   "vite.config.js"):
+        if (root / marker).is_file():
+            vitest_signal = True
+            break
+    for cand in (root / "node_modules" / ".bin" / "vitest",
+                 root / "node_modules" / ".bin" / "vitest.cmd"):
+        if cand.is_file():
+            vitest_signal = True
+            break
+    if "pytest" in low:
+        runner, source = "pytest", "pytest"
+    elif "vitest" in low or vitest_signal:
+        runner, source = "vitest", "vitest"
+        if "vitest" not in low:
+            local_bin = (root / "node_modules" / ".bin" / "vitest")
+            if local_bin.is_file():
+                command = "npx --no-install vitest run"
+            elif command:
+                command = command  # keep detected script (e.g. npm test)
+            else:
+                command = "npx --no-install vitest run"
+    elif "cargo" in low and "test" in low:
+        runner, source = "cargo", "cargo"
+    elif "go test" in low:
+        runner, source = "go", "go"
+    elif "unittest" in low:
+        runner, source = "pytest", "unittest"
+    elif low.startswith(("npm test", "pnpm test", "yarn test")):
+        runner, source = low.split(" ", 1)[0], "package.json"
+    elif command:
+        runner, source = command.split()[0], "detected"
+    return {
+        "name": runner,
+        "runner": runner,
+        "command": command,
+        "detected": bool(command),
+        "source": source,
+    }
+
+
+def _detect_git_state(root: Path) -> dict:
+    """Cheap local git status (root, branch, dirty/clean, ahead/behind)."""
+    out: dict[str, Any] = {
+        "is_repo": False,
+        "root": "",
+        "branch": "",
+        "detached": False,
+        "head": "",
+        "dirty": False,
+        "clean": True,
+        "dirty_files": [],
+        "untracked_files": [],
+        "conflicts": [],
+        "ahead": None,
+        "behind": None,
+    }
+    try:
+        from . import gitinfo
+        if not gitinfo.is_repo(root):
+            return out
+        rc, top = gitinfo._git(root, "rev-parse", "--show-toplevel", timeout=1.5)
+        repo_root = top.strip() if rc == 0 and top.strip() else str(root)
+        st = gitinfo.status(root)
+        dirty_files = list(st.get("dirty") or ())
+        untracked = list(st.get("untracked") or ())
+        conflicts = list(st.get("conflicts") or ())
+        dirty = bool(dirty_files or untracked or conflicts)
+        head = ""
+        rc_head, head_out = gitinfo._git(root, "rev-parse", "--short", "HEAD",
+                                         timeout=1.5)
+        if rc_head == 0:
+            head = head_out.strip()
+        ahead = behind = None
+        # Cheap local-only tracking branch delta; None when no upstream/local.
+        rc_ab, ab = gitinfo._git(
+            root, "rev-list", "--left-right", "--count", "@{u}...HEAD",
+            timeout=1.2)
+        if rc_ab == 0:
+            parts = ab.strip().split()
+            if len(parts) == 2 and all(p.isdigit() for p in parts):
+                behind, ahead = int(parts[0]), int(parts[1])
+        branch = str(st.get("branch") or "")
+        out.update({
+            "is_repo": True,
+            "root": repo_root,
+            "branch": branch,
+            "detached": not bool(branch) and bool(head),
+            "head": head,
+            "dirty": dirty,
+            "clean": not dirty,
+            "dirty_files": dirty_files,
+            "untracked_files": untracked,
+            "conflicts": conflicts,
+            "ahead": ahead,
+            "behind": behind,
+        })
+    except Exception:
+        return out
+    return out
+
+
+def _detect_local_inference_servers() -> list[dict]:
+    """Loopback-only probe for running local inference servers (short timeout).
+
+    Uses the shared discovery fingerprints but explicitly disables LAN consent,
+    profile URLs and PEDACITO_DISCOVERY_URLS so ZERO external network calls
+    happen and project open stays fast/graceful offline.
+    """
+    try:
+        from . import discovery
+        try:
+            found = discovery.discover_servers(
+                timeout=0.35,
+                urls=(),
+                profile_urls=(),
+                ports=PROJECT_DETECT_INFERENCE_PORTS,
+                budget=1.2,
+                lan_consent=False,
+                include_env=False,
+            )
+        except TypeError:
+            # Backward-compatible with minimal test doubles that predate the
+            # include_env keyword; still loopback-only because urls/profile
+            # URLs are empty and ports are the standard loopback list.
+            found = discovery.discover_servers(
+                timeout=0.35,
+                urls=(),
+                profile_urls=(),
+                ports=PROJECT_DETECT_INFERENCE_PORTS,
+                budget=1.2,
+                lan_consent=False,
+            )
+    except Exception:
+        return []
+    servers = []
+    for label, base_url, models in found or ():
+        servers.append({
+            "label": str(label or "OpenAI-compatible"),
+            "base_url": str(base_url or ""),
+            "models": [str(m) for m in (models or ()) if str(m).strip()],
+        })
+    return servers
+
+
+def detect_project_environment(root: Path | str | None) -> dict:
+    """Zero-config, offline project detection for project open.
+
+    Detects the test runner (`pytest`/`vitest`/`cargo`/`go test` or existing
+    testsel fallbacks), locally present fast linter/type-checker commands,
+    local Git status (repo root, branch, dirty/clean, cheap ahead/behind), and
+    running local inference servers (Lemonade, Ollama, LM Studio, llama.cpp)
+    using loopback probes only with short timeouts. Zero external network
+    calls, zero downloads/installs; always returns a JSON-safe dict and never
+    raises. Additive payload shape::
+
+        {
+          "root", "test_runner": {name, command, detected, source},
+          "linter", "type_checker", "checks", "linters", "type_checkers",
+          "git": {is_repo, root, branch, dirty, clean, ahead, behind, ...},
+          "servers": [{label, base_url, models}],
+          "inference_servers": same as servers,
+          "network_calls": 0, "downloads": 0, "duration_ms"
+        }
+    """
+    started = time.monotonic()
+    empty = {
+        "root": "",
+        "test_runner": {"name": "", "runner": "", "command": "",
+                        "detected": False, "source": ""},
+        "linter": "",
+        "type_checker": "",
+        "checks": [],
+        "linters": [],
+        "type_checkers": [],
+        "git": {
+            "is_repo": False, "root": "", "branch": "", "detached": False,
+            "head": "", "dirty": False, "clean": True, "dirty_files": [],
+            "untracked_files": [], "conflicts": [], "ahead": None,
+            "behind": None,
+        },
+        "servers": [],
+        "inference_servers": [],
+        "network_calls": 0,
+        "downloads": 0,
+        "duration_ms": 0,
+    }
+    try:
+        if root is None:
+            return empty
+        root_path = Path(root).expanduser().resolve()
+        if not root_path.is_dir():
+            return empty
+        test_runner = _detect_test_runner(root_path)
+        checks = _detect_project_checks(root_path)
+        linters = [c for c in checks if c["kind"] == "linter"]
+        type_checkers = [c for c in checks if c["kind"] == "type_checker"]
+        git = _detect_git_state(root_path)
+        servers = _detect_local_inference_servers()
+        return {
+            "root": str(root_path),
+            "test_runner": test_runner,
+            "test_command": test_runner.get("command", ""),
+            "linter": (linters[0]["command"] if linters else ""),
+            "type_checker": (type_checkers[0]["command"]
+                             if type_checkers else ""),
+            "checks": checks,
+            "linters": linters,
+            "type_checkers": type_checkers,
+            "git": git,
+            "servers": servers,
+            "inference_servers": list(servers),
+            "network_calls": 0,
+            "downloads": 0,
+            "duration_ms": int(max(0.0, (time.monotonic() - started) * 1000)),
+        }
+    except Exception:
+        empty["duration_ms"] = int(max(0.0, (time.monotonic() - started) * 1000))
+        return empty

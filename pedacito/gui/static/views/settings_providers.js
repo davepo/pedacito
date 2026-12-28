@@ -726,6 +726,106 @@ function fmtSize(bytes) {
   return gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(bytes / 1048576) + ' MB';
 }
 
+// ----- WP-9900A R13-098: honest installed-model copy & VRAM/RAM fit badges ---
+// A scanned local model that is already on disk must never read as a download
+// prompt. The backend flags may arrive under several shapes (1A exposes
+// installed/installed_locally/local; legacy payloads carried downloaded or
+// size hints), so every field is read defensively.
+function modelInstalledLocally(r) {
+  if (!r || typeof r !== 'object') return false;
+  if (r.installed === true || r.installed_locally === true || r.local === true
+      || r.downloaded === true || r.already_downloaded === true) return true;
+  return false;
+}
+
+function _ramGbFromMemory(mem) {
+  if (!mem || typeof mem !== 'object') return 0;
+  const ram = mem.ram;
+  if (!ram) return 0;
+  const total = Number(ram.total_gb || ram.total || 0) || 0;
+  return total >= 1 ? total : 0;
+}
+
+function _fitBudgetGb() {
+  // Detected VRAM first (typed scan field wins over auto-detect), then RAM
+  // as the fallback budget. 0 = unknown: show no badge rather than a guess.
+  const typed = parseFloat(SCAN.vram) || 0;
+  if (typed >= 1) return { gb: typed, source: 'vram' };
+  const vram = _localGpuVramGb();
+  if (vram >= 1) return { gb: vram, source: 'vram' };
+  const mem = PDC.getMemory && PDC.getMemory();
+  const ram = _ramGbFromMemory(mem);
+  if (ram >= 1) return { gb: ram, source: 'ram' };
+  return { gb: 0, source: '' };
+}
+
+// Fit classification for a scanned row: prefer the backend's own
+// classification (fit / fit_class / vram_fit), else compute defensively from
+// size_bytes against the detected VRAM (or RAM) budget.
+function modelFitBadge(r) {
+  if (!r || typeof r !== 'object') return null;
+  const raw = String(r.fit || r.fit_class || r.vram_fit || '').trim().toLowerCase();
+  if (raw) {
+    if (raw === 'fits' || raw === 'fits_vram' || raw === 'fit' || raw === 'ok') {
+      return { key: 'fits_vram', cls: 'ok' };
+    }
+    if (raw === 'tight' || raw === 'borderline') return { key: 'tight', cls: 'warn' };
+    if (raw === 'too_large' || raw === 'too-large' || raw === 'too large'
+        || raw === 'oversized' || raw === 'no') {
+      return { key: 'too_large', cls: 'err' };
+    }
+  }
+  const sizeGb = Number(r.size_bytes) / 1073741824;
+  if (!Number.isFinite(sizeGb) || sizeGb <= 0) return null;
+  const budget = _fitBudgetGb();
+  if (budget.gb < 1) return null;
+  // Mirror discovery.model_fit_classification: VRAM is 80% usable, RAM is
+  // 50% usable, required = 1.15 * weights, and tight is under max(1, 15%).
+  const availableGb = budget.gb * (budget.source === 'ram' ? 0.5 : 0.8);
+  const requiredGb = sizeGb * 1.15;
+  const headroomGb = availableGb - requiredGb;
+  if (headroomGb < 0) return { key: 'too_large', cls: 'err' };
+  if (headroomGb < Math.max(1, requiredGb * 0.15)) {
+    return { key: 'tight', cls: 'warn' };
+  }
+  return { key: 'fits_vram', cls: 'ok' };
+}
+
+function modelFitBadgeText(badge) {
+  if (!badge) return '';
+  const keys = {
+    fits_vram: ['settings.fit.fits_vram', 'Fits VRAM'],
+    tight: ['settings.fit.tight', 'Tight'],
+    too_large: ['settings.fit.too_large', 'Too large for VRAM'],
+  };
+  const k = keys[badge.key] || keys.fits_vram;
+  return t(k[0], null, k[1]);
+}
+
+// The scan table's size cell: an installed model reads "Already installed
+// locally" immediately — never a download-size prompt for software already on
+// disk. Uninstalled models keep the plain measured size.
+function scanSizeCell(r) {
+  if (modelInstalledLocally(r)) {
+    return h('span', {
+      class: 'tag ok',
+      title: t('settings.scan.installed_title', null,
+        'This model is already on this machine \u2014 importing it starts instantly, with nothing to download.'),
+      text: t('settings.scan.installed', null, 'Already installed locally'),
+    });
+  }
+  const size = fmtSize(r.size_bytes) + (r.quant ? ' ' + r.quant : '');
+  return h('span', { class: 'small-text muted', text: size });
+}
+
+// Tooltip copy for the scan-table fit badge (settings.js passes it as the
+// t() fallback so the badge tooltip never depends on inline copy there).
+function scanFitTitle() {
+  return t('settings.scan.fit_title', null,
+    'Estimated from the model size against this machine\u2019s detected VRAM (RAM fallback). Importing an oversized model will fail to load or thrash.');
+}
+
+
 function fmtCtx(n) {
   n = parseInt(n, 10) || 0;
   if (n <= 0) return '\u2014';
@@ -1503,7 +1603,26 @@ function calibrateAllModal(labels) {
         });
         const j = st.job;
         if (j && j.kind === 'calibrate') {
+          // WP-9900A: live calibration progress instead of a silent wait.
+          // 1A exposes {phase, step, total, message, percent, profile, done}
+          // on the calibrate job; older servers only carry the title, so
+          // every field is read defensively.
+          const jp = (j && typeof j === 'object') ? (j.progress || null) : null;
+          let live = '';
+          if (jp && typeof jp === 'object' && !Array.isArray(jp)) {
+            const parts = [];
+            const pct = Number(jp.percent);
+            if (Number.isFinite(pct) && pct > 0) parts.push(Math.min(100, Math.round(pct)) + '%');
+            const step = parseInt(jp.step, 10) || 0;
+            const total = parseInt(jp.total, 10) || 0;
+            if (step > 0) parts.push(t('settings.calall.step_of', { step: step, total: total },
+              'step ' + step + (total > 0 ? '/' + total : '')));
+            const msg = String(jp.message || jp.phase || '').trim();
+            if (msg) parts.push(msg);
+            if (parts.length) live = ' \u2014 ' + parts.join(' \u00B7 ');
+          }
           progress.textContent = (j.title || t('settings.profile.calibrating', null, 'Calibrating\u2026'))
+            + live
             + ' \u2014 ' + done + '/' + selected.length + ' ' + t('settings.calall.saved', null, 'profile(s) calibrated');
           timer = setTimeout(poll, 2000);
           return;
@@ -2542,6 +2661,8 @@ export {
   autotuneTab, buildHcRender, calChips, calLine, calTitle, calibrateAllModal,
   calibrateModal, checkUpdateNow, checkedAtText, credentialsTab, depsSection,
   doImport, doScan, fmtCtx, fmtPrice, fmtPricePair, fmtSize, groupRows,
+  modelInstalledLocally, modelFitBadge, modelFitBadgeText, scanSizeCell,
+  scanFitTitle,
   hcApplyPreset, hcPicked, hcPreset, hcProbe, hcSeed, hcSetPicks, hcVisible,
   loadPresets, loadUpdateState, normUrl, openHostedDialog, openHostedRescan,
   pickedRows, profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,

@@ -659,6 +659,66 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 #teleDrawer .tele-grid { margin-top: 6px; }
 #composerBtns > button { flex: none; max-width: 33%; text-overflow: ellipsis;
   white-space: nowrap; overflow: hidden; }
+
+/* WP-9900A: two-intent composer — a calm default surface with exactly two
+   primary intents (Build / Edit is the smart router default; Plan / Ask is
+   strictly read-only). Advanced modes stay in the existing mode menu. */
+#modeBar { flex-wrap: wrap; }
+#intentBar { display: flex; align-items: stretch; flex: none; min-width: 0;
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  max-width: 100%; }
+.intent-btn { appearance: none; border: 0; background: transparent;
+  color: var(--muted); padding: 4px 12px; font-weight: 600; font-size: 12px;
+  white-space: nowrap; cursor: pointer; min-height: 26px; }
+.intent-btn.on { background: var(--surface-alt); color: var(--accent); }
+.intent-btn + .intent-btn { border-left: 1px solid var(--border); }
+.intent-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (max-width: 540px) {
+  #intentBar { flex: 1 1 auto; }
+  .intent-btn { flex: 1 1 auto; padding: 4px 8px; }
+}
+
+/* WP-9900A: Power Options — the trigger is a compact inline disclosure in the
+   mode bar (Batch Auto / PLAN.md, Creative, Critic Pass slot, Subagents, Loop
+   override, Post-edit verify). The open grid renders as the #powerBox overlay
+   popover above the composer, so open or closed it costs no composer height. */
+#powerOptions { flex: none; min-width: 0; font-size: 12px; }
+#powerOptions > summary { cursor: pointer; list-style: none; user-select: none;
+  display: flex; align-items: center; gap: 6px; padding: 3px 10px;
+  color: var(--muted); white-space: nowrap; min-height: 24px; }
+#powerOptions > summary::-webkit-details-marker { display: none; }
+#powerOptions > summary:hover, #powerOptions[open] > summary { color: var(--text); }
+#powerOptions .power-caret { font-size: 10px; }
+.power-pop { position: fixed; z-index: 232; overflow-y: auto; padding: 2px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
+@media (max-height: 540px) {
+  /* Compact viewports: the trigger stays reachable and the popover keeps a
+     hard max-height so Send/Stop and the editor are never pushed out. */
+  #powerOptions > summary { min-height: 22px; }
+  .power-pop { max-height: min(50vh, 240px); }
+}
+.power-grid { display: flex; flex-wrap: wrap; gap: 8px 22px; padding: 6px 10px 8px;
+  align-items: flex-start; }
+.power-group { display: flex; flex-direction: column; gap: 5px; min-width: 0;
+  max-width: 100%; }
+.power-group > b { font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .4px; color: var(--muted); }
+.power-note { overflow-wrap: anywhere; }
+.power-file { display: flex; flex-direction: column; gap: 3px; min-width: 180px;
+  max-width: 100%; }
+.power-file input { width: 100%; box-sizing: border-box; }
+.power-loop-field .f { display: flex; flex-direction: column; gap: 3px; }
+@media (max-width: 540px) {
+  .power-grid { flex-direction: column; gap: 8px; }
+  .power-file { min-width: 0; }
+}
+
+/* WP-9900A R13-098: VRAM/RAM fit badges for scanned local models. Color is
+   never the only signal — each badge carries its own text. */
+.tag.fit-ok { color: var(--success, var(--accent)); border-color: var(--success, var(--accent)); }
+.tag.fit-warn { color: var(--warning); border-color: var(--warning); }
+.tag.fit-err { color: var(--danger); border-color: var(--danger); }
 .composer-tools { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0;
   flex-wrap: wrap; row-gap: 3px; max-height: 58px; overflow-x: hidden; overflow-y: auto;
   scrollbar-width: thin; }

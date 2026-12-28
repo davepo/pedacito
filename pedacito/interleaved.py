@@ -63,6 +63,10 @@ from . import action_log as action_log_mod
 from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
+from .config.schema import (
+    capability_explicitly_disabled,
+    capability_prompted_default,
+)
 from .tools import navigation as tools_nav
 from .edits import Result, locate
 from .edits.validate_targets import malformed_write_path_refusal
@@ -395,7 +399,9 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             {"file": _STR}, ("file",)),
     ]
     readonly_subagent = bool(getattr(cfg, "_subagent_readonly", False))
-    if not readonly_subagent:
+    write_capability_explicitly_off = capability_explicitly_disabled(
+        cfg, "allow_write")
+    if not readonly_subagent and not write_capability_explicitly_off:
         schemas.extend([
             _fn("edit_file",
                 "Replace text in an existing file. `search` must match the file "
@@ -430,12 +436,13 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
              "command": {**_STR, "description": "Alternative: a full test "
                          "command such as `pytest -q tests/test_x.py`."}}),
     )
-    if not readonly_subagent and apply and (
-            getattr(cfg, "allow_write", False)
-            or security.permission_broker_active()):
+    if not readonly_subagent and apply and capability_prompted_default(
+            cfg, "allow_write"):
         # The step schema advertises `move`, so the interleaved tool set must
-        # offer the same action whenever writes are enabled (or a broker can
-        # approve it) instead of rejecting it as unknown (F-15).
+        # offer the same action whenever writes are enabled (or a fresh
+        # interactive config can prompt through the broker) instead of
+        # rejecting it as unknown (F-15). Explicit `allow_write = false`
+        # configs are not offered the prompt-only path.
         schemas.append(_fn(
             "move",
             "Rename or move one file. `file` is the old path and `to` is the "
@@ -443,7 +450,7 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             {"file": {**_STR, "description": "Old project-relative path."},
              "to": {**_STR, "description": "New project-relative path."}},
             ("file", "to")))
-    if getattr(cfg, "allow_shell", False) or security.permission_broker_active():
+    if capability_prompted_default(cfg, "allow_shell"):
         schemas.append(_fn(
             "run",
             "Run one command in the project root (no shell: pipes and `&&` "
@@ -2107,6 +2114,14 @@ class _ToolRunner:
             return ""
         if getattr(self.cfg, "allow_write", False):
             return ""
+        disabled_msg = (
+            f"ERROR: `{action}` is disabled (config allow_write = false). "
+            "Enable allow_write or approve the write through the "
+            "permission broker.")
+        if capability_explicitly_disabled(self.cfg, "allow_write"):
+            # Explicit false in any config layer stays hard fail-closed even
+            # when a live broker could otherwise prompt.
+            return disabled_msg
         safe = bool(getattr(self.cfg, "safe_mode", False)) or (
             str(getattr(self.cfg, "permission_mode", "ask") or "ask")
             .strip().lower() == "plan")
@@ -2117,10 +2132,7 @@ class _ToolRunner:
         return execution_mod._broker_approve_capability(
             self.cfg, self.index, action,
             setting_key="allow_write",
-            disabled_msg=(
-                f"ERROR: `{action}` is disabled (config allow_write = false). "
-                "Enable allow_write or approve the write through the "
-                "permission broker."),
+            disabled_msg=disabled_msg,
             detail=detail or action,
         )
 
@@ -2647,6 +2659,11 @@ class _ToolRunner:
         command = _as_text(_arg(args, "command", "cmd")).strip()
         if not command:
             return ToolOutcome("ERROR: run needs a `command`.", ok=False)
+        if capability_explicitly_disabled(self.cfg, "allow_shell"):
+            return ToolOutcome(
+                "ERROR: `run` is disabled (config allow_shell = false). "
+                "Enable it to run tests or linters from the gather loop, or "
+                "run the command yourself.", ok=False)
         obs = self._exec(tools_mod.tool_run, self.cfg, command)
         if self.ws.apply and not obs.startswith("ERROR:"):
             lock = getattr(self.ws, "_lock", None)

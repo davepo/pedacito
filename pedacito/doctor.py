@@ -351,6 +351,7 @@ def probe_endpoint(base_url: str, timeout: float = ENDPOINT_PROBE_TIMEOUT,
     out = {
         "reachable": False,
         "status": None,
+        "auth_required": False,
         "models": [],
         "reason": "",
         "elapsed": 0.0,
@@ -391,6 +392,7 @@ def probe_endpoint(base_url: str, timeout: float = ENDPOINT_PROBE_TIMEOUT,
     except urllib.error.HTTPError as exc:
         out["reachable"] = True
         out["status"] = int(getattr(exc, "code", 0) or 0)
+        out["auth_required"] = out["status"] in (401, 403)
         out["reason"] = f"HTTP {out['status']}"
         try:
             exc.close()
@@ -463,6 +465,53 @@ def discover_local_servers(*, ports=LOCAL_RUNTIME_PORTS,
             "models": [str(m) for m in models if str(m).strip()],
         })
     return out
+
+
+def auth_gated_endpoint_notice(probe, servers, *,
+                               configured_url: str = "") -> str:
+    """A clean non-fatal notice when the configured endpoint returned HTTP
+    401/403 (e.g. auth-gated LM Studio) while another local server is healthy.
+
+    Returns "" when the probe is not auth-gated or no healthy alternative
+    server answered -- genuine failures stay fatal.
+    """
+    if not isinstance(probe, dict):
+        return ""
+    status = probe.get("status")
+    if not (probe.get("auth_required") or status in (401, 403)):
+        return ""
+    configured_url = configured_url or str(probe.get("base_url") or "")
+    healthy = []
+    for srv in servers or ():
+        if isinstance(srv, dict):
+            label = str(srv.get("label") or "OpenAI-compatible")
+            base = str(srv.get("base_url") or "")
+            models = list(srv.get("models") or ())
+        elif isinstance(srv, (tuple, list)) and len(srv) >= 2:
+            label = str(srv[0] or "OpenAI-compatible")
+            base = str(srv[1] or "")
+            models = list(srv[2]) if len(srv) > 2 and srv[2] else []
+        else:
+            continue
+        if not base:
+            continue
+        try:
+            from . import discovery
+            if configured_url and discovery.normalize_url(
+                    base) == discovery.normalize_url(configured_url):
+                continue
+        except Exception:
+            pass
+        healthy.append({"label": label, "base_url": base, "models": models})
+    if not healthy:
+        return ""
+    first = healthy[0]
+    models = ", ".join(first["models"][:4]) or "(models not listed)"
+    return (
+        f"NOTICE: configured endpoint {configured_url or '(default)'} "
+        f"requires authentication (HTTP {status or 401}, e.g. auth-gated "
+        f"LM Studio) -- continuing as a non-fatal notice because "
+        f"{first['label']} is healthy at {first['base_url']} ({models}).")
 
 
 def _runtime_for_server_label(label: str) -> str:
@@ -577,6 +626,20 @@ def check_server_reachability(scan) -> list[dict]:
             "or check its logs, then re-run the scan; `pdc doctor` includes "
             "installation and manual/offline guidance if you need a "
             "different server"))
+    auth_required = list(scan.get("auth_required") or ())
+    if not auth_required:
+        for cand in scan.get("candidates") or ():
+            if isinstance(cand, dict) and cand.get("status") == "auth-required":
+                auth_required.append(str(cand.get("root") or ""))
+    for root in dict.fromkeys(r for r in auth_required if r):
+        out.append(_finding(
+            "server_reachability", f"server:{root}", "info", root,
+            f"{root} requires authentication (HTTP 401/403); treated as a "
+            "non-fatal notice.",
+            {"root": root, "status": "auth-required", "auth_required": True},
+            "point base_url/api_key at a healthy local server (e.g. Lemonade "
+            "on 11434) or configure the runtime's token; then re-run `pdc "
+            "doctor`."))
     return out
 
 
@@ -705,12 +768,18 @@ def setup_advice(cfg=None, *, bodies=None, scan=None, rows=None, cards=None,
         cmds = [step.get("command") for step in installation.get("steps") or ()
                 if step.get("command")]
         first_cmd = cmds[0] if cmds else ""
+        installed_rec = bool(
+            rec.get("installed_locally") or rec.get("installed")
+            or rec.get("source") in ("installed_model", "reachable_server"))
+        size_note = (
+            "Already installed locally, no model download; "
+            if installed_rec else
+            f"download ~{installation.get('download_gb', 0):.2f} GB, ")
         next_action = (
             f"Install {rec.get('runtime', 'a local runtime')} for {os_label}"
             + (f" (`{first_cmd}`)" if first_cmd else "")
             + f", then run `pdc setup --yes`; or follow the manual/offline "
-              f"path in the doctor evidence (download ~"
-              f"{installation.get('download_gb', 0):.2f} GB, disk ~"
+              f"path in the doctor evidence ({size_note}disk ~"
               f"{installation.get('disk_gb', 0):.2f} GB)."
         )
         if lan_skipped and not (lan_info or {}).get("consent"):
@@ -771,13 +840,19 @@ def check_setup_recommendation(cfg=None, *, bodies=None, scan=None,
     if isinstance(scan, dict) and not servers and not local_bodies:
         rec = adv.get("recommendation") or {}
         inst = adv.get("installation") or {}
+        installed_rec = bool(
+            rec.get("installed_locally") or rec.get("installed")
+            or rec.get("source") in ("installed_model", "reachable_server"))
+        size_note = (
+            "Already installed locally, no model download; "
+            if installed_rec else
+            f"download ~{inst.get('download_gb', 0):.2f} GB, ")
         out.append(_finding(
             "setup_recommendation", "setup:no-server", "warning",
             "local-model",
             f"No reachable local model server was found; recommended "
             f"{rec.get('model_id', '?')} on {rec.get('runtime', '?')} "
-            f"(download ~{inst.get('download_gb', 0):.2f} GB, disk ~"
-            f"{inst.get('disk_gb', 0):.2f} GB).",
+            f"({size_note}disk ~{inst.get('disk_gb', 0):.2f} GB).",
             {
                 "recommended": rec,
                 "alternatives": adv.get("alternatives") or [],

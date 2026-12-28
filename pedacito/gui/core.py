@@ -1067,6 +1067,9 @@ class Job:
         self.live_tokens = 0
         self.live_tok_per_sec = 0.0
         self.stream_phase = ""
+        # Live structured progress for long non-token jobs (calibration):
+        # {phase, step, total, message, percent, profile, done}.
+        self.progress: dict = {}
         self.live_updated = 0.0
         self.reasoning_text = ""
         self.reasoning_started = 0.0
@@ -6000,6 +6003,9 @@ class State:
                         "live_tokens": job.live_tokens,
                         "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                         "stream_phase": job.stream_phase,
+                        "progress": (dict(job.progress)
+                                     if isinstance(getattr(job, "progress", None), dict)
+                                     else {}),
                         "live_updated": job.live_updated,
                         "reasoning_ms": job.reasoning_elapsed_ms,
                         "tool_timeline": tl_out,
@@ -6023,6 +6029,9 @@ class State:
                         "live_tokens": job.live_tokens,
                         "live_tok_per_sec": round(job.live_tok_per_sec, 1),
                         "stream_phase": job.stream_phase,
+                        "progress": (dict(job.progress)
+                                     if isinstance(getattr(job, "progress", None), dict)
+                                     else {}),
                         "live_updated": job.live_updated,
                         "reasoning_text": job.reasoning_text,
                         "reasoning_ms": job.reasoning_elapsed_ms,
@@ -6038,6 +6047,10 @@ class State:
             out = {
                 "session_id": self.session_id,
                 "root": str(self.root) if self.root else "",
+                "project_detection": (
+                    dict(getattr(self, "project_detection", {}))
+                    if isinstance(getattr(self, "project_detection", None),
+                                  dict) else {}),
                 "project_opening": project_opening,
                 "profile": cfg.active_profile if cfg else "",
                 "profiles": sorted(cfg.profiles) if cfg else [],

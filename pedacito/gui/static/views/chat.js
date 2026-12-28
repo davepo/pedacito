@@ -609,9 +609,9 @@ function Hello() {
       <h3>Welcome to pedacito</h3>
       <div>A small local model, working on a codebase bigger than its window.</div>
       <ul>
-        <li><b>Ask</b> answers questions, read-only.</li>
-        <li><b>Task/Edit</b> changes code and stages the diff beside the chat.</li>
-        <li><b>Auto</b> plans a goal and works through the checklist.</li>
+        <li><b>Build / Edit</b> (default) answers read-only questions cleanly and applies verified edits when you request changes.</li>
+        <li><b>Plan / Ask</b> answers and drafts plans strictly read-only \u2014 nothing is written.</li>
+        <li><b>Auto</b> plans a goal and works through the checklist (Power options).</li>
         <li><b>New</b> starts a project from scratch.</li>
         <li><b>How ?</b> explains CLI commands, GUI paths and settings.</li>
       </ul>
@@ -2637,6 +2637,131 @@ function revealComposerTool(event) {
   event.target.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
 }
 
+// WP-9900A: the two primary composer intents map onto the existing smart
+// router, never onto new backend surfaces:
+//   Build / Edit -> mode 'auto-route'  (api: auto-route; the router answers
+//     read-only questions cleanly and routes real change requests through
+//     Task/Auto so edits are applied and verified)
+//   Plan / Ask   -> mode 'explain'     (api: ask; strictly read-only — the
+//     backend ask path writes no files and never applies a diff)
+// Every other mode (Task, Auto, Plan, New, Help) stays reachable through the
+// existing #modePill dropdown, so nothing is lost.
+function composerIntent() {
+  if (S.mode === 'auto-route') return 'build';
+  if (S.mode === 'explain') return 'plan';
+  return '';
+}
+
+// Escape closes an expanded Power Options popover first (layered dismissal).
+function closePowerOptions() {
+  if (typeof document === 'undefined') return false;
+  const el = document.getElementById('powerOptions');
+  if (el && el.open) { el.open = false; S.ui.powerOpen = false; return true; }
+  return false;
+}
+
+// WP-9900A: compact Power Options disclosure in the mode bar. The details
+// element is just the trigger; the open grid renders as the #powerBox
+// overlay popover so it never occupies a composer row.
+function PowerOptionsDrawer() {
+  return html`
+    <details id="powerOptions">
+      <summary title=${PDC.t('gui.power.summary_title', null, 'Specialized and power controls: Batch Auto / PLAN.md, Creative, Critic Pass, Subagents, Loop override, Post-edit verify')}
+               onClick=${() => {
+                 const el = $('powerOptions');
+                 S.ui.powerOpen = !(el && el.open);
+                 emit();
+               }}>
+        <span aria-hidden="true">\u2699</span>
+        ${PDC.t('gui.power.summary', null, 'Power options')}
+        <span aria-hidden="true" class="power-caret">\u25BE</span>
+      </summary>
+    </details>`;
+}
+
+// WP-9900A: the specialized/power control grid. It renders inside the
+// #powerBox overlay popover (anchored above the composer), never as a
+// composer row, so open or closed it consumes no composer height.
+function PowerGrid() {
+  const planOnly = opt('auto', 'plan_only');
+  const planFile = opt('auto', 'plan_file');
+  const s = S.status || {};
+  const setAutoOpt = (k, v) => {
+    S.opts.auto = S.opts.auto || {};
+    S.opts.auto[k] = v;
+    saveOpts();
+    emit();
+  };
+  // Loop Override: the execution-loop select only steers Task / Auto runs,
+  // so it renders the real control in exactly those modes.
+  const loopOpt = (S.mode === 'task' || S.mode === 'auto')
+    ? (OPTS[S.mode] || []).find((o) => o.k === 'execution_mode') : null;
+  return html`
+    <div class="power-grid">
+        <div class="power-group" id="powerBatchAuto">
+          <b>${PDC.t('gui.power.batch_auto', null, 'Batch Auto / PLAN.md')}</b>
+          <label class="chk power-note">
+            <input type="checkbox" checked=${!!planOnly}
+                   onChange=${(e) => setAutoOpt('plan_only', e.target.checked)} />
+            ${PDC.t('gui.power.plan_only', null, 'Plan only (write the checklist, change no files)')}
+          </label>
+          <label class="power-note power-file">
+            ${PDC.t('gui.power.plan_file', null, 'Existing plan file')}
+            <input type="text" value=${String(planFile || '')} spellcheck="false"
+                   placeholder=${PDC.t('gui.power.plan_file_ph', null, 'optional (default PLAN.md)')}
+                   onInput=${(e) => setAutoOpt('plan_file', e.target.value)} />
+          </label>
+        </div>
+        <div class="power-group" id="powerCreative">
+          <b>${PDC.t('gui.power.creative', null, 'Creative')}</b>
+          <button id="creativeBtn" type="button"
+                  class=${'ghost small power-toggle' + (S.creative ? ' on' : '')}
+                  aria-pressed=${S.creative ? 'true' : 'false'}
+                  title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
+                  onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
+        </div>
+        <div class="power-group" id="powerCritic">
+          <b>${PDC.t('gui.power.critic', null, 'Critic Pass')}</b>
+          <label class="chk power-note" title=${PDC.t('gui.power.critic_title', null, 'A second adversarial review pass is planned (WP-9901B) and is not available yet.')}>
+            <input type="checkbox" disabled />
+            <span>${PDC.t('gui.power.critic_soon', null, 'Coming soon')}</span>
+          </label>
+        </div>
+        <div class="power-group" id="powerRouting">
+          <b>${PDC.t('gui.power.delegation', null, 'Delegation & verification')}</b>
+          <label class="chip composer-toggle" id="autoRouteChip"
+                title=${PDC.t('gui.auto_route_title', null, 'Specialist model delegation (auto_route_specialties): each task is sent to the model profile whose specialties fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Separate from chat-mode routing (Ask/Task/Auto/Plan). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
+            <input type="checkbox" checked=${!!s.auto_route_specialties}
+                   onChange=${(e) => setAutoRoute(e.target.checked)} />
+            <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-delegate')}</b>
+          </label>
+          <label class="chip composer-toggle" id="subagentsChip"
+                title=${PDC.t('gui.subagents_title', null, 'Subagents (allow_subagents): allow the agent to spawn isolated worker subagents for parallel research, coding, or verification tasks.')}>
+            <input type="checkbox" checked=${!!s.allow_subagents}
+                   onChange=${(e) => setAllowSubagents(e.target.checked)} />
+            <b>${PDC.t('gui.subagents', null, 'Subagents')}</b>
+          </label>
+          <label class="chip composer-toggle" id="postEditVerifyChip"
+                title=${'Post-edit verification (auto_verify): '
+                  + (s.auto_verify ? 'ON \u2014 ' + s.auto_verify : 'off')
+                  + '. Detected test command: '
+                  + (s.detected_test_command || 'none detected')
+                  + '. The syntax, static and interface-contract gates and the scoped'
+                  + ' impacted tests always run on every edit; the full suite is this'
+                  + ' verify command.'}>
+            <input type="checkbox" checked=${!!s.auto_verify}
+                   onChange=${(e) => setPostEditVerify(e.target.checked)} />
+            <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
+          </label>
+        </div>
+        <div class="power-group" id="powerLoop">
+          <b>${PDC.t('gui.power.loop', null, 'Loop override')}</b>
+          ${loopOpt ? html`<div class="power-loop-field"><${OptField} o=${loopOpt} /></div>`
+            : html`<span class="muted small-text power-note">${PDC.t('gui.power.loop_hint', null, 'Applies to Task and Auto runs \u2014 pick that mode in the mode menu first.')}</span>`}
+        </div>
+      </div>`;
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
@@ -2803,6 +2928,9 @@ function Composer() {
         S.ui.optsOpen = false;
         emit();
         $('optsBtn')?.focus({ preventScroll: true });
+      } else if (closePowerOptions()) {
+        // the drawer summary regains focus so keyboard users stay oriented
+        $('powerOptions')?.querySelector('summary')?.focus({ preventScroll: true });
       } else if (S.ui.modeConfirm) {
         S.ui.modeConfirm = null;
         emit();
@@ -2819,12 +2947,16 @@ function Composer() {
     let style = '';
     const panel = document.getElementById('chatPanel');
     const anchor = document.getElementById('optsBtn') || document.getElementById('composerBtns');
+    // The popover's bottom edge stops above the mode bar so the mode pill and
+    // the power-options trigger stay clickable while the options are open.
+    const bar = document.getElementById('modeBar');
+    const edge = (bar && bar.getBoundingClientRect().top || anchor && anchor.getBoundingClientRect().top) || 0;
     if (panel && anchor) {
       const pr = panel.getBoundingClientRect();
       const ar = anchor.getBoundingClientRect();
       const pad = 8, gap = 6;
-      const maxH = Math.max(80, Math.min(320, ar.top - pr.top - gap - pad));
-      const top = Math.max(pr.top + pad, ar.top - gap - maxH);
+      const maxH = Math.max(80, Math.min(320, edge - pr.top - gap - pad));
+      const top = Math.max(pr.top + pad, edge - gap - maxH);
       const left = Math.max(pr.left + pad, Math.min(ar.left, pr.right - pad - 360));
       const width = Math.max(220, Math.min(360, pr.right - pr.left - 2 * pad));
       style = 'position:fixed;left:' + Math.round(left) + 'px;top:' + Math.round(top)
@@ -2859,6 +2991,26 @@ function Composer() {
               <span class="muted small-text">${PDC.t('gui.mode.' + k + '.desc', null, MODES[k].desc)}</span></span>
           </button>`)}
       </div>`;
+  })();
+  // The Power Options grid renders here, above the composer's stacking
+  // context, anchored over the mode bar like the options popover — the
+  // collapsed trigger in #modeBar never consumes composer height.
+  const powerBox = !S.ui.powerOpen ? null : (() => {
+    let style = '';
+    const panel = document.getElementById('chatPanel');
+    const trig = document.getElementById('powerOptions');
+    if (panel && trig) {
+      const pr = panel.getBoundingClientRect();
+      const tr = trig.getBoundingClientRect();
+      const pad = 8, gap = 6;
+      const maxH = Math.max(80, Math.min(340, tr.top - pr.top - gap - pad));
+      const width = Math.max(280, Math.min(680, pr.right - pr.left - 2 * pad));
+      const left = Math.max(pr.left + pad, Math.min(tr.left, pr.right - pad - width));
+      style = 'position:fixed;left:' + Math.round(left) + 'px;bottom:'
+        + Math.round(window.innerHeight - tr.top + 6) + 'px;width:' + Math.round(width)
+        + 'px;max-height:' + Math.round(maxH) + 'px;';
+    }
+    return html`<div id="powerBox" class="power-pop" style=${style}><${PowerGrid} /></div>`;
   })();
   return [
     html`
@@ -2900,6 +3052,23 @@ function Composer() {
       <${RateLimitCard} />
       <${RunPreflightCard} />
       <div id="modeBar">
+        <div id="intentBar" role="group"
+             aria-label=${PDC.t('gui.intent.aria', null, 'Composer intent')}>
+          <button type="button" id="intentBuild"
+                  class=${'intent-btn' + (composerIntent() === 'build' ? ' on' : '')}
+                  aria-pressed=${composerIntent() === 'build' ? 'true' : 'false'}
+                  title=${PDC.t('gui.intent.build.title', null, 'Smart default: questions get read-only answers; change requests apply and verify edits (the router picks the handling per message).')}
+                  onClick=${() => { if (S.mode !== 'auto-route') setMode('auto-route'); }}>
+            ${PDC.t('gui.intent.build.label', null, 'Build / Edit')}
+          </button>
+          <button type="button" id="intentPlan"
+                  class=${'intent-btn' + (composerIntent() === 'plan' ? ' on' : '')}
+                  aria-pressed=${composerIntent() === 'plan' ? 'true' : 'false'}
+                  title=${PDC.t('gui.intent.plan.title', null, 'Strictly read-only: answers questions and drafts plans \u2014 no files are written and nothing is applied.')}
+                  onClick=${() => { if (S.mode !== 'explain') setMode('explain'); }}>
+            ${PDC.t('gui.intent.plan.label', null, 'Plan / Ask')}
+          </button>
+        </div>
         ${loopPill(s, S.loop)}
         <button id="modePill" type="button" class=${'mode-pill' + (menuOpen ? ' open' : '')}
                 aria-haspopup="menu" aria-expanded=${menuOpen ? 'true' : 'false'}
@@ -2910,6 +3079,7 @@ function Composer() {
           <b>${S.mode === 'new' ? PDC.t('gui.mode.new.label', null, 'New Project') : PDC.t('gui.mode.' + S.mode + '.label', null, m.label)}</b>
           <span aria-hidden="true">\u25BE</span>
         </button>
+        <${PowerOptionsDrawer} />
       </div>
       <p id="modeHint">
         ${!s.root && (S.mode === 'task' || S.mode === 'auto' || S.mode === 'plan') ? PDC.t('gui.composer.open_project_first', null, 'Open a project first. ') : null}
@@ -3135,35 +3305,6 @@ function Composer() {
         <button id="undoRefineBtn" class="ghost" hidden=${S.ui.previousPrompt == null}
                 title=${PDC.t('gui.composer.undo_refine_title', null, 'restore the prompt as it was before refining')}
                 onClick=${undoRefine}>\u21B6 ${PDC.t('gui.composer.undo_refine', null, 'Undo Refine')}</button>
-        <button id="creativeBtn" class=${'ghost' + (S.creative ? ' on' : '')}
-                hidden=${S.mode === 'explain'}
-                aria-pressed=${S.creative ? 'true' : 'false'}
-                title=${PDC.t('gui.composer.creative_title', null, 'Creative / UI-polish mode: warmer sampling, a designer persona and full-page rewrites for UI work. Off = design tasks are still auto-detected.')}
-                onClick=${toggleCreative}>${S.creative ? '\u2728 ' + PDC.t('gui.composer.creative_on', null, 'Creative: on') : '\u2728 ' + PDC.t('gui.composer.creative', null, 'Creative')}</button>
-        <label class="chip composer-toggle" id="autoRouteChip"
-              title=${PDC.t('gui.auto_route_title', null, 'Specialist model delegation (auto_route_specialties): each task is sent to the model profile whose specialties fit it best (model-card tags, or explicit specialties in Settings \u2192 Profiles). Separate from chat-mode routing (Ask/Task/Auto/Plan). Switches happen at task boundaries only, with a clean VRAM handoff when the profiles share one local server.')}>
-          <input type="checkbox" checked=${!!s.auto_route_specialties}
-                 onChange=${(e) => setAutoRoute(e.target.checked)} />
-          <b>\u2726 ${PDC.t('gui.auto_route', null, 'Auto-delegate')}</b>
-        </label>
-        <label class="chip composer-toggle" id="subagentsChip"
-              title=${PDC.t('gui.subagents_title', null, 'Subagents (allow_subagents): allow the agent to spawn isolated worker subagents for parallel research, coding, or verification tasks.')}>
-          <input type="checkbox" checked=${!!s.allow_subagents}
-                 onChange=${(e) => setAllowSubagents(e.target.checked)} />
-          <b>${PDC.t('gui.subagents', null, 'Subagents')}</b>
-        </label>
-        <label class="chip composer-toggle" id="postEditVerifyChip"
-              title=${'Post-edit verification (auto_verify): '
-                + (s.auto_verify ? 'ON \u2014 ' + s.auto_verify : 'off')
-                + '. Detected test command: '
-                + (s.detected_test_command || 'none detected')
-                + '. The syntax, static and interface-contract gates and the scoped'
-                + ' impacted tests always run on every edit; the full suite is this'
-                + ' verify command.'}>
-          <input type="checkbox" checked=${!!s.auto_verify}
-                 onChange=${(e) => setPostEditVerify(e.target.checked)} />
-          <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
-        </label>
         <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
         </div>
         ${steerable ? html`<button class="small" disabled=${S.ui.steeringBusy}
@@ -3197,6 +3338,7 @@ function Composer() {
     slashMenu,
     optsBox,
     modeMenu,
+    powerBox,
   ];
 }
 

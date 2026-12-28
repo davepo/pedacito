@@ -62,6 +62,50 @@ _calibration_map_lock = threading.Lock()
 _card_store_lock = threading.RLock()
 
 
+# ---------------------------------------------------------------------------
+# Live calibration progress contract (CLI/TUI/GUI)
+# ---------------------------------------------------------------------------
+# Optional callback signature: progress(event: dict) -> None. Every event is
+# JSON-safe and carries at least:
+#   {phase, step, total, message, percent, profile, done}
+# `percent` is 0..100 (1 decimal); `done` is True exactly on the terminal event
+# (percent=100, step=total). Callback failures are swallowed so progress can
+# never break or change calibration/cancellation/deadline behavior.
+def _emit_calibration_progress(progress, *, phase: str, step: int, total: int,
+                               message: str, profile: str = "",
+                               done: bool = False) -> None:
+    if not callable(progress):
+        return
+    try:
+        step_i = max(0, int(step or 0))
+        total_i = max(1, int(total or 0), step_i)
+        if done:
+            step_i = total_i
+            percent = 100.0
+        else:
+            percent = round(max(0.0, min(100.0, step_i / total_i * 100.0)), 1)
+        event = {
+            "phase": str(phase or ""),
+            "step": int(step_i),
+            "total": int(total_i),
+            "message": str(message or ""),
+            "percent": float(percent),
+            "profile": str(profile or ""),
+            "done": bool(done),
+        }
+        progress(event)
+    except Exception:
+        pass
+
+
+def _progress_profile(cfg) -> str:
+    try:
+        return str(getattr(cfg, "active_profile", "") or ""
+                   or getattr(cfg, "model", "") or "")
+    except Exception:
+        return ""
+
+
 def hosted_calibration_error(name: str, model: str) -> str:
     """The exact refusal for calibrating a hosted provider profile. One
     source of truth: the CLI, the GUI endpoint, and the batch job all print
@@ -3204,21 +3248,33 @@ def _image_probe_failure_note(cfg, exc) -> str:
     return note[:600]
 
 
-def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
+def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None,
+                          progress=None) -> dict:
     """Calibrate an image-generator profile with ONE lightweight probe.
 
     A single `generate_image` call ("solid blue square on white background",
     512x512, 4 steps) written into a temp directory measures reachability,
     latency, pixel format and dimensions -- no chat/edit probes, no workspace
     pollution. Returns a version-2 card with `modality="image"` and empty
-    `choices`, saved to the model-card store like any other card."""
+    `choices`, saved to the model-card store like any other card. Optional
+    ``progress`` receives the shared JSON-safe progress event dicts."""
     from . import imagegen
 
     def say(msg: str) -> None:
         if verbose:
             print(msg)
 
+    _prof = _progress_profile(cfg)
+    _ptotal = 3
+
+    def _prog(phase: str, step: int, message: str,
+              done: bool = False) -> None:
+        _emit_calibration_progress(
+            progress, phase=phase, step=step, total=_ptotal,
+            message=message, profile=_prof, done=done)
+
     say(f"Calibrating image model '{cfg.model}' at {cfg.base_url} ...")
+    _prog("start", 0, f"Preparing image probe for {cfg.model}")
     t0 = time.time()
     ok = False
     fmt = ""
@@ -3235,6 +3291,7 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     except Exception:
         key = ""
     headers = {"Authorization": f"Bearer {key}"} if key else None
+    _prog("metadata", 1, "Reading server model metadata")
     try:
         metadata = imagegen.fetch_server_model_metadata(
             str(getattr(cfg, "base_url", "") or ""),
@@ -3277,6 +3334,7 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
     fp = card_fingerprint(fp_info, cfg)
     if not fp:
         fp = {"resolved_model": str(getattr(cfg, "model", "") or "")}
+    _prog("image_probe", 2, "Running one lightweight image generation probe")
     try:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="pedacito-image-") as td:
@@ -3330,6 +3388,9 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         save_card(card)
     except OSError:
         pass                       # a read-only config dir must not break runs
+    _prog("done", _ptotal,
+          f"Image calibration {'complete' if ok else 'finished with failure'}",
+          done=True)
     return card
 
 
@@ -3339,7 +3400,8 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
               max_seconds: float | None = None,
               deadline: float | None = None,
               bounded: bool | None = None,
-              source: str | None = None) -> dict:
+              source: str | None = None,
+              progress=None) -> dict:
     """Run the suite and return the card (not saved; see `save_card`).
 
     Each skill probe runs `repeats` times (default 3, or 1 for `quick`) so the
@@ -3368,7 +3430,8 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     from . import imagegen
     if imagegen.profile_is_image_model(cfg, probe_server=not hosted):
         return calibrate_image_model(cfg, verbose=verbose,
-                                     cancel_event=cancel_event)
+                                     cancel_event=cancel_event,
+                                     progress=progress)
 
     bounded_requested = (
         bool(bounded)
@@ -3381,7 +3444,8 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         return _calibrate_bounded(
             client, cfg, verbose=verbose, quick=quick, repeats=repeats,
             budget_seconds=secs, deadline=deadline,
-            source=source or "setup_first_use", cancel_event=cancel_event)
+            source=source or "setup_first_use", cancel_event=cancel_event,
+            progress=progress)
 
     if repeats is None:
         repeats = 1 if quick else 3
@@ -3409,6 +3473,23 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     say(f"Calibrating '{cfg.model}' at {cfg.base_url} ...")
     if repeats > 1:
         say(f"  ({repeats} repeats per probe; recording the mean and spread)")
+    _prof = _progress_profile(cfg)
+    _ptotal = 13
+    _pstep = 0
+
+    def _prog(phase: str, message: str, done: bool = False) -> None:
+        nonlocal _pstep
+        if not done:
+            _pstep = min(_ptotal, _pstep + 1)
+        _emit_calibration_progress(
+            progress, phase=phase, step=(_ptotal if done else _pstep),
+            total=_ptotal, message=message, profile=_prof, done=done)
+
+    _emit_calibration_progress(
+        progress, phase="start", step=0, total=_ptotal,
+        message=f"Calibrating {cfg.model} at {cfg.base_url}",
+        profile=_prof)
+    _prog("metadata", "Reading server metadata and architecture defaults")
 
     # Server metadata once, up front: it caps the architecture library's
     # recommended window and feeds the size/context fields below. A fake or
@@ -3452,6 +3533,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         prefer_native = bool(arch and arch.get("prefer_native_tools")
                              and hasattr(client, "native_override"))
         native_baseline = False
+        _prog("tool_choice", "Measuring tool-choice and JSON adherence")
         if prefer_native:
             measured["prefer_native_tools"] = True
             client.native_override = True
@@ -3529,6 +3611,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         say(f"  tool choice, plain-word format  "
             f"{measured['tool_choice_plain']:>4.0%}   "
             f"adherence {measured['json_ok_plain']:.0%}")
+        _prog("edit_format", "Measuring edit-format arms (quote/anchor/structured)")
         cols, n = _repeat(_t_edit_format, repeats, client, cfg)
         _store(measured, "edit_format", cols[0])
         notes += n
@@ -3554,6 +3637,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         # Specialty micro-probes: run ONCE (not repeated) so they stay cheap; the
         # tags ride on the card for routing. `_t_3d_graphics_svg` populates both
         # `graphics_3d_svg` and the legacy `svg_ui` key for backwards compatibility.
+        _prog("specialties", "Probing specialty capabilities")
         for probe, key in ((_t_frontend_ui, "frontend_ui"),
                            (_t_3d_graphics_svg, "graphics_3d_svg"),
                            (_t_coding_logic, "coding_logic"),
@@ -3568,10 +3652,12 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             if key == "graphics_3d_svg":
                 measured["svg_ui"] = measured[key]
             specialty_notes += pn
+        _prog("instructions", "Probing instruction-following")
         cols, n = _repeat(_t_instructions, repeats, client, cfg)
         _store(measured, "instructions", cols[0])
         notes += n
         say(f"  instructions     {measured['instructions']:>4.0%}")
+        _prog("honesty", "Probing honesty and file-creation checks")
         cols, n = _repeat(_t_honesty, repeats, client, cfg)
         _store(measured, "honesty", cols[0])
         honesty_notes = list(n)
@@ -3595,11 +3681,13 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             cfg.model, measured,
             arch_tags=arch["specialties"] if arch is not None else ())
         say("  specialties      " + ", ".join(measured["specialties"]))
+        _prog("continuation", "Probing continuation behavior")
         cols, n = _repeat(_t_continuation, repeats, client, cfg)
         _store(measured, "continuation", cols[0])
         cont_notes = list(n)
         notes += n
         say(f"  continuation     {measured['continuation']:>4.0%}")
+        _prog("thinking", "Measuring thinking A/B behavior")
         cols, n = _repeat(_t_thinking, repeats, client, cfg)
         _store(measured, "thinking_on_ok", cols[0])
         _store(measured, "thinking_off_ok", cols[1])
@@ -3627,6 +3715,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             thinking_fields = {}
         final_ctx = arch_ctx
         if not quick:
+            _prog("long_context", "Probing long-context needle")
             # The needle runs at the architecture's recommended window; a miss
             # steps the window down (16384, then 8192) and re-measures, so the
             # card records a context the model can actually hold. The config's
@@ -3654,6 +3743,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                 measured["needle_probed"] = True
             finally:
                 cfg.context_tokens = saved_ctx
+            _prog("capabilities", "Probing server capabilities")
             caps = _t_capabilities(client, cfg)
             measured.update({f"cap_{k}": v for k, v in caps.items()})
             say("  capabilities     " + ", ".join(
@@ -3839,6 +3929,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     # never the caller's stale budget.
     if not hosted and any(key not in measured for key in (
             "prefill_tok_per_s", "decode_tok_per_s", "kv_cache_hit_ok")):
+        _prog("timing", "Measuring prefill/decode timing and KV reuse")
         saved_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
         probe_ctx = int(choices.get("context_tokens") or saved_ctx)
         cfg.context_tokens = max(saved_ctx, probe_ctx)
@@ -3935,6 +4026,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             metadata_incomplete=bool(compat.get("required_missing")))
     except Exception:
         pass
+    _prog("done", f"Calibration complete for {cfg.model}", done=True)
     return card
 
 
@@ -3943,7 +4035,8 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
                        budget_seconds: float | None = None,
                        deadline: float | None = None,
                        source: str = "setup_first_use",
-                       cancel_event=None) -> dict:
+                       cancel_event=None,
+                       progress=None) -> dict:
     """Bounded first-use calibration used by the setup wizard.
 
     Runs the probes that fit inside one monotonic deadline (priority ordered,
@@ -3969,6 +4062,22 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
 
     t0 = time.time()
     say(f"Calibrating '{cfg.model}' at {cfg.base_url} ...")
+    _prof = _progress_profile(cfg)
+    _ptotal = 28
+    _pstep = 0
+
+    def _prog(phase: str, message: str, done: bool = False) -> None:
+        nonlocal _pstep
+        if not done:
+            _pstep = min(max(0, _ptotal - 1), _pstep + 1)
+        _emit_calibration_progress(
+            progress, phase=phase, step=(_ptotal if done else _pstep),
+            total=_ptotal, message=message, profile=_prof, done=done)
+
+    _emit_calibration_progress(
+        progress, phase="start", step=0, total=_ptotal,
+        message=f"Calibrating {cfg.model} at {cfg.base_url} (bounded)",
+        profile=_prof)
     measured: dict = {}
     notes: list[str] = []
     priority_notes: list[str] = []
@@ -4002,6 +4111,7 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
                   allow_no_calls: bool = False):
         keys = tuple(keys if keys is not None
                      else _CALIBRATION_PROBE_KEYS.get(name, (name,)))
+        _prog(name, f"Probing {name.replace('_', ' ')}")
         if not budget.can_start_probe(calls):
             record(name, "deferred", keys=keys,
                    reason="calibration budget exhausted before probe")
@@ -4560,20 +4670,23 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
             metadata_incomplete=bool(compat.get("required_missing")))
     except Exception:
         pass
+    _prog("done", f"Bounded calibration complete for {cfg.model}", done=True)
     return card
 
 
 def calibrate_first_use(client, cfg, *, budget_seconds: float | None = None,
                         deadline: float | None = None, verbose: bool = False,
                         persist: bool = False,
-                        source: str = "setup_first_use") -> dict:
+                        source: str = "setup_first_use",
+                        progress=None) -> dict:
     """Public bounded first-use calibration entry point.
 
     Returns a valid card with measured/unavailable/deferred provenance.  Set
-    ``persist=True`` to atomically save it (same store as setup/calibrate)."""
+    ``persist=True`` to atomically save it (same store as setup/calibrate).
+    Optional ``progress`` receives the shared live progress event dicts."""
     card = calibrate(client, cfg, verbose=verbose, quick=True,
                      budget_seconds=budget_seconds, deadline=deadline,
-                     bounded=True, source=source)
+                     bounded=True, source=source, progress=progress)
     if persist:
         save_card(card)
     return card
@@ -4786,7 +4899,8 @@ def _micro_edit_probe(client, cfg) -> tuple[float | None, bool]:
     return (1.0 if applied is not None and check(applied) else 0.0), True
 
 
-def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
+def micro_calibrate(client, cfg, *, verbose: bool = False,
+                    progress=None) -> dict:
     """Tier-0 micro-probe (ARCH-25): ~7 tiny probe groups, seconds not minutes.
 
     Returns ``{"measured", "thinking", "fingerprint", "info", "seconds",
@@ -4795,15 +4909,28 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     ``kv_cache_hit_ok``, ``interleaved_ok`` -- plus the tokenizer ratio, one
     tool-choice score and one edit-format score. The needle is never run, so
     ``needle_probed`` is False. Best-effort throughout: a broken client yields
-    partial fields and ``chats_ok == 0``, never an exception.
-    """
+    partial fields and ``chats_ok == 0``, never an exception. Optional
+    ``progress`` receives the shared JSON-safe progress event dicts."""
     t0 = time.time()
     measured: dict = {}
     probes = chats_ok = 0
+    _prof = _progress_profile(cfg)
+    _ptotal = 8
+
+    def _prog(phase: str, step: int, message: str,
+              done: bool = False) -> None:
+        _emit_calibration_progress(
+            progress, phase=phase, step=step, total=_ptotal,
+            message=message, profile=_prof, done=done)
 
     def say(msg: str) -> None:
         if verbose:
             print(msg)
+
+    _emit_calibration_progress(
+        progress, phase="start", step=0, total=_ptotal,
+        message=f"Micro-calibrating {cfg.model}", profile=_prof)
+    _prog("metadata", 1, "Reading server metadata")
 
     # 1. Server metadata: size / window / digest for the fingerprint.
     try:
@@ -4813,6 +4940,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 2. Tokenizer ratio from one tiny call's reported usage.
+    _prog("tokenizer", 2, "Measuring tokenizer ratio")
     try:
         _micro_chat(client, [{"role": "user", "content":
                               _MICRO_CPT_TEXT
@@ -4828,6 +4956,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 3. Prefill vs decode on one medium prompt.
+    _prog("speed", 3, "Measuring prefill and decode speed")
     t1: dict = {}
     speed_msgs = [{"role": "user", "content":
                    _MICRO_SPEED_TEXT
@@ -4849,6 +4978,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 4. KV prefix reuse: a second turn on the identical prefix.
+    _prog("kv_cache", 4, "Checking KV prefix reuse")
     try:
         _micro_chat(client, speed_msgs
                     + [{"role": "assistant", "content": "OK."},
@@ -4864,6 +4994,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 5. Thinking toggle (resolve + live A/B verification).
+    _prog("thinking", 5, "Probing thinking control")
     thinking: dict = {}
     try:
         from . import profiler
@@ -4878,6 +5009,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 6. Native vs grammar tool channel (one scenario each).
+    _prog("tool_channel", 6, "Probing native vs grammar tool channel")
     try:
         tool_out, contacted = _micro_tool_probe(client, cfg)
         measured.update(tool_out)
@@ -4888,6 +5020,7 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     probes += 1
 
     # 7. Edit-format sanity (one paired task).
+    _prog("edit_format", 7, "Probing edit format")
     try:
         ed, contacted = _micro_edit_probe(client, cfg)
         if contacted:
@@ -4928,13 +5061,16 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
             metadata_incomplete=bool(compat.get("required_missing")))
     except Exception:
         capabilities = {}
+    _prog("done", _ptotal, f"Micro-calibration complete for {cfg.model}",
+          done=True)
     return {"measured": measured, "thinking": thinking, "fingerprint": fp,
             "compat": compat, "capabilities": capabilities,
             "info": info, "seconds": round(time.time() - t0, 2),
             "probes": probes, "chats_ok": chats_ok}
 
 
-def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False) -> dict | None:
+def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False,
+                         progress=None) -> dict | None:
     """Tier-0 automatic entry point: micro-calibrate an unseen LOCAL model and
     persist the card, so the first real run already knows its speeds, thinking
     mode and tool channel. Returns the saved card, or None when the feature is
@@ -4942,23 +5078,33 @@ def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False) -> dict | N
     reached the server. Never raises; the caller's config is only touched by
     attaching the new card as ``cfg._card``.
     """
+    def _skip(message: str) -> None:
+        _emit_calibration_progress(
+            progress, phase="skipped", step=0, total=1, message=message,
+            profile=_progress_profile(cfg), done=True)
+
     try:
         if not bool(getattr(cfg, "auto_micro_calibrate", False)):
+            _skip("Auto micro-calibration is disabled")
             return None
         from .config import _endpoint_is_local, is_hosted
         base_url = str(getattr(cfg, "base_url", "") or "")
         provider = str(getattr(cfg, "provider", "") or "")
         if is_hosted(cfg) or not _endpoint_is_local(base_url, provider):
+            _skip("Skipped micro-calibration: hosted endpoint")
             return None
         if not str(getattr(cfg, "model", "") or "").strip():
+            _skip("Skipped micro-calibration: no model configured")
             return None
         existing = load(cfg)
         if existing is not None and not existing.get("_needs_recalibrate"):
+            _skip("Using the existing fresh model card")
             return None
         if client is None:
             from .llm import LLMClient
             client = LLMClient(cfg)
-        micro = micro_calibrate(client, cfg, verbose=verbose)
+        micro = micro_calibrate(client, cfg, verbose=verbose,
+                                progress=progress)
         if not micro.get("chats_ok"):
             return None             # unreachable server: nothing to record
         measured = dict(micro.get("measured") or {})

@@ -1888,7 +1888,52 @@ class RenderMixin:
             target=_worker, name="pdc-tui-git-poll", daemon=True
         ).start()
 
+    def _calibration_progress_badge(self) -> str:
+        """WP-9900A: live local-calibration progress badge, or "" when idle.
+
+        Consumes the {phase, step, total, message, percent, profile, done}
+        progress contract; every field is optional and read defensively, so
+        an older emitter (or a callback not yet wired) leaves the classic
+        badge untouched instead of showing a silent wait."""
+        prog = getattr(self, "_calibration_progress", None)
+        if not isinstance(prog, dict) or prog.get("done"):
+            return ""
+        step = _as_int(prog.get("step"), 0)
+        total = _as_int(prog.get("total"), 0)
+        pct = _as_float(prog.get("percent"), 0.0)
+        message = str(prog.get("message") or "").strip()
+        phase = str(prog.get("phase") or "").strip()
+        parts = []
+        if step > 0:
+            parts.append(f"step {step}" + (f"/{total}" if total > 0 else ""))
+        if pct > 0:
+            parts.append(f"{min(100.0, max(0.0, pct)):.0f}%")
+        if message:
+            parts.append(message[:48])
+        elif phase:
+            parts.append(phase[:24])
+        return "\u2699 Calibrating" + (
+            " \u00b7 " + " \u00b7 ".join(parts) if parts else "")
+
+    def _chat_intent_label(self) -> str:
+        """WP-9900A: two primary composer intents on the default surface.
+
+        `auto-route` reads as the smart default Build/Edit and `ask` as the
+        strictly read-only Plan/Ask; every advanced mode (task, auto, plan)
+        keeps its raw name so the header stays honest about what will run."""
+        mode = str(getattr(self, "chat_mode", "auto-route") or "auto-route")
+        labels = {
+            "auto-route": self._tt("tui.chat_intent.build", "Build/Edit"),
+            "ask": self._tt("tui.chat_intent.plan", "Plan/Ask"),
+        }
+        return labels.get(mode, mode)
+
     def _calibration_badge(self) -> str:
+        # WP-9900A: a running local calibration shows live progress in the
+        # header instead of a silent wait (or a stale Uncalibrated badge).
+        live = self._calibration_progress_badge()
+        if live:
+            return live
         try:
             from .. import imagegen
             if imagegen.profile_is_image_model(self.cfg):
@@ -2240,7 +2285,7 @@ class RenderMixin:
                                        f"{self._style(sidebar, 'text')}"),
              "priority": 78},
             {"id": "chat", "text": (f"{self._style('chat:', 'muted')} "
-                                    f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')}"),
+                                    f"{self._style('[' + self._chat_intent_label() + ']', 'accent')}"),
              "priority": 84},
             {"id": "lang", "text": (f"{self._style(lang_label + ':', 'muted')} "
                                     f"{self._style(lang_pill, 'accent')}"),

@@ -807,6 +807,40 @@ def _cmd_image(args) -> int:
     return 0
 
 
+def _call_calibration(fn, *args, progress=None, **kwargs):
+    """Call a modelcard calibration entry point with the optional progress
+    callback, remaining compatible with older/mocked callables without it."""
+    if progress is None:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, progress=progress, **kwargs)
+    except TypeError as exc:
+        if "progress" in str(exc):
+            return fn(*args, **kwargs)
+        raise
+
+
+def _cli_calibration_progress(prefix: str = ""):
+    """Human-readable live progress lines for CLI calibration (flushed)."""
+    tag = f"[{prefix}] " if prefix else ""
+
+    def _cb(event) -> None:
+        try:
+            if not isinstance(event, dict):
+                return
+            phase = str(event.get("phase") or "")
+            message = str(event.get("message") or "")
+            step = int(event.get("step") or 0)
+            total = int(event.get("total") or 0)
+            pct = float(event.get("percent") or 0.0)
+            print(f"{tag}[calibrate {step}/{total} {pct:.0f}%] "
+                  f"{phase}: {message}", flush=True)
+        except Exception:
+            pass
+
+    return _cb
+
+
 def _cmd_calibrate(args, cfg) -> int:
     """`pedacito calibrate`: run the scripted mini-suite against the configured
     model and save its model card."""
@@ -824,7 +858,9 @@ def _cmd_calibrate(args, cfg) -> int:
         return 0
     if imagegen.profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
-        card = modelcard.calibrate_image_model(cfg, verbose=True)
+        card = _call_calibration(
+            modelcard.calibrate_image_model, cfg, verbose=True,
+            progress=_cli_calibration_progress())
         with _isolation.owner_config_change():
             path = modelcard.save_card(card)
         print()
@@ -840,8 +876,10 @@ def _cmd_calibrate(args, cfg) -> int:
         client.check()
         _evict_other_local_servers(cfg)
         client.warmup()
-        card = modelcard.calibrate(client, cfg, verbose=True, quick=args.quick,
-                                   repeats=getattr(args, "repeats", None))
+        card = _call_calibration(
+            modelcard.calibrate, client, cfg, verbose=True,
+            quick=args.quick, repeats=getattr(args, "repeats", None),
+            progress=_cli_calibration_progress())
         with _isolation.owner_config_change():
             path = modelcard.save_card(card)
     finally:
@@ -900,7 +938,9 @@ def _calibrate_all(args) -> int:
                       file=sys.stderr)
                 try:
                     from .. import isolation as _isolation
-                    card = modelcard.calibrate_image_model(cfg, verbose=True)
+                    card = _call_calibration(
+                        modelcard.calibrate_image_model, cfg, verbose=True,
+                        progress=_cli_calibration_progress(n))
                     with _isolation.owner_config_change():
                         path = modelcard.save_card(card)
                     done += 1
@@ -937,9 +977,10 @@ def _calibrate_all(args) -> int:
             try:
                 client.check()
                 client.warmup()
-                card = modelcard.calibrate(
-                    client, cfg, verbose=True, quick=args.quick,
-                    repeats=getattr(args, "repeats", None))
+                card = _call_calibration(
+                    modelcard.calibrate, client, cfg, verbose=True,
+                    quick=args.quick, repeats=getattr(args, "repeats", None),
+                    progress=_cli_calibration_progress(n))
                 with _isolation.owner_config_change():
                     path = modelcard.save_card(card)
                 done += 1
@@ -1096,6 +1137,11 @@ def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dic
             bits.append("[image]")
         if m.get("size_bytes"):
             bits.append(f"{m['size_bytes'] / (1024 ** 3):.1f} GB")
+        if m.get("installed_locally") or m.get("installed"):
+            bits.append(f"[{m.get('installed_label') or 'Already installed locally'}]")
+        fit_label = m.get("fit_label")
+        if fit_label and m.get("fit_class") in ("fits", "tight", "too_large"):
+            bits.append(f"[{fit_label}]")
         if m.get("already_imported"):
             bits.append("[already imported]")
         print("  " + "  ".join(bits))
@@ -1189,7 +1235,9 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
     try:
         for cfg in todo:
             if imagegen.profile_is_image_model(cfg, probe_server=True):
-                card = modelcard.calibrate_image_model(cfg, verbose=True)
+                card = _call_calibration(
+                    modelcard.calibrate_image_model, cfg, verbose=True,
+                    progress=_cli_calibration_progress(cfg.model))
                 with _isolation.owner_config_change():
                     modelcard.save_card(card)
                 done += 1
@@ -1220,8 +1268,9 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
                 client = LLMClient(cfg)
                 client.check()
                 client.warmup()
-                card = modelcard.calibrate(client, cfg, verbose=True,
-                                           quick=quick)
+                card = _call_calibration(
+                    modelcard.calibrate, client, cfg, verbose=True,
+                    quick=quick, progress=_cli_calibration_progress(cfg.model))
                 with _isolation.owner_config_change():
                     modelcard.save_card(card)
                 done += 1
@@ -1472,7 +1521,11 @@ def _cmd_models_scan(args) -> int:
         if servers:
             for label, base_url, _ids in servers:
                 vram = _ask_vram(label, base_url, args)
-                models = discovery.describe_models(base_url, vram_gb=vram, auth=auth)
+                mem = discovery.detected_hardware_memory()
+                models = discovery.describe_models(
+                    base_url, vram_gb=vram, auth=auth,
+                    ram_gb=mem.get("ram_gb") or 0,
+                    include_install_status=True)
                 picked = _scan_filter(models, args)
                 chosen = picked if getattr(args, "yes", False) \
                     else _interactive_pick(label, base_url, picked)

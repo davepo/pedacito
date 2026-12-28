@@ -34,10 +34,49 @@ def _project(q, body):
         target_state = REGISTRY.get(sid, create=False)
         if target_state is None:
             return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
-    return _busy_reply(jobs.spawn(
+    reply = _busy_reply(jobs.spawn(
         "project", "opening project",
         lambda job: jobs.open_project(path, profile),
         _target_state=target_state))
+    # Additive payload field: once an open completes, `/api/project/environment`
+    # (and the job record) expose the structured zero-config detection. The
+    # existing POST response shape stays unchanged for older clients.
+    return reply
+
+
+def _project_detection_payload():
+    """Structured zero-config detection for the currently open project."""
+    import pedacito.workspace as _workspace
+    root = _project_root()
+    if root is None:
+        return {"ok": True, "project": "", "detection": None}
+    with STATE.lock:
+        detection = getattr(STATE, "project_detection", None)
+    if not isinstance(detection, dict) or not detection.get("root"):
+        try:
+            detection = _workspace.detect_project_environment(root)
+        except Exception:
+            detection = {}
+        with STATE.lock:
+            try:
+                STATE.project_detection = detection
+            except Exception:
+                pass
+    return {"ok": True, "project": str(root), "detection": detection,
+            "environment": detection}
+
+
+@get("/api/project/environment")
+def _project_environment(q, body=None):
+    """Detected test runner, local checks, git state and inference servers
+    (zero-config, offline: loopback probes only, no downloads)."""
+    return 200, _project_detection_payload()
+
+
+@get("/api/project/detection")
+def _project_detection(q, body=None):
+    """Alias of `/api/project/environment` for the detection payload."""
+    return 200, _project_detection_payload()
 
 def _project_root():
     with STATE.lock:

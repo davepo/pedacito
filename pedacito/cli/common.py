@@ -393,7 +393,35 @@ def _config(args) -> Config:
         # hardware banner. An explicit allowlist (rather than a denylist that
         # every new non-run command has to remember to join) keeps `diagnose`,
         # `how`, `checkpoints`, `codemod`, `plan --check` and friends quiet.
-        auto_fit(cfg, verbose=getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS)
+        _auto_fit_verbose = getattr(args, "cmd", "") in _MODEL_RUN_COMMANDS
+        if not _auto_fit_verbose:
+            auto_fit(cfg, verbose=False)
+        else:
+            # Suppress routine internal budget-reallocation jargon when
+            # auto-fit resolves it cleanly (e.g. "max_gathered_chars: 24,000
+            # -> 1,024 ... safety minimum"); keep genuine [config warning]
+            # lines and actionable failures visible on stderr.
+            import contextlib
+            import io
+            _fit_buf = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(_fit_buf):
+                    auto_fit(cfg, verbose=True)
+            finally:
+                for _line in _fit_buf.getvalue().splitlines():
+                    if _line.startswith("[config warning]"):
+                        print(_line, file=sys.stderr)
+                    elif _line.startswith("[auto-fit]"):
+                        _body = _line[len("[auto-fit]"):].strip()
+                        _kept = [
+                            _p.strip() for _p in _body.split("; ")
+                            if re.search(
+                                r"warning:|spill|exceed|does not fit|no room|"
+                                r"failed|error|cannot", _p, re.IGNORECASE)
+                        ]
+                        if _kept:
+                            print("[auto-fit] " + "; ".join(_kept),
+                                  file=sys.stderr)
     cfg = _apply_cli_persona_overrides(cfg, args, _root(args))
     cfg._root = str(_root(args)) \
         if (getattr(args, "paths", None) or getattr(args, "project", None)) \

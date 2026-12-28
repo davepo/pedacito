@@ -261,7 +261,9 @@ def test_tui_unified_composer_and_backwards_compat_commands(
                             lambda text="": calls.append(("plan", text)))
 
         assert session.chat_mode == "auto-route"
-        assert "[auto-route]" in "\n".join(session.header_lines(140))
+        # WP-9900A: the default auto-route chat mode renders as the user-facing
+        # two-intent label Build/Edit in the TUI header.
+        assert "[Build/Edit]" in "\n".join(session.header_lines(140))
 
         session.handle_line("How does the retry loop work?")
         assert calls[-1][0] == "ask"

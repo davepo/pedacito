@@ -443,12 +443,15 @@ circuit_cooldown = 60.0
 k_cache_quant = ""
 v_cache_quant = ""
 kv_cache_bytes_per_token = 0
-max_tokens_summary = 220
-max_tokens_step = 700
-max_tokens_answer = 3000
+# Token/context budgets are intentionally left at their built-in defaults
+# here: auto_fit sizes them from the server's real window and the model's
+# footprint before every run. Uncomment any line to pin it explicitly.
+# max_tokens_summary = 220
+# max_tokens_step = 700
+# max_tokens_answer = 3000
 max_output_tokens = 0
-context_tokens = 8192
-reserve_tokens = 2048
+# context_tokens = 8192
+# reserve_tokens = 2048
 auto_fit = true
 auto_detect_context = true
 # CFG-02: clamp an explicit context_tokens pin that the local VRAM estimate
@@ -456,7 +459,7 @@ auto_detect_context = true
 # rewritten). false keeps the pin and prints a warning instead.
 auto_clamp_context = false
 request_max_tokens_cap = 32768
-flat_map_token_budget = 4000
+# flat_map_token_budget = 4000
 file_card_line_ranges = true
 repair_rounds = 2
 collapse_repair_turns = true
@@ -571,21 +574,28 @@ max_completion_rounds = 0
 max_continuation_rounds = 0
 # `NEED file.py:120-168` exact-span rehydration rounds per generation.
 max_rehydration_rounds = 2
-max_gathered_chars = 24000
+# max_gathered_chars = 24000   # auto_fit sizes this to the context window
 max_read_lines = 200
 read_context_hint = true
 # Oversized class/module reads return a folded AST skeleton (signatures,
 # docstrings, [lines X-Y] pointers) instead of a truncated first page.
 read_skeleton = true
 
-# Opt-in tool capabilities. Flip these only when the model should use them.
-# In a project's own .pedacito.toml these four are ignored until `pedacito
+# Opt-in tool capabilities. In a fresh interactive config (CLI TTY, GUI, TUI,
+# ACP) leave allow_write and allow_shell UNSET: each write/shell action is then
+# prompted through the live permission broker / Diff Review under
+# workspace-write sandboxing, and `Read-only` remains one click away. Set an
+# explicit `false` to refuse that capability everywhere (including interactive
+# sessions); set `true` to allow it without asking. Headless, daemon, CI and
+# unattended runs without a broker still fail closed unless explicitly granted
+# here or via --allow-write / --allow-shell.
+# In a project's own .pedacito.toml these toggles are ignored until `pedacito
 # trust PROJ`, because they unlock commands, writes and capture of code that
 # file came with. Your user config and --config FILE need no approval.
-allow_write = false
+# allow_write = false
 max_write_chars = 200000
 max_write_lines = 120
-allow_shell = false
+# allow_shell = false
 allow_serve = false
 serve_wait = 3.0
 shell_timeout = 120
@@ -914,8 +924,11 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # mid-file read.
 # use_project_instructions includes PEDACITO.md / AGENTS.md / CLAUDE.md /
 # GEMINI.md, plus nested instruction files for the paths a task names.
-# allow_write enables write/append/move/delete during gather.
-# allow_shell enables run/diagnose; commands execute without a shell.
+# allow_write enables write/append/move/delete during gather; unset = prompt
+# per action in interactive sessions (broker/Diff Review), false = always
+# refuse, true = allow without asking.
+# allow_shell enables run/diagnose (commands execute without a shell); unset =
+# prompt via the shell approval broker, false = always refuse, true = allow.
 # allow_serve enables the background server registry (`serve` action and
 # `pedacito serve`); serve_wait is how long to wait for a printed URL.
 # allow_screenshots enables desktop capture; allow_browser enables headless

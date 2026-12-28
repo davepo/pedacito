@@ -641,6 +641,20 @@ def _cmd_setup(args) -> int:
     config creation, auto-calibration, and optional smoke task. With --offline
     it verifies a bundle first and configures a zero-network profile."""
     from .. import setup_wizard
+    progress_cb = None
+    if not getattr(args, "json", False):
+        def _setup_progress(event) -> None:
+            try:
+                if not isinstance(event, dict):
+                    return
+                print(f"[setup {int(event.get('step') or 0)}/"
+                      f"{int(event.get('total') or 0)} "
+                      f"{float(event.get('percent') or 0.0):.0f}%] "
+                      f"{event.get('phase') or ''}: "
+                      f"{event.get('message') or ''}", flush=True)
+            except Exception:
+                pass
+        progress_cb = _setup_progress
     try:
         res = setup_wizard.run_setup(
             non_interactive=bool(getattr(args, "non_interactive", False)),
@@ -659,6 +673,7 @@ def _cmd_setup(args) -> int:
             lan_urls=tuple(getattr(args, "lan_url", None) or ()),
             manual=bool(getattr(args, "manual", False)),
             practice=not bool(getattr(args, "no_practice", False)),
+            progress=progress_cb,
         )
     except ConfigError as exc:
         # Broken pre-existing config (invalid TOML) must stay a controlled
@@ -4645,6 +4660,27 @@ def _cmd_config(args, cfg) -> int:
             timeout=_doctor_mod.ENDPOINT_PROBE_TIMEOUT,
             headers=_doctor_mod._probe_headers(cfg),
         )
+        if probe.get("reachable") and (
+                probe.get("auth_required")
+                or probe.get("status") in (401, 403)):
+            # Auth-gated configured endpoint (typically LM Studio on
+            # localhost:1234 with a bad token). When another local server
+            # (e.g. Lemonade :11434) is healthy this is a clean non-fatal
+            # notice, not a FAIL wall; with no healthy alternative the normal
+            # failing path below stays fatal.
+            servers = _doctor_mod.discover_local_servers()
+            notice = _doctor_mod.auth_gated_endpoint_notice(
+                probe, servers, configured_url=cfg.base_url)
+            if notice:
+                sys.stdout.flush()
+                print(notice, file=sys.stderr)
+                print(
+                    _doctor_mod.format_local_server_guide(
+                        servers, configured_url=cfg.base_url, model=cfg.model,
+                        vram_gb=getattr(cfg, "vram_gb", None) or 8),
+                    file=sys.stderr,
+                )
+                return 0
         if not probe.get("reachable"):
             sys.stdout.flush()
             reason = str(probe.get("reason") or "unreachable")
@@ -4667,6 +4703,24 @@ def _cmd_config(args, cfg) -> int:
         loaded = client.check(warn=False)
     except LLMError as e:
         sys.stdout.flush()
+        detail = str(e)
+        if doctor and ("401" in detail or "unauthorized" in detail.lower()
+                       or "malformed lm studio api token" in detail.lower()):
+            from .. import doctor as _doctor_mod
+            servers = _doctor_mod.discover_local_servers()
+            notice = _doctor_mod.auth_gated_endpoint_notice(
+                {"auth_required": True, "status": 401,
+                 "base_url": cfg.base_url},
+                servers, configured_url=cfg.base_url)
+            if notice:
+                print(notice, file=sys.stderr)
+                print(
+                    _doctor_mod.format_local_server_guide(
+                        servers, configured_url=cfg.base_url, model=cfg.model,
+                        vram_gb=getattr(cfg, "vram_gb", None) or 8),
+                    file=sys.stderr,
+                )
+                return 0
         print(f"FAIL: {e}", file=sys.stderr)
         if doctor:
             from .. import doctor as _doctor_mod

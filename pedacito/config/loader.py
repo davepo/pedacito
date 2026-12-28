@@ -763,6 +763,11 @@ def load(root: Path | None = None, explicit: Path | None = None,
     # the CLI's `profile --reset` write path without re-parsing argv.
     cfg._config_path = (str(Path(explicit)) if explicit is not None
                         else str(user_config))
+    # Runtime-only explicitness ledger for the safe interactive-prompted
+    # `allow_write` / `allow_shell` defaults: an explicit false from ANY
+    # config layer (including an untrusted project config that trust filtering
+    # drops) must keep its hard fail-closed meaning.
+    cfg._explicit_disabled_capabilities = set()
     for f in _FIELDS:
         cfg.sources[f] = "default"
     profiles: dict = {}
@@ -798,6 +803,15 @@ def load(root: Path | None = None, explicit: Path | None = None,
     for label, path in layers:
         settings, found = _read(
             path, strict_unknown=(label == "project config"))
+        # Record explicit capability denials BEFORE trust/user-only filtering:
+        # an untrusted project's `allow_write = false` / `allow_shell = false`
+        # is a narrowing intent and must never be relaxed to a prompted default.
+        for _cap in ("allow_write", "allow_shell"):
+            if settings.get(_cap) is False:
+                cfg._explicit_disabled_capabilities.add(_cap)
+            for _pbody in found.values():
+                if isinstance(_pbody, dict) and _pbody.get(_cap) is False:
+                    cfg._explicit_disabled_capabilities.add(_cap)
         if label == "project config":
             settings = _drop_untrusted(path, settings, root)
             found = {n: _drop_untrusted(path, b, root, quiet=True)

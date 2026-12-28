@@ -685,10 +685,16 @@ is the number to watch if a long session starts feeling slow.
 ### B2a. Onboard an existing repo (`pedacito init`)
 
 ```bash
+pedacito project .             # zero-config detection, offline and read-only
 pedacito init . --dry-run      # preview detections and files
 pedacito init . --yes          # write .pedacitoignore, AGENTS.md, .pedacito.toml
 pedacito doctor --fix          # repair stale pins, cards, locks and git exclude
 ```
+
+`pdc project [DIR] [--json]` is a read-only preflight that needs no config or
+model: it reports the detected test runner, locally present linters and
+type-checkers, git status, and running local inference servers. Server probes
+are loopback-only (no downloads, installs or external network calls).
 
 `pdc init` detects the languages, test runner and linter, verifies the test command,
 registers Pedacito artifacts in `.git/info/exclude` (never `.gitignore`), and drafts a

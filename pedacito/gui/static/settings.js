@@ -7,8 +7,8 @@ import {
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
   doImport, doScan, executionModeControl, fmtCtx, fmtPricePair, fmtSize,
-  groupRows, hcPicked, hcVisible, thinkingLabel, loadUpdateState, normUrl,
-  openHostedDialog, openHostedRescan, pickedRows,
+  groupRows, hcPicked, hcVisible, thinkingLabel, loadUpdateState, normUrl, modelFitBadge, modelFitBadgeText, scanSizeCell,
+  scanFitTitle, openHostedDialog, openHostedRescan, pickedRows,
   profileCalibrating, routerCard, rowKey, sanitizeName, setPicks,
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
@@ -1054,12 +1054,13 @@ import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceCh
         onchange: function (e) { SCAN.pick[k] = e.target.checked; if (!e.target.checked && SCAN.def === k) SCAN.def = ''; render(); } });
       var rd = h('input', { type: 'radio', name: 'importdefault', checked: SCAN.def === k, disabled: !!r.already_imported,
         onchange: function () { SCAN.def = k; if (!SCAN.pick[k]) { SCAN.pick[k] = true; } render(); } });
+      var fitBadge = modelFitBadge(r), fitTag = fitBadge ? h('span', { class: 'tag fit-' + fitBadge.cls,
+        title: t('settings.scan.fit_title', null, scanFitTitle()), text: modelFitBadgeText(fitBadge) }) : null;
       tbody.appendChild(h('tr', { class: r.already_imported ? 'imp' : '' },
-        h('td', {}, cb), h('td', {}, rd), h('td', {}, name),
-        h('td', { class: 'mono small-text', text: r.model_id, title: r.model_id }),
-        h('td', { class: 'small-text', text: r.context_length ? PDC.fmtInt(r.context_length) : '\u2014' }),
-        h('td', { class: 'small-text muted', text: fmtSize(r.size_bytes) + (r.quant ? ' ' + r.quant : '') }),
+        h('td', {}, cb), h('td', {}, rd), h('td', {}, name), h('td', { class: 'mono small-text', text: r.model_id, title: r.model_id }),
+        h('td', { class: 'small-text', text: r.context_length ? PDC.fmtInt(r.context_length) : '\u2014' }), h('td', { class: 'small-text muted' }, scanSizeCell(r)),
         h('td', {},
+          fitTag,
           r.is_image_model ? h('span', { class: 'tag image', text: '\uD83C\uDFA8 image' }) : null,
           r.already_imported ? h('span', { class: 'tag', text: 'already imported' })
             : r.loaded ? h('span', { class: 'tag act', text: 'loaded' }) : null)));

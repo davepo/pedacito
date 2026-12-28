@@ -64,6 +64,15 @@ _EMBEDDING_NAME_MARKERS = (
 
 _GIB = 1024 ** 3
 
+# Onboarding payload labels (stable contract for CLI/GUI/TUI consumers).
+INSTALLED_LOCALLY_LABEL = "Already installed locally"
+FIT_LABELS = {
+    "fits": "Fits VRAM",
+    "tight": "Tight",
+    "too_large": "Too large for VRAM",
+    "unknown": "Fit unknown",
+}
+
 
 _LOCALHOST_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)localhost(?=/|:|$)",
                            re.IGNORECASE)
@@ -473,8 +482,9 @@ def _lan_host_list(lan_hosts=()) -> list[str]:
 
 
 def _candidate_plan(urls, profile_urls, ports, *, lan_consent: bool = False,
-                    lan_hosts=(), lan_urls=()) -> tuple[list[str], list[str],
-                                                        list[str]]:
+                    lan_hosts=(), lan_urls=(),
+                    include_env: bool = True) -> tuple[list[str], list[str],
+                                                       list[str]]:
     """(roots to probe, LAN roots skipped without consent, consented LAN roots)."""
     roots: list[str] = []
     skipped_lan: list[str] = []
@@ -498,8 +508,9 @@ def _candidate_plan(urls, profile_urls, ports, *, lan_consent: bool = False,
         add(url, source="profile")
     for port in ports:
         add(f"http://localhost:{port}")
-    for url in os.environ.get("PEDACITO_DISCOVERY_URLS", "").split():
-        add(url)
+    if include_env:
+        for url in os.environ.get("PEDACITO_DISCOVERY_URLS", "").split():
+            add(url)
     for url in lan_urls:
         add(url)
     if lan_consent:
@@ -517,24 +528,27 @@ def _candidate_plan(urls, profile_urls, ports, *, lan_consent: bool = False,
 
 
 def _candidate_roots(urls, profile_urls, ports, *, lan_consent: bool = False,
-                     lan_hosts=(), lan_urls=()) -> list[str]:
+                     lan_hosts=(), lan_urls=(),
+                     include_env: bool = True) -> list[str]:
     """The deduplicated server roots to probe, in the documented order.
 
     Every candidate goes through `normalize_url` first, so `localhost` and
     `127.0.0.1` spellings (and trailing slashes or `/v1` suffixes) of one
     server collapse into a single root that is probed exactly once. Ad-hoc LAN
     URLs/hosts are skipped unless `lan_consent=True`; existing profile URLs are
-    explicit configuration and always probed."""
+    explicit configuration and always probed. `include_env=False` ignores
+    `PEDACITO_DISCOVERY_URLS` for strictly loopback-only callers."""
     roots, _skipped, _scanned = _candidate_plan(
         urls, profile_urls, ports, lan_consent=lan_consent,
-        lan_hosts=lan_hosts, lan_urls=lan_urls)
+        lan_hosts=lan_hosts, lan_urls=lan_urls, include_env=include_env)
     return roots
 
 
 def discover_servers(timeout: float = 2.0, urls=(), ports=None,
                      profile_urls=(), headers=None, budget=None,
                      deadline=None, auth=None, lan_consent: bool = False,
-                     lan_hosts=(), lan_urls=()) -> list[tuple[str, str, list[str]]]:
+                     lan_hosts=(), lan_urls=(),
+                     include_env: bool = True) -> list[tuple[str, str, list[str]]]:
     """Probe candidates for local model servers.
 
     Returns `[(label, base_url, [model ids])]` for each server that answers,
@@ -564,7 +578,7 @@ def discover_servers(timeout: float = 2.0, urls=(), ports=None,
     roots = _candidate_roots(urls, profile_urls,
                              DEFAULT_PORTS if ports is None else ports,
                              lan_consent=lan_consent, lan_hosts=lan_hosts,
-                             lan_urls=lan_urls)
+                             lan_urls=lan_urls, include_env=include_env)
     found: list[tuple[str, str, list[str]]] = []
     seen: set[str] = set()
     for root in roots:
@@ -589,7 +603,7 @@ SCAN_VERSION = 1
 def scan_servers(timeout: float = 2.0, urls=(), ports=None,
                  profile_urls=(), headers=None, budget=None, deadline=None,
                  auth=None, lan_consent: bool = False, lan_hosts=(),
-                 lan_urls=()) -> dict:
+                 lan_urls=(), include_env: bool = True) -> dict:
     """The explainable discovery scan: same probes as `discover_servers`, but
     every candidate carries its evidence.
 
@@ -618,11 +632,13 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
         deadline = time.monotonic() + max(0.0, float(budget))
     roots, skipped_lan, scanned_lan = _candidate_plan(
         urls, profile_urls, DEFAULT_PORTS if ports is None else ports,
-        lan_consent=lan_consent, lan_hosts=lan_hosts, lan_urls=lan_urls)
+        lan_consent=lan_consent, lan_hosts=lan_hosts, lan_urls=lan_urls,
+        include_env=include_env)
     servers: list[tuple[str, str, list[str]]] = []
     candidates: list[dict] = []
     unreachable: list[str] = []
     no_answer: list[str] = []
+    auth_required: list[str] = []
     skipped_candidates: list[dict] = []
     for root in skipped_lan:
         skipped_candidates.append({
@@ -647,6 +663,40 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
         result = _probe_root(root, timeout, request_headers or None, deadline,
                              evidence=evidence)
         if result is None:
+            # Distinguish a listening but auth-gated runtime (HTTP 401/403,
+            # e.g. LM Studio with a token requirement) from a plain no-answer
+            # listener so doctor/onboarding can report a clean notice instead
+            # of a generic failure.
+            auth_code = 0
+            for path in ("/v1/models", "/api/v1/models", "/api/v0/models"):
+                t = _slice(timeout, deadline)
+                if t <= 0:
+                    break
+                try:
+                    resp = requests.get(root + path,
+                                        headers=request_headers or None,
+                                        timeout=t)
+                except Exception:
+                    # Connection refused/timeout/reset: nothing is listening
+                    # (or the root stopped answering), so stop probing instead
+                    # of firing more requests at a dead endpoint.
+                    break
+                if resp is None:
+                    break
+                status = getattr(resp, "status_code", 0)
+                if status in (401, 403):
+                    auth_code = int(status)
+                    break
+                # Any HTTP response (including 404) means a listening HTTP
+                # server; only then is it worth asking the next path.
+            if auth_code:
+                auth_required.append(root)
+                candidates.append({
+                    "root": root, "status": "auth-required",
+                    "label": "", "base_url": "", "models": [],
+                    "evidence": {**evidence, "auth_required": True,
+                                 "http_status": auth_code}})
+                continue
             no_answer.append(root)
             candidates.append({"root": root, "status": "no-answer",
                                "label": "", "base_url": "", "models": [],
@@ -661,6 +711,7 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
     return {"version": SCAN_VERSION, "servers": servers,
             "candidates": candidates + skipped_candidates,
             "unreachable": unreachable, "no_answer": no_answer,
+            "auth_required": auth_required,
             "lan": {"consent": bool(lan_consent),
                     "scanned": list(scanned_lan),
                     "skipped": list(skipped_lan),
@@ -691,7 +742,9 @@ def list_models(base_url: str, timeout: float = 5.0, headers=None) -> list[str]:
 
 
 def describe_models(base_url: str, timeout: float = 5.0, headers=None,
-                    vram_gb: int = 0, deadline=None, auth=None) -> list[dict]:
+                    vram_gb: int = 0, deadline=None, auth=None,
+                    ram_gb: float = 0,
+                    include_install_status: bool = False) -> list[dict]:
     """The scan's per-model view of one server.
 
     Lists the server's models, attaches the metadata the scan needs
@@ -801,8 +854,211 @@ def describe_models(base_url: str, timeout: float = 5.0, headers=None,
             rec["quant"] = quant
         if vram_gb and too_big_for_vram(rec.get("size_bytes"), vram_gb):
             continue
+        if include_install_status:
+            # Every model listed by a local inference server is already on
+            # disk (loaded is resident state, not installation state).
+            annotate_model_record(rec, installed=True, vram_gb=vram_gb,
+                                  ram_gb=ram_gb)
         out.append(rec)
     return out
+
+
+def detected_hardware_memory() -> dict:
+    """Best-effort local RAM/VRAM totals in GB (offline, cached, no network).
+
+    Used as the RAM fallback when no explicit `vram_gb` is available for fit
+    classification. Returns zeros when no reader is available.
+    """
+    try:
+        from . import profiler
+        snap = profiler.snapshot() or {}
+        ram = float((snap.get("ram") or {}).get("total_gb")
+                    or snap.get("ram_total_gb") or 0.0)
+        vram = float((snap.get("vram") or {}).get("total_gb")
+                     or snap.get("vram_total_gb") or 0.0)
+        return {"ram_gb": round(max(0.0, ram), 2),
+                "vram_gb": round(max(0.0, vram), 2)}
+    except Exception:
+        return {"ram_gb": 0.0, "vram_gb": 0.0}
+
+
+def model_fit_classification(*, model_id: str = "", size_bytes: int = 0,
+                             size_gb: float | None = None,
+                             vram_gb: float | None = 0,
+                             ram_gb: float | None = 0,
+                             auto_detect: bool = False) -> dict:
+    """Structured hardware-fit classification for a local model.
+
+    Returns ``classification`` in ``fits`` / ``tight`` / ``too_large`` /
+    ``unknown`` and an honest ``label`` (``Fits VRAM``, ``Tight``,
+    ``Too large for VRAM``, ``Fit unknown``), with the size and memory inputs
+    that produced the verdict. VRAM (80% usable budget) wins when known; RAM
+    (50% usable budget) is the fallback when VRAM is unknown. Pure and offline:
+    a model id is parsed locally for parameter count/quantization, and
+    ``auto_detect=True`` may read the cached local hardware snapshot when both
+    memory arguments are zero. Unknown size/memory stays ``unknown`` rather
+    than guessing.
+    """
+    try:
+        vram = float(vram_gb or 0.0)
+    except (TypeError, ValueError):
+        vram = 0.0
+    try:
+        ram = float(ram_gb or 0.0)
+    except (TypeError, ValueError):
+        ram = 0.0
+    if auto_detect and vram <= 0 and ram <= 0:
+        mem = detected_hardware_memory()
+        vram, ram = mem["vram_gb"], mem["ram_gb"]
+    try:
+        bytes_val = int(size_bytes or 0)
+    except (TypeError, ValueError):
+        bytes_val = 0
+    if bytes_val <= 0 and size_gb:
+        try:
+            bytes_val = int(float(size_gb) * _GIB)
+        except (TypeError, ValueError):
+            bytes_val = 0
+    weights_gb = round(bytes_val / _GIB, 3) if bytes_val > 0 else 0.0
+    quant = ""
+    total_b = active_b = 0.0
+    if weights_gb <= 0 and model_id:
+        try:
+            from . import setup_wizard
+            info = setup_wizard.model_fit_info(
+                model_id, vram_gb=vram or None, ram_gb=ram or None)
+            weights_gb = float(info.get("weights_gb") or 0.0)
+            total_b = float(info.get("total_params_b") or 0.0)
+            active_b = float(info.get("active_params_b") or 0.0)
+            quant = str(info.get("quant") or "")
+            required_gb = float(info.get("required_gb") or 0.0)
+        except Exception:
+            required_gb = 0.0
+    else:
+        required_gb = round(weights_gb * 1.15, 3) if weights_gb > 0 else 0.0
+    if bytes_val > 0:
+        try:
+            from . import profiler
+            quant = profiler._quant_from_name(str(model_id or "")) or quant
+        except Exception:
+            pass
+    if vram > 0:
+        available_gb = round(vram * 0.80, 3)
+        basis = "vram"
+    elif ram > 0:
+        available_gb = round(ram * 0.50, 3)
+        basis = "ram"
+    else:
+        available_gb = 0.0
+        basis = "none"
+    if available_gb <= 0 or required_gb <= 0:
+        classification = "unknown"
+        headroom_gb = None
+        fits: bool | None = None
+    else:
+        headroom_gb = round(available_gb - required_gb, 3)
+        if headroom_gb < 0:
+            classification = "too_large"
+            fits = False
+        elif headroom_gb < max(1.0, required_gb * 0.15):
+            classification = "tight"
+            fits = True
+        else:
+            classification = "fits"
+            fits = True
+    label = FIT_LABELS.get(classification, FIT_LABELS["unknown"])
+    return {
+        "classification": classification,
+        "fit_class": classification,
+        "label": label,
+        "fit_label": label,
+        "fits": fits,
+        "recommended": classification in ("fits", "tight", "unknown"),
+        "size_bytes": int(bytes_val),
+        "size_gb": round(bytes_val / _GIB, 3) if bytes_val else 0.0,
+        "weights_gb": weights_gb,
+        "required_gb": required_gb,
+        "available_gb": available_gb,
+        "headroom_gb": headroom_gb,
+        "vram_gb": round(vram, 2),
+        "ram_gb": round(ram, 2),
+        "fit_basis": basis,
+        "basis": basis,
+        "quant": quant,
+        "total_params_b": total_b,
+        "active_params_b": active_b,
+    }
+
+
+def annotate_model_record(rec: dict, *, installed: bool = True,
+                          vram_gb: float | None = 0,
+                          ram_gb: float | None = 0,
+                          auto_detect: bool = False) -> dict:
+    """Add honest install + fit fields to one model payload record in place.
+
+    Installed models get ``installed`` / ``installed_locally`` /
+    ``available_locally`` = True, the stable label ``Already installed
+    locally`` and zero download fields so no surface ever prints
+    ``download ~X GB`` for them. Fit classification is added for every
+    record (``fit_class`` / ``fit_label`` / ``fits`` / ``fit_info``).
+    """
+    fit = model_fit_classification(
+        model_id=str(rec.get("id") or rec.get("model_id")
+                     or rec.get("model") or ""),
+        size_bytes=int(rec.get("size_bytes") or 0),
+        size_gb=(rec.get("size_gb")
+                 if rec.get("size_gb") is not None else None),
+        vram_gb=vram_gb, ram_gb=ram_gb, auto_detect=auto_detect)
+    rec.update({
+        "fit": fit["classification"],
+        "fit_class": fit["classification"],
+        "fit_classification": fit["classification"],
+        "fit_label": fit["fit_label"],
+        "fits": fit["fits"],
+        "fit_recommended": fit["recommended"],
+        "fit_info": fit,
+        "size_gb": rec.get("size_gb") or fit["size_gb"],
+        "vram_gb": fit["vram_gb"],
+        "ram_gb": fit["ram_gb"],
+    })
+    if installed:
+        rec.update({
+            "installed": True,
+            "installed_locally": True,
+            "available_locally": True,
+            "installed_label": INSTALLED_LOCALLY_LABEL,
+            "install_label": INSTALLED_LOCALLY_LABEL,
+            "download_mb": 0,
+            "download_gb": 0.0,
+            "requires_download": False,
+            "download_required": False,
+            "download_copy": INSTALLED_LOCALLY_LABEL,
+        })
+    return rec
+
+
+def install_fields(installed: bool = True) -> dict:
+    """The stable install-status fields shared by discovery/setup payloads."""
+    if installed:
+        return {
+            "installed": True,
+            "installed_locally": True,
+            "available_locally": True,
+            "installed_label": INSTALLED_LOCALLY_LABEL,
+            "install_label": INSTALLED_LOCALLY_LABEL,
+            "download_mb": 0,
+            "download_gb": 0.0,
+            "requires_download": False,
+            "download_required": False,
+            "download_copy": INSTALLED_LOCALLY_LABEL,
+        }
+    return {
+        "installed": False,
+        "installed_locally": False,
+        "available_locally": False,
+        "installed_label": "",
+        "install_label": "",
+    }
 
 
 def looks_embedding(entry: dict) -> bool:

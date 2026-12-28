@@ -3784,12 +3784,24 @@ def open_project(path: str, profile: str, announce: bool = True,
     # up after a newer job (B) claimed the slot must never overwrite B's
     # cfg/client/idx/agent/review or append a phantom "Opened ..." message.
     owns = _owns_state(STATE, active_job) if active_job is not None else True
+    project_detection: dict = {}
+    if owns:
+        try:
+            project_detection = workspace.detect_project_environment(root)
+        except Exception:
+            project_detection = {}
+    if active_job is not None:
+        try:
+            active_job.project_detection = project_detection
+        except Exception:
+            pass
     if owns:
         with STATE.lock:
             STATE.args, STATE.cfg = args, cfg
             STATE.client, STATE.idx, STATE.agent = client, idx, agent
             STATE.profile_request = active_profile or ""
             STATE.thinking_override = None
+            STATE.project_detection = project_detection
             STATE.index_gen += 1
             STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
             # set_root attached this thread's pending review, if any.
@@ -4383,6 +4395,62 @@ def _card_image_error(card) -> str:
     return _clean_probe_detail(detail)
 
 
+def _call_calibration(fn, *args, progress=None, **kwargs):
+    """Call a modelcard calibration entry point with optional progress while
+    remaining compatible with tests/mocks that do not accept the kwarg."""
+    if progress is None:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, progress=progress, **kwargs)
+    except TypeError as exc:
+        if "progress" in str(exc):
+            return fn(*args, **kwargs)
+        raise
+
+
+def _calibration_progress_callback(job: Job, profile: str = "", *,
+                                   batch_index: int | None = None,
+                                   batch_total: int | None = None):
+    """Publish one calibration progress event onto `job` and the SSE bus.
+
+    Event shape matches modelcard's shared contract:
+    {phase, step, total, message, percent, profile, done}; job.progress is
+    polled by `/api/state` and also streamed as `calibration_progress` so the
+    settings UI can render a live progress bar during ~60s+ calibration.
+    """
+    def _cb(event) -> None:
+        try:
+            if not isinstance(event, dict):
+                return
+            safe = {
+                "phase": str(event.get("phase") or ""),
+                "step": int(event.get("step") or 0),
+                "total": int(event.get("total") or 0),
+                "message": str(event.get("message") or ""),
+                "percent": float(event.get("percent") or 0.0),
+                "profile": str(profile or event.get("profile") or ""),
+                "done": bool(event.get("done", False)),
+            }
+            if batch_index is not None:
+                safe["batch_index"] = int(batch_index)
+            if batch_total is not None:
+                safe["batch_total"] = int(batch_total)
+            try:
+                job.progress = dict(safe)
+                job.stream_phase = str(safe["phase"])
+            except Exception:
+                pass
+            try:
+                STATE.bus.publish("calibration_progress", job=job.id,
+                                  progress=dict(safe), **safe)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    return _cb
+
+
 def run_calibrate(job: Job, opts: dict) -> None:
     """`pedacito calibrate` for one profile: run the scripted mini-suite
     against its model and save the measured card. The suite's progress prints
@@ -4414,6 +4482,10 @@ def run_calibrate(job: Job, opts: dict) -> None:
     job.target_model = str(getattr(cfg, "model", "") or "")
     job.target_profile = profile_name
     job.target_provider = str(getattr(cfg, "provider", "") or "")
+    progress_cb = _calibration_progress_callback(job, profile_name)
+    progress_cb({"phase": "start", "step": 0, "total": 1,
+                 "message": f"Preparing calibration for {cfg.model}",
+                 "percent": 0.0, "profile": profile_name, "done": False})
     _emit_probe_event(
         root, cfg, run_id, "run_start",
         run_id=run_id, started_at=started_at, model=cfg.model,
@@ -4426,8 +4498,9 @@ def run_calibrate(job: Job, opts: dict) -> None:
             STATE.add_message(
                 "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
                 f"{cfg.base_url} (1-call image check).", kind="calibrating")
-            card = modelcard.calibrate_image_model(
-                cfg, verbose=True, cancel_event=job.cancel_event)
+            card = _call_calibration(
+                modelcard.calibrate_image_model, cfg, verbose=True,
+                cancel_event=job.cancel_event, progress=progress_cb)
             with _isolation.owner_config_change():
                 path = modelcard.save_card(card)
             m = card.get("measured") or {}
@@ -4466,8 +4539,9 @@ def run_calibrate(job: Job, opts: dict) -> None:
                 from .. import isolation as _isolation
                 client.check(warn=False)
                 client.warmup()
-                card = modelcard.calibrate(client, cfg, verbose=True,
-                                           quick=quick)
+                card = _call_calibration(
+                    modelcard.calibrate, client, cfg, verbose=True,
+                    quick=quick, progress=progress_cb)
                 with _isolation.owner_config_change():
                     path = modelcard.save_card(card)
             finally:
@@ -4572,6 +4646,13 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
             t0 = time.monotonic()
             probe_ok = False
             probe_error = ""
+            progress_cb = _calibration_progress_callback(
+                job, profile_name, batch_index=idx + 1,
+                batch_total=len(todo))
+            progress_cb({"phase": "start", "step": 0, "total": 1,
+                         "message": f"Preparing calibration for {cfg.model}",
+                         "percent": 0.0, "profile": profile_name,
+                         "done": False})
             _emit_probe_event(
                 root, cfg, run_id, "run_start",
                 run_id=run_id, started_at=started_at, model=cfg.model,
@@ -4609,8 +4690,10 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                         except Exception:
                             pass
                         from .. import isolation as _isolation
-                        card = modelcard.calibrate_image_model(
-                            cfg, verbose=True, cancel_event=job.cancel_event)
+                        card = _call_calibration(
+                            modelcard.calibrate_image_model, cfg, verbose=True,
+                            cancel_event=job.cancel_event,
+                            progress=progress_cb)
                         with _isolation.owner_config_change():
                             path = modelcard.save_card(card)
                         done += 1
@@ -4686,8 +4769,9 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                     from .. import isolation as _isolation
                     client.check(warn=False)
                     client.warmup()
-                    card = modelcard.calibrate(client, cfg, verbose=True,
-                                               quick=quick)
+                    card = _call_calibration(
+                        modelcard.calibrate, client, cfg, verbose=True,
+                        quick=quick, progress=progress_cb)
                     with _isolation.owner_config_change():
                         path = modelcard.save_card(card)
                     done += 1

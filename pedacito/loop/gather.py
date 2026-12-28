@@ -30,6 +30,10 @@ from .. import steering as steering_mod
 from .. import todo as todo_mod
 from .. import tools as tools_mod
 from ..config import is_hosted
+from ..config.schema import (
+    capability_explicitly_disabled,
+    capability_prompted_default,
+)
 from ..llm import (
     IMAGE_TOKENS_ESTIMATE,
     CancelledError,
@@ -85,6 +89,69 @@ def _localized(key: str, fallback: str, **kwargs) -> str:
         except (KeyError, ValueError):
             return fallback
     return text
+
+
+# Actions governed by the prompted-coding defaults (safe interactive
+# workspace-write coding) vs explicit `allow_write = false` / `allow_shell =
+# false` in any config layer, which must stay hard fail-closed.
+_WRITE_CAPABILITY_ACTIONS = frozenset({
+    "write", "append", "move", "delete", "rename", "rename_symbol", "undo",
+    "codemod",
+})
+_SHELL_CAPABILITY_ACTIONS = frozenset({"run", "diagnose"})
+
+
+def _capability_action(stepjson: dict) -> str:
+    raw = str((stepjson or {}).get("action") or "").strip().lower()
+    return _ACTION_FP_ALIASES.get(raw, raw)
+
+
+def _explicit_capability_refusal(cfg, action: str) -> str:
+    """The preserved refusal when a config layer explicitly turned a
+    capability off (even with a live permission broker)."""
+    act = _ACTION_FP_ALIASES.get(str(action or "").strip().lower(),
+                                 str(action or "").strip().lower())
+    if act in _WRITE_CAPABILITY_ACTIONS and capability_explicitly_disabled(
+            cfg, "allow_write"):
+        return (f"ERROR: `{action}` is disabled (config allow_write = false). "
+                "Answer the task with search/replace edit blocks instead -- "
+                "`read` the lines you want to change, then emit them in your "
+                "final reply.")
+    if act in _SHELL_CAPABILITY_ACTIONS and capability_explicitly_disabled(
+            cfg, "allow_shell"):
+        if act == "diagnose":
+            return ("ERROR: `diagnose` is disabled (config allow_shell = false). "
+                    "Enable allow_shell to let Pedacito run the project's "
+                    "linter/type checker.")
+        return ("ERROR: `run` is disabled (config allow_shell = false). Enable "
+                "it to run tests or linters from the gather loop, or run the "
+                "command yourself.")
+    return ""
+
+
+def _schema_for_cfg(cfg) -> dict:
+    """`schema_for(cfg)` with explicit-off capabilities kept out of the
+    action enum. Fresh interactive configs (unset) keep the broker-gated
+    tools; explicit `allow_*=false` configs fail closed and are not offered."""
+    schema = _svc.schema_for(cfg) if "_svc" in globals() else schema_for(cfg)
+    try:
+        enum = schema.get("properties", {}).get("action", {}).get("enum")
+        if isinstance(enum, list):
+            disabled: set[str] = set()
+            if capability_explicitly_disabled(cfg, "allow_write"):
+                disabled |= _WRITE_CAPABILITY_ACTIONS
+            if capability_explicitly_disabled(cfg, "allow_shell"):
+                disabled |= _SHELL_CAPABILITY_ACTIONS
+            if disabled:
+                schema = dict(schema)
+                schema["properties"] = dict(schema.get("properties") or {})
+                schema["properties"]["action"] = {
+                    **schema["properties"].get("action", {}),
+                    "enum": [a for a in enum if a not in disabled],
+                }
+    except Exception:
+        pass
+    return schema
 
 
 _MAX_GATHER_RECOVERIES = 2
@@ -1528,20 +1595,30 @@ def _stage_review_or_dry_run_mutation(agent, action: str,
                 "edit blocks in your final reply instead.")
 
     if not getattr(agent.cfg, "allow_write", False):
-        from ..tools import execution as _exec_mod
-        target_desc = str(stepjson.get("file") or "").strip()
-        err = _exec_mod._broker_approve_capability(
-            agent.cfg, agent.index, action,
-            setting_key="allow_write",
-            disabled_msg=(
-                f"ERROR: `{action}` is disabled (config allow_write = false). "
-                "Answer the task with search/replace edit blocks instead -- "
-                "`read` the lines you want to change, then emit them in your "
-                "final reply."),
-            detail=target_desc or action,
-        )
-        if err:
-            return err
+        disabled_msg = (
+            f"ERROR: `{action}` is disabled (config allow_write = false). "
+            "Answer the task with search/replace edit blocks instead -- "
+            "`read` the lines you want to change, then emit them in your "
+            "final reply.")
+        if capability_explicitly_disabled(agent.cfg, "allow_write"):
+            return disabled_msg
+        if capability_prompted_default(agent.cfg, "allow_write") and (
+                review_mode or dry_run_mode):
+            # Diff Review / dry-run staging is itself the interactive safety
+            # gate: no disk mutation happens here and the user accepts/rejects
+            # the staged diff before anything is written.
+            pass
+        else:
+            from ..tools import execution as _exec_mod
+            target_desc = str(stepjson.get("file") or "").strip()
+            err = _exec_mod._broker_approve_capability(
+                agent.cfg, agent.index, action,
+                setting_key="allow_write",
+                disabled_msg=disabled_msg,
+                detail=target_desc or action,
+            )
+            if err:
+                return err
 
     raw_file = str(stepjson.get("file") or "").strip()
     if not raw_file:
@@ -2075,7 +2152,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         # read-only; small models otherwise try an edit step and get it
         # rejected. Edits belong to the answer phase after `action done`.
         plain_text = tools_mod.plain_step_instructions(
-            allow_write=bool(getattr(agent.cfg, "allow_write", False)))
+            allow_write=capability_prompted_default(agent.cfg, "allow_write"))
         system += plain_text
         prompt_inspect_mod.note_section(
             "system:plain-steps", plain_text, reason="tool_mode=plain")
@@ -2128,7 +2205,7 @@ def run_gather(agent, task: str, verbose: bool = True,
                 "system:memory-lessons", "\n\n" + lesson_notes,
                 reason="anti-pattern lessons",
                 matched=prompt_inspect_mod.memory_ids(lesson_notes))
-        if "skill" in _svc.schema_for(agent.cfg)["properties"]["action"]["enum"]:
+        if "skill" in _schema_for_cfg(agent.cfg)["properties"]["action"]["enum"]:
             skill_notes = skills_mod.catalog(root, agent.cfg, task=task)
             if skill_notes:
                 system += "\n\n" + skill_notes
@@ -2201,7 +2278,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         # prefix of every step.
         examples = fewshot_block(
             agent._fewshot_shots(FEWSHOT_USER0_READ_LINES),
-            _svc.schema_for(agent.cfg))
+            _schema_for_cfg(agent.cfg))
     pinned_section = ""
     if agent.pinned_context:
         pinned_section = ("### Explicitly Pinned Context\n\n"
@@ -2465,7 +2542,7 @@ def run_gather(agent, task: str, verbose: bool = True,
     # zero wire calls if task/pins/images still overflow context_tokens.
     from .answer import preflight_context_budget as _preflight_ctx_budget
 
-    step_schema = _svc.schema_for(agent.cfg)
+    step_schema = _schema_for_cfg(agent.cfg)
     _plain_mode = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
     _est_fn = getattr(gclient, "estimate_tokens", None) or estimate_tokens
     _schema_tokens = (0 if _plain_mode
@@ -2495,7 +2572,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         _base_sys = gather_text + ("" if lean else hint)
         if getattr(agent.cfg, "tool_mode", "grammar") == "plain":
             _base_sys += tools_mod.plain_step_instructions(
-                allow_write=bool(getattr(agent.cfg, "allow_write", False)))
+                allow_write=capability_prompted_default(agent.cfg, "allow_write"))
         if project_notes:
             _base_sys += "\n\n" + project_notes
 
@@ -3559,9 +3636,13 @@ def run_gather(agent, task: str, verbose: bool = True,
                         # as `run` (a test subprocess is a command execution).
                         hk = agent._hook("pre_run", command=str(
                             stepjson.get("command", "")))
+                    cap_refusal = _explicit_capability_refusal(
+                        agent.cfg, _capability_action(stepjson))
                     if hk.denied:
                         obs = (f"ERROR: `{action}` was blocked by a pre_tool "
                                f"hook: {hk.message}")
+                    elif cap_refusal:
+                        obs = cap_refusal
                     else:
                         staged_obs = _stage_review_or_dry_run_mutation(
                             agent, action, stepjson)

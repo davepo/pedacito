@@ -469,8 +469,13 @@ class Config:
     # network; off by default.
     api_oracle_exec: bool = False
     # Let the gather loop create/overwrite files via `write`, grow them with
-    # `append`, and rename/remove them with `move`/`delete`. Off by default: a
-    # mid-gather write skips the edit path's syntax check and review page.
+    # `append`, and rename/remove them with `move`/`delete`. Built-in default
+    # false keeps direct Config()/headless runs fail-closed. In a fresh
+    # interactive config this key is left unset: each write is then prompted
+    # through the live permission broker (or Diff Review under workspace-write
+    # sandboxing) instead of dead-ending. An explicit `allow_write = false`
+    # in a config layer disables writes even when a broker is present; `true`
+    # grants them without asking. See `capability_prompted_default`.
     allow_write: bool = False
     # Ceiling on one `write` call's contents, in characters.
     max_write_chars: int = 200_000
@@ -480,8 +485,12 @@ class Config:
     # messages, otherwise clean steps become mid-string truncations.
     max_write_lines: int = 120
     # Let the gather loop run ONE command per step and feed its output back.
-    # Off by default: enabling it is a trust decision. Commands run WITHOUT a
-    # shell (argv only), so pipes, redirection and `&&` do not work.
+    # Commands run WITHOUT a shell (argv only), so pipes, redirection and `&&`
+    # do not work. Built-in default false keeps headless/direct runs
+    # fail-closed. In a fresh interactive config it stays unset so each
+    # command is prompted through the live shell/permission broker approval;
+    # an explicit `allow_shell = false` disables it even with a broker, while
+    # `true` allows it without asking.
     allow_shell: bool = False
     # Background dev servers: start a command, keep it alive, capture its log,
     # and stop it later (`serve` action or `pedacito serve`). This can run
@@ -1582,6 +1591,116 @@ class Config:
         from .. import config as _cfg_pkg
 
         return _cfg_pkg.is_local_moe(self)
+
+
+# Capabilities that a fresh interactive config leaves at their built-in
+# implicit default so the existing approval surface prompts per action rather
+# than dead-ending at `allow_* = false`. Explicit `false` in any config layer
+# (including an untrusted project config, tracked by the loader before trust
+# filtering) keeps its hard fail-closed meaning; explicit `true` grants without
+# prompting. Direct Config(...) construction and headless/plan/unattended runs
+# keep the historical fail-closed behavior.
+PROMPTED_CAPABILITIES = ("allow_write", "allow_shell")
+
+
+def _capability_source(cfg, key: str) -> str:
+    """The config source string recorded for `key` ("default" when unset)."""
+    sources = getattr(cfg, "sources", None)
+    if not isinstance(sources, dict):
+        return "default"
+    return str(sources.get(key, "default") or "default")
+
+
+def capability_explicitly_disabled(cfg, key: str) -> bool:
+    """True when a config layer explicitly disabled `key`.
+
+    `sources[key]` is non-default whenever the user config, project config,
+    profile, env or CLI set the field. A project config's explicit `false`
+    is also recorded in `cfg._explicit_disabled_capabilities` by the loader
+    before trust filtering, so an untrusted project cannot quietly widen a
+    fresh prompted default. Direct `Config(...)` construction has no
+    non-default source and keeps the legacy broker-prompt path.
+    """
+    if key not in PROMPTED_CAPABILITIES:
+        return False
+    if bool(getattr(cfg, key, False)):
+        return False
+    tracked = getattr(cfg, "_explicit_disabled_capabilities", None)
+    if tracked and key in tracked:
+        return True
+    return _capability_source(cfg, key) != "default"
+
+
+def _interactive_gate_for(cfg, key: str) -> bool:
+    """True when an interactive approval gate can safely gate `key` now.
+
+    The gates are the existing Permission Broker (GUI/TUI/CLI TTY/ACP hooks)
+    and Diff Review/dry-run staging for workspace writes. Everything
+    headless, daemon, unattended, safe-mode or read-only/plan fails closed,
+    and shell execution is never gated by Diff Review alone (it needs a live
+    approval prompt).
+    """
+    if bool(getattr(cfg, "safe_mode", False)):
+        return False
+    if bool(getattr(cfg, "_subagent_readonly", False)):
+        return False
+    if bool(getattr(cfg, "_unattended", False)):
+        return False
+    if bool(getattr(cfg, "_non_interactive", False)):
+        return False
+    perm = str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower()
+    if perm in ("plan", "read_only", "readonly"):
+        return False
+    approval = str(getattr(cfg, "approval_policy", "ask") or "ask") \
+        .strip().lower()
+    if approval == "never":
+        return False
+    try:
+        from .. import security
+    except Exception:
+        return False
+    try:
+        sess = security.session_ctx.current_session()
+    except Exception:
+        sess = None
+    if str(getattr(sess, "mode", "") or "").strip().lower() in (
+            "headless", "daemon", "subagent", "unattended"):
+        return False
+    try:
+        if security.is_external_write_unattended(cfg):
+            return False
+    except Exception:
+        pass
+    try:
+        if security.permission_broker_active():
+            return True
+    except Exception:
+        pass
+    if key == "allow_write":
+        # Diff Review / dry-run stages without touching disk, so it is itself
+        # an interactive safety gate for workspace writes.
+        return bool(getattr(cfg, "_review_mode", False)
+                    or getattr(cfg, "_dry_run_mode", False))
+    return False
+
+
+def capability_prompted_default(cfg, key: str) -> bool:
+    """Whether `key` may be used through an interactive prompt right now.
+
+    Returns True when the raw flag is already on, or when the flag is still
+    at its implicit default (or direct Config default) and an interactive
+    approval gate is active. An explicit `allow_write/shell = false` in any
+    config layer returns False (hard fail-closed), as do safe mode, Plan/
+    read-only permission mode, approval_policy=never, unattended/headless/
+    daemon sessions and runs with no live approval prompt or review gate.
+    """
+    if key not in PROMPTED_CAPABILITIES:
+        return bool(getattr(cfg, key, False))
+    if bool(getattr(cfg, key, False)):
+        return True
+    if capability_explicitly_disabled(cfg, key):
+        return False
+    return _interactive_gate_for(cfg, key)
 
 
 # "server" is the documented section name for connection settings; "lmstudio"

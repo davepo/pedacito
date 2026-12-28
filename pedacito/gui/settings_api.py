@@ -1588,9 +1588,19 @@ def scan_servers() -> dict:
         if key in seen:
             continue          # the same server spelled two ways: probe once
         seen.add(key)
+        mem = discovery.detected_hardware_memory()
+        rows = discovery.describe_models(
+            base_url, auth=auth, vram_gb=int(mem.get("vram_gb") or 0),
+            ram_gb=float(mem.get("ram_gb") or 0.0),
+            include_install_status=True)
+        for row in rows:
+            if isinstance(row, dict):
+                discovery.annotate_model_record(
+                    row, installed=True,
+                    vram_gb=mem.get("vram_gb") or 0,
+                    ram_gb=mem.get("ram_gb") or 0)
         servers.append({"label": label, "base_url": base_url,
-                        "models": discovery.describe_models(base_url,
-                                                            auth=auth)})
+                        "models": rows})
     return {"servers": servers}
 
 
@@ -2550,6 +2560,10 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
         vram = int(vram_gb or 0)
     except (TypeError, ValueError):
         vram = 0
+    mem = discovery.detected_hardware_memory()
+    ram_fallback = float(mem.get("ram_gb") or 0.0)
+    if vram <= 0 and float(mem.get("vram_gb") or 0) > 0:
+        vram = int(round(float(mem.get("vram_gb") or 0)))
     flat, existing = _user_scan_config()
     # Re-find servers on custom ports from the same config the import reads:
     # one source of truth, not the CLI's own config global. The profiles'
@@ -2585,8 +2599,9 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
             continue        # the same server spelled another way: probe once
         seen_servers.add(skey)
         try:
-            recs = discovery.describe_models(base_url, vram_gb=vram,
-                                             deadline=deadline, auth=auth)
+            recs = discovery.describe_models(
+                base_url, vram_gb=vram, deadline=deadline, auth=auth,
+                ram_gb=ram_fallback, include_install_status=True)
         except Exception:
             recs = []
         rows = []
@@ -2621,10 +2636,16 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
                    "requires_api_key": bool(rec.get("requires_api_key")),
                    "suggested_profile_name": name,
                    "already_imported": bool(already)}
+            discovery.annotate_model_record(
+                row, installed=True, vram_gb=vram, ram_gb=ram_fallback)
             rows.append(row)
             models_out.append(row)
+        fit_rank = {"fits": 0, "tight": 1, "unknown": 2, "too_large": 3}
+        rows.sort(key=lambda r: fit_rank.get(r.get("fit_class"), 2))
         servers_out.append({"provider": label, "base_url": base_url,
                             "models": rows})
+    fit_rank = {"fits": 0, "tight": 1, "unknown": 2, "too_large": 3}
+    models_out.sort(key=lambda r: fit_rank.get(r.get("fit_class"), 2))
     default_profile, keep_default = _default_profile_state("user")
     return {"servers": servers_out, "models": models_out,
             "default_profile": default_profile,

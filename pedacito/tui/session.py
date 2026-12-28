@@ -894,6 +894,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # The last non-empty line submitted, restored into the editor by Esc.
         self._last_sent_input = ""
         self._perm_waiting = False
+        # WP-9900A: live local-calibration progress, filled by the
+        # calibration_progress event (or a direct show_calibration_progress
+        # call); None while no calibration is running.
+        self._calibration_progress: dict | None = None
+        self._calibration_progress_last = ""
         get_hook = getattr(security, "permission_handler", None)
         try:
             self._prev_permission_hook = get_hook() if callable(get_hook) else None
@@ -1560,6 +1565,81 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def _on_event(self, kind: str, fields: dict) -> None:
         self._apply_event(kind, fields, source="live")
 
+    # ---- WP-9900A: live local-calibration progress -------------------------
+    def _apply_calibration_progress(self, fields: dict) -> None:
+        if not isinstance(fields, dict) or not fields:
+            return
+        self.show_calibration_progress(fields)
+
+    def show_calibration_progress(self, progress) -> None:
+        """Consume one live calibration-progress payload (WP-9900A).
+
+        Accepts the {phase, step, total, message, percent, profile, done} dict
+        the local-calibration contract emits. Every field is optional and
+        read defensively, so a payload shape the emitter has not filled in
+        yet degrades to the classic badge instead of a silent wait with no
+        signal at all."""
+        if not isinstance(progress, dict) or not progress:
+            return
+        profile = str(progress.get("profile") or "").strip()
+        if progress.get("done"):
+            was_running = self._calibration_progress is not None
+            self._calibration_progress = None
+            self._dirty = True
+            if was_running:
+                if profile:
+                    done_text = self._tr_fallback(
+                        "tui.calibration.done",
+                        "Calibration finished ({profile}).",
+                        profile=profile)
+                else:
+                    # Drop the optional "({profile})" parenthetical instead
+                    # of rendering an empty "()" in every locale.
+                    template = self._tr_fallback(
+                        "tui.calibration.done",
+                        "Calibration finished ({profile}).")
+                    done_text = re.sub(
+                        r"\s*[\(\uff08]\s*\{profile\}\s*[\)\uff09]",
+                        "", template).strip()
+                self._append(done_text, "system")
+            return
+        self._calibration_progress = dict(progress)
+        self._dirty = True
+        line = self._calibration_progress_line(progress)
+        if line and line != self._calibration_progress_last:
+            self._calibration_progress_last = line
+            self.activity.append(line)
+
+    def _calibration_progress_line(self, progress: dict) -> str:
+        parts = []
+        step = _as_int(progress.get("step"), 0)
+        total = _as_int(progress.get("total"), 0)
+        pct = _as_float(progress.get("percent"), 0.0)
+        message = str(progress.get("message") or "").strip()
+        phase = str(progress.get("phase") or "").strip()
+        profile = str(progress.get("profile") or "").strip()
+        label = self._tr_fallback("tui.calibration.progress", "Calibrating")
+        if profile:
+            label += f" {profile}"
+        if step > 0:
+            parts.append(f"step {step}" + (f"/{total}" if total > 0 else ""))
+        if pct > 0:
+            parts.append(f"{min(100.0, max(0.0, pct)):.0f}%")
+        if message:
+            parts.append(message)
+        elif phase:
+            parts.append(phase)
+        return label + (
+            " \u00b7 " + " \u00b7 ".join(parts) if parts else "...")
+
+    def _tr_fallback(self, key: str, default: str, **kw) -> str:
+        """i18n lookup with an inline English default (no locale edit here).
+
+        Slice 1C adds the catalogue keys; until then the English default
+        renders instead of the raw key."""
+        got = i18n.t(key, lang=self.lang, **kw)
+        return default if got == key else got
+
     def _apply_event(self, kind: str, fields: dict,
                      source: str = "live") -> None:
         if not isinstance(fields, dict):
@@ -1567,6 +1647,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if not self._remember_event(kind, fields, source):
             return
         kind = str(kind or "")
+        if kind == "calibration_progress":
+            # WP-9900A: live local-calibration progress instead of a silent
+            # wait. The calibration contract may instead call
+            # show_calibration_progress directly; both paths tolerate a
+            # callback not yet wired (defensive no-op).
+            self._apply_calibration_progress(fields)
+            return
         if kind == "llm_stream":
             # TUI-03: stream `delta_content` live into the active assistant
             # entry and accumulate `delta_reasoning` into a collapsible live

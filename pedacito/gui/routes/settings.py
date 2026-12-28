@@ -1131,7 +1131,17 @@ def _discover(q, body):
 
 @post("/api/settings/scan")
 def _scan(q, body):
-    return 200, settings_api.scan_servers()
+    out = settings_api.scan_servers()
+    from pedacito import discovery
+    mem = discovery.detected_hardware_memory()
+    for srv in out.get("servers") or ():
+        if isinstance(srv, dict):
+            for row in srv.get("models") or ():
+                if isinstance(row, dict):
+                    discovery.annotate_model_record(
+                        row, installed=True, vram_gb=mem.get("vram_gb") or 0,
+                        ram_gb=mem.get("ram_gb") or 0)
+    return 200, out
 
 @post("/api/settings/reset")
 def _settings_reset(q, body):
@@ -1344,6 +1354,53 @@ def _models_diagnostics(q, body):
         return 400, {"ok": False, "detail": str(exc)}
 
 
+def _annotate_local_scan_payload(out: dict) -> dict:
+    """Add honest installed-model labels and VRAM/RAM fit badges to local scan
+    rows. Local-server models are already on disk (never a download); oversized
+    models are badged and ranked after fitting recommendations."""
+    from pedacito import discovery
+    mem = discovery.detected_hardware_memory()
+    vram = 0.0
+    for row in out.get("models") or ():
+        try:
+            vram = max(vram, float(row.get("vram_gb") or 0.0))
+        except (TypeError, ValueError):
+            pass
+    if vram <= 0:
+        vram = float(mem.get("vram_gb") or 0.0)
+    ram = float(mem.get("ram_gb") or 0.0)
+    fit_rank = {"fits": 0, "tight": 1, "unknown": 2, "too_large": 3}
+    models = list(out.get("models") or ())
+    for row in models:
+        if isinstance(row, dict):
+            try:
+                row_vram = float(row.get("vram_gb") or 0.0) or vram
+            except (TypeError, ValueError):
+                row_vram = vram
+            discovery.annotate_model_record(
+                row, installed=True, vram_gb=row_vram, ram_gb=ram)
+    models.sort(key=lambda r: fit_rank.get(
+        (r or {}).get("fit_class"), 2))
+    out["models"] = models
+    for srv in out.get("servers") or ():
+        if not isinstance(srv, dict):
+            continue
+        rows = []
+        for row in srv.get("models") or ():
+            if isinstance(row, dict):
+                try:
+                    row_vram = float(row.get("vram_gb") or 0.0) or vram
+                except (TypeError, ValueError):
+                    row_vram = vram
+                discovery.annotate_model_record(
+                    row, installed=True, vram_gb=row_vram, ram_gb=ram)
+                rows.append(row)
+        rows.sort(key=lambda r: fit_rank.get(
+            (r or {}).get("fit_class"), 2))
+        srv["models"] = rows
+    return out
+
+
 @post("/api/models/scan")
 def _models_scan(q, body):
     """Discover local model servers (and any explicit URLs) and list every
@@ -1356,7 +1413,7 @@ def _models_scan(q, body):
             urls, vram_gb=body.get("vram_gb") or 0)
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
-    return 200, {"ok": True, **out}
+    return 200, {"ok": True, **_annotate_local_scan_payload(out)}
 
 @post("/api/models/import")
 def _models_import(q, body):

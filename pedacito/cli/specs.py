@@ -162,7 +162,7 @@ _LOOP_FLAG = arg(
 COMMAND_GROUPS = (
     ("Core Daily Commands", (
         "ask", "explain", "tui", "gui", "init", "setup", "auto", "chat",
-        "plan", "campaign", "how", "doctor", "map", "index")),
+        "plan", "campaign", "how", "doctor", "project", "map", "index")),
     ("Planning & Campaigns", (
         "goal", "workflow", "schedule", "watch", "recipe", "autopsy",
         "redteam", "eval", "bench", "tune", "scorecard")),
@@ -200,6 +200,17 @@ COMMAND_SPECS = [
             help="print the onboarding report as JSON"),
         arg(("--config",), metavar="FILE"),
         arg(("--profile",), metavar="NAME"),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+    ]},
+    {"name": "project", "help": "zero-config project auto-detection: test "
+                                  "runner, local linters/type-checkers, git "
+                                  "status and running local inference servers "
+                                  "(offline; loopback probes only)", "args": [
+        arg(("paths",), nargs="*", default=["."],
+            help="project directory (default: current directory)"),
+        arg(("--root",), default=None, help="project root"),
+        arg(("--json",), action="store_true",
+            help="print the structured detection result as JSON"),
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
     ]},
     {"name": "index", "help": t_("cli.cmd.index"),

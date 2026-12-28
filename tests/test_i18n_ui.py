@@ -131,11 +131,13 @@ def test_gui_scan_collapse_close_and_topbar_row2_layout():
     assert "settings.scan.show_list" in settings_js
     assert "settings.scan.close" in settings_js
 
-    # WP-06: per-run execution toggles moved out of #tbRow2 into Composer #composerBtns
+    # WP-06 / WP-9900A: per-run execution toggles stay out of #tbRow2; the
+    # specialized controls live in the collapsible Power Options drawer
+    # (PowerOptionsDrawer in views/chat.js), not on the default composer row.
     tb_row2 = app_js[app_js.index('id="tbRow2"'):app_js.index("</header>", app_js.index('id="tbRow2"'))]
     assert 'id="scoutChip"' in tb_row2
-    assert 'id="autoRouteChip"' not in tb_row2
-    assert 'id="postEditVerifyChip"' not in tb_row2
+    for moved_id in ("autoRouteChip", "postEditVerifyChip", "creativeBtn"):
+        assert f'id="{moved_id}"' not in tb_row2
     # 16D (WP-9316): the topbar telemetry chip moved out of #tbRow2 into the
     # plan panel's TelemetryBar footer; the topbar no longer renders it.
     assert "teleVisible" not in app_js
@@ -143,14 +145,22 @@ def test_gui_scan_collapse_close_and_topbar_row2_layout():
     assert 'id="telemetryBar"' in plan_js
     assert "const u = s.usage || {};" in plan_js
 
+    drawer_start = app_js.index("function PowerOptionsDrawer")
+    drawer_end = app_js.index("function Composer", drawer_start)
+    power_options = app_js[drawer_start:drawer_end]
+    assert 'id="powerOptions"' in power_options
+    assert "gui.power" in power_options
+    assert 'id="autoRouteChip"' in power_options
+    assert 'id="postEditVerifyChip"' in power_options
+    assert 'id="creativeBtn"' in power_options
+
     composer_btns = app_js[
         app_js.index('id="composerBtns"'):app_js.index("function OptField", app_js.index('id="composerBtns"'))
     ]
-    assert 'id="autoRouteChip"' in composer_btns
-    assert 'id="postEditVerifyChip"' in composer_btns
-    assert 'id="creativeBtn"' in composer_btns
     assert 'id="refineBtn"' in composer_btns
     assert 'id="optsBtn"' in composer_btns
+    for moved_id in ("autoRouteChip", "postEditVerifyChip", "creativeBtn"):
+        assert f'id="{moved_id}"' not in composer_btns
 
     # WP-06: responsive wrapping on #tbRow2 and compact HardwareBadge
     assert "#tbRow2 { flex-wrap: wrap;" in app_css

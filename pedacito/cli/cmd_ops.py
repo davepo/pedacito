@@ -446,6 +446,52 @@ def _workspace_roots_to_dicts(ws) -> list[dict]:
     return out
 
 
+def _cmd_project(args) -> int:
+    """`pedacito project [DIR] [--json]`: zero-config offline detection of the
+    test runner, locally present fast checks, git status and running local
+    inference servers (loopback probes only, no downloads)."""
+    import json
+    from .. import workspace
+    raw = getattr(args, "root", None) or getattr(args, "project", None)
+    if not raw:
+        paths = getattr(args, "paths", None) or ["."]
+        raw = paths[0] if isinstance(paths, (list, tuple)) else paths
+    root = Path(str(raw or ".")).expanduser().resolve()
+    if not root.is_dir():
+        print(f"project: not a directory: {root}", file=sys.stderr)
+        return 2
+    detection = workspace.detect_project_environment(root)
+    if getattr(args, "json", False):
+        print(json.dumps(detection, ensure_ascii=False, indent=2, default=str))
+        return 0
+    tr = detection.get("test_runner") or {}
+    git = detection.get("git") or {}
+    print(f"Project: {detection.get('root') or root}")
+    print(f"  test runner: {tr.get('name') or '(none detected)'}"
+          + (f"  [{tr.get('command')}]" if tr.get("command") else ""))
+    print(f"  linter: {detection.get('linter') or '(none locally present)'}")
+    print(f"  type checker: {detection.get('type_checker') or '(none locally present)'}")
+    if git.get("is_repo"):
+        dirty = "dirty" if git.get("dirty") else "clean"
+        ab = ""
+        if git.get("ahead") is not None or git.get("behind") is not None:
+            ab = f", ahead {git.get('ahead')}, behind {git.get('behind')}"
+        print(f"  git: {git.get('branch') or '(detached)'} @ "
+              f"{git.get('head') or '?'} ({dirty}{ab})")
+    else:
+        print("  git: not a repository")
+    servers = detection.get("servers") or []
+    if servers:
+        print("  local inference servers:")
+        for srv in servers:
+            models = ", ".join(srv.get("models") or ()) or "(no models listed)"
+            print(f"    - {srv.get('label')}: {srv.get('base_url')} "
+                  f"({models})")
+    else:
+        print("  local inference servers: none answered on loopback")
+    return 0
+
+
 def _cmd_workspace(args) -> int:
     """`pedacito workspace init|list|status|index`."""
     from .. import multi_repo
@@ -2743,6 +2789,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_cmd_project', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

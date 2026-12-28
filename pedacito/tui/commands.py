@@ -287,6 +287,9 @@ HELP_TEXT = """\
 Pedacito TUI commands
   /help                     this list and the keyboard shortcuts
   /keys                     detailed keybindings and mouse modes
+  /update [run]             check PyPI for a newer Pedacito and offer the
+                             upgrade (run skips the confirmation; editable
+                             installs get git-pull instructions)
   /status  /telemetry       full telemetry table and per-call-site tokens
   /cost                     usage/cost evidence with the full status report
   /cost session|tree [ID]   read-only session or task-tree usage drill-down
@@ -307,8 +310,9 @@ Pedacito TUI commands
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
   /plan clear               archive and remove the active plan (U-05)
   /ask QUESTION             Q&A about the code; /undo reverses approved edits
-  /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
-                            task, auto or plan; shown as the status-bar pill
+  /chat-mode [MODE]         composer mode: auto-route (default; Build/Edit),
+                            ask (Plan/Ask: strictly read-only), task, auto or
+                            plan; Power Options unchanged; status-bar pill
   /how QUESTION             ephemeral help overlay (CLI/GUI/settings); /how
                             reopens, /how clear; never enters the transcript
   /consolidate /compact     compact the live context and save a handoff
@@ -460,9 +464,6 @@ Pedacito TUI commands
   /run [CMD]                run the detected entrypoint or CMD, show output
   /fix                      send the last /run crash traceback into a repair
                             task
-  /update [run]             check PyPI for a newer Pedacito and offer the
-                             upgrade (run skips the confirmation; editable
-                             installs get git-pull instructions)
   /reload                   refresh installed package metadata and themes
   /create-skill NAME [--kind skill|command|hook|codemod] [--scope project|user]
                             write, audit, evaluate and safely reload an artifact
@@ -545,6 +546,7 @@ HELP_TEXT_ES = """\
 Comandos de Pedacito TUI
   /help                     esta lista y los atajos de teclado
   /keys                     atajos de teclado y modos de ratón detallados
+  /update [run]             buscar actualizaciones en PyPI y actualizar
   /status  /telemetry       tabla de telemetría y tokens por etapa
   /cost                     evidencia de uso/coste con el estado completo
   /cost session|tree [ID]   detalle de uso de sesión o árbol (solo lectura)
@@ -564,8 +566,12 @@ Comandos de Pedacito TUI
   /revise-hunk ID BASE TEXTO  solicitar una revisión en el siguiente paso
   /ask PREGUNTA             preguntas sobre el código; /undo revierte los
                             cambios aprobados
-  /chat-mode [MODO]         modo del compositor unificado: auto-route (por
-                            defecto), ask, task, auto o plan; mostrado en la píldora
+  /chat-mode [MODO]         modo del compositor: auto-route (por defecto;
+                            Build/Edit), ask (Plan/Ask: estrictamente de solo
+                            lectura), task, auto o plan; las Opciones
+                            avanzadas no cambian; píldora de la barra
+  Dos intenciones primarias: el texto normal usa Build/Edit y /chat-mode
+  ask es el Plan/Ask de solo lectura.
   /how PREGUNTA             superposición de ayuda efímera (CLI/GUI/ajustes);
                             /how reabre, /how clear; nunca entra en la transcripción
   /consolidate /compact     compactar el contexto y guardar un traspaso
@@ -694,7 +700,6 @@ Comandos de Pedacito TUI
                             ejecución larga y en permisos (activada por defecto)
   /run [CMD]                ejecutar el punto de entrada detectado o CMD
   /fix                      enviar el último error de /run para repararlo
-  /update [run]             buscar actualizaciones en PyPI y actualizar
   /reload                   actualizar metadatos de paquetes y temas instalados
   /create-skill NOMBRE [--kind skill|command|hook|codemod] [--scope project|user]
                             escribir, auditar, evaluar y recargar un artefacto
