@@ -967,6 +967,16 @@ def model_fit_classification(*, model_id: str = "", size_bytes: int = 0,
             classification = "fits"
             fits = True
     label = FIT_LABELS.get(classification, FIT_LABELS["unknown"])
+    # A RAM-only budget (VRAM unknown/zero) must never claim a VRAM fit:
+    # expose honest RAM-basis labels while keeping FIT_LABELS as the stable
+    # VRAM-basis contract for CLI/GUI/i18n consumers.
+    if basis == "ram":
+        if classification == "fits":
+            label = "Fits RAM"
+        elif classification == "tight":
+            label = "Tight in RAM"
+        elif classification == "too_large":
+            label = "Too large for RAM"
     return {
         "classification": classification,
         "fit_class": classification,
@@ -1009,22 +1019,17 @@ def annotate_model_record(rec: dict, *, installed: bool = True,
         size_gb=(rec.get("size_gb")
                  if rec.get("size_gb") is not None else None),
         vram_gb=vram_gb, ram_gb=ram_gb, auto_detect=auto_detect)
-    # A RAM-budget verdict (VRAM unknown) must never claim "Fits VRAM": the
-    # remembered RAM fallback used to badge 27B+ models as VRAM-fit on hosts
-    # where the GPU was never detected. Keep the badge honest at the surface
-    # every scan/GUI/TUI consumer reads.
+    # model_fit_classification already carries honest RAM-basis labels
+    # ("Fits RAM" / "Tight in RAM"); keep both top-level keys and the nested
+    # fit_info consistent for every scan/GUI/TUI consumer.
     label = fit["fit_label"]
-    if fit.get("fit_basis") == "ram":
-        if fit["classification"] == "fits":
-            label = "Fits RAM"
-        elif fit["classification"] == "tight":
-            label = "Tight (RAM)"
-        fit = {**fit, "fit_label": label, "label": label}
     rec.update({
         "fit": fit["classification"],
         "fit_class": fit["classification"],
         "fit_classification": fit["classification"],
         "fit_label": label,
+        "label": label,
+        "fit_basis": fit.get("fit_basis", ""),
         "fits": fit["fits"],
         "fit_recommended": fit["recommended"],
         "fit_info": fit,

@@ -187,7 +187,13 @@ COMMAND_GROUPS = (
 COMMAND_SPECS = [
     {"name": "init", "help": "one-command repo onboarding: detect the test "
                              "runner/linter, write .pedacitoignore, and draft "
-                             "AGENTS.md + .pedacito.toml", "args": [
+                             "AGENTS.md + .pedacito.toml",
+     "description": "One-command repo onboarding. Creates .pedacitoignore, "
+                    "drafts AGENTS.md + .pedacito.toml and registers the "
+                    "runtime artifacts in .git/info/exclude (never "
+                    ".gitignore). At runtime Pedacito keeps its index, "
+                    "sessions, checkpoints and logs in <project>/.pedacito/.",
+     "args": [
         arg(("project",), nargs="?", default=".",
             help="project directory (default: current directory)"),
         arg(("--root",), default=None, help="project root"),
@@ -1649,7 +1655,15 @@ COMMAND_SPECS = [
                      "with update-catalog: restore the last-known-good signed "
                      "catalog snapshot")),
     ]},
-    {"name": "setup", "help": t_("cli.cmd.setup"), "args": [
+    {"name": "setup", "help": t_("cli.cmd.setup"),
+     "description": "Guided first-run setup. Probes hardware, recommends a "
+                    "model that fits the detected VRAM/RAM (never an "
+                    "unfiltered 30B+ default), and with --dry-run previews "
+                    "every action without writing. Workspace side effects: "
+                    "project state lives in <project>/.pedacito/ and its "
+                    "runtime artifacts are registered in .git/info/exclude "
+                    "(never .gitignore).",
+     "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
         arg(("--non-interactive",), dest="non_interactive", action="store_true",
             help="run without interactive prompts"),
@@ -2316,7 +2330,12 @@ COMMAND_SPECS = [
             ]},
         ], dest="action", required=True),
     ]},
-    {"name": "gui", "help": t_("cli.cmd.gui"), "args": [
+    {"name": "gui", "help": t_("cli.cmd.gui"),
+     "description": "Open the native desktop app or browser GUI. Workspace "
+                    "side effects: opens <project>/.pedacito/ (index, "
+                    "sessions, checkpoints, logs) and registers runtime "
+                    "artifacts in .git/info/exclude (never .gitignore).",
+     "args": [
         arg(("project",), nargs="?", default=None,
             help="project folder to open at startup"),
         arg(("--profile",), metavar="NAME", help="model profile for that project"),

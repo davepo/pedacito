@@ -1897,15 +1897,15 @@ def test_apple_unified_memory_unavailable_on_non_darwin(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 14. CI split: fast tier on dev/*, full matrix elsewhere, macos-26           #
+# 14. CI split: fast tier on dev/*, full matrix elsewhere, macos-15           #
 # --------------------------------------------------------------------------- #
 
-def test_ci_workflow_fast_tier_split_and_macos26():
+def test_ci_workflow_fast_tier_split_and_macos15():
     ci_path = REPO / ".github" / "workflows" / "ci.yml"
     text = ci_path.read_text(encoding="utf-8")
-    # The full matrix runs on macos-26 only; no macos-15 expectation remains.
-    assert "macos-26" in text
-    assert "macos-15" not in text
+    # WP-91000 restored the full matrix to macos-15; no macos-26 remains.
+    assert "macos-15" in text
+    assert "macos-26" not in text
     # workflow_dispatch exists with the boolean full_matrix input defaulting
     # to true.
     assert "workflow_dispatch" in text
@@ -1932,11 +1932,11 @@ def test_ci_workflow_fast_tier_split_and_macos26():
     assert "workflow_dispatch" in test_if
     assert "refs/heads/dev/" in fast_if
     assert "inputs.full_matrix" in fast_if
-    # Full matrix: macos-26 only + Python 3.11-3.14.
+    # Full matrix: macos-15 only + Python 3.11-3.14.
     combos = ci_preflight._matrix_combinations(jobs["test"]["strategy"]
                                                ["matrix"])
     mac = [c for c in combos if "macos" in str(c.get("os"))]
-    assert mac and all(c["os"] == "macos-26" for c in mac)
+    assert mac and all(c["os"] == "macos-15" for c in mac)
     pys = {str(c.get("python-version")) for c in combos}
     assert {"3.11", "3.12", "3.13", "3.14"} <= pys
     # Fast tier: Ubuntu 3.12 + Windows 3.12 shards only.
@@ -1952,10 +1952,9 @@ def test_ci_preflight_validate_ci_passes_on_repository():
     assert report["ok"], report["errors"]
 
 
-def test_no_macos_15_expectations_remain_in_ci_workflows():
-    # WP-9906B reserved the full matrix on macos-26; no workflow may still
-    # expect macos-15. (The `macos-15-intel` strings under tests/helpers/
-    # are historical queue-capacity fixtures, not CI expectations.)
+def test_no_macos_26_expectations_remain_in_ci_workflows():
+    # WP-91000 restored the full matrix to macos-15; no workflow may still
+    # expect the retired macos-26 label. (WP-9906B had the mirror-image pin.)
     for wf in sorted((REPO / ".github" / "workflows").glob("*.yml")):
         text = wf.read_text(encoding="utf-8")
-        assert "macos-15" not in text, f"{wf.name} still expects macos-15"
+        assert "macos-26" not in text, f"{wf.name} still expects macos-26"

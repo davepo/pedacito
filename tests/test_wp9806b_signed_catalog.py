@@ -1080,9 +1080,18 @@ def test_atomic_activation_writes_0600_temp_with_fsync_and_replace(
         iso_xdg, monkeypatch):
     real_replace = os.replace
     replaced = []
+    # Scope the spy to catalog activation targets only. ``os.replace`` is
+    # process-global, so unrelated background writes (e.g. lease/config writes
+    # from pedacito/isolation.py running in other threads under xdist) must
+    # never pollute the recorded list.
+    catalog_targets = {
+        str(model_catalog.cache_path()),
+        str(model_catalog.lkg_path()),
+    }
 
     def spy_replace(src, dst):
-        replaced.append((str(src), str(dst)))
+        if str(dst) in catalog_targets:
+            replaced.append((str(src), str(dst)))
         return real_replace(src, dst)
 
     real_fsync = os.fsync

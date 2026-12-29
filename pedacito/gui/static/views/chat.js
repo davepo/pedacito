@@ -3472,4 +3472,44 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText, splitCommandArguments, expandSlashTemplate, expandCustomSlashCommand };
+// WP-91000 Slice 1B: soft (autoSetup) modal chrome. The first-run setup modal
+// is intentionally non-blocking (syncModalChrome leaves the shell interactive
+// for autoSetup modals), but the shared `body.modal-open #shell` CSS still
+// sets pointer-events: none over the whole composer, so on a fresh new chat
+// tab with default config the Send click went dead behind the backdrop (and
+// the composer could not be clicked into focus, so Enter died with it). Keep
+// the dialog box clickable, let the backdrop swallow nothing, and re-enable
+// the shell while the soft modal is up (`restoreSoftModalChrome` undoes it).
+function applySoftModalChrome(overlay, box) {
+  overlay.style.pointerEvents = 'none';
+  box.style.pointerEvents = 'auto';
+  document.getElementById('shell')?.style.setProperty('pointer-events', 'auto');
+}
+
+function restoreSoftModalChrome(isLastSoft) {
+  if (!isLastSoft) return;
+  document.getElementById('shell')?.style.setProperty('pointer-events', '');
+}
+
+// WP-91000 Slice 1B: visible calibration progress during the ~65-79s first-use
+// waits. The backend already streams {phase, step, total, message, percent,
+// profile, done} on the calibrate job (modelcard's shared contract); the chat
+// header shows it so the wait is never a silent hang.
+function calibrationStepLabel(job) {
+  const p = job && job.progress;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return '';
+  const step = parseInt(p.step, 10) || 0;
+  const total = parseInt(p.total, 10) || 0;
+  const pct = Number(p.percent);
+  const parts = [];
+  if (Number.isFinite(pct) && pct > 0) parts.push(Math.min(100, Math.round(pct)) + '%');
+  if (step > 0) {
+    parts.push(PDC.t('gui.calibration.step_of', { step: step, total: total },
+      'step ' + step + (total > 0 ? '/' + total : '')));
+  }
+  const msg = String(p.message || p.phase || '').trim();
+  if (msg) parts.push(msg);
+  return parts.length ? ' \u2014 ' + parts.join(' \u00b7 ') : '';
+}
+
+export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText, splitCommandArguments, expandSlashTemplate, expandCustomSlashCommand, calibrationStepLabel, applySoftModalChrome, restoreSoftModalChrome };

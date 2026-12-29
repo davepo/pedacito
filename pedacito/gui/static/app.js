@@ -9,7 +9,7 @@
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
 import { composerControl, loopPill } from './views/controls.js';
 
-import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem } from './views/chat.js';
+import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem, calibrationStepLabel, applySoftModalChrome, restoreSoftModalChrome } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
 import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fetchCheckpoints, fileHunks, hselOf, loadCheckpoints, loadDiffFile, loadReview, markedCells, openArena, openCheckpointsDialog, openGitDialog, reloadReview, restoreCheckpoint, setDiffMode, toggleEdit, toggleFileSel, toggleHunk, uniLine } from './views/review.js';
 import { AGENT_ACTIVE, HardwareBadge, PopoutAgents, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
@@ -248,12 +248,17 @@ PDC.modal = (title, body, buttons, opts) => {
     if (mw) fallbackFocus = mw.querySelector('.menubtn button, .menubtn [tabindex], button');
   }
   const overlay = h('div', { class: 'overlay', 'data-modal-id': String(id) });
+  if (isAutoSetup) overlay.classList.add('soft');
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
     const idx = modalStack.findIndex((m) => m.id === id);
     if (idx >= 0) modalStack.splice(idx, 1);
+    if (isAutoSetup) {
+      restoreSoftModalChrome(!modalStack.some((m) => m.autoSetup
+        && m.overlay !== overlay && m.overlay.isConnected));
+    }
     overlay.remove();
     if (!modalStack.length) window.removeEventListener('keydown', onModalKeyDown, true);
     syncModalChrome();
@@ -310,6 +315,7 @@ PDC.modal = (title, body, buttons, opts) => {
   const entry = { id, overlay, box, opts, close, prevFocus, autoSetup: isAutoSetup };
   modalStack.push(entry);
   document.body.appendChild(overlay);
+  if (isAutoSetup) applySoftModalChrome(overlay, box);
   syncModalChrome();
   const initialFocus = modalFocusables(box).find((el) => !el.classList.contains('ghost')) || modalFocusables(box)[0] || box;
   try { initialFocus.focus({ preventScroll: true }); } catch (e) {}
@@ -3140,7 +3146,7 @@ function App() {
           <div class="panel-head">
             <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
             <span class="muted small-text grow" id="busyLbl">
-              ${s.job ? (s.job.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : s.job.title + '\u2026') : ''}</span>
+              ${s.job ? (s.job.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : s.job.title + calibrationStepLabel(s.job) + '\u2026') : ''}</span>
             <${LlmHeartbeat} />
             ${dm === 'collapsed' ? html`
               <button class="small primary" id="diffPill" title=${PDC.t('gui.diff.pill_title', null, 'show the staged diff beside the chat')}

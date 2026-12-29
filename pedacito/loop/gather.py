@@ -2759,8 +2759,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                     "emit 'done' now.]")
                 agent._emit("recovery", signal="loop_guard", step=step)
                 if verbose:
-                    print("  [loop guard: one redirect before the "
-                          "no-progress lease; asking for a different "
+                    print("  [loop guard: one redirect before stopping "
+                          "repeated lookups; asking for a different "
                           "strategy]", file=sys.stderr)
             return False
         harness_note(f"[Harness: gather stopped after {no_progress} "
@@ -2770,8 +2770,8 @@ def run_gather(agent, task: str, verbose: bool = True,
         agent._emit("recovery", signal="no_progress", step=step)
         agent._note_lease_strike(task)
         if verbose:
-            print("  [gather stopped: the no-progress lease ran out; "
-                  "moving to answer]", file=sys.stderr)
+            print("  [gather stopped: repeated lookups added no new "
+                  "evidence; moving to answer]", file=sys.stderr)
         return True
 
     # --- deterministic requirement completion gate ---------------------

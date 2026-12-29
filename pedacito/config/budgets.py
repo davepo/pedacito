@@ -140,10 +140,13 @@ def _context_pin_vram_warning(cfg: Config) -> str:
     return (f"configured context_tokens is pinned to {ctx:,} but {vram} GB "
             f"VRAM fits about {hw_ctx:,} tokens for this model; the KV cache "
             f"will spill to system RAM and tokens/sec will drop. Remove the "
-            f"context_tokens pin (or lower it to ~{hw_ctx:,}) in config.toml "
-            f"and let auto-fit size the window. Set "
+            f"context_tokens pin (or lower it to ~{hw_ctx:,}) in "
+            f"config.toml and let auto-fit size the window; free VRAM or "
+            f"pick a smaller model if you need the longer window; or set "
             f"`auto_clamp_context = true` to clamp this run's effective "
-            f"window in memory instead (config.toml is never rewritten)")
+            f"window in memory (config.toml is never rewritten). Run "
+            f"`pdc setup` for a fitting-model recommendation or use a hosted "
+            f"profile as fallback.")
 
 
 # CFG-02: a pin more than this many times the local VRAM estimate is treated
@@ -442,6 +445,21 @@ def _post_auto_fit_values(cfg: Config) -> Config | None:
 
 
 _GIB = 1024 ** 3
+
+
+def _is_builtin_default_local_config(cfg: Config) -> bool:
+    """True when the active local endpoint/model come only from built-ins.
+
+    Used to tolerate a missing ``vram_gb`` on a fresh/default configuration
+    (auto-detect hardware or warn) without weakening the explicit
+    strict-hardware error for a user-configured local server/profile.
+    """
+    sources = getattr(cfg, "sources", None) or {}
+    for key in ("base_url", "model", "provider"):
+        source = str(sources.get(key, "default") or "default").strip()
+        if source and source.lower() != "default":
+            return False
+    return True
 
 
 def missing_hardware(cfg: Config) -> list[str]:
@@ -846,11 +864,23 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
                     pass
         missing = missing_hardware(cfg)
         if missing:
-            raise ConfigError(
-                "auto-fit needs vram_gb for local model servers; missing: "
-                + ", ".join(missing) + ".\n"
-                "Set it in whole gigabytes of VRAM on the machine running "
-                "the model, or run `pedacito config --setup`.")
+            if (_is_builtin_default_local_config(cfg)
+                    and missing == ["vram_gb"]):
+                # Default local setup on a host whose GPU could not be read:
+                # keep the safe fallback budgets instead of breaking launch.
+                if verbose and not _quiet:
+                    print(
+                        "[config warning] default local model server has no "
+                        "vram_gb and no GPU VRAM could be auto-detected; "
+                        "using safe fallback context budgets. Set vram_gb or "
+                        "run `pedacito config --setup` to pin it.",
+                        file=sys.stderr)
+            else:
+                raise ConfigError(
+                    "auto-fit needs vram_gb for local model servers; missing: "
+                    + ", ".join(missing) + ".\n"
+                    "Set it in whole gigabytes of VRAM on the machine running "
+                    "the model, or run `pedacito config --setup`.")
         info: dict = {}
         # A pre-set size saves a round trip and works without a live server.
         preset_size = int(cfg.model_size_bytes or 0)
@@ -1012,8 +1042,11 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
                             f"configured context is {ctx:,} tokens but {mem} "
                             f"fits about {hw_ctx:,} for this model; the KV "
                             f"cache will spill to system RAM and tokens/sec "
-                            f"will drop. Lower context_tokens to ~{hw_ctx:,}, "
-                            f"remove the pin and let auto-fit size it, or run "
+                            f"will drop. Fix: lower context_tokens to "
+                            f"~{hw_ctx:,} (or remove the pin and let auto-fit "
+                            f"size it), free VRAM / pick a smaller model if "
+                            f"you need the longer window, or use a hosted "
+                            f"profile as fallback; run "
                             f"{_calibrate_command(cfg)} to re-measure it")
                         if will_clamp:
                             notes.append(
@@ -1039,11 +1072,12 @@ def auto_fit(cfg: Config, verbose: bool = True, *,
                             f"warning: server is configured for {server_ctx:,} "
                             f"tokens but the VRAM estimate only fits about "
                             f"{hw_ctx:,} -- the KV cache will spill to system "
-                            f"RAM and tokens/sec will drop; lower the server's "
-                            f"context length (LM Studio 'Context length' / "
-                            f"Ollama num_ctx / Lemonade model settings), or "
+                            f"RAM and tokens/sec will drop. Fix: lower the "
+                            f"server's context length (LM Studio 'Context "
+                            f"length' / Ollama num_ctx / Lemonade model "
+                            f"settings), free VRAM or pick a smaller model, "
                             f"set k_cache_quant/v_cache_quant to match the "
-                            f"server")
+                            f"server, or use a hosted profile as fallback")
                     else:
                         notes.append(
                             f"context: keeping {ctx:,} (fits the VRAM estimate)")

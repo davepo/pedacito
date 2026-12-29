@@ -514,7 +514,12 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                 page.wait_for_function(
                     "(n) => window.__NOTIFS__.length > n",
                     arg=before_n,
-                    timeout=5000,
+                    timeout=10000,
+                    # Explicit interval polling: the default rAF polling is
+                    # throttled/paused for hidden/background tabs, which made
+                    # this wait flake under parallel (xdist) machine load
+                    # even though the notification fired on schedule.
+                    polling=100,
                 )
                 last = page.evaluate("() => window.__NOTIFS__[window.__NOTIFS__.length - 1]")
                 assert expected_substr in last["title"], (term_fields, last)

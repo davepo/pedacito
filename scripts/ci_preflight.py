@@ -940,6 +940,388 @@ def _raw_replace_findings_for_tree(tree: ast.AST,
     return findings
 
 
+# Linux -> Windows fake-binary PATH shim and drive-path assumption guards.
+_FAKE_BINARY_ALLOWLIST = frozenset({
+    # The npx fake here only asserts it is NOT invoked; a static extensionless
+    # script is intentionally present and harmless on Windows.
+    "tests/test_wp9207a_loop_eval_evolve.py",
+    # Pre-existing ripgrep fake-binary fixture (tracked baseline).
+    "tests/test_graph_search_rank.py",
+})
+_DRIVE_PATH_ALLOWLIST = frozenset({
+    # Exercises path-variant string handling by passing a Path object through
+    # a helper that handles Windows drive spellings explicitly.
+    "tests/test_autopsy_v041.py",
+})
+_WINDOWS_PLATFORM_GUARDS = ("os.name", "sys.platform", "IS_WINDOWS",
+                            "platform.system")
+
+
+def _str_literal(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _windows_platform_guard(node: ast.AST) -> bool:
+    """True when AST subtree mentions a Windows platform guard."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr in ("platform",):
+            if isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+                return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "name":
+            if isinstance(sub.value, ast.Name) and sub.value.id == "os":
+                return True
+        if isinstance(sub, ast.Name) and sub.id == "IS_WINDOWS":
+            return True
+    return False
+
+
+def _has_windows_shim_marker(node: ast.AST) -> bool:
+    """True when a subtree contains .exe/.cmd/.bat shim handling."""
+    for sub in ast.walk(node):
+        lit = _str_literal(sub)
+        if lit and re.search(r"\.(?:exe|cmd|bat|com)\b", lit,
+                             re.IGNORECASE):
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            if re.search(r"\.(?:exe|cmd|bat|com)$", sub.value,
+                         re.IGNORECASE):
+                return True
+    return False
+
+
+def _function_skips_windows(func: ast.AST) -> bool:
+    """Decorators or body explicitly skip/handle Windows."""
+    for dec in getattr(func, "decorator_list", []) or ():
+        for sub in ast.walk(dec):
+            if isinstance(sub, ast.Compare):
+                text = ast.unparse(sub) if hasattr(ast, "unparse") else ""
+                if ("os.name" in text or "sys.platform" in text) and (
+                        "nt" in text or "win32" in text):
+                    return True
+    for sub in ast.walk(func):
+        if isinstance(sub, ast.Compare):
+            try:
+                text = ast.unparse(sub)
+            except Exception:
+                text = ""
+            if ("os.name" in text or "sys.platform" in text) and (
+                    "nt" in text or "win32" in text):
+                return True
+        if isinstance(sub, (ast.If, ast.IfExp)):
+            if _windows_platform_guard(sub.test):
+                return True
+    return False
+
+
+def _path_tail_info(expr: ast.AST) -> tuple[str | None, list[str], bool]:
+    """(literal filename tail, path part strings, windows-aware expr)."""
+    aware = _has_windows_shim_marker(expr) or _windows_platform_guard(expr)
+    lit = _str_literal(expr)
+    if lit is not None:
+        return Path(lit).name if ("/" in lit or "\\" in lit) else lit, [lit], aware
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        right = expr.right
+        tail, parts, waware = _path_tail_info(right)
+        left_tail, left_parts, lware = _path_tail_info(expr.left)
+        all_parts = [*left_parts, *parts]
+        if tail is None and isinstance(right, (ast.Name, ast.JoinedStr)):
+            # e.g. bin_dir / name or bin_dir / f"{name}": dynamic filename.
+            tail = "<dynamic>"
+        if tail is None and left_tail:
+            tail = left_tail
+        return tail, all_parts, bool(aware or waware or lware)
+    if isinstance(expr, ast.Call):
+        fn = _dotted_name(expr.func)
+        if fn in ("os.path.join", "posixpath.join", "ntpath.join",
+                  "pathlib.PurePosixPath", "Path", "pathlib.Path",
+                  "PurePosixPath"):
+            parts: list[str] = []
+            tails = []
+            for arg in expr.args:
+                lit = _str_literal(arg)
+                if lit is not None:
+                    parts.append(lit)
+                    tails.append(lit)
+            if expr.args:
+                tail, tparts, waware = _path_tail_info(expr.args[-1])
+                if tail is None and tails:
+                    tail = tails[-1]
+                return tail, [*parts, *tparts], bool(aware or waware)
+        if fn in ("str", "Path", "pathlib.Path") and len(expr.args) == 1:
+            return _path_tail_info(expr.args[0])
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in (
+                "joinpath", "with_suffix", "with_name"):
+            receiver = expr.func.value
+            if expr.func.attr == "joinpath" and expr.args:
+                tail, parts, waware = _path_tail_info(expr.args[-1])
+                _, rparts, rw = _path_tail_info(receiver)
+                return tail, [*rparts, *parts], bool(aware or waware or rw)
+            if expr.func.attr == "with_suffix" and expr.args:
+                suffix = _str_literal(expr.args[0]) or ""
+                rtail, rparts, rw = _path_tail_info(receiver)
+                if suffix in (".exe", ".cmd", ".bat", ".com"):
+                    return (rtail or "") + suffix, rparts, True
+                return rtail, rparts, rw
+    if isinstance(expr, ast.IfExp):
+        # e.g. f"{name}.exe" if os.name == "nt" else name
+        b1 = _has_windows_shim_marker(expr.body)
+        b2 = _has_windows_shim_marker(expr.orelse)
+        if b1 or b2 or _windows_platform_guard(expr.test):
+            tail, parts, _w = _path_tail_info(expr.body)
+            return tail, parts, True
+    return None, [], aware
+
+
+def _expr_has_path_env(expr: ast.AST) -> bool:
+    for sub in ast.walk(expr):
+        lit = _str_literal(sub)
+        if lit == "PATH":
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "PATH":
+            return True
+        if isinstance(sub, ast.Subscript):
+            key = _str_literal(sub.slice)
+            if key == "PATH":
+                return True
+    return False
+
+
+def _fake_binary_findings_for_tree(
+        tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+    """Flag extensionless fake-binary scripts used as PATH shims without a
+    Windows .exe/.cmd shim (Windows shutil.which/CreateProcess needs PATHEXT)."""
+    norm = normalize_path(rel)
+    if norm in _FAKE_BINARY_ALLOWLIST:
+        return []
+    findings: list[dict[str, Any]] = []
+
+    def add(node: ast.AST, message: str) -> None:
+        findings.append({
+            "file": norm,
+            "line": _line_of(node),
+            "rule": "bare-fake-binary",
+            "message": message,
+        })
+
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if _function_skips_windows(func) or _has_windows_shim_marker(func):
+            continue
+        # Does this function manipulate PATH or is it a fake-bin helper?
+        path_env = any(
+            _expr_has_path_env(call) for call in ast.walk(func)
+            if isinstance(call, ast.Call)
+        ) or _expr_has_path_env(func)
+        helper_name = func.name.lower()
+        arg_names = [str(getattr(a, "arg", "") or "").lower()
+                     for a in getattr(getattr(func, "args", None),
+                                      "args", []) or []]
+        bin_arg = any("bin" in name or "tool_dir" in name
+                      for name in arg_names)
+        bin_helper = "fake" in helper_name or "write_exec" in helper_name \
+            or (bin_arg and any(tok in helper_name for tok in (
+                "tool", "shim", "exec", "bin", "write", "make", "create",
+                "script")))
+        var_info: dict[str, tuple[str | None, list[str], bool]] = {}
+        # Collect simple assignments and direct writes.
+        for node in ast.walk(func):
+            if isinstance(node, ast.Assign):
+                tail, parts, aware = _path_tail_info(node.value)
+                if tail is not None or parts:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            var_info[tgt.id] = (tail, parts, aware)
+            if isinstance(node, ast.Call):
+                fn = node.func
+                target_expr = None
+                content_nodes: list[ast.AST] = []
+                if isinstance(fn, ast.Attribute) and fn.attr in (
+                        "write_text", "write_bytes"):
+                    target_expr = fn.value
+                    content_nodes = list(node.args) + [
+                        kw.value for kw in node.keywords
+                        if kw.arg in ("data", "s")]
+                elif _dotted_name(fn) in ("open", "builtins.open", "io.open"):
+                    if node.args:
+                        target_expr = node.args[0]
+                        content_nodes = list(node.args[1:2]) + [
+                            kw.value for kw in node.keywords
+                            if kw.arg in ("data",)]
+                if target_expr is None:
+                    continue
+                tail, parts, aware = None, [], False
+                if isinstance(target_expr, ast.Name):
+                    tail, parts, aware = var_info.get(
+                        target_expr.id, (None, [], False))
+                else:
+                    tail, parts, aware = _path_tail_info(target_expr)
+                if not tail or aware:
+                    continue
+                if tail != "<dynamic>" and "." in tail:
+                    continue
+                content = " ".join(
+                    str(_str_literal(c) or "")
+                    for c in content_nodes if _str_literal(c) is not None)
+                has_shebang = ("#!" in content or "@echo off" in
+                               content.lower())
+                chmodded = any(
+                    isinstance(other, ast.Call)
+                    and isinstance(other.func, ast.Attribute)
+                    and other.func.attr == "chmod"
+                    for other in ast.walk(func))
+                if not (has_shebang or (
+                        chmodded and (path_env or bin_helper))):
+                    continue
+                if not (path_env or bin_helper):
+                    continue
+                add(node, (
+                    f"{func.name}: bare fake-binary script {tail!r} "
+                    + ("on PATH " if path_env else "in a fake-bin helper ")
+                    + "is missing a Windows .exe/.cmd PATH shim; add a "
+                    ".cmd/.exe sibling (or a Windows branch) and skip the "
+                    "script test on win32"))
+    return findings
+
+
+def _drive_path_findings_for_tree(
+        tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+    """Flag POSIX-only assumptions about Windows drive-letter paths."""
+    norm = normalize_path(rel)
+    if norm in _DRIVE_PATH_ALLOWLIST:
+        return []
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    # Match a Windows drive prefix even when a test wrote a non-raw
+    # backslash literal ("C:\\repo" parses \r as a control character).
+    drive_re = re.compile(r"^[A-Za-z]:")
+
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+
+    def inside_windows_guard(node: ast.AST) -> bool:
+        cur = node
+        while id(cur) in parents:
+            cur = parents[id(cur)]
+            if isinstance(cur, ast.If) and _windows_platform_guard(cur.test):
+                return True
+            if isinstance(cur, ast.IfExp) and _windows_platform_guard(
+                    cur.test):
+                return True
+        return False
+
+    def is_drive_literal(node: ast.AST) -> bool:
+        lit = _str_literal(node)
+        return bool(lit and drive_re.match(lit))
+
+    def add(node: ast.AST, message: str) -> None:
+        line = _line_of(node)
+        key = (line, message)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append({
+            "file": norm,
+            "line": line,
+            "rule": "drive-path-assumption",
+            "message": message,
+        })
+
+    module_drive_vars: set[str] = set()
+    for stmt in getattr(tree, "body", []) or []:
+        if isinstance(stmt, ast.Assign) and is_drive_literal(stmt.value):
+            if not inside_windows_guard(stmt):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        module_drive_vars.add(tgt.id)
+    funcs = [f for f in ast.walk(tree)
+             if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    scopes: list[ast.AST] = funcs or [tree]
+    for scope in scopes:
+        if _function_skips_windows(scope):
+            continue
+        drive_vars: set[str] = set(module_drive_vars)
+        path_result_vars: set[str] = set()
+        parsed_vars: set[str] = set()
+        for node in ast.walk(scope):
+            if inside_windows_guard(node):
+                continue
+            if isinstance(node, ast.Assign) and is_drive_literal(node.value):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        drive_vars.add(tgt.id)
+            if isinstance(node, ast.Assign):
+                val = node.value
+                if isinstance(val, ast.Call):
+                    fn = _dotted_name(val.func)
+                    arg = val.args[0] if val.args else None
+                    drive_arg = bool(
+                        arg is not None and (
+                            is_drive_literal(arg)
+                            or (isinstance(arg, ast.Name)
+                                and arg.id in drive_vars)))
+                    if fn in ("Path", "pathlib.Path", "PurePosixPath",
+                              "pathlib.PurePosixPath") and drive_arg:
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                path_result_vars.add(tgt.id)
+                    if fn in ("urlparse", "urlsplit",
+                              "urllib.parse.urlparse",
+                              "urllib.parse.urlsplit") and drive_arg:
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                parsed_vars.add(tgt.id)
+        for node in ast.walk(scope):
+            if inside_windows_guard(node):
+                continue
+            if isinstance(node, ast.Call):
+                fn = _dotted_name(node.func)
+                arg0 = node.args[0] if node.args else None
+                drive_arg = bool(
+                    arg0 is not None and (
+                        is_drive_literal(arg0)
+                        or (isinstance(arg0, ast.Name)
+                            and arg0.id in drive_vars)))
+                if fn in ("Path", "pathlib.Path", "PurePosixPath",
+                          "pathlib.PurePosixPath") and drive_arg:
+                    add(node, (
+                        f"POSIX-only drive-path assumption: {fn}() on a "
+                        "Windows drive path behaves differently per "
+                        "platform; use PureWindowsPath/ntpath or a "
+                        "platform-conditional fixture"))
+                if fn in ("urlparse", "urlsplit", "urllib.parse.urlparse",
+                          "urllib.parse.urlsplit") and drive_arg:
+                    add(node, (
+                        "urlparse/urlsplit treats a Windows drive prefix "
+                        "(C:\\) as a URL scheme; guard drive paths with a "
+                        "regex or PureWindowsPath before URL parsing"))
+                if fn in ("os.path.isabs", "os.path.splitdrive",
+                          "os.path.abspath") and drive_arg:
+                    add(node, (
+                        f"{fn} has POSIX-only semantics for Windows drive "
+                        "paths; use PureWindowsPath or ntpath"))
+            if isinstance(node, ast.Attribute) and isinstance(node.value,
+                                                              ast.Name):
+                if node.value.id in path_result_vars and node.attr in (
+                        "drive", "anchor", "root", "is_absolute", "parts",
+                        "as_posix", "name", "parent", "suffix", "resolve"):
+                    add(node, (
+                        f"Path(...).{node.attr} on a Windows drive literal "
+                        "assumes platform path semantics; use "
+                        "PureWindowsPath / ntpath or a platform guard"))
+                if node.value.id in parsed_vars and node.attr in (
+                        "scheme", "netloc", "hostname", "path"):
+                    add(node, (
+                        f"urlparse(...).{node.attr} on a Windows drive "
+                        "literal treats the drive as a URL scheme; handle "
+                        "drive paths before URL parsing"))
+    return findings
+
+
 def _portability_findings_for_tree(
     tree: ast.AST,
     rel: str,
@@ -1090,6 +1472,8 @@ def _portability_findings_for_tree(
     # including helpers and non-test modules when scanned explicitly).
     findings.extend(_encoding_findings_for_tree(tree, rel))
     findings.extend(_raw_replace_findings_for_tree(tree, rel))
+    findings.extend(_fake_binary_findings_for_tree(tree, rel))
+    findings.extend(_drive_path_findings_for_tree(tree, rel))
     return findings
 
 
@@ -1631,14 +2015,14 @@ def _validate_ci_workflow(
             errors.append("ci.yml: expected at least one macOS matrix job, got 0")
         else:
             macos_names = sorted({name for name, _ in macos})
-            if "macos-26" not in macos_names:
+            if "macos-15" not in macos_names:
                 errors.append(
-                    "ci.yml: macOS matrix must run on macos-26; got "
+                    "ci.yml: macOS matrix must run on macos-15; got "
                     f"{macos_names}")
-            older = [name for name in macos_names if name != "macos-26"]
+            older = [name for name in macos_names if name != "macos-15"]
             if older:
                 errors.append(
-                    "ci.yml: macOS matrix must use macos-26 only; got "
+                    "ci.yml: macOS matrix must use macos-15 only; got "
                     f"{older}")
         if macos:
             macos_totals = {int(combo.get("total_shards", -1)) for _, combo in macos}

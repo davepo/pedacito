@@ -60,7 +60,7 @@ jobs:
         # Full cross-platform & Python 3.11-3.14 coverage, sharded across all
         # three OSes so every job finishes in ~7-8 min:
         #   - Ubuntu 3.11/3.13/3.14: 2 shards each
-        #   - Ubuntu 3.12, Windows 3.12, macOS 26 (Apple Silicon) 3.12: 3 shards each
+        #   - Ubuntu 3.12, Windows 3.12, macOS 15 (Apple Silicon) 3.12: 3 shards each
         os: [ubuntu-latest]
         python-version: ["3.11", "3.13", "3.14"]
         shard: [1, 2]
@@ -90,15 +90,15 @@ jobs:
             python-version: "3.12"
             shard: 3
             total_shards: 3
-          - os: macos-26
+          - os: macos-15
             python-version: "3.12"
             shard: 1
             total_shards: 3
-          - os: macos-26
+          - os: macos-15
             python-version: "3.12"
             shard: 2
             total_shards: 3
-          - os: macos-26
+          - os: macos-15
             python-version: "3.12"
             shard: 3
             total_shards: 3

@@ -188,15 +188,16 @@ def _attach_result_telemetry(tr, cfg, root):
 
 
 def _report(results, dry_run: bool):
-    """Print one reconciled edit-result line per file to stderr, with the
-    unified diff(s) in dry-run mode.
+    """Print one edit-result line per file to stderr, with the unified
+    diff(s) in dry-run mode.
 
     BUG-006: a batch can carry several Results for the SAME path -- two blocks
     on one file, or a failed draft followed by its repair -- and printing each
     verbatim showed contradictory ``[FAIL] foo.py`` and ``[ok ] foo.py`` lines
-    for one file. Group by path and report the final reconciled status (with
-    block counts when a file's blocks mixed). A single-result file keeps its
-    exact original line."""
+    for one file. Group by path and report the honest final status (with
+    block counts when a file's blocks mixed). A failed block is never hidden
+    behind an ``[ok ]`` line. A single-result file keeps its exact original
+    line."""
     if not results:
         print("\n[no edit blocks in the reply]", file=sys.stderr)
         return
@@ -220,10 +221,12 @@ def _report(results, dry_run: bool):
             continue
         ok_rs = [r for r in rs if r.ok]
         bad_rs = [r for r in rs if not r.ok]
-        mark = "ok " if ok_rs else "FAIL"
+        mark = "FAIL" if bad_rs else "ok "
         if ok_rs and bad_rs:
-            msg = (f"applied {len(ok_rs)} block(s), {len(bad_rs)} failed "
-                   "(reconciled)")
+            last_bad = bad_rs[-1].message
+            msg = (f"failed {len(bad_rs)} of {len(rs)} block(s); "
+                   f"{len(ok_rs)} applied block(s) remain on disk -- "
+                   f"{last_bad}")
         elif ok_rs:
             msg = f"applied {len(ok_rs)} block(s)"
         else:

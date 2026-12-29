@@ -1735,6 +1735,120 @@ def _followup_defined_names(text: str) -> set[str]:
         str(text or "")))
 
 
+def _followup_symbol_source(text: str, name: str) -> str:
+    """The definition block text for `name` (def/class) in `text`."""
+    lines = str(text or "").splitlines()
+    pat = re.compile(
+        rf"^(\s*)(?:async\s+)?(?:def|class)\s+{re.escape(name)}\b")
+    for index, line in enumerate(lines):
+        if not pat.match(line):
+            continue
+        indent = len(line) - len(line.lstrip())
+        body = [line]
+        for nxt in lines[index + 1:]:
+            if nxt.strip() and (len(nxt) - len(nxt.lstrip())) <= indent:
+                break
+            body.append(nxt)
+        return "\n".join(body)
+    return ""
+
+
+def _followup_symbol_renames(before: str, after: str,
+                             new_after: str) -> dict[str, str]:
+    """Map primary-added definition names to matching follow-up rename targets.
+
+    Conservative: only treats a change as a rename when the definition body
+    is otherwise identical after substituting the symbol name. A deletion
+    with an unrelated new definition still returns no mapping and is rejected.
+    """
+    before_defs = _followup_defined_names(before)
+    after_defs = _followup_defined_names(after)
+    new_defs = _followup_defined_names(new_after)
+    missing = sorted((after_defs - before_defs) - new_defs)
+    if not missing:
+        return {}
+    extras = sorted(new_defs - after_defs)
+    if not extras:
+        return {}
+    mapping: dict[str, str] = {}
+    used: set[str] = set()
+    for old in missing:
+        old_src = _followup_symbol_source(after, old)
+        if not old_src:
+            continue
+        old_norm = re.sub(
+            rf"\b{re.escape(old)}\b", "__renamed_symbol__",
+            _followup_norm_text(old_src))
+        for new in extras:
+            if new in used:
+                continue
+            new_src = _followup_symbol_source(new_after, new)
+            if not new_src:
+                continue
+            new_norm = re.sub(
+                rf"\b{re.escape(new)}\b", "__renamed_symbol__",
+                _followup_norm_text(new_src))
+            if old_norm == new_norm:
+                mapping[old] = new
+                used.add(new)
+                break
+    return mapping
+
+
+def _rollback_followup_write(agent, rel: str, target_path, pre_bytes,
+                             *, existed_before: bool | None = None) -> None:
+    """Undo a rejected follow-up write: restore prior bytes or unlink a newly
+    created file, refresh/forget the index entry, and leave no prepared
+    atomic_edits WAL state behind."""
+    from .. import index as index_mod
+    path = Path(target_path)
+    if existed_before is False or (existed_before is None and pre_bytes is None):
+        created = True
+    else:
+        created = False
+    try:
+        if not created:
+            if pre_bytes is not None:
+                fileio.write_bytes(path, pre_bytes)
+                index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                       save=False)
+        else:
+            try:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+            forgot = False
+            try:
+                agent.index.forget(rel)
+                forgot = True
+            except Exception:
+                forgot = False
+            if not forgot:
+                try:
+                    index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                           save=False)
+                except Exception:
+                    pass
+            created_keys = getattr(agent, "_task_created_keys", None)
+            if isinstance(created_keys, set):
+                root = getattr(getattr(agent, "index", None), "root", None)
+                try:
+                    created_keys.discard(fileio.path_key(rel, root=root))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    # A committed atomic batch removes its WAL record itself, but a rejected
+    # follow-up must also clear any leftover prepared transaction so a later
+    # run cannot replay the discarded follow-up bytes over the restored file.
+    try:
+        from .. import journal as journal_mod
+        journal_mod.recover_atomic(agent.index.root)
+    except Exception:
+        pass
+
+
 def _build_followup_guard(agent, primary_results) -> dict:
     """Snapshot every successful primary edit so the optional coverage
     follow-up cannot silently revert/regress work that already landed."""
@@ -1776,7 +1890,7 @@ def _followup_regression_reason(agent, guard: dict, results) -> str:
         if not protected:
             continue
         if getattr(r, "deleted", False):
-            return (f"coverage follow-up for {rel} would delete a file with "
+            return (f"follow-up edit for {rel} would delete a file with "
                     "an already-applied primary edit; keeping the primary "
                     "work")
         new_after = str(getattr(r, "after", "") or "")
@@ -1793,7 +1907,7 @@ def _followup_regression_reason(agent, guard: dict, results) -> str:
             if not after or before == after:
                 continue
             if new_norm == _followup_norm_text(before):
-                return (f"coverage follow-up for {rel} would revert the "
+                return (f"follow-up edit for {rel} would revert the "
                         "already-applied primary edit; keeping the primary "
                         "work")
             before_lines = {ln.rstrip() for ln in before.splitlines()
@@ -1804,19 +1918,20 @@ def _followup_regression_reason(agent, guard: dict, results) -> str:
             added = after_lines - before_lines
             before_defs = _followup_defined_names(before)
             after_defs = _followup_defined_names(after)
+            renamed = _followup_symbol_renames(before, after, new_after)
             for name in sorted(after_defs - before_defs):
-                if name not in new_defs:
-                    return (f"coverage follow-up for {rel} would remove "
+                if name not in new_defs and name not in renamed:
+                    return (f"follow-up edit for {rel} would remove "
                             f"already-applied definition {name!r}; keeping "
                             "the primary edit")
             for name in sorted(before_defs - after_defs):
                 if name in new_defs and name not in after_defs:
-                    return (f"coverage follow-up for {rel} would reintroduce "
+                    return (f"follow-up edit for {rel} would reintroduce "
                             f"the old definition {name!r} removed by the "
                             "primary edit; keeping the primary edit")
             for line in sorted(removed):
                 if line in new_line_set:
-                    return (f"coverage follow-up for {rel} would reintroduce "
+                    return (f"follow-up edit for {rel} would reintroduce "
                             "a line the primary edit removed "
                             f"({line.strip()[:80]!r}); keeping the primary "
                             "edit")
@@ -1826,9 +1941,16 @@ def _followup_regression_reason(agent, guard: dict, results) -> str:
                         ("#", "//", "/*", "*")):
                     continue
                 ids = _followup_identifiers(line)
-                if ids and not ids.issubset(new_ids):
-                    missing = ", ".join(sorted(ids - new_ids)[:3])
-                    return (f"coverage follow-up for {rel} would drop "
+                missing_ids = ids - new_ids
+                if missing_ids and renamed and missing_ids.issubset(set(renamed)):
+                    # A legitimate rename of a primary-added symbol may also
+                    # update call sites on lines the primary added. Accept it
+                    # only when the new targets are present in the file.
+                    if all(renamed[old] in new_ids for old in missing_ids):
+                        missing_ids = set()
+                if ids and missing_ids:
+                    missing = ", ".join(sorted(missing_ids)[:3])
+                    return (f"follow-up edit for {rel} would drop "
                             "content the primary edit added "
                             f"({stripped[:80]!r}; missing {missing}); "
                             "keeping the primary edit")
@@ -2313,13 +2435,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                         # primary edit: restore the pre-hunk bytes/index and
                         # reject this follow-up target cleanly.
                         regression_rejected = True
-                        if pre_bytes is not None:
-                            try:
-                                fileio.write_bytes(target_path, pre_bytes)
-                                index_mod.reindex_file(agent.index, rel,
-                                                       agent.cfg, save=False)
-                            except Exception:
-                                pass
+                        _rollback_followup_write(
+                            agent, rel, target_path, pre_bytes,
+                            existed_before=existed_before)
                         hunk_results = [Result(False, rel,
                                                post_regression)]
                         hunk_findings = []
@@ -2338,13 +2456,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                         # This hunk removed definitions an earlier whole-
                         # file hunk appended. Restore the pre-hunk file and
                         # reject so the retry keeps them intact.
-                        if pre_bytes is not None:
-                            try:
-                                fileio.write_bytes(target_path, pre_bytes)
-                                index_mod.reindex_file(agent.index, rel,
-                                                       agent.cfg, save=False)
-                            except Exception:
-                                pass
+                        _rollback_followup_write(
+                            agent, rel, target_path, pre_bytes,
+                            existed_before=existed_before)
                         hunk_results = [Result(
                             False, rel,
                             "this hunk removed " + ", ".join(sorted(lost))
@@ -2368,22 +2482,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                                     cfg=agent.cfg)
                                 if cli_problems:
                                     cli_failed = True
-                                    if existed_before and pre_bytes is not None:
-                                        try:
-                                            fileio.write_bytes(target_path,
-                                                               pre_bytes)
-                                            index_mod.reindex_file(
-                                                agent.index, rel,
-                                                agent.cfg, save=False)
-                                        except Exception:
-                                            pass
-                                    elif not existed_before:
-                                        try:
-                                            if target_path.exists():
-                                                target_path.unlink()
-                                            agent.index.forget(rel)
-                                        except Exception:
-                                            pass
+                                    _rollback_followup_write(
+                                        agent, rel, target_path, pre_bytes,
+                                        existed_before=existed_before)
                                     msg = "\n".join(
                                         f"{f}: {m}"
                                         for f, m in cli_problems)
@@ -2744,11 +2845,11 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
         if verbose:
             if followup:
                 print(f"  [coverage follow-up: {len(followup)} "
-                      f"target(s) for {len(seeds)} unaddressed "
-                      f"clause(s)]", file=sys.stderr)
+                      f"target(s) for {len(seeds)} unmet "
+                      f"requirement(s)]", file=sys.stderr)
             else:
                 print(f"  [coverage follow-up: {len(seeds)} "
-                      "unaddressed clause(s), but none resolved to "
+                      "unmet requirement(s), but none resolved to "
                       "an edit target; the coverage warnings stand]",
                       file=sys.stderr)
         if followup:
@@ -2793,7 +2894,7 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                 return results, reply, verify_mod.dedupe_findings(findings)
             results.extend(more_results)
             findings.extend(more_findings)
-            reply += ("\n\nCoverage follow-up (unaddressed task clauses):"
+            reply += ("\n\nCoverage follow-up (unmet task requirements):"
                       "\n" + "\n".join(more_reply.splitlines()[1:]))
             # The follow-up was the LAST chance to land the user's quoted
             # copy. Re-read the final edited text (and the gather files
@@ -2823,7 +2924,7 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                     findings.append(verify_mod.Finding(
                         "coverage", "error", hits[0][0] if hits else "",
                         f'quoted literal "{lit}" is {verb} after the '
-                        f'coverage follow-up ({req.req_id or "clause"})'
+                        f'coverage follow-up ({req.req_id or "requirement"})'
                         + where))
     return results, reply, findings
 

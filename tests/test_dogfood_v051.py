@@ -280,9 +280,14 @@ def test_report_dedups_contradictory_lines_per_file(capsys):
                edits_mod.Result(True, "bar.py", "applied 1 block(s)")]
     loop._report(results, dry_run=False)
     err = capsys.readouterr().err
-    assert err.count("foo.py") == 1
-    assert "[FAIL] foo.py" not in err
-    assert "reconciled" in err
+    # WP-91000: a mixed batch is reported honestly -- the failed block is
+    # never hidden behind an "[ok ]" line and the old "reconciled" jargon is
+    # gone; the single grouped line now reads "failed N of M block(s)".
+    foo_lines = [line for line in err.splitlines() if "foo.py" in line]
+    assert len(foo_lines) == 1
+    assert foo_lines[0].startswith("[FAIL]")
+    assert "failed 1 of 2 block(s)" in foo_lines[0]
+    assert "reconciled" not in err.lower()
     assert "bar.py" in err
 
 

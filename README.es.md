@@ -35,6 +35,8 @@ pdc ask "where is login handled?"    # CLI de un solo comando, desde la carpeta 
 
 Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) — o añade una clave de API alojada durante el asistente `pdc`. Luego, en la GUI abre **Settings → Model discovery → Scan local servers**, o ejecuta `pdc models scan` / `pdc doctor --fix`.
 
+**Efectos secundarios en el espacio de trabajo.** Dentro de un proyecto, Pedacito guarda su índice, sesiones, checkpoints, respaldos y registros en `.pedacito/` (no se confirma en Git). Al abrir un proyecto, registra sus artefactos de ejecución (`.pedacito/`, `*.pedacito-tmp`, `PLAN.md`, `PLAN.md.lock`, `pytest-of-*/`) en el archivo local `.git/info/exclude` — nunca modifica tu `.gitignore` versionado salvo que lo autorices. La configuración de usuario y las tarjetas de modelo viven fuera del repositorio (las instancias con nombre las guardan en su directorio `config/`); `pdc setup --dry-run` previsualiza la configuración sin escribir nada.
+
 > [!TIP]
 > ¿Prefieres español? Elige `ES` en el menú de idioma de la GUI, presiona `F3` en la TUI o ejecuta
 > `pdc --lang es gui`. Consulta [Idioma y localización](docs/es/CONFIG.md#idioma-y-localización-language-llm_reply_language).

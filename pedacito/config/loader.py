@@ -1071,16 +1071,49 @@ def load(root: Path | None = None, explicit: Path | None = None,
     if require_hardware:
         missing = _budgets.missing_hardware(cfg)
         if missing:
-            raise ConfigError(
-                "vram_gb is mandatory for local model servers: auto-fit uses "
-                "it (with the model's file size, queried from the server) to "
-                "size the context window.\n"
-                "Add it to your config, in whole gigabytes of VRAM on the "
-                "machine running the model:\n\n"
-                "  vram_gb = 16\n\n"
-                "Missing: " + ", ".join(missing) + "\n"
-                "Run `pedacito config --setup` to have it written for you. "
-                "Hosted APIs (DeepSeek/OpenAI) do not need it.")
+            # A brand-new/default local configuration has no explicit
+            # vram_gb; do not block project open/launch on default settings.
+            # Try the local hardware probe, and if no GPU VRAM is known,
+            # downgrade to a warning and let auto_fit use its safe fallback.
+            # An explicit local server/profile config still gets the
+            # strict-hardware error below.
+            if (_budgets._is_builtin_default_local_config(cfg)
+                    and missing == ["vram_gb"]):
+                detected_vram = 0
+                try:
+                    from .. import discovery as _discovery_mod
+                    mem = _discovery_mod.detected_hardware_memory() or {}
+                    detected_vram = int(round(
+                        float(mem.get("vram_gb") or 0.0)))
+                except Exception:
+                    detected_vram = 0
+                if detected_vram > 0:
+                    cfg.vram_gb = detected_vram
+                    cfg.sources["vram_gb"] = (
+                        "auto-detected hardware "
+                        "(discovery.detected_hardware_memory)")
+                else:
+                    cfg.sources["vram_gb"] = (
+                        "default (not detected; auto-fit fallback)")
+                    if warn_budgets:
+                        print(
+                            "[config warning] default local model server has "
+                            "no vram_gb and no GPU VRAM could be "
+                            "auto-detected; continuing with safe fallback "
+                            "context budgets. Set vram_gb or run "
+                            "`pedacito config --setup` to pin it.",
+                            file=sys.stderr)
+            else:
+                raise ConfigError(
+                    "vram_gb is mandatory for local model servers: auto-fit "
+                    "uses it (with the model's file size, queried from the "
+                    "server) to size the context window.\n"
+                    "Add it to your config, in whole gigabytes of VRAM on the "
+                    "machine running the model:\n\n"
+                    "  vram_gb = 16\n\n"
+                    "Missing: " + ", ".join(missing) + "\n"
+                    "Run `pedacito config --setup` to have it written for "
+                    "you. Hosted APIs (DeepSeek/OpenAI) do not need it.")
 
     # Non-fatal: budgets that cannot fit the context window cause truncation
     # errors. `pedacito how` opts out: it uses its own excerpt budget.

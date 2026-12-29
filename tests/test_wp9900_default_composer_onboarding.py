@@ -463,10 +463,14 @@ def test_settings_providers_installed_copy_and_fit_badges():
     assert "settings.scan.installed" in js
     assert "settings.scan.installed_title" in js
     assert "'Already installed locally'" in js
-    # fit badges prefer the backend classification, then compute defensively
+    # fit badges prefer the backend classification, then compute defensively;
+    # the badge key carries the fit basis so a RAM verdict never reads
+    # "Fits VRAM" (WP-91000 honest RAM/VRAM labels).
     assert "function modelFitBadge(r)" in js
     assert "r.fit || r.fit_class || r.vram_fit" in js
-    for klass in ("fits_vram", "tight", "too_large"):
+    assert "_fitBasisOf" in js and "fit_basis" in js
+    for klass in ("fits_vram", "fits_ram", "tight_vram", "tight_ram",
+                  "too_large_vram", "too_large_ram"):
         assert f"'settings.fit.{klass}'" in js, klass
     assert "function modelFitBadgeText(badge)" in js
     assert "modelInstalledLocally, modelFitBadge, modelFitBadgeText, " \
@@ -1262,7 +1266,8 @@ def test_describe_models_oversized_badged_not_dropped_without_vram(
                                          ram_gb=16,
                                          include_install_status=True)
         assert rows and rows[0]["fit_class"] == "too_large"
-        assert rows[0]["fit_label"] == "Too large for VRAM"
+        # RAM-only budget (vram_gb=0): the badge names RAM, never VRAM.
+        assert rows[0]["fit_label"] == "Too large for RAM"
         assert rows[0]["installed_locally"] is True
     finally:
         srv.close()
@@ -1282,7 +1287,18 @@ def test_model_fit_classification_boundaries(model_id, vram, ram, expected):
                                              vram_gb=vram, ram_gb=ram)
     assert fit["classification"] == expected
     assert fit["fit_class"] == expected
-    assert fit["label"] == discovery.FIT_LABELS[expected]
+    # WP-91000: a RAM-only budget (VRAM unknown/zero) never claims a VRAM
+    # label -- FIT_LABELS stays the stable VRAM-basis contract, and RAM-basis
+    # verdicts get honest "Fits RAM" / "Tight in RAM" / "Too large for RAM".
+    if fit.get("fit_basis") == "ram":
+        ram_label = {"fits": "Fits RAM", "tight": "Tight in RAM",
+                     "too_large": "Too large for RAM"}.get(expected)
+        assert ram_label is not None
+        assert fit["label"] == ram_label
+        assert fit["fit_label"] == ram_label
+    else:
+        assert fit["label"] == discovery.FIT_LABELS[expected]
+        assert fit["fit_label"] == discovery.FIT_LABELS[expected]
 
 
 def test_model_fit_classification_size_boundaries():

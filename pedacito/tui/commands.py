@@ -106,6 +106,60 @@ def _fmt_rate(value) -> str:
     return "$" + text
 
 
+# WP-91000 Slice 1B: honest model-fit badge labels for TUI surfaces. A
+# RAM-basis verdict must never render "Fits VRAM" — the basis decides the
+# label, mirroring the CLI's `_honest_fit_label` (cmd_models.py). The
+# localized `tui.fit.<cls>_<basis>` catalogue value wins in every language;
+# the inline English defaults only cover a missing key, and the backend's
+# own basis-specific `fit_label` (e.g. "Fits RAM" from annotate_model_record)
+# is the last resort so a RAM budget never claims VRAM fit.
+_FIT_LABEL_DEFAULTS = {
+    "fits_vram": "Fits VRAM",
+    "fits_ram": "Fits RAM",
+    "tight_vram": "Tight in VRAM",
+    "tight_ram": "Tight in RAM",
+    "too_large_vram": "Too large for VRAM",
+    "too_large_ram": "Too large for RAM",
+}
+
+
+def _honest_fit_label(fit, lang: str = "") -> str:
+    """The honest fit badge text for one `model_fit_classification` payload.
+
+    Empty when the verdict is unknown/not a mapping (a "Fit unknown" badge is
+    noise in the transcript, so it renders nothing instead). The badge is
+    localized first (`tui.fit.<classification>_<basis>`), so a RAM-basis
+    verdict renders the translated RAM label in every language instead of the
+    backend's English `fit_label`; the honest English default (and then the
+    backend's basis-specific label like "Fits RAM" / "Tight (RAM)") only
+    covers a missing catalogue key. A RAM budget never claims VRAM fit.
+    """
+    if not isinstance(fit, dict):
+        return ""
+    cls = str(fit.get("classification") or fit.get("fit_class") or "").lower()
+    if cls not in ("fits", "tight", "too_large"):
+        return ""
+    basis = str(fit.get("fit_basis") or fit.get("basis") or "").lower()
+    basis = "ram" if basis == "ram" else "vram"
+    key = "tui.fit." + cls + "_" + basis
+    default = _FIT_LABEL_DEFAULTS[cls + "_" + basis]
+    try:
+        got = i18n.t(key, lang=lang)
+        if got != key:
+            return got
+    except Exception:
+        pass
+    label = str(fit.get("fit_label") or "")
+    # Last resort when the key is missing: only a backend label that already
+    # names the basis ("Fits RAM" / "Tight (RAM)" / "Too large for RAM") is
+    # honest; the old default "Fits VRAM" / "Tight" / "Too large for VRAM"
+    # would lie about a RAM verdict, so the English default wins instead.
+    if label.startswith(("Fits RAM", "Tight (RAM)", "Tight in RAM",
+                         "Too large for RAM")):
+        return label
+    return default
+
+
 def _rates_summary_text(rates, local: bool, tr) -> str:
     """Compact `in / out /Mtok · cached $x` summary, or the explicit
     Unknown/unverified / `$0 local` placeholder (WP-9806A)."""
@@ -6333,7 +6387,9 @@ class CommandsMixin:
             self.agent = agent_mod.Agent(self.idx, self.client, new_cfg)
         self._attach_runtime()
         self._sync_telemetry()
-        self._append(f"now using model {arg}", "system")
+        badge = self._model_fit_badge(arg)
+        suffix = f" \u2014 fit: {badge}" if badge else ""
+        self._append(f"now using model {arg}{suffix}", "system")
 
     def _scroll_command(self, arg: str) -> None:
         parts = arg.split()
@@ -7010,10 +7066,58 @@ class CommandsMixin:
             active_model = str(getattr(self.cfg, "model", "") or "").strip()
             if active_model:
                 lines.append(f"  active model: {active_model}")
+            # WP-91000 Slice 1B: honest fit badges on /servers. The verdict is
+            # parsed locally from the model id plus the cached hardware
+            # snapshot (no network), and a RAM-basis verdict renders "Fits
+            # RAM"/"Tight in RAM"/"Too large for RAM", never "Fits VRAM".
+            for mid in self._servers_fit_models(states, active_model):
+                badge = self._model_fit_badge(mid, payload.get("memory"))
+                if badge:
+                    lines.append(f"  fit {mid}: {badge}")
             self._append("\n".join(lines), "system")
         # WP-9107: `/servers` probes every local server daemon; run it on the
         # cancellable worker thread.
         self._run_heavy(work)
+
+    @staticmethod
+    def _servers_fit_models(states, active_model: str) -> list[str]:
+        """The loaded (plus active) model ids /servers shows fit badges for,
+        de-duplicated and order-stable."""
+        seen: list[str] = []
+        for state in states if isinstance(states, list) else []:
+            if not isinstance(state, dict):
+                continue
+            for raw in (state.get("loaded_models") or []):
+                mid = str(raw or "").strip()
+                if mid and mid not in seen:
+                    seen.append(mid)
+        if active_model and active_model not in seen:
+            seen.append(active_model)
+        return seen
+
+    def _model_fit_badge(self, model_id: str, mem: dict | None = None) -> str:
+        """The honest fit badge for one model id, or "" when unknown.
+
+        Pure-local: the verdict comes from `discovery.model_fit_classification`
+        (model-id parameter/quant parsing plus the cached hardware snapshot);
+        nothing here probes the server, so the badge never adds a wait."""
+        model_id = str(model_id or "").strip()
+        if not model_id:
+            return ""
+        try:
+            from .. import discovery
+            if mem is None:
+                mem = servers_mod.get_hardware_memory()
+            vram = float((mem.get("vram") or {}).get("total_gb") or 0)
+            ram = float((mem.get("ram") or {}).get("total_gb") or 0)
+            fit = discovery.model_fit_classification(
+                model_id=model_id, size_bytes=0,
+                vram_gb=vram, ram_gb=ram, auto_detect=False)
+            if str(fit.get("classification") or "") == "unknown":
+                return ""
+            return _honest_fit_label(fit, lang=self.lang)
+        except Exception:
+            return ""
 
     def _unload(self, arg: str) -> None:
         """`/unload [server]`: unload one server, or every idle local server."""

@@ -780,8 +780,9 @@ class Agent:
             for k in list(strikes)[:len(strikes) - 64]:
                 strikes.pop(k, None)
         if n >= 2 and not getattr(self.cfg, "_task_escalation_reason", ""):
-            reason = (f"{n} consecutive no-progress leases on one task; "
-                      "the profile keeps stalling on the same evidence")
+            reason = (f"{n} consecutive stalled attempts on one task; "
+                      "the model keeps repeating lookups without new "
+                      "evidence")
             self.cfg._task_escalation_reason = reason
             self._emit("escalation_suggested", reason=reason,
                        profile=getattr(self.cfg, "active_profile", "") or "")

@@ -737,6 +737,11 @@ def _memory_pressure_domain(cfg, measured: dict, info: dict,
         else:
             level = "low"
     value["level"] = level
+    if level in ("high", "moderate"):
+        value["remediation"] = (
+            "Reduce context_tokens or pick a smaller model size, free VRAM "
+            "(close other apps/models), or fall back to a hosted profile."
+        )
     known = bool(size_bytes or available is not None or nums)
     if not known:
         return _domain("unavailable", value, source="hardware/model metadata",

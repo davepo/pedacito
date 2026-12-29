@@ -1232,17 +1232,42 @@ def _recommended_scan_models(models: list[dict]) -> list[dict]:
 
 
 def _honest_fit_label(m: dict) -> str:
-    """The fit badge, never claiming VRAM fit for a RAM-fallback verdict."""
+    """The fit badge, never claiming VRAM fit or VRAM overflow for a
+    RAM-fallback verdict."""
     label = str(m.get("fit_label") or "")
     info = m.get("fit_info") if isinstance(m.get("fit_info"), dict) else {}
     basis = str(info.get("fit_basis") or m.get("fit_basis") or "")
     cls = str(m.get("fit_class") or info.get("classification") or "").lower()
     if basis == "ram":
-        if cls == "fits" and label in ("", "Fits VRAM"):
+        if cls == "fits":
             return "Fits RAM"
         if cls == "tight":
-            return "Tight (RAM)"
+            return "Tight in RAM"
+        if cls == "too_large":
+            return "Too large for RAM"
     return label
+
+
+def _filter_too_large(models: list[dict], *, context: str = "") -> tuple[list[dict], list[dict]]:
+    """Split scanned models into safe selections and too_large skips.
+
+    A `too_large` model must never be selected by `--yes`, written as the
+    default, loaded, or calibrated onto VRAM/RAM that cannot hold it.
+    """
+    safe: list[dict] = []
+    skipped: list[dict] = []
+    for m in models or []:
+        if _scan_model_too_large(m):
+            skipped.append(m)
+        else:
+            safe.append(m)
+    for m in skipped:
+        label = f"{context}: " if context else ""
+        fit = _honest_fit_label(m) or "too large for available memory"
+        print(f"{label}Skipping '{m.get('id', '?')}' ({fit}): too large "
+              "for available VRAM/RAM; not selecting, loading or calibrating "
+              "it. Choose a smaller model or free memory.", file=sys.stderr)
+    return safe, skipped
 
 
 def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dict]:
@@ -1362,13 +1387,25 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
     from .. import imagegen
     order = sorted(models, key=lambda m: (0 if m.get("loaded") else 1))
     todo: list[Config] = []
+    skipped_large = 0
     for m in order:
+        if _scan_model_too_large(m):
+            skipped_large += 1
+            fit = _honest_fit_label(m) or "too large for available memory"
+            print(f"Skipping calibration/load of '{m.get('id', '?')}' "
+                  f"({fit}): too large for available VRAM/RAM. Choose a "
+                  "smaller model or free memory.", file=sys.stderr)
+            continue
         cfg = _scan_cfg(m)
         if modelcard.load(cfg):
             continue
         todo.append(cfg)
     if not todo:
-        print("\nAll selected models already have a fresh card.")
+        if skipped_large:
+            print(f"\nSkipped {skipped_large} too-large model(s); nothing "
+                  "safe to calibrate.")
+        else:
+            print("\nAll selected models already have a fresh card.")
         return
     print(f"\nCalibrating {len(todo)} model(s) "
           f"({'quick' if quick else 'full'}); this can take a few minutes each.")
@@ -1643,6 +1680,7 @@ def _cmd_models_scan(args) -> int:
     provider_query = str(getattr(args, "provider", "") or "").strip()
     rescan_info = None
     selected: list[dict] = []
+    skipped_too_large: list[dict] = []
     if provider_query:
         rescan_info = _configured_provider_rows(args, provider_query)
         if not rescan_info:
@@ -1650,9 +1688,13 @@ def _cmd_models_scan(args) -> int:
         print(f"Rescanning {rescan_info['profile']} "
               f"({rescan_info['base_url']}) — reusing saved credential.")
         picked = _scan_filter(rescan_info["rows"], args)
-        chosen = picked if getattr(args, "yes", False) \
-            else _interactive_pick(rescan_info["profile"],
-                                   rescan_info["base_url"], picked)
+        if getattr(args, "yes", False):
+            chosen, skipped_large = _filter_too_large(
+                picked, context=rescan_info["profile"])
+            skipped_too_large.extend(skipped_large)
+        else:
+            chosen = _interactive_pick(rescan_info["profile"],
+                                       rescan_info["base_url"], picked)
         selected = list(chosen)
     else:
         local_urls = [u for u in urls if not _is_hosted_url(u)]
@@ -1671,8 +1713,14 @@ def _cmd_models_scan(args) -> int:
                     ram_gb=mem.get("ram_gb") or 0,
                     include_install_status=True)
                 picked = _scan_filter(models, args)
-                chosen = picked if getattr(args, "yes", False) \
-                    else _interactive_pick(label, base_url, picked)
+                if getattr(args, "yes", False):
+                    chosen, skipped_large = _filter_too_large(
+                        picked, context=label)
+                    skipped_too_large.extend(skipped_large)
+                else:
+                    chosen = _interactive_pick(label, base_url, picked)
+                    skipped_too_large.extend(
+                        [m for m in picked if _scan_model_too_large(m)])
                 for m in chosen:
                     m["server_label"] = label
                     m["vram_gb"] = vram
@@ -1698,7 +1746,13 @@ def _cmd_models_scan(args) -> int:
         selected += hosted
 
     if not selected:
-        print("No models matched the selection.", file=sys.stderr)
+        if skipped_too_large:
+            print("No selectable models: all matched models are too large "
+                  "for the detected VRAM/RAM; nothing was written or "
+                  "calibrated. Choose a smaller model or free memory.",
+                  file=sys.stderr)
+        else:
+            print("No models matched the selection.", file=sys.stderr)
         return 1
 
     target = Path(args.config) if getattr(args, "config", None) else USER_CONFIG

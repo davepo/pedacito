@@ -88,13 +88,15 @@ def test_bug208_repeat_suppression_assist_and_lease_strikes(tmp_path):
     assert "repeat" in [f.get("signal") for k, f in events.events
                         if k == "recovery"]
 
-    # Two no-progress leases on one task are the escalation signal (§40).
+    # Two stalled attempts on one task are the escalation signal (§40).
     agent._note_lease_strike(TASK)
     assert "escalation_suggested" not in events.kinds()
     agent._note_lease_strike(TASK)
     assert "escalation_suggested" in events.kinds()
     reason = getattr(agent.cfg, "_task_escalation_reason", "")
-    assert "leases" in reason, reason
+    # WP-91000 plain copy: "stalled attempts", never "no-progress lease".
+    assert "stalled attempts" in reason, reason
+    assert "no-progress lease" not in reason.lower()
 
 
 def test_bug320_repeated_failing_read_is_cached(tmp_path):

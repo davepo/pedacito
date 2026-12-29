@@ -1275,9 +1275,40 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         uninstall_tee(originals)
         STATE.bus.close()
         return
+    _reason_text = str((desktop_result or {}).get("reason") or "").lower()
+    confined = (_protect_config_confined() or bool(
+        desktop_result and (desktop_result.get("skip_auto_open")
+                            or desktop_result.get("no_open")))
+        or "protect-config" in _reason_text or "protecting configuration"
+        in _reason_text)
     if desktop_result is not None and desktop_result.get("reason"):
-        print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
-    if open_browser:
+        if confined:
+            fallback = (
+                "Desktop shell unavailable under --protect-config "
+                "({reason}); auto-open skipped because this process is "
+                "confined.").format(reason=desktop_result["reason"])
+            print(" ".join(str(fallback).splitlines()).strip(),
+                  file=sys.stderr)
+        else:
+            print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
+    if open_browser and confined:
+        # Under --protect-config (PR_SET_NO_NEW_PRIVS + read-only ~/.config)
+        # spawning a browser from this confined process crashes Chromium /
+        # Brave (SingletonLock + Wayland socket access). Behave like
+        # --no-open and print a clear clickable URL instead.
+        try:
+            lang = STATE.user_language()
+        except Exception:
+            lang = "en"
+        note = i18n.t("gui.protect_config.open_in_browser", lang=lang,
+                      url=url)
+        if note == "gui.protect_config.open_in_browser":
+            note = ("Auto-open skipped because --protect-config confines "
+                    "this process; open this URL in your browser: " + url)
+        note = " ".join(str(note).splitlines()).strip()
+        print(note, file=sys.stderr)
+        print(f"Open in browser: {url}", file=sys.stdout)
+    elif open_browser:
         try:
             webbrowser.open(url)
         except Exception:
@@ -1295,6 +1326,15 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         # after Ctrl-C). BaseServer.shutdown() waits for that loop to signal
         # its completion and deadlocks when called from the serving thread.
         srv.server_close()
+
+
+def _protect_config_confined() -> bool:
+    """True when this process has --protect-config active (configured paths)."""
+    try:
+        from .. import isolation
+        return bool(isolation.protected_config_paths())
+    except Exception:
+        return False
 
 
 def _desktop_notice(reason: str = "") -> str:

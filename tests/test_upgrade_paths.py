@@ -214,7 +214,10 @@ def test_two_lease_strikes_suggest_escalation(tmp_path):
     assert not getattr(agent.cfg, "_task_escalation_reason", "")
     agent._note_lease_strike("stuck task")
     reason = getattr(agent.cfg, "_task_escalation_reason", "")
-    assert reason and "leases" in reason
+    # WP-91000 plain copy: "stalled attempts", never the "no-progress lease"
+    # internal jargon.
+    assert reason and "stalled attempts" in reason
+    assert "no-progress lease" not in reason.lower()
     # a third strike does not overwrite the first reason
     agent._note_lease_strike("stuck task")
     assert getattr(agent.cfg, "_task_escalation_reason", "") == reason

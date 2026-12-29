@@ -151,6 +151,29 @@ def test_native_qt_compact(workspace, monkeypatch):
             QTest.qWait(10)
         return result[0]
 
+    def wait_size(w, h, zoom=1.0, exact=True):
+        """Wait until the page's CSS viewport matches the requested size.
+
+        showMaximized() -> showNormal() + resize() can take longer than the
+        old fixed 120 ms wait, so the probe used to measure a stale window
+        (e.g. the 812x375 layout) and report 125%-zoom overlaps that do not
+        exist at the real 1180x820 size. Measure the settled geometry instead
+        (WP-91000 Slice 1B 125%-zoom stabilization). `exact=False` (used for
+        showMaximized, whose size depends on the virtual screen) only waits
+        for two consecutive stable readings."""
+        deadline = time.monotonic() + 4
+        want = json.dumps([round(w / zoom), round(h / zoom)],
+                          separators=(',', ':'))
+        while time.monotonic() < deadline:
+            got = js('JSON.stringify([window.innerWidth, window.innerHeight])')
+            if got == want or not exact:
+                QTest.qWait(60)     # one extra settle frame for reflow
+                again = js('JSON.stringify([window.innerWidth, window.innerHeight])')
+                if again == got or (exact and again == want):
+                    return True
+            QTest.qWait(40)
+        return False
+
     failures = []
     try:
         for update, selector in _states():
@@ -169,20 +192,33 @@ def test_native_qt_compact(workspace, monkeypatch):
             for w, h in SIZES[:5] + [(0, 0), (1180, 820)]:
                 if not w:
                     win.showMaximized()
+                    assert wait_size(0, 0, exact=False), \
+                        'maximized viewport did not settle'
                 else:
                     win.showNormal()
-                    win.resize(w, h)
-                QTest.qWait(120)
+                    # After showMaximized the first resize can be swallowed
+                    # (the restored normal geometry wins); re-issue it until
+                    # the page's viewport actually matches.
+                    for _attempt in range(5):
+                        win.resize(w, h)
+                        if wait_size(w, h):
+                            break
+                    else:
+                        got = js('JSON.stringify([window.innerWidth, window.innerHeight])')
+                        pytest.fail(f'viewport {w}x{h} did not settle (got {got})')
                 problems = json.loads(js(f'JSON.stringify(({PROBE})())'))
                 if problems != []:
                     failures.append((selector, w, h, problems))
                 if w == 1180:
                     view.setZoomFactor(1.25)
-                    QTest.qWait(120)
+                    assert wait_size(w, h, zoom=1.25), \
+                        '1180x820 viewport did not settle at 125% zoom'
                     problems = json.loads(js(f'JSON.stringify(({PROBE})())'))
                     if problems != []:
                         failures.append((selector, '125%', problems))
                     view.setZoomFactor(1)
+                    assert wait_size(w, h), \
+                        '1180x820 viewport did not settle after zoom reset'
         assert not failures, str(failures)
     finally:
         view.stop()

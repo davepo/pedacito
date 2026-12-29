@@ -423,6 +423,15 @@ function wizard(ctx) {
     class: 'note-box',
     text: t('settings.wizard.intro', null, 'No config file yet \u2014 pedacito is running on built-in defaults. Pick how your model is served; everything else has a working default.'),
   }));
+  // WP-91000 Slice 1B: onboarding documents the workspace side effects up
+  // front (.pedacito/ runtime state and the .git/info/exclude entry), so the
+  // first `pdc init`-equivalent action never surprises the user with hidden
+  // files or an unexplained git exclusion.
+  box.appendChild(h('div', {
+    class: 'note-box',
+    text: t('settings.wizard.side_effects', null,
+      'What Pedacito writes in your workspace: it keeps its own runtime state under .pedacito/ (index, sessions, model cards) and hides it from git by adding one entry to .git/info/exclude (never .gitignore). Your source code and .pedacito.toml are never touched.'),
+  }));
   box.appendChild(WIZ.tab === 'local' ? wizardLocal(ctx) : wizardHosted(ctx));
   return box;
 }
@@ -759,44 +768,84 @@ function _fitBudgetGb() {
   return { gb: 0, source: '' };
 }
 
+// The fit budget's basis for one scanned row: the backend's own verdict
+// (`fit_info.fit_basis` / `fit_basis`, set by discovery.annotate_model_record)
+// wins; '' = unknown and the caller falls back to its detected budget.
+function _fitBasisOf(r) {
+  if (!r || typeof r !== 'object') return '';
+  const info = (r.fit_info && typeof r.fit_info === 'object') ? r.fit_info : {};
+  const raw = String(r.fit_basis || info.fit_basis || '').trim().toLowerCase();
+  if (raw === 'ram') return 'ram';
+  if (raw === 'vram') return 'vram';
+  return '';
+}
+
+// The detected budget for one basis, mirroring _fitBudgetGb()'s preference
+// order (typed scan field, then auto-detect) so a RAM-basis verdict is
+// measured against RAM instead of silently re-badged against VRAM.
+function _fitBudgetForBasis(basis) {
+  if (basis === 'ram') {
+    const mem = PDC.getMemory && PDC.getMemory();
+    const ram = _ramGbFromMemory(mem);
+    if (ram >= 1) return { gb: ram, source: 'ram' };
+  }
+  if (basis === 'vram') {
+    const typed = parseFloat(SCAN.vram) || 0;
+    if (typed >= 1) return { gb: typed, source: 'vram' };
+    const vram = _localGpuVramGb();
+    if (vram >= 1) return { gb: vram, source: 'vram' };
+  }
+  return _fitBudgetGb();
+}
+
 // Fit classification for a scanned row: prefer the backend's own
-// classification (fit / fit_class / vram_fit), else compute defensively from
-// size_bytes against the detected VRAM (or RAM) budget.
+// classification (fit / fit_class / vram_fit) and its basis (fit_basis),
+// else compute defensively from size_bytes against the detected VRAM (or
+// RAM) budget. A RAM-basis verdict is never badged "Fits VRAM": the badge
+// key carries the basis so the text stays honest.
 function modelFitBadge(r) {
   if (!r || typeof r !== 'object') return null;
   const raw = String(r.fit || r.fit_class || r.vram_fit || '').trim().toLowerCase();
+  const basis = _fitBasisOf(r);
+  const keyFor = (cls) => cls + (basis === 'ram' ? '_ram' : '_vram');
   if (raw) {
     if (raw === 'fits' || raw === 'fits_vram' || raw === 'fit' || raw === 'ok') {
-      return { key: 'fits_vram', cls: 'ok' };
+      return { key: keyFor('fits'), cls: 'ok' };
     }
-    if (raw === 'tight' || raw === 'borderline') return { key: 'tight', cls: 'warn' };
+    if (raw === 'tight' || raw === 'borderline') return { key: keyFor('tight'), cls: 'warn' };
     if (raw === 'too_large' || raw === 'too-large' || raw === 'too large'
         || raw === 'oversized' || raw === 'no') {
-      return { key: 'too_large', cls: 'err' };
+      return { key: keyFor('too_large'), cls: 'err' };
     }
   }
   const sizeGb = Number(r.size_bytes) / 1073741824;
   if (!Number.isFinite(sizeGb) || sizeGb <= 0) return null;
-  const budget = _fitBudgetGb();
+  // Honor the source the verdict is measured against: a backend RAM basis
+  // keeps the fallback on RAM even when a VRAM number is also detected.
+  const budget = _fitBudgetForBasis(basis);
   if (budget.gb < 1) return null;
+  const source = basis || budget.source;
   // Mirror discovery.model_fit_classification: VRAM is 80% usable, RAM is
   // 50% usable, required = 1.15 * weights, and tight is under max(1, 15%).
-  const availableGb = budget.gb * (budget.source === 'ram' ? 0.5 : 0.8);
+  const availableGb = budget.gb * (source === 'ram' ? 0.5 : 0.8);
   const requiredGb = sizeGb * 1.15;
   const headroomGb = availableGb - requiredGb;
-  if (headroomGb < 0) return { key: 'too_large', cls: 'err' };
+  if (headroomGb < 0) return { key: keyFor('too_large'), cls: 'err' };
   if (headroomGb < Math.max(1, requiredGb * 0.15)) {
-    return { key: 'tight', cls: 'warn' };
+    return { key: keyFor('tight'), cls: 'warn' };
   }
-  return { key: 'fits_vram', cls: 'ok' };
+  return { key: keyFor('fits'), cls: 'ok' };
 }
 
 function modelFitBadgeText(badge) {
   if (!badge) return '';
   const keys = {
     fits_vram: ['settings.fit.fits_vram', 'Fits VRAM'],
-    tight: ['settings.fit.tight', 'Tight'],
-    too_large: ['settings.fit.too_large', 'Too large for VRAM'],
+    fits_ram: ['settings.fit.fits_ram', 'Fits RAM'],
+    tight_vram: ['settings.fit.tight_vram', 'Tight in VRAM'],
+    tight_ram: ['settings.fit.tight_ram', 'Tight in RAM'],
+    too_large_vram: ['settings.fit.too_large_vram', 'Too large for VRAM'],
+    too_large_ram: ['settings.fit.too_large_ram', 'Too large for RAM'],
   };
   const k = keys[badge.key] || keys.fits_vram;
   return t(k[0], null, k[1]);
@@ -820,9 +869,10 @@ function scanSizeCell(r) {
 
 // Tooltip copy for the scan-table fit badge (settings.js passes it as the
 // t() fallback so the badge tooltip never depends on inline copy there).
+// Basis-aware: a RAM-only budget says "Fits RAM", never "Fits VRAM".
 function scanFitTitle() {
   return t('settings.scan.fit_title', null,
-    'Estimated from the model size against this machine\u2019s detected VRAM (RAM fallback). Importing an oversized model will fail to load or thrash.');
+    'Estimated from the model size against this machine\u2019s detected VRAM (RAM fallback). A RAM-only estimate is labelled \u201cFits RAM\u201d, never \u201cFits VRAM\u201d. Importing an oversized model will fail to load or thrash.');
 }
 
 

@@ -1473,7 +1473,9 @@ def test_tui_bench_cost_summary_zero_network(tmp_path, forbidden_io):
     assert "cache hit" in text.lower() and "82.0%" in text
     assert "Hidden cost drivers" in text
     assert "cache_read_dominance" in text
-    assert "Reconciled to the exact cent" in text
+    # WP-91000 plain copy: the TUI never says "Reconciled to the exact cent".
+    assert "Cost matches the billing ledger to the exact cent" in text
+    assert "Reconciled" not in text
     assert "short_bug_fix" in text
 
     before = len(session.transcript)

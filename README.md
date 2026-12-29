@@ -35,6 +35,8 @@ pdc ask "where is login handled?"    # one-shot CLI, from the project folder
 
 Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp) — or add a hosted API key during `pdc` setup. In the GUI open **Settings → Model discovery → Scan local servers**, or run `pdc models scan` / `pdc doctor --fix`.
 
+**Workspace side effects.** In a project, Pedacito stores its index, sessions, checkpoints, backups and logs under `.pedacito/` (not committed). On project open it registers its runtime artifacts (`.pedacito/`, `*.pedacito-tmp`, `PLAN.md`, `PLAN.md.lock`, `pytest-of-*/`) in the local `.git/info/exclude` — it never edits your tracked `.gitignore` unless you opt in. User configuration and model cards live outside the repo (for named instances under the instance `config/` directory); `pdc setup --dry-run` previews a configuration without writing anything.
+
 > [!TIP]
 > Prefer Spanish? Choose `ES` in the GUI language menu, press `F3` in the TUI, or run
 > `pdc --lang es gui`. See [Language & localization](docs/CONFIG.md#language--localization-language-llm_reply_language).

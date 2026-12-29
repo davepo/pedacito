@@ -2018,6 +2018,66 @@ def _parse_token_bound(value: Any) -> tuple[int | None, bool]:
     return n, False
 
 
+_REASONING_WITHIN_OUTPUT_FAMILIES = ("deepseek", "glm-", "glm4", "glm5",
+                                      "qwen")
+_REASONING_SEPARATE_PROVIDERS = ("anthropic", "gemini", "google", "vertex",
+                                "bedrock")
+
+
+def _reasoning_billed_within_output_cap(
+    *,
+    model: str = "",
+    provider: str = "",
+    profile: str = "",
+    endpoint: str = "",
+    payload: Any = None,
+) -> bool:
+    """True for OpenAI-compatible reasoning profiles whose reasoning tokens
+    are billed inside ``max_tokens`` (DeepSeek Flash, GLM-5.3 Flash, Qwen).
+
+    Those providers accept ``reasoning_effort`` without a separate
+    thinkingBudget field and count reasoning tokens within the output cap, so
+    ``max_tokens`` is a valid upper bound instead of an unknown reasoning
+    budget. Providers that bill reasoning separately (Anthropic/Gemini-style
+    thinkingConfig/reasoning objects) stay conservative and return False.
+    """
+    if isinstance(payload, dict):
+        gen = payload.get("generationConfig")
+        if isinstance(gen, dict):
+            tcfg = gen.get("thinkingConfig")
+            if isinstance(tcfg, dict) and tcfg:
+                # Gemini-style separate thinkingBudget stays conservative.
+                return False
+    prov = str(provider or "").strip().lower()
+    if any(tok in prov for tok in _REASONING_SEPARATE_PROVIDERS):
+        return False
+    host = ""
+    try:
+        from urllib.parse import urlparse
+        host = str(urlparse(str(endpoint or "")).hostname or "").lower()
+    except Exception:
+        host = ""
+    if any(tok in host for tok in (
+            "anthropic", "generativelanguage.googleapis", "aiplatform",
+            "googleapis.com", "openai.azure")):
+        return False
+    texts = [str(model or "").strip().lower(),
+             str(profile or "").strip().lower()]
+    if any(family in text
+           for text in texts
+           for family in _REASONING_WITHIN_OUTPUT_FAMILIES):
+        return True
+    if any(tok in prov for tok in (
+            "deepseek", "dashscope", "zhipu", "bigmodel", "qwen", "alibaba",
+            "z-ai", "z.ai")):
+        return True
+    if any(tok in host for tok in (
+            "api.deepseek.com", "dashscope", "aliyuncs.com", "bigmodel.cn",
+            "z.ai", "zhipu")):
+        return True
+    return False
+
+
 def _extract_reasoning_config(
     payload: dict[str, Any], *, effort: str = ""
 ) -> tuple[int, bool, int]:
@@ -2400,6 +2460,11 @@ def estimate_payload_tokens(
     proven_input_bound: int | None = None,
     input_token_bound: int | None = None,
     proven_input_tokens: int | None = None,
+    model: str = "",
+    provider: str = "",
+    profile: str = "",
+    endpoint: str = "",
+    reasoning_within_output_cap: bool | None = None,
 ) -> dict[str, Any]:
     """Estimate token/tool/image/schema bounds of a rendered payload.
 
@@ -2420,6 +2485,11 @@ def estimate_payload_tokens(
         proven_input_bound=proven_input_bound,
         input_token_bound=input_token_bound,
         proven_input_tokens=proven_input_tokens,
+        model=model,
+        provider=provider,
+        profile=profile,
+        endpoint=endpoint,
+        reasoning_within_output_cap=reasoning_within_output_cap,
     )
 
 
@@ -2434,6 +2504,11 @@ def _estimate_canonical_payload_tokens(
     proven_input_bound: int | None = None,
     input_token_bound: int | None = None,
     proven_input_tokens: int | None = None,
+    model: str = "",
+    provider: str = "",
+    profile: str = "",
+    endpoint: str = "",
+    reasoning_within_output_cap: bool | None = None,
 ) -> dict[str, Any]:
     est = estimate_fn or _default_estimate_tokens
 
@@ -2683,13 +2758,32 @@ def _estimate_canonical_payload_tokens(
     reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(
         payload, effort=effort
     )
+    if reasoning_within_output_cap is None:
+        within_cap = _reasoning_billed_within_output_cap(
+            model=str(model or payload.get("model") or ""),
+            provider=provider,
+            profile=profile,
+            endpoint=endpoint,
+            payload=payload,
+        )
+    else:
+        within_cap = bool(reasoning_within_output_cap)
+    within_cap_bounded = bool(
+        within_cap and reasoning_requested and reasoning_budget <= 0
+        and out_cap > 0)
     if out_invalid or reasoning_invalid:
         unknown_components.append("output:invalid_bound")
-    if reasoning_requested and reasoning_budget <= 0:
+    if (reasoning_requested and reasoning_budget <= 0
+            and not within_cap_bounded):
         unknown_components.append("reasoning:budget_unknown")
     if out_cap <= 0:
         unknown_components.append("output:unbounded")
         bound_output = 0
+    elif within_cap_bounded:
+        # OpenAI-compatible reasoning models (DeepSeek Flash / GLM-5.3 Flash /
+        # Qwen) bill reasoning tokens INSIDE max_tokens; the output cap is the
+        # valid upper bound, never out_cap + reasoning (which double-counts).
+        bound_output = out_cap * completion_multiplier
     else:
         # Conservative: reasoning budget is ADDED to the output cap in case a
         # provider bills it outside max_tokens (prevents under-reservation),
@@ -2854,6 +2948,15 @@ def quote_attempt(
     effort_clean = _exact_str(effort)
     service_tier_clean = _exact_str(service_tier)
     cfg_model_clean = _exact_str(getattr(cfg, "model", "") or "").strip()
+    payload_has_model = payload_is_dict and "model" in canon_payload
+    payload_model = canon_payload.get("model") if payload_has_model else None
+    payload_model_text = (
+        payload_model.strip() if isinstance(payload_model, str) else ""
+    )
+    model = wire_model_clean or payload_model_text or cfg_model_clean
+    cfg_profile = _exact_str(
+        getattr(cfg, "active_profile", "") or "").strip()
+    cfg_provider = _exact_str(getattr(cfg, "provider", "") or "").strip()
     est = _estimate_canonical_payload_tokens(
         canon_payload,
         messages=canon_messages,
@@ -2864,13 +2967,11 @@ def quote_attempt(
         proven_input_bound=proven_input_bound,
         input_token_bound=input_token_bound,
         proven_input_tokens=proven_input_tokens,
+        model=model,
+        provider=cfg_provider,
+        profile=cfg_profile,
+        endpoint=endpoint or str(getattr(cfg, "base_url", "") or ""),
     )
-    payload_has_model = payload_is_dict and "model" in canon_payload
-    payload_model = canon_payload.get("model") if payload_has_model else None
-    payload_model_text = (
-        payload_model.strip() if isinstance(payload_model, str) else ""
-    )
-    model = wire_model_clean or payload_model_text or cfg_model_clean
 
     input_upper = est["upper_bound_input_tokens"]
     proven_input_tokens = int(input_upper) if input_upper is not None else int(est["fallback_upper_bound_input_tokens"])

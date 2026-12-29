@@ -1998,7 +1998,8 @@ def launch_desktop(server: Any, url: str, *, project: str | None = None,
         if refusal:
             return {"tier": 2, "native": False, "opened": False,
                     "blocking": False, "reason": refusal,
-                    "diagnostic": refusal}
+                    "diagnostic": refusal, "skip_auto_open": True,
+                    "no_open": True}
         available, reason = desktop_available()
         if available:
             result = launch(server, url, project=project, profile=profile,

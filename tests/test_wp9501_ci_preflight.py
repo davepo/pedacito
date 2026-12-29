@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -48,6 +49,33 @@ def _workflow_repo(tmp_path: Path, ci_text: str | None = None) -> Path:
         (tests / name).write_text("def test_ok():\n    assert True\n",
                                   encoding="utf-8")
     return root
+
+
+@pytest.fixture
+def _fast_repo_scans(monkeypatch):
+    """Neutralize the two whole-repo scans that dominate preflight runtime.
+
+    ``check_portability`` AST-parses every test file (~14s on the full repo)
+    and ``check_browser_install`` shells out to Playwright. Neither is the
+    subject of the planning tests below, which assert lint-target selection
+    and affected-test mapping; running them repeatedly under xdist made the
+    module flaky against the 120s timeout. Portability rules have dedicated
+    coverage in tests/test_wp9620_preflight.py.
+    """
+    monkeypatch.setattr(
+        ci_preflight, "check_browser_install",
+        lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    monkeypatch.setattr(
+        ci_preflight, "check_portability",
+        lambda *a, **k: {
+            "ok": True,
+            "errors": [],
+            "findings": [],
+            "checked_files": 0,
+            "rule_counts": {},
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +259,132 @@ def test_workflow_validation_detects_browser_wiring_mismatch(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# macOS runner baseline (WP-91000: restore macos-15, drop macos-26)
+# ---------------------------------------------------------------------------
+
+def test_ci_matrix_uses_macos_15_not_macos_26():
+    source = (REPO / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8")
+    assert "macos-26" not in source, (
+        "ci.yml must not reference the retired macos-26 runner label")
+    assert "os: macos-15" in source, (
+        "ci.yml full matrix must run macOS jobs on macos-15")
+
+
+def test_validate_ci_guard_accepts_macos_15_matrix(tmp_path):
+    source = (REPO / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8")
+    normalized = re.sub(r"os: macos-\d+", "os: macos-15", source)
+    root = _workflow_repo(tmp_path / "macos15", normalized)
+    report = ci_preflight.validate_workflows(root)
+    assert report["ok"], report["errors"]
+
+
+def test_validate_ci_guard_rejects_legacy_macos_26_matrix(tmp_path):
+    source = (REPO / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8")
+    legacy = re.sub(r"os: macos-\d+", "os: macos-26", source)
+    root = _workflow_repo(tmp_path / "macos26", legacy)
+    report = ci_preflight.validate_workflows(root)
+    assert not report["ok"]
+    assert any("macos-15" in err for err in report["errors"]), (
+        f"guard must name the required macos-15 baseline: {report['errors']}")
+
+
+# ---------------------------------------------------------------------------
+# --prepush Windows portability checks (WP-91000 negative controls)
+# ---------------------------------------------------------------------------
+
+def test_bare_fake_binary_without_windows_shim_is_flagged(tmp_path):
+    """A PATH shim script with no .exe/.cmd sibling must fail --prepush."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_fakebin.py").write_text(
+        "import os\n"
+        "\n"
+        "def test_bare_fake(tmp_path):\n"
+        "    bin_dir = tmp_path / 'bin'\n"
+        "    bin_dir.mkdir()\n"
+        "    script = bin_dir / 'fake_tool'\n"
+        "    script.write_text('#!/bin/sh\\necho hi\\n', encoding='utf-8')\n"
+        "    script.chmod(0o755)\n"
+        "    env = dict(os.environ)\n"
+        "    env['PATH'] = str(bin_dir)\n"
+        "    assert env['PATH']\n",
+        encoding="utf-8")
+    report = ci_preflight.check_portability(
+        tmp_path, paths=["tests/test_fakebin.py"])
+    assert not report["ok"]
+    assert any("bare-fake-binary" in err for err in report["errors"]), \
+        report["errors"]
+
+
+def test_windows_shimmed_fake_binary_passes_portability(tmp_path):
+    """The same script WITH a .cmd shim + win32 branch must pass."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_fakebin_ok.py").write_text(
+        "import os\n"
+        "import shutil\n"
+        "\n"
+        "def test_fake_tool_with_shim(tmp_path):\n"
+        "    bin_dir = tmp_path / 'bin'\n"
+        "    bin_dir.mkdir()\n"
+        "    script = bin_dir / 'fake_tool'\n"
+        "    script.write_text('#!/bin/sh\\necho hi\\n', encoding='utf-8')\n"
+        "    script.chmod(0o755)\n"
+        "    if os.name == 'nt':\n"
+        "        shim = bin_dir / 'fake_tool.cmd'\n"
+        "        shim.write_text('@echo off\\n', encoding='utf-8')\n"
+        "    env = dict(os.environ)\n"
+        "    env['PATH'] = str(bin_dir)\n"
+        "    assert shutil.which('fake_tool')\n",
+        encoding="utf-8")
+    report = ci_preflight.check_portability(
+        tmp_path, paths=["tests/test_fakebin_ok.py"])
+    assert not any("bare-fake-binary" in err for err in report["errors"]), \
+        report["errors"]
+
+
+def test_posix_only_drive_path_assumption_is_flagged(tmp_path):
+    """Path/urlparse on a C:\\ literal without a platform guard must fail."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_drivepath.py").write_text(
+        "from pathlib import Path\n"
+        "from urllib.parse import urlparse\n"
+        "\n"
+        "def test_drive_literal():\n"
+        "    p = Path('C:\\\\repo\\\\data')\n"
+        "    assert p.drive == 'C:'\n"
+        "    u = urlparse('C:\\\\repo')\n"
+        "    assert u.path\n",
+        encoding="utf-8")
+    report = ci_preflight.check_portability(
+        tmp_path, paths=["tests/test_drivepath.py"])
+    assert not report["ok"]
+    assert any("drive-path-assumption" in err for err in report["errors"]), \
+        report["errors"]
+
+
+def test_guarded_drive_path_fixture_passes_portability(tmp_path):
+    """Drive literals behind an os.name == 'nt' guard are portable."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_drivepath_ok.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def test_drive_literal_windows_only():\n"
+        "    if os.name == 'nt':\n"
+        "        p = Path('C:\\\\repo\\\\data')\n"
+        "        assert p.drive == 'C:'\n"
+        "    else:\n"
+        "        assert True\n",
+        encoding="utf-8")
+    report = ci_preflight.check_portability(
+        tmp_path, paths=["tests/test_drivepath_ok.py"])
+    assert not any("drive-path-assumption" in err
+                   for err in report["errors"]), report["errors"]
+
+
+# ---------------------------------------------------------------------------
 # Browser version checks
 # ---------------------------------------------------------------------------
 
@@ -361,11 +515,7 @@ def test_affected_tests_map_changed_source_workflow_and_docs():
 
 
 def test_preflight_plan_lint_targets_affected_tests_and_dry_run(
-        tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        ci_preflight, "check_browser_install",
-        lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
-    )
+        tmp_path, monkeypatch, _fast_repo_scans):
     plan = ci_preflight.build_preflight_plan(
         REPO, ["pedacito/testsel.py", "tests/test_testsel.py"])
     assert plan["ok"], plan["errors"]
@@ -388,7 +538,8 @@ def test_preflight_plan_lint_targets_affected_tests_and_dry_run(
     assert "tests/test_wp9101_scale_bench.py" not in serial_plan["affected_tests_parallel"]
 
 
-def test_cli_select_shard_and_dry_run_json(tmp_path, monkeypatch, capsys):
+def test_cli_select_shard_and_dry_run_json(
+        tmp_path, monkeypatch, capsys, _fast_repo_scans):
     monkeypatch.setattr(sys, "argv", ["ci_preflight.py"])
     rc = ci_preflight.main([
         "select-shard", "--shard", "1", "--total", "3", "--json",
@@ -401,10 +552,6 @@ def test_cli_select_shard_and_dry_run_json(tmp_path, monkeypatch, capsys):
     assert all(not item.startswith("tests\\") for item in payload["files"])
     assert not set(payload["files"]) & set(ci_preflight.SERIAL_ONLY_TESTS)
 
-    monkeypatch.setattr(
-        ci_preflight, "check_browser_install",
-        lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
-    )
     rc = ci_preflight.main([
         "preflight", "--files", "pedacito/testsel.py",
         "--dry-run", "--json", "--root", str(REPO),

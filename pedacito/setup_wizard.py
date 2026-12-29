@@ -616,17 +616,49 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
             assert hw.vram_gb is not None
             if hw.vram_gb < spec["min_vram_gb"]:
                 continue
-            reason = (
-                f"Fits {hw.vram_gb:.1f} GB VRAM ({hw.vram_source}); "
-                f"{spec['tier']} tier coding model.{disk_note}"
-            )
-            tok_s = spec["gpu_tok_s"]
         else:
             if hw.ram_gb < spec["min_ram_gb"]:
                 continue
+        # Apply the real weight/headroom fit check on top of the coarse tier
+        # minimums: a 24 GB card must never be offered a 72B model (required
+        # ~40+ GB) just because its min_vram_gb floor is 24.
+        fit = model_fit_info(model_id, vram_gb=hw.vram_gb or 0,
+                             ram_gb=hw.ram_gb)
+        if fit["fits"] is False:
+            continue
+        total_b = float(fit.get("total_params_b") or 0.0)
+        required_gb = float(fit.get("required_gb") or 0.0)
+        headroom_gb = fit.get("headroom_gb")
+        try:
+            headroom_f = (float(headroom_gb)
+                          if headroom_gb is not None else 0.0)
+        except (TypeError, ValueError):
+            headroom_f = 0.0
+        tight = bool(required_gb > 0 and
+                     headroom_f < max(1.0, required_gb * 0.15))
+        large_warning = ""
+        if total_b >= 30.0:
+            if tight:
+                # Never surface a 30B+ model as a default-tier choice when
+                # headroom is tight; the smaller fitting tiers are safer.
+                continue
+            large_warning = (
+                f" Warning: large {total_b:.0f}B+ model (needs about "
+                f"{required_gb:.1f} GB); choose a smaller model unless you "
+                "need its capacity.")
+
+        if known_vram:
+            assert hw.vram_gb is not None
+            reason = (
+                f"Fits {hw.vram_gb:.1f} GB VRAM ({hw.vram_source}); "
+                f"{spec['tier']} tier coding model.{disk_note}"
+                f"{large_warning}"
+            )
+            tok_s = spec["gpu_tok_s"]
+        else:
             reason = (
                 f"VRAM unknown ({hw.vram_source}); conservative RAM-based "
-                f"fit for {hw.ram_gb:.1f} GB RAM.{disk_note}"
+                f"fit for {hw.ram_gb:.1f} GB RAM.{disk_note}{large_warning}"
             )
             tok_s = spec["cpu_tok_s"]
 
@@ -678,6 +710,28 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
         )
 
     return tuple(recs)
+
+
+def _default_recommendation(recs, *, vram_gb: float | None = None,
+                            ram_gb: float | None = None):
+    """Pick the default catalog tier without defaulting to a 30B+ model.
+
+    Prefer the largest fitting tiny/small/medium (<=20B) entry; only fall
+    back to a large-tier entry when no smaller tier is available/fits.
+    """
+    items = list(recs or ())
+    if not items:
+        return None
+    small = []
+    for rec in items:
+        info = model_fit_info(rec.model_id, vram_gb=vram_gb or 0,
+                              ram_gb=ram_gb or 0)
+        total = float(info.get("total_params_b") or 0.0)
+        if total <= 20.0 and info.get("fits") is not False:
+            small.append(rec)
+    if small:
+        return small[-1]
+    return items[-1]
 
 
 
@@ -1048,11 +1102,12 @@ def pick_fit_model(models, *, vram_gb: float | None = None,
                    ram_gb: float | None = None) -> str:
     """Pick the best-fitting model id from a server's listing.
 
-    A model whose estimated weights (plus headroom) fit the VRAM/RAM budget
-    always beats one that does not; among fitting models the largest is
-    preferred for quality, while when nothing fits the smallest overflow is
-    chosen. IDs with unparseable sizes retain their original relative order
-    after sized candidates, and an empty listing returns ``""``.
+    Safety-first ranking: a comfortably fitting small/medium model (<=14B)
+    beats a fitting 30B+ model; comfortably fitting beats tight/marginal;
+    only when nothing fits is the smallest overflow chosen (never an
+    arbitrary huge first-listed entry). IDs with unparseable sizes retain
+    their original relative order after sized candidates, and an empty
+    listing returns ``""``.
     """
     ids = [str(item).strip() for item in (models or ())
            if str(item).strip()]
@@ -1064,17 +1119,61 @@ def pick_fit_model(models, *, vram_gb: float | None = None,
         fits = info["fits"]
         total = float(info["total_params_b"] or 0.0)
         required = float(info["required_gb"] or 0.0)
-        if fits is True:
-            rank = (0, -total, 0.0, index)
-        elif fits is False:
-            rank = (1, required, -total, index)
-        elif total > 0:
-            rank = (2, -total, 0.0, index)
+        headroom = info.get("headroom_gb")
+        try:
+            headroom_f = float(headroom) if headroom is not None else 0.0
+        except (TypeError, ValueError):
+            headroom_f = 0.0
+        tight = bool(
+            fits is True and required > 0
+            and headroom_f < max(1.0, required * 0.15))
+        if total <= 0:
+            band = 1
+        elif total <= 14.0:
+            band = 0
+        elif total < 30.0:
+            band = 1
         else:
-            rank = (3, 0.0, 0.0, index)
+            band = 2
+        if fits is True:
+            rank = (0 if not tight else 1, band,
+                    -total if total > 0 else 0.0, index)
+        elif fits is False:
+            rank = (3, 0, required if required > 0 else float("inf"), index)
+        elif total > 0:
+            rank = (4, band, -total, index)
+        else:
+            rank = (5, 0.0, 0.0, index)
         ranked.append((rank, index, model_id))
     ranked.sort(key=lambda item: (item[0], item[1]))
     return ranked[0][2]
+
+
+def _safe_fallback_model(models: list[str], *, vram_gb: float | None = None,
+                         ram_gb: float | None = None) -> str:
+    """Smallest-overflow fallback that never blindly takes models[0]."""
+    ids = [str(m).strip() for m in (models or ()) if str(m).strip()]
+    if not ids:
+        return ""
+    sized = []
+    unsized = []
+    for index, model_id in enumerate(ids):
+        info = model_fit_info(model_id, vram_gb=vram_gb, ram_gb=ram_gb)
+        fits = info["fits"]
+        required = float(info["required_gb"] or 0.0)
+        total = float(info["total_params_b"] or 0.0)
+        if fits is True and total <= 20.0:
+            sized.append((0, required, index, model_id))
+        elif fits is True:
+            sized.append((1, required, index, model_id))
+        elif fits is False:
+            sized.append((2, required if required > 0 else float("inf"),
+                          index, model_id))
+        else:
+            unsized.append((3, 0.0, index, model_id))
+    chosen = sorted(sized)[0][3] if sized else (
+        unsized[0][3] if unsized else "")
+    return chosen
 
 
 def _pick_rec_for_models(models: list[str],
@@ -1082,24 +1181,46 @@ def _pick_rec_for_models(models: list[str],
                          *, vram_gb: float | None = None,
                          ram_gb: float | None = None
                          ) -> tuple[str, str, dict | None]:
-    wanted = {str(m): m for m in models}
-    keys = {_model_match_key(m): str(m) for m in models}
+    if not models:
+        return "", "", None
+    chosen = pick_fit_model(models, vram_gb=vram_gb, ram_gb=ram_gb)
+    if chosen:
+        try:
+            info = model_fit_info(chosen, vram_gb=vram_gb, ram_gb=ram_gb)
+        except Exception:
+            info = {}
+        if info.get("fits") is False:
+            alt = _safe_fallback_model(
+                list(models), vram_gb=vram_gb, ram_gb=ram_gb)
+            if alt:
+                try:
+                    alt_info = model_fit_info(
+                        alt, vram_gb=vram_gb, ram_gb=ram_gb)
+                except Exception:
+                    alt_info = {}
+                if alt_info.get("fits") is not False:
+                    chosen = alt
+    if not chosen:
+        # Fit-safe fallback for stubs/odd listings: never blindly take an
+        # oversized first-listed id when a smaller fitting model exists.
+        chosen = _safe_fallback_model(
+            list(models), vram_gb=vram_gb, ram_gb=ram_gb)
+    chosen = chosen or str(models[0])
+    matched = None
     for rec in reversed(recs):
-        if rec.model_id in wanted:
-            return str(rec.model_id), rec.tier, asdict(rec)
-        key = _model_match_key(rec.model_id)
-        if key in keys:
-            return keys[key], rec.tier, {**asdict(rec), "model_id": keys[key]}
-    if models:
-        # Do not silently pick the first-listed model (often a 27B/30B that
-        # blows past VRAM): score the live listing against the hardware budget.
-        chosen = pick_fit_model(models, vram_gb=vram_gb, ram_gb=ram_gb)
-        chosen = chosen or str(models[0])
-        tier = config._guess_tier(chosen, {"model": chosen}) or recs[-1].tier
-        rec = next((asdict(r) for r in recs if r.tier == tier),
-                   asdict(recs[-1]))
-        return chosen, tier, {**rec, "model_id": chosen, "tier": tier}
-    return "", "", None
+        if rec.model_id == chosen:
+            matched = asdict(rec)
+            break
+    if matched is None:
+        key = _model_match_key(chosen)
+        for rec in reversed(recs):
+            if _model_match_key(rec.model_id) == key:
+                matched = {**asdict(rec), "model_id": chosen}
+                break
+    tier = (matched or {}).get("tier") or config._guess_tier(
+        chosen, {"model": chosen}) or (recs[-1].tier if recs else "")
+    base = matched or (asdict(recs[-1]) if recs else {})
+    return chosen, tier, {**base, "model_id": chosen, "tier": tier}
 
 
 def _pick_live_server(servers, runtime: str = "", model: str = "") -> dict | None:
@@ -1146,6 +1267,7 @@ def _annotate_fit_and_install(rec: dict, hw_obj,
         "fit": fit["classification"],
         "fit_class": fit["classification"],
         "fit_label": fit["fit_label"],
+        "label": fit["fit_label"],
         "fits": fit["fits"],
         "fit_recommended": fit["recommended"],
         "fit_info": fit,
@@ -1304,7 +1426,10 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
                     break
         # 3. Offline deterministic catalog recommendation.
         if selected_rec is None:
-            selected_rec = asdict(recs[-1])
+            default_rec = _default_recommendation(
+                recs, vram_gb=hw_obj.vram_gb, ram_gb=hw_obj.ram_gb) \
+                or recs[-1]
+            selected_rec = asdict(default_rec)
             chosen_model = selected_rec["model_id"]
             chosen_tier = selected_rec["tier"]
             chosen_rt = selected_rec["runtime"]
@@ -1549,11 +1674,82 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
             f"{chosen_rt}."
         )
 
+    # Honest capacity warnings: a 30B+ default or an oversized selection is
+    # never silent. Oversized alternatives were filtered out above; name them
+    # plus any oversized recommended model so dry-run/CLI/GUI show the warning.
+    warnings: list[str] = []
+    try:
+        rec_total = float(
+            (recommended.get("fit_info") or {}).get("total_params_b")
+            or model_fit_info(chosen_model).get("total_params_b") or 0.0)
+    except Exception:
+        rec_total = 0.0
+    if recommended.get("fit_class") == "too_large" \
+            or recommended.get("fits") is False:
+        basis = recommended.get("fit_basis") or "memory"
+        info = recommended.get("fit_info") or {}
+        req = info.get("required_gb")
+        avail = info.get("available_gb")
+        detail = ""
+        if req and avail:
+            detail = (f" (needs about {req:.1f} GB, only {avail:.1f} GB "
+                      f"usable on this {basis} budget)")
+        warnings.append(
+            f"Warning: {chosen_model} is too large for detected {basis} "
+            f"capacity{detail}. Choose a smaller model or free memory "
+            "before loading it.")
+    elif rec_total >= 30.0:
+        warnings.append(
+            f"Warning: {chosen_model} is a large {rec_total:.0f}B+ model; "
+            "it needs substantial VRAM/RAM and will be slower. Pick a "
+            "smaller alternative if memory or speed is tight.")
+    if excluded_alternatives:
+        names = ", ".join(
+            str(a.get("model_id") or "") for a in excluded_alternatives[:4])
+        extra = (f" (+{len(excluded_alternatives) - 4} more)"
+                 if len(excluded_alternatives) > 4 else "")
+        warnings.append(
+            f"Warning: skipped {len(excluded_alternatives)} model(s) too "
+            f"large for detected capacity: {names}{extra}.")
+    # Also warn when larger catalog tiers exceed capacity even though they
+    # were filtered out of the recommendation list entirely.
+    skipped_catalog: list[str] = []
+    chosen_total = 0.0
+    try:
+        chosen_total = float(
+            (recommended.get("fit_info") or {}).get("total_params_b")
+            or model_fit_info(chosen_model).get("total_params_b") or 0.0)
+    except Exception:
+        chosen_total = 0.0
+    for spec in _TIER_SPECS:
+        mid = spec["models"].get(chosen_rt, spec["models"]["ollama"])
+        info = model_fit_info(mid, vram_gb=hw_obj.vram_gb or 0,
+                              ram_gb=hw_obj.ram_gb)
+        total = float(info.get("total_params_b") or 0.0)
+        if info.get("fits") is False and total > chosen_total and mid not in skipped_catalog:
+            skipped_catalog.append(mid)
+    if skipped_catalog:
+        warnings.append(
+            "Warning: larger models exceed detected capacity and were "
+            "skipped: " + ", ".join(skipped_catalog[:4]) + ".")
+    elif rec_total < 30.0:
+        large_choices = []
+        for rec in recs:
+            info = model_fit_info(rec.model_id, vram_gb=hw_obj.vram_gb or 0,
+                                  ram_gb=hw_obj.ram_gb)
+            if float(info.get("total_params_b") or 0.0) >= 30.0:
+                large_choices.append(rec.model_id)
+        if large_choices:
+            warnings.append(
+                "Warning: larger 30B+ models also fit detected capacity "
+                f"({', '.join(large_choices[:3])}); defaulted to the smaller "
+                "fitting model above for better speed and headroom.")
     return {
         "version": 1,
         "recommended": recommended,
         "alternatives": alternatives,
         "excluded_alternatives": excluded_alternatives,
+        "warnings": warnings,
         "explanation": explanation,
         "next_action": next_action,
         "hardware": _hw_as_dict(hw_obj),
@@ -2933,20 +3129,24 @@ def _prompt_interactive_choice(
 ) -> tuple[str, str, str, str]:
     rt = _pick_runtime(hw, explicit_runtime)
     running = _find_running_server(hw, rt, explicit_model)
-    default_rec = recs[-1]
+    default_rec = _default_recommendation(
+        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb) or recs[-1]
 
     if explicit_model:
         chosen_model = explicit_model
         chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
     elif running and running.get("models"):
         models = list(running["models"])
-        chosen_model = str(models[0])
+        safe = pick_fit_model(models, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb)
+        chosen_model = safe if safe in models else str(models[0])
         chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
         if len(models) > 1:
+            default_idx = models.index(chosen_model) + 1 if chosen_model in models else 1
             print(f"Models on {rt}:", file=sys.stdout)
             for i, m in enumerate(models, 1):
-                print(f"  {i}) {m}", file=sys.stdout)
-            ans = str(ask_fn(f"Select model on {rt} [1-{len(models)}, default 1 ({chosen_model})]: ") or "").strip()
+                tag = " [recommended]" if m == chosen_model else ""
+                print(f"  {i}) {m}{tag}", file=sys.stdout)
+            ans = str(ask_fn(f"Select model on {rt} [1-{len(models)}, default {default_idx} ({chosen_model})]: ") or "").strip()
             if ans.isdigit() and 1 <= int(ans) <= len(models):
                 chosen_model = str(models[int(ans) - 1])
                 chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
@@ -2954,7 +3154,10 @@ def _prompt_interactive_choice(
                 chosen_model = ans
                 chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
     else:
-        default_idx = len(recs)
+        try:
+            default_idx = list(recs).index(default_rec) + 1
+        except ValueError:
+            default_idx = len(recs)
         print("Recommended tiers:", file=sys.stdout)
         for i, r in enumerate(recs, 1):
             print(f"  {i}) {r.tier}: {r.model_id}", file=sys.stdout)
@@ -3210,7 +3413,8 @@ def _run_setup_impl(
     recs = timer.run("recommend_models", recommend_models, hw,
                      runtime=chosen_rt)
     running = _find_running_server(hw, chosen_rt)
-    default_rec = recs[-1]
+    default_rec = _default_recommendation(
+        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb) or recs[-1]
     installed_models = list(detect_installed_models())
     onboarding = recommend_configuration(
         hw, runtime=chosen_rt, model=model,
@@ -3261,8 +3465,11 @@ def _run_setup_impl(
             chosen_model = str(model).strip()
             chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
         elif running and running.get("models"):
+            running_models = list(running.get("models") or [])
+            safe_pick = pick_fit_model(
+                running_models, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb)
             chosen_model = str(rec_choice.get("model_id")
-                              or running["models"][0])
+                              or safe_pick or running_models[0])
             chosen_tier = str(rec_choice.get("tier")
                               or config._guess_tier(
                                   chosen_model,
@@ -3297,6 +3504,7 @@ def _run_setup_impl(
         "recommendation_plan": onboarding,
         "alternatives": onboarding.get("alternatives", []),
         "recommendation_explanation": onboarding.get("explanation", ""),
+        "warnings": onboarding.get("warnings", []),
         "installation": installation,
         "manual": manual_info,
         "lan": lan_info,
@@ -3800,8 +4008,11 @@ def format_setup_report(result: dict) -> str:
     if recs:
         lines.append("\nOffline recommendations:")
         for rec in recs:
+            fit_bit = (f" [{rec['fit_label']}]"
+                       if rec.get("fit_label") else "")
             lines.append(
-                f"  - [{rec['tier']}] {rec['model_id']} ({rec['runtime']}, "
+                f"  - [{rec['tier']}]{fit_bit} {rec['model_id']} "
+                f"({rec['runtime']}, "
                 f"{rec['quant']}, ctx {rec['context_tokens']}, {rec['license']}, "
                 f"{rec['expected_tok_s']}) -- {rec['reason']}"
             )
@@ -3811,6 +4022,15 @@ def format_setup_report(result: dict) -> str:
             f"\nSelected: {sel.get('model')} via {sel.get('runtime')} "
             f"[{sel.get('tier')}] -> {sel.get('base_url')}"
         )
+    warnings = result.get("warnings") or []
+    if warnings:
+        lines.append("\nWarnings:")
+        for warning in warnings:
+            text = str(warning or "").strip()
+            if text:
+                if not text.lower().startswith("warning"):
+                    text = "Warning: " + text
+                lines.append(f"  - {text}")
     rec = result.get("recommendation") or {}
     if rec:
         lines.append(
