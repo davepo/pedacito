@@ -69,7 +69,12 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   # locate/revise/resume, supervision observe/promote, compare).
                   "/inbox",
                   # WP-9904: rationale recipes, rule->sensor promotion, import.
-                  "/recipes", "/import"):
+                  "/recipes", "/import",
+                  # WP-91001B: paired-device grant status & revocation (the
+                  # host-side loopback admin surface, beside the CLI `pdc
+                  # remote` commands; distinct from the /control session
+                  # remoting concept).
+                  "/remote"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -83,6 +88,12 @@ for _prefix, _completion in (("/as", "/ask "),
 # while None/'' mean "unknown" and must never read as $0.
 _RATE_SOURCES = ("explicit", "provider", "signed_catalog", "models_dev",
                  "builtin_estimate", "unknown", "flat_rate_quota")
+
+# WP-91001B: device grant presets accepted by the host-side loopback admin
+# (`/remote grant DEVICE PRESET` and the GUI preset picker). `view_only` is
+# the default for every new pairing; the finer-grained Advanced toggles live
+# on the host GUI, not here.
+_REMOTE_GRANT_PRESETS = ("view_only", "pause_approve", "followup_approve")
 
 
 def _rate_num(value):
@@ -406,6 +417,13 @@ Pedacito TUI commands
   /inbox compare select|integrate ATTEMPT_ID
                             pick a winner or request a separately verified
                             integration (history/edits/budget preserved)
+  /remote                   paired-device grant status: preset, capabilities,
+                            grant id, expiry, active/revoked per device
+  /remote revoke DEVICE_ID | --all
+                            revoke one paired device (or every active one)
+  /remote grant DEVICE PRESET
+                            apply a scoped grant preset to a device
+                            (view_only, pause_approve, followup_approve)
   /control update-criteria TEXT
   /auto-delegate [on|off]   specialist auto-delegation on/off
                             (/auto-route is the compatibility alias)
@@ -4489,6 +4507,191 @@ class CommandsMixin:
             return True
         return bool(row.get("actionable") or row.get("blocking") or row.get("hard_stop"))
 
+    # --- WP-91001B: /remote paired-device grant status & revocation ---------
+    # Host-side loopback admin. The TUI runs on the host machine, so it may
+    # read the paired-device grant registry and revoke devices through the
+    # same loopback endpoints the GUI "Pair Phone" modal uses. Nothing here
+    # runs at startup and no model call is involved: every request happens
+    # only while the command itself is executing, and the device-supplied
+    # strings are always passed through `_untrusted_text` before rendering.
+    # This is deliberately separate from the `/control` session-remoting
+    # concept (`self._control_remote`): `/remote` manages device grants.
+    def _remote_usage(self) -> None:
+        self._append(self._tt(
+            "tui.remote.usage",
+            "Usage: /remote [revoke DEVICE_ID|--all] "
+            "[grant DEVICE_ID PRESET]"), "error")
+
+    def _remote_device_line(self, d) -> str:
+        if not isinstance(d, dict):
+            return "  - " + _untrusted_text(str(d))
+        name = _untrusted_text(str(d.get("name") or d.get("id") or "?"))
+        dev_id = _untrusted_text(str(d.get("id") or "?"))
+        preset = str(d.get("preset") or "view_only")
+        label = _untrusted_text(str(d.get("preset_label") or preset))
+        caps = d.get("capabilities")
+        caps_text = ", ".join(_untrusted_text(str(c)) for c in caps) \
+            if isinstance(caps, list) and caps else "-"
+        grant_id = _untrusted_text(str(d.get("grant_id") or "-"))
+        expiry = self._remote_ts_text(
+            d.get("grant_expires_at") or d.get("expires_at"))
+        if d.get("revoked"):
+            state = self._tt("tui.remote.state_revoked", "REVOKED")
+        elif d.get("active"):
+            state = self._tt("tui.remote.state_active", "active")
+        else:
+            state = self._tt("tui.remote.state_inactive", "inactive")
+        read_only = "" if d.get("read_only") else " " + self._tt(
+            "tui.remote.not_readonly", "(read/write grant)")
+        return (
+            f"  - {name} [{dev_id}] {state}{read_only}\n"
+            f"      preset: {label} ({preset}) \u00b7 capabilities: {caps_text}\n"
+            f"      grant: {grant_id} \u00b7 expires: {expiry}")
+
+    @staticmethod
+    def _remote_ts_text(value) -> str:
+        if value in (None, ""):
+            return "-"
+        try:
+            ts = float(value)
+            if ts > 1e12:
+                ts /= 1000.0
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return _untrusted_text(str(value))
+
+    def _remote_command(self, arg: str) -> None:
+        from .. import remote_connect
+        parts = str(arg or "").split()
+        action = parts[0].lower() if parts else ""
+        base_url = remote_connect.default_remote_url()
+        devices_path = "/api/remote/devices"
+        revoke_path = "/api/remote/revoke-device"
+        grant_path = "/api/remote/grant-device"
+
+        def _detail(payload) -> str:
+            if isinstance(payload, dict):
+                return str(payload.get("detail") or payload.get("error") or "")
+            return str(payload or "")
+
+        def _fail(status: int, payload) -> None:
+            self._append(self._tt(
+                "tui.remote.failed",
+                "Remote command failed (HTTP {status}): {detail}",
+                status=status, detail=_detail(payload) or "unknown"), "error")
+
+        try:
+            if action in ("", "status", "devices"):
+                status, payload = remote_connect.remote_request(
+                    base_url, "GET", devices_path)
+                if status != 200 or not isinstance(payload, dict) \
+                        or payload.get("ok") is False:
+                    _fail(status, payload)
+                    return
+                devices = payload.get("devices")
+                if not isinstance(devices, list) or not devices:
+                    self._append(self._tt(
+                        "tui.remote.none",
+                        "No devices paired yet. Pair one from the host GUI "
+                        "(Tools \u2192 Pair Phone)."), "system")
+                    return
+                lines = [self._tt(
+                    "tui.remote.title",
+                    "Paired devices and grants ({n}):",
+                    n=str(len(devices)))]
+                for d in devices:
+                    lines.append(self._remote_device_line(d))
+                self._append("\n".join(lines), "system")
+                return
+            if action == "revoke":
+                target = parts[1] if len(parts) > 1 else ""
+                if not target:
+                    self._append(self._tt(
+                        "tui.remote.usage_revoke",
+                        "Usage: /remote revoke DEVICE_ID|--all"), "error")
+                    return
+                if target == "--all":
+                    status, payload = remote_connect.remote_request(
+                        base_url, "GET", devices_path)
+                    if status != 200 or not isinstance(payload, dict):
+                        _fail(status, payload)
+                        return
+                    devices = payload.get("devices")
+                    count = 0
+                    if isinstance(devices, list):
+                        for d in devices:
+                            if isinstance(d, dict) and d.get("active") \
+                                    and not d.get("revoked") \
+                                    and d.get("id"):
+                                rstatus, rpayload = remote_connect \
+                                    .remote_request(
+                                        base_url, "POST", revoke_path,
+                                        {"device_id": d["id"]})
+                                if rstatus == 200:
+                                    count += 1
+                                else:
+                                    _fail(rstatus, rpayload)
+                    self._append(self._tt(
+                        "tui.remote.revoked_all",
+                        "Revoked {n} active device(s).", n=str(count)),
+                        "system")
+                    return
+                status, payload = remote_connect.remote_request(
+                    base_url, "POST", revoke_path, {"device_id": target})
+                if status == 200:
+                    self._append(self._tt(
+                        "tui.remote.revoked_one",
+                        "Revoked device {id}.",
+                        id=_untrusted_text(target)), "system")
+                else:
+                    _fail(status, payload)
+                return
+            if action == "grant":
+                if len(parts) < 3:
+                    self._append(self._tt(
+                        "tui.remote.usage_grant",
+                        "Usage: /remote grant DEVICE_ID "
+                        "[view_only|pause_approve|followup_approve]"),
+                        "error")
+                    return
+                device_id = parts[1]
+                preset = parts[2].lower()
+                if preset not in _REMOTE_GRANT_PRESETS:
+                    self._append(self._tt(
+                        "tui.remote.bad_preset",
+                        "Unknown preset {preset}. Available: {presets}",
+                        preset=preset,
+                        presets=", ".join(_REMOTE_GRANT_PRESETS)), "error")
+                    return
+                status, payload = remote_connect.remote_request(
+                    base_url, "POST", grant_path,
+                    {"device_id": device_id, "preset": preset})
+                if status == 200 and isinstance(payload, dict) \
+                        and payload.get("ok") is not False:
+                    self._append(self._tt(
+                        "tui.remote.granted",
+                        "Grant applied: {id} -> {preset} "
+                        "(grant {grant_id}, expires {expiry}).",
+                        id=_untrusted_text(device_id), preset=preset,
+                        grant_id=_untrusted_text(
+                            str(payload.get("grant_id") or "-")),
+                        expiry=self._remote_ts_text(
+                            payload.get("grant_expires_at"))), "system")
+                else:
+                    _fail(status, payload)
+                return
+            self._remote_usage()
+        except remote_connect.ConnectError as exc:
+            self._append(self._tt(
+                "tui.remote.unreachable",
+                "No remote workspace server reachable at {base} ({detail})",
+                base=base_url, detail=str(exc)), "error")
+        except OSError as exc:                      # pragma: no cover
+            self._append(self._tt(
+                "tui.remote.unreachable",
+                "No remote workspace server reachable at {base} ({detail})",
+                base=base_url, detail=str(exc)), "error")
+
     def _inbox_command(self, arg: str) -> None:
         """WP-9902: /inbox [detail ID|locate REQ|revise ...|resume|supervision|
         promote TRIGGER|compare ...] — compact summary cards first; full
@@ -4966,6 +5169,9 @@ class CommandsMixin:
             return
         if cmd == "inbox":
             self._inbox_command(arg)
+            return
+        if cmd == "remote":
+            self._remote_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 

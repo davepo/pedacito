@@ -55,6 +55,18 @@ __all__ = [
     "DEFAULT_TOKEN_TTL_S",
     "MAX_TOKEN_TTL_S",
     "PAIRING_COOKIE_NAME",
+    "PRESET_VIEW_ONLY",
+    "PRESET_PAUSE_APPROVE",
+    "PRESET_FOLLOWUP_APPROVE",
+    "GRANT_PRESETS",
+    "GRANT_HARD_FORBIDDEN",
+    "FORBIDDEN_MOBILE_DECISIONS",
+    "ACTION_REVISION_HEADER",
+    "ACTION_REQUEST_ID_HEADER",
+    "ACTION_GRANT_ID_HEADER",
+    "ACTION_NONCE_HEADER",
+    "normalize_grant_preset",
+    "grant_is_valid",
     "RateLimiter",
     "RemoteTokenStore",
     "PairingManager",
@@ -104,6 +116,254 @@ _PAIRING_ALPHABET = "0123456789"
 
 _ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_session",
                       "allow_always", "allow_project", "deny")
+
+# -----------------------------------------------------------------------------
+# WP-91001 Part B: preset-based scoped companion grants
+# -----------------------------------------------------------------------------
+
+PRESET_VIEW_ONLY = "view_only"
+PRESET_PAUSE_APPROVE = "pause_approve"
+PRESET_FOLLOWUP_APPROVE = "followup_approve"
+
+# Capabilities granted by each host-side preset (default is View Only for
+# every new pairing). Fine-grained subsets may be requested (Advanced), but
+# never outside the preset's allowed set and never a hard-forbidden capability.
+GRANT_PRESETS = {
+    PRESET_VIEW_ONLY: {
+        "label": "View Only",
+        "capabilities": [],
+    },
+    PRESET_PAUSE_APPROVE: {
+        "label": "Pause & Approve Diffs",
+        "capabilities": [
+            "pause", "stop", "approve_diff", "reject_diff",
+            "approve_permission", "reject_permission",
+        ],
+    },
+    PRESET_FOLLOWUP_APPROVE: {
+        "label": "Follow-up + Approve",
+        "capabilities": [
+            "pause", "stop", "approve_diff", "reject_diff",
+            "approve_permission", "reject_permission",
+            "followup_prompt",
+        ],
+    },
+}
+
+DEFAULT_GRANT_TTL_S = 3600
+
+# Zero-override hard-forbidden scope for every mobile companion grant
+# (including aliases, so a malformed/alternate spelling can never slip past).
+GRANT_HARD_FORBIDDEN = frozenset({
+    "blanket_approve", "credentials", "policy_edit", "budget_raise",
+    "unrestricted_shell", "shell", "write_file", "git_commit", "git_push",
+    "settings_write",
+    # aliases / alternate spellings
+    "approve_all", "approve_always", "allow_all", "always_allow",
+    "blanket_approval", "blanket_approvals", "blanket_approvals_grant",
+    "credential", "credential_management", "manage_credentials",
+    "credentials_management", "policy", "edit_policy", "policy_write",
+    "budget", "raise_budget", "budget_edit", "shell_exec", "command_exec",
+    "exec", "run_shell", "unrestricted_shell_exec", "write_files",
+    "file_write", "write", "commit", "push", "git_write", "settings_write",
+    "config_write", "write_settings", "update_settings", "settings_edit",
+})
+
+# Decisions that are unconditionally refused from a device-granted mobile
+# companion. Only one-shot allow_once and deny are ever allowed.
+FORBIDDEN_MOBILE_DECISIONS = frozenset({
+    "allow_always", "allow_project", "allow_session", "allow_run", "allow",
+})
+_MOBILE_ALLOWED_DECISIONS = ("allow_once", "deny")
+
+ACTION_REVISION_HEADER = "X-Pedacito-Revision"
+ACTION_REQUEST_ID_HEADER = "X-Pedacito-Request-Id"
+ACTION_GRANT_ID_HEADER = "X-Pedacito-Grant-Id"
+ACTION_NONCE_HEADER = "X-Pedacito-Nonce"
+
+_ACTION_BINDING_CAPACITY = 4096
+_ACTION_BINDING_TTL_S = 3600.0
+
+_PRESET_ALIASES = {
+    "view_only": PRESET_VIEW_ONLY,
+    "view-only": PRESET_VIEW_ONLY,
+    "view only": PRESET_VIEW_ONLY,
+    "viewonly": PRESET_VIEW_ONLY,
+    "view": PRESET_VIEW_ONLY,
+    "pause_approve": PRESET_PAUSE_APPROVE,
+    "pause-approve": PRESET_PAUSE_APPROVE,
+    "pauseapprove": PRESET_PAUSE_APPROVE,
+    "pause_approve_diffs": PRESET_PAUSE_APPROVE,
+    "pause-approve-diffs": PRESET_PAUSE_APPROVE,
+    "pause approve": PRESET_PAUSE_APPROVE,
+    "pause approve diffs": PRESET_PAUSE_APPROVE,
+    "pause and approve": PRESET_PAUSE_APPROVE,
+    "pause & approve": PRESET_PAUSE_APPROVE,
+    "pause & approve diffs": PRESET_PAUSE_APPROVE,
+    "pause and approve diffs": PRESET_PAUSE_APPROVE,
+    "followup_approve": PRESET_FOLLOWUP_APPROVE,
+    "followup-approve": PRESET_FOLLOWUP_APPROVE,
+    "follow-up-approve": PRESET_FOLLOWUP_APPROVE,
+    "follow_up_approve": PRESET_FOLLOWUP_APPROVE,
+    "follow up approve": PRESET_FOLLOWUP_APPROVE,
+    "follow-up approve": PRESET_FOLLOWUP_APPROVE,
+    "follow up + approve": PRESET_FOLLOWUP_APPROVE,
+    "follow-up + approve": PRESET_FOLLOWUP_APPROVE,
+    "followup + approve": PRESET_FOLLOWUP_APPROVE,
+    "followup approve": PRESET_FOLLOWUP_APPROVE,
+}
+
+_ALL_CAPABILITIES = tuple(
+    cap for spec in GRANT_PRESETS.values()
+    for cap in spec["capabilities"]
+)
+
+# Fine-grained aliases accepted on input and expanded to canonical caps.
+_CAPABILITY_ALIASES = {
+    "pause_stop": ("pause", "stop"),
+    "pause_and_stop": ("pause", "stop"),
+    "pause-stop": ("pause", "stop"),
+    "approve_diffs": ("approve_diff", "reject_diff"),
+    "approve-diffs": ("approve_diff", "reject_diff"),
+    "diff_approval": ("approve_diff", "reject_diff"),
+    "follow_up": ("followup_prompt",),
+    "follow-up": ("followup_prompt",),
+    "followup": ("followup_prompt",),
+}
+
+
+def normalize_grant_preset(value) -> str | None:
+    """Resolve a preset id/label/hyphen alias to its canonical id, or None."""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    if raw in GRANT_PRESETS:
+        return raw
+    if raw in _PRESET_ALIASES:
+        return _PRESET_ALIASES[raw]
+    # Collapse separators / punctuation so "Pause & Approve Diffs" and
+    # "pause-approve-diffs" normalize identically.
+    key = raw.replace("&", " and ").replace("+", " and ")
+    key = key.replace("_", " ").replace("-", " ").replace("/", " ")
+    key = " ".join(key.split())
+    if key in _PRESET_ALIASES:
+        return _PRESET_ALIASES[key]
+    return None
+
+
+def _require_preset(value) -> str:
+    preset = normalize_grant_preset(value)
+    if preset is None:
+        raise ValueError(f"unknown grant preset {value!r}")
+    return preset
+
+
+def _expand_capability(value) -> tuple[str, ...] | None:
+    """Expand one requested capability/alias to canonical capability names.
+
+    Returns None for an unknown capability. Hard-forbidden names expand to
+    themselves so callers can explicitly refuse them.
+    """
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return ()
+    if raw in GRANT_HARD_FORBIDDEN:
+        return (raw,)
+    if raw in _CAPABILITY_ALIASES:
+        return _CAPABILITY_ALIASES[raw]
+    if raw in _ALL_CAPABILITIES:
+        return (raw,)
+    # Try separator-normalized spelling (e.g. "approve-diff").
+    key = raw.replace("-", "_").replace(" ", "_")
+    if key in GRANT_HARD_FORBIDDEN:
+        return (key,)
+    if key in _CAPABILITY_ALIASES:
+        return _CAPABILITY_ALIASES[key]
+    if key in _ALL_CAPABILITIES:
+        return (key,)
+    return None
+
+
+def _resolve_capabilities(preset: str, capabilities) -> list[str]:
+    """Validate requested capabilities against a preset (raises ValueError)."""
+    allowed = list(GRANT_PRESETS[preset]["capabilities"])
+    if capabilities is None:
+        return allowed
+    if isinstance(capabilities, str):
+        raw_items = [capabilities]
+    elif isinstance(capabilities, (list, tuple, set, frozenset)):
+        raw_items = list(capabilities)
+    else:
+        raise ValueError(f"invalid grants capabilities {capabilities!r}")
+    resolved: list[str] = []
+    for raw in raw_items:
+        name = str(raw or "").strip().lower()
+        if not name:
+            continue
+        if name in GRANT_HARD_FORBIDDEN:
+            raise ValueError(
+                f"forbidden capability {name!r} is never allowed from a "
+                "mobile companion grant")
+        expanded = _expand_capability(name)
+        if not expanded:
+            if expanded is None:
+                raise ValueError(f"unknown capability {name!r}")
+            continue
+        for cap in expanded:
+            if cap in GRANT_HARD_FORBIDDEN:
+                raise ValueError(
+                    f"forbidden capability {cap!r} is never allowed from a "
+                    "mobile companion grant")
+            if cap not in allowed:
+                raise ValueError(
+                    f"capability {cap!r} is not allowed by preset {preset!r}")
+            if cap not in resolved:
+                resolved.append(cap)
+    return resolved
+
+
+def _new_grant_id() -> str:
+    return "grant-" + secrets.token_urlsafe(12)
+
+
+def grant_is_valid(device: dict | None, now: float | None = None) -> bool:
+    """True when a device grant is unrevoked, unexpired, and its token valid."""
+    if not isinstance(device, dict):
+        return False
+    now = time.time() if now is None else float(now)
+    if device.get("revoked") or device.get("grant_revoked"):
+        return False
+    try:
+        token_exp = int(device.get("expires_at") or 0)
+        grant_exp = int(device.get("grant_expires_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    if token_exp <= now:
+        return False
+    if grant_exp <= now:
+        return False
+    return True
+
+
+def _header_value(headers, name: str) -> str:
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value not in (None, ""):
+        return str(value).strip()
+    low = name.lower()
+    try:
+        items = headers.items()
+    except Exception:
+        return ""
+    for key, val in items:
+        if str(key).lower() == low and val not in (None, ""):
+            return str(val).strip()
+    return ""
+
 
 # W049: bounded idempotency receipts for remote permission decisions. A phone
 # that loses connectivity after POSTing a decision may retry the same
@@ -554,10 +814,12 @@ class RemoteTokenStore:
 
     def __init__(self, *, secret: bytes | None = None,
                  default_ttl_s: int = DEFAULT_TOKEN_TTL_S,
-                 max_ttl_s: int = MAX_TOKEN_TTL_S) -> None:
+                 max_ttl_s: int = MAX_TOKEN_TTL_S,
+                 default_grant_ttl_s: int = DEFAULT_GRANT_TTL_S) -> None:
         self._secret = secret if secret is not None else secrets.token_bytes(32)
         self._default_ttl = int(default_ttl_s)
         self._max_ttl = int(max_ttl_s)
+        self._default_grant_ttl = int(default_grant_ttl_s)
         self._revoked: dict[str, float] = {}
         self._devices: "OrderedDict[str, dict]" = OrderedDict()
         self.read_only_default = True
@@ -576,36 +838,254 @@ class RemoteTokenStore:
     def issue(self, ttl_s: int | None = None, *,
               device_name: str | None = None,
               name: str | None = None,
-              read_only: bool | None = None) -> dict:
+              read_only: bool | None = None,
+              preset: str | None = None,
+              capabilities=None,
+              project_id: str = "",
+              session_id: str = "",
+              grant_ttl_s: int | None = None,
+              grant_expires_at: int | None = None,
+              scope: dict | None = None,
+              advanced: dict | None = None) -> dict:
         ttl = int(ttl_s or self._default_ttl)
         ttl = max(1, min(ttl, self._max_ttl))
         token_id = secrets.token_urlsafe(32)
         now = time.time()
-        expiry = int(now) + ttl
+        now_int = int(now)
+        expiry = now_int + ttl
         expiry_s = str(expiry)
         token = f"{token_id}.{expiry_s}.{self._sign(token_id, expiry_s)}"
         label = str(device_name or name or "Paired device").strip()[:80] \
             or "Paired device"
-        device_read_only = (self.read_only_default if read_only is None
-                            else bool(read_only))
+
+        # Preset resolution: every new pairing defaults to View Only. The
+        # legacy read_only=False argument is still accepted for compatibility
+        # (an explicit legacy write pairing gets a non-view-only preset so
+        # read_only stays consistent with the preset).
+        if preset is None:
+            if read_only is False:
+                chosen_preset = PRESET_PAUSE_APPROVE
+            else:
+                chosen_preset = PRESET_VIEW_ONLY
+        else:
+            chosen_preset = _require_preset(preset)
+
+        if isinstance(scope, dict):
+            project_id = project_id or str(scope.get("project")
+                                          or scope.get("project_id") or "")
+            session_id = session_id or str(scope.get("session")
+                                          or scope.get("session_id") or "")
+        project_id = str(project_id or "")
+        session_id = str(session_id or "")
+
+        if capabilities is None:
+            resolved_caps = list(GRANT_PRESETS[chosen_preset]["capabilities"])
+            if isinstance(advanced, dict):
+                # Compatibility: apply fine-grained toggles on top of preset.
+                for key, value in advanced.items():
+                    expanded = _expand_capability(key)
+                    if not expanded or any(c in GRANT_HARD_FORBIDDEN
+                                           or c not in resolved_caps
+                                           for c in expanded):
+                        continue
+                    if value:
+                        for cap in expanded:
+                            if cap not in resolved_caps:
+                                resolved_caps.append(cap)
+                    elif value is False:
+                        resolved_caps = [c for c in resolved_caps
+                                         if c not in expanded]
+        else:
+            resolved_caps = _resolve_capabilities(chosen_preset, capabilities)
+
+        if grant_expires_at is not None:
+            grant_exp = min(int(grant_expires_at), expiry)
+        else:
+            gttl = (self._default_grant_ttl if grant_ttl_s is None
+                    else max(0, int(grant_ttl_s)))
+            grant_exp = min(expiry, now_int + gttl)
+
+        grant_id = _new_grant_id()
+        preset_label = GRANT_PRESETS[chosen_preset]["label"]
+        device_read_only = (chosen_preset == PRESET_VIEW_ONLY)
+        explicit_grant = bool(preset is not None or capabilities is not None
+                              or advanced is not None)
+        legacy_write = ((not self.read_only_default)
+                        if read_only is None else (not bool(read_only)))
+        if explicit_grant:
+            legacy_write = False
+        record = {
+            "id": token_id,
+            "name": label,
+            "created_at": now_int,
+            "last_seen": now_int,
+            "expires_at": expiry,
+            "revoked": False,
+            "read_only": device_read_only,
+            "preset": chosen_preset,
+            "preset_label": preset_label,
+            "grant_id": grant_id,
+            "grant_issued_at": now_int,
+            "grant_expires_at": grant_exp,
+            "capabilities": resolved_caps,
+            "project_id": project_id,
+            "session_id": session_id,
+            "legacy_write": bool(legacy_write),
+            "explicit_grant": bool(explicit_grant),
+        }
         with self._lock:
             self._prune_devices_locked(now)
-            self._devices[token_id] = {
-                "id": token_id,
-                "name": label,
-                "created_at": int(now),
-                "last_seen": int(now),
-                "expires_at": expiry,
-                "revoked": False,
-                "read_only": device_read_only,
-            }
+            self._devices[token_id] = record
+        grant_snapshot = self._grant_snapshot(dict(record))
         return {
             "token": token,
             "csrf": self._csrf_for(token_id),
             "token_id": token_id,
+            "device_id": token_id,
             "expires_at": expiry,
             "ttl_s": ttl,
+            "read_only": device_read_only,
+            "preset": chosen_preset,
+            "preset_label": preset_label,
+            "grant_id": grant_id,
+            "capabilities": list(resolved_caps),
+            "grant_expires_at": grant_exp,
+            "project_id": project_id,
+            "session_id": session_id,
+            "grant": grant_snapshot,
         }
+
+    @staticmethod
+    def _grant_snapshot(dev: dict) -> dict:
+        preset = str(dev.get("preset") or PRESET_VIEW_ONLY)
+        label = str(dev.get("preset_label")
+                    or GRANT_PRESETS.get(preset, {}).get("label", preset))
+        return {
+            "device_id": str(dev.get("id") or ""),
+            "grant_id": str(dev.get("grant_id") or ""),
+            "preset": preset,
+            "preset_label": label,
+            "capabilities": list(dev.get("capabilities") or []),
+            "read_only": bool(dev.get("read_only", preset == PRESET_VIEW_ONLY)),
+            "project_id": str(dev.get("project_id") or ""),
+            "session_id": str(dev.get("session_id") or ""),
+            "issued_at": int(dev.get("grant_issued_at")
+                             or dev.get("created_at") or 0),
+            "expires_at": int(dev.get("grant_expires_at") or 0),
+            "grant_expires_at": int(dev.get("grant_expires_at") or 0),
+            "revoked": bool(dev.get("revoked") or dev.get("grant_revoked")),
+        }
+
+    def set_grant(self, device_id: str, preset: str, *,
+                  capabilities=None,
+                  project_id: str = "",
+                  session_id: str = "",
+                  ttl_s: float | None = None,
+                  expires_at: int | None = None,
+                  **_compat) -> dict | None:
+        """Set/replace a device's scoped grant. Returns the updated device copy.
+
+        Validates the preset and requested capabilities: unknown presets or
+        capabilities, out-of-preset capabilities, and hard-forbidden
+        capabilities raise ValueError. Unknown/revoked devices return None.
+        """
+        if "project" in _compat and not project_id:
+            project_id = _compat.get("project") or ""
+        if "session" in _compat and not session_id:
+            session_id = _compat.get("session") or ""
+        chosen_preset = _require_preset(preset)
+        resolved_caps = _resolve_capabilities(chosen_preset, capabilities)
+        did = str(device_id or "").strip()
+        if not did:
+            return None
+        now = time.time()
+        now_int = int(now)
+        with self._lock:
+            dev = self._devices.get(did)
+            if dev is None or dev.get("revoked") or dev.get("grant_revoked"):
+                return None
+            token_expiry = int(dev.get("expires_at") or 0)
+            if token_expiry <= now:
+                return None
+            if expires_at is not None:
+                grant_exp = min(int(expires_at), token_expiry)
+            elif ttl_s is not None:
+                try:
+                    ttl_val = max(0.0, float(ttl_s))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid grant ttl {ttl_s!r}") from exc
+                grant_exp = min(token_expiry, now_int + int(ttl_val))
+            else:
+                grant_exp = min(token_expiry,
+                                now_int + self._default_grant_ttl)
+            dev["preset"] = chosen_preset
+            dev["preset_label"] = GRANT_PRESETS[chosen_preset]["label"]
+            dev["grant_id"] = _new_grant_id()
+            dev["grant_issued_at"] = now_int
+            dev["grant_expires_at"] = grant_exp
+            dev["capabilities"] = resolved_caps
+            dev["project_id"] = str(project_id or "")
+            dev["session_id"] = str(session_id or "")
+            dev["read_only"] = (chosen_preset == PRESET_VIEW_ONLY)
+            dev["legacy_write"] = False
+            dev["explicit_grant"] = True
+            dev["grant_revoked"] = False
+            return dict(dev) | {"capabilities": list(resolved_caps)}
+
+    def get_device(self, device_id: str) -> dict | None:
+        did = str(device_id or "").strip()
+        if not did:
+            return None
+        with self._lock:
+            dev = self._devices.get(did)
+            if dev is None:
+                return None
+            out = dict(dev)
+            out["capabilities"] = list(dev.get("capabilities") or [])
+            return out
+
+    def device_for_token(self, token: str) -> dict | None:
+        """Validate a bearer token and return a copy of its device record."""
+        if not self.validate(token):
+            return None
+        parsed = self._parse(token)
+        if parsed is None:
+            return None
+        with self._lock:
+            dev = self._devices.get(parsed[0])
+            if dev is None or dev.get("revoked"):
+                return None
+            out = dict(dev)
+            out["capabilities"] = list(dev.get("capabilities") or [])
+            return out
+
+    def device_for_grant_id(self, grant_id: str) -> dict | None:
+        gid = str(grant_id or "").strip()
+        if not gid:
+            return None
+        with self._lock:
+            for dev in self._devices.values():
+                if str(dev.get("grant_id") or "") == gid:
+                    out = dict(dev)
+                    out["capabilities"] = list(dev.get("capabilities") or [])
+                    return out
+        return None
+
+    def grant_is_valid(self, device: dict | None,
+                       now: float | None = None) -> bool:
+        return grant_is_valid(device, now)
+
+    def grant_for_device(self, device_id: str) -> dict | None:
+        dev = self.get_device(device_id)
+        if dev is None or dev.get("revoked"):
+            return None
+        return self._grant_snapshot(dev)
+
+    def grant_for(self, token: str) -> dict | None:
+        dev = self.device_for_token(token)
+        if dev is None:
+            return None
+        return self._grant_snapshot(dev)
 
     def _parse(self, token: str) -> tuple[str, str, str] | None:
         parts = str(token or "").split(".")
@@ -694,6 +1174,10 @@ class RemoteTokenStore:
         if device is not None:
             device["revoked"] = True
             device["revoked_at"] = int(now)
+            # Revoking the device kills its grant immediately as well.
+            device["grant_revoked"] = True
+            device["capabilities"] = []
+            device["read_only"] = True
 
     def revoke(self, token: str) -> bool:
         parsed = self._parse(token)
@@ -737,15 +1221,33 @@ class RemoteTokenStore:
                 expires_at = int(dev.get("expires_at") or 0)
                 active = (not revoked and expires_at > now
                           and did not in self._revoked)
+                preset = str(dev.get("preset") or PRESET_VIEW_ONLY)
+                if preset not in GRANT_PRESETS:
+                    preset = PRESET_VIEW_ONLY
+                preset_label = str(
+                    dev.get("preset_label")
+                    or GRANT_PRESETS[preset]["label"])
                 devices.append({
                     "id": did,
                     "name": str(dev.get("name") or "Paired device"),
                     "created_at": int(dev.get("created_at") or 0),
                     "last_seen": int(dev.get("last_seen") or 0),
                     "expires_at": expires_at,
-                    "read_only": bool(dev.get("read_only", True)),
+                    "read_only": bool(dev.get("read_only",
+                                             preset == PRESET_VIEW_ONLY)),
                     "revoked": revoked,
                     "active": active,
+                    "preset": preset,
+                    "preset_label": preset_label,
+                    "grant_id": str(dev.get("grant_id") or ""),
+                    "grant_issued_at": int(dev.get("grant_issued_at") or 0),
+                    "grant_expires_at": int(dev.get("grant_expires_at") or 0),
+                    "capabilities": list(dev.get("capabilities") or []),
+                    "project_id": str(dev.get("project_id") or ""),
+                    "session_id": str(dev.get("session_id") or ""),
+                    "legacy_write": bool(dev.get("legacy_write", False)),
+                    "explicit_grant": bool(dev.get("explicit_grant", False)),
+                    "grant": self._grant_snapshot(dev),
                 })
         return devices
 
@@ -895,6 +1397,226 @@ class RemoteManager:
         self._local = threading.local()   # per-request validated token
         self._permission_receipts: "OrderedDict[str, tuple[str, float]]" = OrderedDict()
         self._receipt_lock = threading.Lock()
+        # WP-91001 Part B: action revision fencing, replay stores and host lock.
+        self._revision_lock = threading.RLock()
+        self.revision = 1
+        self._mutation_lock = self._revision_lock
+        self.host_locked = False
+        self._nonce_lock = threading.Lock()
+        self._issued_nonces: "OrderedDict[str, tuple[str, object, float]]" = OrderedDict()
+        self._consumed_nonces: "OrderedDict[str, float]" = OrderedDict()
+        self._consumed_requests: "OrderedDict[str, float]" = OrderedDict()
+
+    # -- WP-91001 Part B: revisions, host lock, nonces, binding ---------------
+    def current_revision(self) -> int:
+        with self._revision_lock:
+            return int(self.revision)
+
+    def bump_revision(self) -> int:
+        with self._revision_lock:
+            self.revision = int(self.revision) + 1
+            return int(self.revision)
+
+    def set_host_locked(self, locked: bool) -> bool:
+        self.host_locked = bool(locked)
+        return self.host_locked
+
+    def is_host_locked(self) -> bool:
+        return bool(getattr(self, "host_locked", False))
+
+    def _prune_nonces_locked(self, now: float) -> None:
+        for store in (self._issued_nonces, self._consumed_nonces,
+                      self._consumed_requests):
+            stale = [k for k, v in store.items()
+                     if now - (v[2] if isinstance(v, tuple) and len(v) == 3
+                               else v) > _ACTION_BINDING_TTL_S]
+            for key in stale:
+                store.pop(key, None)
+            while len(store) > _ACTION_BINDING_CAPACITY:
+                store.popitem(last=False)
+
+    def issue_nonce(self, request_id, revision=None) -> str:
+        """Issue a bounded single-use nonce bound to request_id/revision."""
+        nonce = "nonce-" + secrets.token_urlsafe(24)
+        now = time.monotonic()
+        try:
+            rev = int(revision) if revision is not None else None
+        except (TypeError, ValueError):
+            rev = None
+        with self._nonce_lock:
+            self._issued_nonces[nonce] = (str(request_id or ""), rev, now)
+            self._prune_nonces_locked(now)
+        return nonce
+
+    @staticmethod
+    def _coerce_revision(value) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            return int(text, 10)
+        except ValueError:
+            return None
+
+    def _binding_fields(self, body, headers) -> dict:
+        body = body if isinstance(body, dict) else {}
+        def _first(keys, header):
+            for key in keys:
+                if key in body and body.get(key) not in (None, ""):
+                    return body.get(key)
+            return _header_value(headers, header)
+        return {
+            "revision": _first(("revision", "current_revision"),
+                               ACTION_REVISION_HEADER),
+            "request_id": _first(("request_id",),
+                                 ACTION_REQUEST_ID_HEADER),
+            "device_grant_id": _first(("device_grant_id", "grant_id"),
+                                      ACTION_GRANT_ID_HEADER),
+            "nonce": _first(("nonce",), ACTION_NONCE_HEADER),
+        }
+
+    def _binding_consumed(self, request_id: str, nonce: str) -> tuple[bool, bool]:
+        now = time.monotonic()
+        with self._nonce_lock:
+            self._prune_nonces_locked(now)
+            return (request_id in self._consumed_requests,
+                    nonce in self._consumed_nonces)
+
+    def _consume_binding(self, request_id: str, nonce: str) -> None:
+        now = time.monotonic()
+        with self._nonce_lock:
+            self._consumed_requests[request_id] = now
+            self._consumed_requests.move_to_end(request_id)
+            self._consumed_nonces[nonce] = now
+            self._consumed_nonces.move_to_end(nonce)
+            self._prune_nonces_locked(now)
+
+    @staticmethod
+    def _headers_from(handler_or_headers):
+        if handler_or_headers is None:
+            return {}
+        if hasattr(handler_or_headers, "headers"):
+            return handler_or_headers.headers
+        return handler_or_headers
+
+    def check_mutation_binding(self, handler_or_headers, path: str,
+                               body: dict | None = None
+                               ) -> tuple[int, dict] | None:
+        """Validate and consume (revision, request_id, device_grant_id, nonce).
+
+        Called once for every mutating mobile action (except permission, which
+        validates its own binding inside handle_permission). Returns None on
+        success after consuming the request id + nonce and bumping revision.
+        """
+        path_only = urlparse(str(path or "")).path
+        if path_only in ("/api/remote/permission", "/api/remote/revoke",
+                         "/api/remote/pair") \
+                or path_only in self._MANAGEMENT_PATHS:
+            return None
+        headers = self._headers_from(handler_or_headers)
+        token = getattr(self._local, "token", "") or ""
+        if not token and hasattr(handler_or_headers, "headers"):
+            token = (self._bearer(handler_or_headers)
+                     or self._cookie_token(handler_or_headers))
+        if not token and headers is not None:
+            auth = _header_value(headers, "Authorization")
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+            if not token:
+                cookie = _header_value(headers, "Cookie")
+                for item in cookie.split(";"):
+                    name, sep, value = item.strip().partition("=")
+                    if sep and name == PAIRING_COOKIE_NAME:
+                        token = value
+                        break
+        if not token:
+            token = getattr(self._local, "token", "") or ""
+        device = self.token_store.device_for_token(token) if token else None
+        if token and device is None:
+            return 403, {"ok": False,
+                         "detail": "device grant expired or revoked"}
+        if device is None:
+            return 401, {"ok": False, "detail": "authorization required"}
+        if self.is_host_locked():
+            return 403, {
+                "ok": False,
+                "locked": True,
+                "host_locked": True,
+                "detail": ("the host is locked; mobile mutating controls are "
+                           "disabled until host state is confirmed"),
+            }
+        # Legacy --remote-write pairing with no explicit grant keeps the old
+        # unbound remote-write behavior for backwards compatibility.
+        if (bool(device.get("legacy_write"))
+                and not bool(device.get("explicit_grant"))
+                and not self.read_only):
+            return None
+
+        raw = self._binding_fields(body, headers)
+        missing = [key for key in ("revision", "request_id",
+                                   "device_grant_id", "nonce")
+                   if raw.get(key) in (None, "")]
+        if missing:
+            return 400, {
+                "ok": False,
+                "binding_required": True,
+                "missing": missing,
+                "detail": ("missing mutation binding: "
+                           + ", ".join(missing)
+                           + " (revision, request_id, device_grant_id, nonce)"),
+            }
+        revision = self._coerce_revision(raw.get("revision"))
+        if revision is None:
+            return 400, {"ok": False, "binding_invalid": True,
+                         "detail": f"invalid revision {raw.get('revision')!r}"}
+        request_id = str(raw.get("request_id") or "").strip()
+        grant_id = str(raw.get("device_grant_id") or "").strip()
+        nonce = str(raw.get("nonce") or "").strip()
+        with self._mutation_lock:
+            current = int(self.revision)
+            if revision != current:
+                return 409, {
+                    "ok": False,
+                    "stale": True,
+                    "stale_revision": True,
+                    "current_revision": current,
+                    "detail": (f"stale revision {revision}: host is at "
+                               f"revision {current}"),
+                }
+            fresh = self.token_store.get_device(device.get("id") or "") \
+                or device
+            if not self.token_store.grant_is_valid(fresh, time.time()):
+                return 403, {"ok": False,
+                             "detail": "device grant expired or revoked"}
+            if grant_id != str(fresh.get("grant_id") or ""):
+                return 403, {
+                    "ok": False,
+                    "detail": ("device grant does not match this action "
+                               "(revoked or superseded grant)"),
+                }
+            req_used, nonce_used = self._binding_consumed(request_id, nonce)
+            if req_used:
+                return 409, {
+                    "ok": False,
+                    "already_consumed": True,
+                    "detail": (f"request {request_id!r} has already been "
+                               "consumed"),
+                }
+            if nonce_used:
+                return 403, {
+                    "ok": False,
+                    "replay": True,
+                    "detail": f"replayed nonce {nonce!r}",
+                }
+            self._consume_binding(request_id, nonce)
+            self.bump_revision()
+        return None
 
     def configure_network(self, *, host: str | None = None,
                           port: int | None = None,
@@ -978,7 +1700,71 @@ class RemoteManager:
         "/api/remote/pair-code",
         "/api/remote/devices",
         "/api/remote/revoke-device",
+        "/api/remote/grant-device",
     })
+
+    # Hard-forbidden mutating routes for ANY mobile companion grant. Matched
+    # by normalized path prefix/exact so no preset or capability override can
+    # ever reach credential/policy/budget/config/shell/project destruction.
+    _FORBIDDEN_ROUTE_PREFIXES = (
+        "/api/runner/exec",
+        "/api/runner/start",
+        "/api/runner/shell",
+        "/api/settings/credentials",
+        "/api/settings/policy",
+        "/api/settings/budget",
+        "/api/settings/set",
+        "/api/settings/raw",
+        "/api/settings/trust",
+        "/api/settings/setup",
+        "/api/settings/reset",
+        "/api/settings/autotune",
+        "/api/settings/models",
+        "/api/settings/profile",
+        "/api/settings/profiles",
+        "/api/settings/discover",
+        "/api/settings/scan",
+        "/api/providers",
+        "/api/mcp/servers",
+        "/api/update",
+        "/api/shutdown",
+        "/api/project",
+        "/api/restore",
+        "/api/undo",
+        "/api/deps/install",
+        "/api/rules",
+        "/api/security",
+        "/api/models",
+    )
+    _FORBIDDEN_ROUTE_EXACT = frozenset({
+        "/api/shutdown",
+        "/api/undo",
+        "/api/restore",
+        "/api/update/restart",
+    })
+
+    # Route -> capability group for non-view-only device grants.
+    _ROUTE_CAPABILITIES = {
+        "/api/stop": ("pause", "stop"),
+        "/api/control": ("pause", "stop"),
+        "/api/runner/stop": ("pause", "stop"),
+        "/api/review/decide": ("approve_diff", "reject_diff"),
+        "/api/run": ("followup_prompt",),
+        "/api/ask": ("followup_prompt",),
+        "/api/chat": ("followup_prompt",),
+        "/api/auto": ("followup_prompt",),
+        "/api/steer": ("followup_prompt",),
+        "/api/remote/permission": ("approve_permission", "reject_permission"),
+    }
+
+    @classmethod
+    def _is_forbidden_route(cls, path: str) -> bool:
+        norm = str(path or "").strip().rstrip("/").lower() or "/"
+        if norm in cls._FORBIDDEN_ROUTE_EXACT:
+            return True
+        return any(norm == prefix or norm.startswith(prefix + "/")
+                   or norm.startswith(prefix)
+                   for prefix in cls._FORBIDDEN_ROUTE_PREFIXES)
 
     def guard(self, handler, method: str) -> tuple[int, dict] | None:
         """The remote request gate. ``None`` = allowed (continue dispatch)."""
@@ -987,6 +1773,8 @@ class RemoteManager:
         self._local.token = ""
         self._local.set_cookie = ""
         self._local.local_admin = False
+        self._local.headers = getattr(handler, "headers", {}) or {}
+        self._local.binding_checked = False
         if path == "/api/remote/pair":
             if not self.pair_limiter.allow(ip):
                 return 429, {"ok": False, "detail": "too many pairing attempts"}
@@ -1027,24 +1815,125 @@ class RemoteManager:
         if not token or not self.token_store.validate(token):
             return 401, {"ok": False, "detail": "authorization required"}
         self._local.token = token
-        if method != "GET":
-            csrf = handler.headers.get("X-Pedacito-CSRF")
-            if not self.token_store.validate_csrf(token, csrf):
-                return 403, {"ok": False,
-                             "detail": "missing or mismatched CSRF token"}
-            if self.read_only:
-                # Strict view-only: only revoking the current token is allowed;
-                # permission responses and every other mutation are refused.
-                if method == "POST" and path == "/api/remote/revoke":
-                    return None
-                if method == "POST" and path == "/api/remote/permission":
-                    return 403, {
-                        "ok": False,
-                        "detail": ("the remote session is read-only: "
-                                   "permission responses are disabled"),
-                    }
-                return 403, {"ok": False,
-                             "detail": "the remote session is read-only"}
+        if method == "GET":
+            return None
+        csrf = handler.headers.get("X-Pedacito-CSRF")
+        if not self.token_store.validate_csrf(token, csrf):
+            return 403, {"ok": False,
+                         "detail": "missing or mismatched CSRF token"}
+
+        # Allow self-revocation unconditionally (Plan 02 view-only escape hatch
+        # and instant-revocation control for every preset).
+        if method == "POST" and path == "/api/remote/revoke":
+            return None
+
+        device = self.token_store.device_for_token(token)
+        if device is None:
+            return 403, {"ok": False,
+                         "detail": "device grant expired or revoked"}
+        preset = str(device.get("preset") or PRESET_VIEW_ONLY)
+        if preset not in GRANT_PRESETS:
+            preset = PRESET_VIEW_ONLY
+        legacy_write = (bool(device.get("legacy_write"))
+                        and not bool(device.get("explicit_grant")))
+        is_legacy = legacy_write and not self.read_only
+
+        # Plan 02 exact behavior for View Only: every mutation except
+        # /api/remote/revoke is a read-only 403 (NEVER leaked as forbidden).
+        if preset == PRESET_VIEW_ONLY and not is_legacy:
+            if method == "POST" and path == "/api/remote/permission":
+                return 403, {
+                    "ok": False,
+                    "detail": ("the remote session is read-only: "
+                               "permission responses are disabled"),
+                }
+            return 403, {"ok": False,
+                         "detail": "the remote session is read-only"}
+
+        # Host lock: disable all mutating mobile controls until host state is
+        # confirmed (never queue offline approvals/mutations).
+        if self.is_host_locked():
+            return 403, {
+                "ok": False,
+                "locked": True,
+                "host_locked": True,
+                "detail": ("the host is locked; mobile mutating controls are "
+                           "disabled until host state is confirmed"),
+            }
+
+        # Explicit non-view-only device grant: grant expiry/revocation check
+        # precedes the forbidden/capability map (per the guard contract order).
+        if not is_legacy \
+                and not self.token_store.grant_is_valid(device, time.time()):
+            return 403, {"ok": False,
+                         "detail": "device grant expired or revoked"}
+
+        # Hard-forbidden scope for ANY mobile grant/legacy pairing.
+        if self._is_forbidden_route(path):
+            return 403, {
+                "ok": False,
+                "forbidden": True,
+                "detail": (f"forbidden: {path} is never allowed from a "
+                           "mobile companion grant"),
+            }
+
+        if is_legacy:
+            # Legacy --remote-write pairing without any explicit grant keeps
+            # the historical mutation behavior (except hard-forbidden above).
+            return None
+
+        # Route capability map.
+        caps = set(device.get("capabilities") or [])
+        if path in ("/api/stop", "/api/control", "/api/runner/stop"):
+            required = ("pause", "stop")
+            if not any(cap in caps for cap in required):
+                return 403, {
+                    "ok": False,
+                    "detail": "this action is not permitted by the device grant",
+                }
+        elif path == "/api/review/decide":
+            if not any(cap in caps
+                       for cap in ("approve_diff", "reject_diff")):
+                return 403, {
+                    "ok": False,
+                    "detail": "this action is not permitted by the device grant",
+                }
+        elif path in ("/api/run", "/api/ask", "/api/chat",
+                      "/api/auto", "/api/steer"):
+            if "followup_prompt" not in caps:
+                return 403, {
+                    "ok": False,
+                    "detail": "this action is not permitted by the device grant",
+                }
+        elif path == "/api/remote/permission":
+            if not any(cap in caps
+                       for cap in ("approve_permission",
+                                   "reject_permission")):
+                return 403, {
+                    "ok": False,
+                    "detail": "this action is not permitted by the device grant",
+                }
+        else:
+            return 403, {
+                "ok": False,
+                "detail": "this action is not permitted by the device grant",
+            }
+
+        # For the real HTTP handler, binding fields in the JSON body take
+        # precedence over headers, so validation waits for _call (after the
+        # body is parsed). Direct guard() calls with a stand-in handler have
+        # no body to parse: validate header-supplied binding here.
+        if path != "/api/remote/permission" \
+                and not hasattr(handler, "command"):
+            header_binding = self._binding_fields({}, self._local.headers)
+            if any(header_binding.get(key) not in (None, "")
+                   for key in ("revision", "request_id",
+                               "device_grant_id", "nonce")):
+                failure = self.check_mutation_binding(
+                    handler, path, None)
+                if failure is not None:
+                    return failure
+                self._local.binding_checked = True
         return None
 
     # -- remote endpoints (called with the body already parsed as JSON) ------
@@ -1067,13 +1956,39 @@ class RemoteManager:
             return 403, {"ok": False, "detail": detail, "re_pair": True,
                          "reason": status}
         self._local.set_cookie = self._pair_cookie(issued["token"])
+        preset = str(issued.get("preset") or PRESET_VIEW_ONLY)
+        preset_label = str(issued.get("preset_label")
+                           or GRANT_PRESETS.get(preset, {}).get("label", preset))
+        caps = list(issued.get("capabilities") or [])
+        grant_id = str(issued.get("grant_id") or "")
+        grant_expires_at = int(issued.get("grant_expires_at")
+                               or issued.get("expires_at") or 0)
+        read_only = (preset == PRESET_VIEW_ONLY)
+        device_id = issued.get("token_id", "")
         return 200, {"ok": True,
                      "token": issued["token"],
                      "csrf": issued["csrf"],
                      "expires_at": issued["expires_at"],
                      "ttl_s": issued["ttl_s"],
-                     "device_id": issued.get("token_id", ""),
-                     "read_only": self.read_only}
+                     "device_id": device_id,
+                     "read_only": read_only,
+                     "preset": preset,
+                     "preset_label": preset_label,
+                     "grant_id": grant_id,
+                     "capabilities": caps,
+                     "grant_expires_at": grant_expires_at,
+                     "revision": self.current_revision(),
+                     "grant": {
+                         "device_id": device_id,
+                         "grant_id": grant_id,
+                         "preset": preset,
+                         "preset_label": preset_label,
+                         "capabilities": caps,
+                         "grant_expires_at": grant_expires_at,
+                         "project_id": str(issued.get("project_id") or ""),
+                         "session_id": str(issued.get("session_id") or ""),
+                         "read_only": read_only,
+                     }}
 
     def handle_pair_code(self, body: dict | None = None, *,
                          lang: str | None = None) -> tuple[int, dict]:
@@ -1117,6 +2032,113 @@ class RemoteManager:
             "devices": devices,
             "active_count": active,
             "read_only": self.read_only,
+            "revision": self.current_revision(),
+            "locked": self.is_host_locked(),
+            "host_locked": self.is_host_locked(),
+        }
+
+    def handle_grant(self, body: dict) -> tuple[int, dict]:
+        """Host loopback admin: assign a preset-scoped grant to a device."""
+        body = body if isinstance(body, dict) else {}
+        device_id = str(body.get("device_id") or body.get("id") or "").strip()
+        if not device_id:
+            return 400, {"ok": False, "detail": "a device_id is required"}
+        existing = self.token_store.get_device(device_id)
+        if existing is None or existing.get("revoked"):
+            return 404, {"ok": False,
+                         "detail": f"unknown device {device_id!r}"}
+        raw_preset = body.get("preset")
+        if raw_preset in (None, ""):
+            return 400, {"ok": False, "detail": "a preset is required"}
+        preset = normalize_grant_preset(raw_preset)
+        if preset is None:
+            return 400, {"ok": False,
+                         "detail": f"unknown preset {raw_preset!r}"}
+        allowed_caps = list(GRANT_PRESETS[preset]["capabilities"])
+        requested_caps = None
+        if "capabilities" in body and body.get("capabilities") is not None:
+            raw_caps = body.get("capabilities")
+            if isinstance(raw_caps, str):
+                raw_items = [raw_caps]
+            elif isinstance(raw_caps, (list, tuple, set, frozenset)):
+                raw_items = list(raw_caps)
+            else:
+                return 400, {"ok": False,
+                             "detail": "capabilities must be a list"}
+            requested_caps = []
+            for raw in raw_items:
+                cap = str(raw or "").strip().lower()
+                if not cap:
+                    continue
+                if cap in GRANT_HARD_FORBIDDEN:
+                    return 403, {
+                        "ok": False,
+                        "forbidden": True,
+                        "detail": (f"forbidden capability {cap!r} is never "
+                                   "allowed from a mobile companion grant"),
+                    }
+                expanded = _expand_capability(cap)
+                if expanded is None:
+                    return 403, {
+                        "ok": False,
+                        "forbidden": True,
+                        "detail": (f"forbidden capability {cap!r} is never "
+                                   "allowed from a mobile companion grant"),
+                    }
+                for name in expanded:
+                    if name in GRANT_HARD_FORBIDDEN \
+                            or name not in allowed_caps:
+                        return 403, {
+                            "ok": False,
+                            "forbidden": True,
+                            "detail": (f"forbidden capability {name!r} is "
+                                       "never allowed from a mobile "
+                                       "companion grant"),
+                        }
+                    if name not in requested_caps:
+                        requested_caps.append(name)
+        project_id = body.get("project_id")
+        if project_id is None:
+            project_id = body.get("project")
+        session_id = body.get("session_id")
+        if session_id is None:
+            session_id = body.get("session")
+        ttl_raw = body.get("ttl_s")
+        if ttl_raw is None:
+            ttl_raw = body.get("ttl_seconds")
+        if ttl_raw is None:
+            ttl_raw = body.get("ttl")
+        expires_at = body.get("expires_at")
+        try:
+            updated = self.token_store.set_grant(
+                device_id, preset,
+                capabilities=requested_caps,
+                project_id=str(project_id or ""),
+                session_id=str(session_id or ""),
+                ttl_s=ttl_raw,
+                expires_at=expires_at)
+        except (ValueError, TypeError) as exc:
+            return 400, {"ok": False, "detail": str(exc)}
+        if updated is None:
+            return 404, {"ok": False,
+                         "detail": f"unknown device {device_id!r}"}
+        self.bump_revision()
+        public = next((d for d in self.token_store.list_devices()
+                       if d.get("id") == device_id), None)
+        if public is None:
+            public = dict(updated)
+        return 200, {
+            "ok": True,
+            "grant_id": str(updated.get("grant_id") or ""),
+            "preset": str(updated.get("preset") or preset),
+            "preset_label": str(updated.get("preset_label") or ""),
+            "capabilities": list(updated.get("capabilities") or []),
+            "grant_expires_at": int(updated.get("grant_expires_at") or 0),
+            "project_id": str(updated.get("project_id") or ""),
+            "session_id": str(updated.get("session_id") or ""),
+            "device": public,
+            "devices": self.token_store.list_devices(),
+            "revision": self.current_revision(),
         }
 
     def handle_revoke_device(self, body: dict) -> tuple[int, dict]:
@@ -1126,7 +2148,9 @@ class RemoteManager:
             return 400, {"ok": False, "detail": "a device_id is required"}
         if not self.token_store.revoke_device(device_id):
             return 404, {"ok": False, "detail": f"unknown device {device_id!r}"}
-        return 200, {"ok": True, "revoked": True, "device_id": device_id}
+        self.bump_revision()
+        return 200, {"ok": True, "revoked": True, "device_id": device_id,
+                     "revision": self.current_revision()}
 
     def handle_revoke(self, body: dict) -> tuple[int, dict]:
         token = getattr(self._local, "token", "") or str(
@@ -1134,16 +2158,29 @@ class RemoteManager:
         if not token:
             return 400, {"ok": False, "detail": "no token to revoke"}
         revoked = self.token_store.revoke(token)
+        if revoked:
+            self.bump_revision()
         return (200, {"ok": True, "revoked": True}) if revoked else \
             (400, {"ok": False, "detail": "invalid token"})
 
-    def handle_permission(self, body: dict) -> tuple[int, dict]:
-        if self.read_only:
-            return 403, {
-                "ok": False,
-                "detail": ("the remote session is read-only: "
-                           "permission responses are disabled"),
-            }
+    @staticmethod
+    def _gui_state():
+        try:
+            from .gui import server as server_mod
+            state = getattr(server_mod, "STATE", None)
+            if state is not None:
+                return state
+        except Exception:
+            pass
+        try:
+            from .gui import core as gui_core
+            return getattr(gui_core, "STATE", None)
+        except Exception:
+            return None
+
+    def _handle_permission_legacy(self, body: dict) -> tuple[int, dict]:
+        """The pre-Plan-03 W049 permission path (legacy/read_only=False and
+        device-less direct calls). Preserved exactly for backwards compat."""
         body = body or {}
         request_id = str(body.get("request_id") or body.get("id") or "").strip()
         decision = str(body.get("decision") or "").strip().lower()
@@ -1169,37 +2206,292 @@ class RemoteManager:
         if prior is not None:
             return _replay(prior)
 
-        # Resolve a parked GUI permission prompt directly. The dead HMAC
-        # signature branch that used to return 200 without applying the
-        # decision was removed in W049: every decision now goes through the
-        # real broker and is recorded in the bounded receipt store.
-        from .gui import server as server_mod
-        from .gui import core as gui_core
-        state = getattr(server_mod, "STATE", None) or getattr(gui_core, "STATE",
-                                                              None)
+        state = self._gui_state()
         if state is None or not hasattr(state, "decide_permission"):
             return 409, {"ok": False, "detail": "no permission broker is active"}
         ok, detail = state.decide_permission(request_id, decision)
         if ok:
             self._receipt_store(request_id, decision)
             return 200, {"ok": True, "decided": decision}
-        # A concurrent duplicate can have won the slot between our lookup and
-        # decide_permission(); replay its receipt rather than reporting 409.
         prior = self._receipt_lookup(request_id)
         if prior is not None:
             return _replay(prior)
         return 409, {"ok": ok, "detail": detail}
 
+    def handle_permission(self, body: dict) -> tuple[int, dict]:
+        body = body if isinstance(body, dict) else {}
+        raw_token = getattr(self._local, "token", "") or ""
+        headers = getattr(self._local, "headers", {}) or {}
+        body_grant_id = str(body.get("device_grant_id")
+                            or body.get("grant_id") or "").strip()
+        device_context = bool(raw_token or body_grant_id)
+
+        # No device grant context: exact legacy behavior (Plan 02/W049).
+        if not device_context:
+            if self.read_only:
+                return 403, {
+                    "ok": False,
+                    "detail": ("the remote session is read-only: "
+                               "permission responses are disabled"),
+                }
+            return self._handle_permission_legacy(body)
+
+        # Resolve the device from the authenticated token or the supplied
+        # device_grant_id (body-only direct/direct-handler checks).
+        device = None
+        if raw_token:
+            device = self.token_store.device_for_token(raw_token)
+        if device is None and body_grant_id:
+            device = self.token_store.device_for_grant_id(body_grant_id)
+        if device is None:
+            return 403, {"ok": False,
+                         "detail": "device grant expired or revoked"}
+
+        # Legacy --remote-write device with no explicit grant keeps W049 path.
+        if (bool(device.get("legacy_write"))
+                and not bool(device.get("explicit_grant"))
+                and not self.read_only):
+            return self._handle_permission_legacy(body)
+
+        preset = str(device.get("preset") or PRESET_VIEW_ONLY)
+        if preset == PRESET_VIEW_ONLY or bool(device.get("read_only")):
+            return 403, {
+                "ok": False,
+                "detail": ("the remote session is read-only: "
+                           "permission responses are disabled"),
+            }
+        if self.is_host_locked():
+            return 403, {
+                "ok": False,
+                "locked": True,
+                "host_locked": True,
+                "detail": ("the host is locked; mobile mutating controls are "
+                           "disabled until host state is confirmed"),
+            }
+        if not self.token_store.grant_is_valid(device, time.time()):
+            return 403, {"ok": False,
+                         "detail": "device grant expired or revoked"}
+        if body_grant_id and body_grant_id != str(device.get("grant_id") or ""):
+            return 403, {"ok": False,
+                         "detail": "device grant does not match this action"}
+
+        # Binding fields: JSON body first, headers fallback. For the
+        # permission target request_id, accept body "id" as an alias.
+        raw_binding = self._binding_fields(body, headers)
+        if raw_binding.get("request_id") in (None, ""):
+            alt = body.get("id")
+            if alt not in (None, ""):
+                raw_binding["request_id"] = alt
+        missing = [key for key in ("revision", "request_id",
+                                   "device_grant_id", "nonce")
+                   if raw_binding.get(key) in (None, "")]
+        if missing:
+            return 400, {
+                "ok": False,
+                "binding_required": True,
+                "missing": missing,
+                "detail": ("missing mutation binding: "
+                           + ", ".join(missing)
+                           + " (revision, request_id, device_grant_id, nonce)"),
+            }
+        revision = self._coerce_revision(raw_binding.get("revision"))
+        if revision is None:
+            return 400, {"ok": False, "binding_invalid": True,
+                         "detail": (f"invalid revision "
+                                    f"{raw_binding.get('revision')!r}")}
+        request_id = str(raw_binding.get("request_id") or "").strip()
+        grant_id = str(raw_binding.get("device_grant_id") or "").strip()
+        nonce = str(raw_binding.get("nonce") or "").strip()
+        decision = str(body.get("decision") or "").strip().lower()
+
+        with self._mutation_lock:
+            current = int(self.revision)
+            if revision != current:
+                return 409, {
+                    "ok": False,
+                    "stale": True,
+                    "stale_revision": True,
+                    "current_revision": current,
+                    "detail": (f"stale revision {revision}: host is at "
+                               f"revision {current}"),
+                }
+            fresh = self.token_store.get_device(device.get("id") or "") \
+                or device
+            if not self.token_store.grant_is_valid(fresh, time.time()):
+                return 403, {"ok": False,
+                             "detail": "device grant expired or revoked"}
+            if grant_id != str(fresh.get("grant_id") or ""):
+                return 403, {"ok": False,
+                             "detail": "device grant does not match this action"}
+            req_used, nonce_used = self._binding_consumed(request_id, nonce)
+            if req_used:
+                return 409, {
+                    "ok": False,
+                    "already_consumed": True,
+                    "detail": (f"request {request_id!r} has already been "
+                               "consumed"),
+                }
+            if nonce_used:
+                return 403, {
+                    "ok": False,
+                    "replay": True,
+                    "detail": f"replayed nonce {nonce!r}",
+                }
+            if not decision:
+                return 400, {"ok": False,
+                             "detail": "a decision is required"}
+            if decision not in _MOBILE_ALLOWED_DECISIONS:
+                return 403, {
+                    "ok": False,
+                    "forbidden": True,
+                    "detail": (f"forbidden: decision {decision!r} is never "
+                               "allowed from a mobile companion grant "
+                               "(only allow_once and deny)"),
+                }
+            caps = set(fresh.get("capabilities") or [])
+            needed = ("approve_permission" if decision == "allow_once"
+                      else "reject_permission")
+            if needed not in caps:
+                return 403, {
+                    "ok": False,
+                    "detail": "this action is not permitted by the device grant",
+                }
+            state = self._gui_state()
+            if state is None or not hasattr(state, "decide_permission"):
+                return 409, {"ok": False,
+                             "detail": "no permission broker is active"}
+            ok, detail = state.decide_permission(request_id, decision)
+            if not ok:
+                return 409, {"ok": ok, "detail": detail}
+            self._consume_binding(request_id, nonce)
+            self._receipt_store(request_id, decision)
+            new_rev = self.bump_revision()
+            return 200, {
+                "ok": True,
+                "decided": decision,
+                "revision": new_rev,
+                "request_id": request_id,
+            }
+
+    def _permission_confirmation_payload(self, pending: dict,
+                                         device: dict | None) -> tuple[dict, dict]:
+        rev = self.current_revision()
+        pid = str(pending.get("id") or pending.get("request_id") or "")
+        action_summary = str(pending.get("action_summary") or "")
+        detail = str(pending.get("detail") or "")
+        category = str(pending.get("category") or "")
+        request_text = (action_summary or detail or category)
+        target_file = str(pending.get("target_file")
+                          or pending.get("target_path")
+                          or pending.get("path") or pending.get("file") or "")
+        target_session = str(pending.get("target_session")
+                             or pending.get("session_id") or "")
+        diff_hunk = str(pending.get("diff_hunk")
+                        or pending.get("diff_preview")
+                        or pending.get("diff") or "")
+        consequences = str(pending.get("consequences")
+                           or pending.get("consequence")
+                           or pending.get("warning") or detail or "")
+        max_new_spend = pending.get("max_new_spend")
+        if max_new_spend is None:
+            max_new_spend = pending.get("max_spend")
+        if max_new_spend is None:
+            max_new_spend = pending.get("max_cost")
+        if max_new_spend is None:
+            max_new_spend = pending.get("cost_usd", 0)
+        grant_id = str((device or {}).get("grant_id")
+                       or pending.get("device_grant_id") or "")
+        nonce = self.issue_nonce(pid, revision=rev)
+        confirmation = {
+            "request_id": pid,
+            "request": request_text,
+            "action_summary": action_summary,
+            "detail": detail,
+            "category": category,
+            "target_file": target_file,
+            "target_session": target_session,
+            "diff_hunk": diff_hunk,
+            "consequences": consequences,
+            "max_new_spend": max_new_spend,
+            "current_revision": rev,
+            "revision": rev,
+            "device_grant_id": grant_id,
+            "nonce": nonce,
+        }
+        summary = {}
+        for key, value in pending.items():
+            if isinstance(value, (str, int, float, bool, type(None))):
+                summary[str(key)] = value
+        summary.update({
+            "id": pid,
+            "request_id": pid,
+            "category": category,
+            "action_summary": action_summary,
+            "detail": detail,
+            "target_file": target_file,
+            "target_path": str(pending.get("target_path") or ""),
+            "target_session": target_session,
+            "session_id": str(pending.get("session_id") or ""),
+            "diff_hunk": diff_hunk,
+            "diff_preview": str(pending.get("diff_preview") or ""),
+            "consequences": consequences,
+            "max_new_spend": max_new_spend,
+            "current_revision": rev,
+            "device_grant_id": grant_id,
+        })
+        return confirmation, summary
+
     def handle_status(self) -> tuple[int, dict]:
         token = getattr(self._local, "token", "") or ""
         active = self.token_store.active_count()
-        payload = {"ok": True, "read_only": self.read_only,
-                   "paired_devices": active, "devices_active": active,
-                   "authenticated": bool(token)}
+        device = self.token_store.device_for_token(token) if token else None
+        preset = str((device or {}).get("preset") or PRESET_VIEW_ONLY)
+        if preset not in GRANT_PRESETS:
+            preset = PRESET_VIEW_ONLY
+        preset_label = str((device or {}).get("preset_label")
+                           or GRANT_PRESETS[preset]["label"])
+        grant_id = str((device or {}).get("grant_id") or "")
+        capabilities = list((device or {}).get("capabilities") or [])
+        grant_expires_at = int((device or {}).get("grant_expires_at") or 0)
+        project_id = str((device or {}).get("project_id") or "")
+        session_id = str((device or {}).get("session_id") or "")
+        device_id = str((device or {}).get("id") or (token and
+                        self.token_store.device_id_for_token(token)) or "")
+        read_only = (bool(device.get("read_only"))
+                     if device is not None else self.read_only)
+        rev = self.current_revision()
+        locked = self.is_host_locked()
+        payload = {
+            "ok": True,
+            "read_only": read_only,
+            "paired_devices": active,
+            "devices_active": active,
+            "authenticated": bool(token),
+            "revision": rev,
+            "current_revision": rev,
+            "preset": preset,
+            "preset_label": preset_label,
+            "grant_id": grant_id,
+            "capabilities": capabilities,
+            "grant_expires_at": grant_expires_at,
+            "project_id": project_id,
+            "session_id": session_id,
+            "device_id": device_id,
+            "locked": locked,
+            "host_locked": locked,
+        }
         if token:
             csrf = self.token_store.csrf_for(token)
             if csrf:
                 payload["csrf"] = csrf
+        state = self._gui_state()
+        pending = getattr(state, "pending_permission", None) \
+            if state is not None else None
+        if isinstance(pending, dict) and pending:
+            confirmation, summary = self._permission_confirmation_payload(
+                pending, device)
+            payload["confirmation"] = confirmation
+            payload["pending_permission"] = summary
         return 200, payload
 
 
@@ -1250,6 +2542,23 @@ class RemoteHandler:
 
             def do_DELETE(self):
                 self._refuse_other_method()
+
+            def _call(self, route, query, body) -> None:
+                method = str(getattr(self, "command", "GET") or "GET").upper()
+                path = urlparse(self.path).path
+                if method != "GET" and path not in (
+                        "/api/remote/permission", "/api/remote/revoke",
+                        "/api/remote/pair",
+                ) and path not in manager._MANAGEMENT_PATHS:
+                    if not getattr(manager._local, "local_admin", False) \
+                            and not getattr(manager._local,
+                                            "binding_checked", False):
+                        failure = manager.check_mutation_binding(
+                            self, path, body if isinstance(body, dict) else {})
+                        if failure is not None:
+                            self._json(*failure)
+                            return
+                super()._call(route, query, body)
 
             def _json(self, code, obj):
                 # Attach the HttpOnly pairing cookie (W046) when a pairing just

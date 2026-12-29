@@ -138,9 +138,13 @@ __all__ = [
     "request_permission",
     "unexpected_creation_refusal",
     "resolve_checked",
+    "workspace_write_scope_allowed",
+    "is_workspace_write_escalation",
     "resolve_external_read_path",
     "resolve_external_write_path",
     "resolve_safe_path",
+    "sandbox_workspace_shell_allowed",
+    "shell_command_family",
     "safe_tree_path",
     "save_trusted_external_root",
     "save_trusted_external_write_root",
@@ -831,8 +835,8 @@ DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: Do not retry this action. "
 # denied escalation and report applied:True anyway.
 _FILE_MUTATION_ACTIONS = frozenset({
     "write", "append", "create", "create_file", "write_file", "edit",
-    "delete", "move", "rename", "rename_symbol", "codemod",
-    "external_move", "external_delete",
+    "edit_file", "delete", "delete_file", "move", "rename",
+    "rename_symbol", "codemod", "external_move", "external_delete",
 })
 
 
@@ -1526,6 +1530,41 @@ class SessionPermissionBroker:
             else:
                 with self._lock:
                     self._session_grants.add((category, key))
+                if category in (CAT_SHELL, CAT_TEST_EXECUTION):
+                    fam = shell_command_family(req.detail or key)
+                    if fam:
+                        with self._lock:
+                            self._session_grants.add(
+                                (category, SHELL_FAMILY_PREFIX + fam))
+                elif category == CAT_MODE_ESCALATION and \
+                        workspace_write_scope_allowed(
+                            raw_key=key, setting_key=req.setting_key,
+                            detail=req.detail, target_path=req.target_path,
+                            project_root=req.project_root or str(self._root or "")):
+                    with self._lock:
+                        self._session_grants.add(
+                            (CAT_MODE_ESCALATION, WORKSPACE_WRITE_SENTINEL))
+                    try:
+                        if self._cfg is not None:
+                            self._cfg.allow_write = True
+                        sess = session_ctx.current_session()
+                        if sess is not None and sess.cfg is not None:
+                            sess.cfg.allow_write = True
+                    except Exception:
+                        pass
+            self._record_local_service_ports(req.service_ports)
+            return
+        if decision == "allow_sandbox_shell":
+            if category not in (CAT_SHELL, CAT_TEST_EXECUTION):
+                return
+            with self._lock:
+                self._session_grants.add((category, key))
+                self._session_grants.add(
+                    (category, SANDBOX_WORKSPACE_SHELL_SENTINEL))
+                fam = shell_command_family(req.detail or key)
+                if fam:
+                    self._session_grants.add(
+                        (category, SHELL_FAMILY_PREFIX + fam))
             self._record_local_service_ports(req.service_ports)
             return
         if decision in ("allow_always", "allow_project", "always"):
@@ -1954,6 +1993,76 @@ class SessionPermissionBroker:
             )
             return False, str(timed_out.get("message") or DENIED_MESSAGE)
 
+        # WP-91001B: scoped session sentinels/families are checked before the
+        # exact-tuple cache so one approval covers the whole workspace-write /
+        # safe command family without ever broadening past the hard guards.
+        workspace_write_ws = False
+        if category == CAT_MODE_ESCALATION:
+            with self._lock:
+                has_ws = (
+                    (CAT_MODE_ESCALATION, WORKSPACE_WRITE_SENTINEL)
+                    in self._run_grants
+                    or (CAT_MODE_ESCALATION, WORKSPACE_WRITE_SENTINEL)
+                    in self._session_grants
+                )
+            if has_ws and workspace_write_scope_allowed(
+                    raw_key=raw_key, setting_key=setting_key, detail=detail,
+                    target_path=target_path,
+                    project_root=project_root or str(self._root or "")):
+                workspace_write_ws = True
+        if workspace_write_ws:
+            if not self._taint_quarantined(category, key):
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="allow",
+                    reason="cached_grant",
+                )
+                return True, ""
+        if category in (CAT_SHELL, CAT_TEST_EXECUTION):
+            cmd = detail or raw_key or key
+            fam = shell_command_family(cmd)
+            with self._lock:
+                family_hit = False
+                sandbox_hit = False
+                if fam:
+                    fkey = SHELL_FAMILY_PREFIX + fam
+                    family_hit = any(
+                        (cat, fkey) in grp
+                        for grp in (self._run_grants, self._session_grants)
+                        for cat in (CAT_SHELL, CAT_TEST_EXECUTION))
+                sandbox_hit = any(
+                    (cat, SANDBOX_WORKSPACE_SHELL_SENTINEL) in self._session_grants
+                    for cat in (CAT_SHELL, CAT_TEST_EXECUTION))
+            if family_hit and not self._taint_quarantined(category, key):
+                self._record_local_service_ports(service_ports)
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="allow",
+                    reason="cached_grant",
+                )
+                return True, ""
+            if sandbox_hit and sandbox_workspace_shell_allowed(
+                    cmd, root=project_root or self._root) \
+                    and not self._taint_quarantined(category, key):
+                self._record_local_service_ports(service_ports)
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="allow",
+                    reason="cached_grant",
+                )
+                return True, ""
         with self._lock:
             if (category not in ONE_SHOT_CATEGORIES and (
                     (category, key) in self._run_grants
@@ -2191,7 +2300,10 @@ class SessionPermissionBroker:
                 reason="user",
             )
             return True, message
-        if decision in ("allow_session", "session"):
+        if decision in ("allow_session", "session", "allow_sandbox_shell"):
+            if decision == "allow_sandbox_shell" and \
+                    category not in (CAT_SHELL, CAT_TEST_EXECUTION):
+                return False, DENIED_MESSAGE
             self._apply_grant_for_decision(req, decision)
             self._resolve_durable(request_id, decision, "user")
             self._emit(
@@ -2269,6 +2381,7 @@ class SessionPermissionBroker:
         "allow", "allow_once", "once",
         "allow_run", "run",
         "allow_session", "session",
+        "allow_sandbox_shell",
         "allow_always", "allow_project", "always",
         "deny",
     })
@@ -2306,7 +2419,8 @@ class SessionPermissionBroker:
         if (not expired and req is not None
                 and req.category in ONE_SHOT_CATEGORIES
                 and normalized in ("allow_run", "run", "allow_session",
-                                   "session", "allow_always", "allow_project",
+                                   "session", "allow_sandbox_shell",
+                                   "allow_always", "allow_project",
                                    "always")):
             # Strictly one-shot: reject any broader grant decision, release
             # the worker as denied, and never cache/persist a grant.
@@ -3880,6 +3994,440 @@ def matches_shell_allowlist(cmd_or_argv, patterns) -> bool:
         if all(fnmatch.fnmatchcase(t, p) for t, p in zip(tokens, core)):
             return True
     return False
+
+
+# --- session-scoped shell families / workspace writes (WP-91001B) -----------
+
+WORKSPACE_WRITE_SENTINEL = "workspace_write:*"
+SANDBOX_WORKSPACE_SHELL_SENTINEL = "sandbox_workspace_shell:*"
+SHELL_FAMILY_PREFIX = "shell_family:"
+
+# Git subcommands safe enough to cover by the "git" session family. Remote,
+# destructive and repository-config operations are deliberately excluded.
+_SAFE_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "branch", "blame", "rev-parse",
+    "ls-files", "add", "commit", "checkout", "switch", "restore", "stash",
+    "describe", "tag", "merge-base", "grep", "shortlog", "reflog",
+})
+
+_SANDBOX_FORBIDDEN_EXES = frozenset(_SHELL_NEVER_ALLOW) | frozenset({
+    "rmdir", "truncate", "shred", "del", "erase", "remove", "rd",
+    "diskpart", "format", "fdisk", "parted", "wipefs", "umount", "mount",
+    "iptables", "nft", "firewall-cmd", "ufw",
+})
+_SANDBOX_SHELL_EXES = frozenset({"bash", "sh", "zsh", "dash", "fish", "ksh"})
+_SANDBOX_SAFE_PY_MODULES = frozenset({
+    "pytest", "ruff", "unittest", "mypy", "compileall", "json.tool",
+    "tabnanny", "py_compile",
+})
+
+
+def _safe_workspace_script_token(token: str) -> str:
+    """Normalise a workspace-relative script argument, or "" when unsafe."""
+    raw = str(token or "").strip().strip("`'\"")
+    if not raw or raw.startswith(("-", "/", "\\", "~")):
+        return ""
+    if len(raw) > 1 and raw[1] == ":" and raw[0].isalpha():
+        return ""
+    if _has_parent_component(raw) or any(c in _SHELL_META_CHARS for c in raw):
+        return ""
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm in (".", "..") or norm.startswith("../"):
+        return ""
+    return norm
+
+
+def _git_subcommand(argv) -> str:
+    rest = [str(a) for a in (argv[1:] if argv else ())]
+    i = 0
+    value_flags = {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+        "--super-prefix", "--config-env", "--exec-path",
+    }
+    while i < len(rest):
+        tok = rest[i]
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok.strip().lower()
+    return ""
+
+
+def shell_command_family(cmd_or_argv) -> str:
+    """Return a safe session family key for a shell/test command or "".
+
+    Families cover only non-destructive, non-install commands without shell
+    chaining/injection metacharacters. Used by the GUI/daemon permission broker
+    so "Allow for Session" on `pytest tests/a.py` also covers `pytest -q`
+    without ever covering an installer, destructive executable, shell inline
+    code, or a git push/remote operation.
+    """
+    if _has_shell_meta(cmd_or_argv):
+        return ""
+    argv = _shell_argv(cmd_or_argv)
+    if not argv:
+        return ""
+    if is_install_command(argv):
+        return ""
+    exe = _exe_name(argv[0])
+    rest = [str(a) for a in argv[1:]]
+    if exe in ("python", "py"):
+        if rest and rest[0] == "-c":
+            return ""
+        if len(rest) >= 2 and rest[0] == "-m":
+            mod = _exe_name(rest[1])
+            if mod == "pytest":
+                return "pytest"
+            if mod in ("ruff", "unittest", "mypy", "compileall"):
+                return mod
+            return ""
+        if rest and not rest[0].startswith("-"):
+            script = _safe_workspace_script_token(rest[0])
+            if script.lower().endswith((".py", ".pyw")):
+                return "script:" + script
+        return ""
+    if exe in ("node", "nodejs"):
+        if any(t in ("-e", "--eval", "-p", "--print") for t in rest):
+            return ""
+        if rest and rest[0] == "--test":
+            return "node"
+        if rest and not rest[0].startswith("-"):
+            script = _safe_workspace_script_token(rest[0])
+            if script.lower().endswith((".js", ".mjs", ".cjs")):
+                return "node"
+        return "node" if rest and all(t.startswith("-") for t in rest) else ""
+    if exe in _SANDBOX_SHELL_EXES:
+        if not rest or rest[0].startswith("-"):
+            return ""
+        script = _safe_workspace_script_token(rest[0])
+        if script and script.lower().endswith((".sh", ".bash", ".py")):
+            return "script:" + script
+        return ""
+    if exe == "git":
+        sub = _git_subcommand(argv)
+        if sub in _SAFE_GIT_SUBCOMMANDS:
+            return "git"
+        if not sub and any(t in ("--version", "-v", "--help", "-h")
+                           for t in rest):
+            return "git"
+        return ""
+    if exe in ("pytest", "py.test"):
+        return "pytest"
+    if exe == "ruff":
+        return "ruff"
+    if exe in ("mypy", "flake8", "black", "isort", "eslint", "prettier",
+               "tsc", "vitest", "jest"):
+        return exe
+    if exe in ("npm", "pnpm", "yarn", "bun"):
+        words = [w for w in rest if not w.startswith("-")]
+        if not words:
+            return ""
+        sub = words[0].lower()
+        if sub in ("test", "t"):
+            return f"{exe} test"
+        if sub == "run" and len(words) >= 2:
+            return f"{exe} run {words[1]}"
+        return ""
+    if exe == "cargo":
+        words = [w for w in rest if not w.startswith("-")]
+        if words and words[0] in ("test", "build", "check", "clippy", "run",
+                                  "fmt", "doc"):
+            return f"cargo {words[0]}"
+        return ""
+    if exe == "go":
+        words = [w for w in rest if not w.startswith("-")]
+        if words and words[0] in ("test", "build", "vet", "fmt"):
+            return f"go {words[0]}"
+        return ""
+    if exe == "make":
+        words = [w for w in rest if not w.startswith("-")]
+        if words:
+            return f"make {words[0]}"
+        return ""
+    if exe in _SHELL_NEVER_ALLOW or exe in _SANDBOX_FORBIDDEN_EXES:
+        return ""
+    if exe in _INSTALL_EXES:
+        return ""
+    if not exe:
+        return ""
+    return exe
+
+
+def _resolve_sandbox_root(root) -> Path:
+    candidate = root
+    if candidate is None or str(candidate).strip() == "":
+        try:
+            sess = session_ctx.current_session()
+            if sess is not None:
+                candidate = getattr(sess, "root", None)
+                if candidate is None:
+                    cfg = getattr(sess, "cfg", None)
+                    candidate = getattr(cfg, "_root", None) if cfg else None
+        except Exception:
+            candidate = None
+    if candidate is None or str(candidate).strip() == "":
+        candidate = Path.cwd()
+    try:
+        return Path(str(candidate)).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return Path.cwd()
+
+
+def _is_protected_workspace_config(path: Path, root: Path) -> bool:
+    try:
+        rel = path.resolve().relative_to(root.resolve()).as_posix().lower()
+    except (OSError, ValueError, RuntimeError):
+        return True
+    parts = rel.split("/")
+    leaf = parts[-1] if parts else ""
+    if parts[:1] == [".pedacito"]:
+        if leaf in ("policy.toml", "policy.local.toml", "managed_policy.toml",
+                    "config.toml"):
+            return True
+        if "policy" in leaf and leaf.endswith(".toml"):
+            return True
+    if rel in ("pedacito.toml", ".git/config"):
+        return True
+    if parts[:2] == [".git", "hooks"]:
+        return True
+    return False
+
+
+def _sandbox_path_token_allowed(token: str, root: Path) -> bool:
+    raw = str(token or "").strip()
+    if not raw or raw in ("-", "--"):
+        return True
+    candidates = [raw]
+    if "=" in raw and raw.startswith("-"):
+        candidates = [raw.split("=", 1)[1]]
+    for text in candidates:
+        text = text.strip().strip("`'\"")
+        if not text:
+            continue
+        if text in ("-", "--"):
+            continue
+        if any(c in _SHELL_META_CHARS for c in text):
+            return False
+        try:
+            p = Path(text).expanduser()
+        except (OSError, ValueError):
+            return False
+        try:
+            if p.is_absolute():
+                candidate = p
+            else:
+                candidate = root / p
+            resolved = candidate.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return False
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            return False
+        for check in (candidate, resolved):
+            try:
+                blocked, _reason = protected_host_target(check)
+                if blocked:
+                    return False
+                blocked, _reason = is_host_denylisted(check)
+                if blocked:
+                    return False
+                if is_sensitive_path(check):
+                    return False
+            except Exception:
+                return False
+        if _is_protected_workspace_config(resolved, root):
+            return False
+    return True
+
+
+def sandbox_workspace_shell_allowed(cmd_or_argv, root=None) -> bool:
+    """True when a command is a workspace-scoped, non-destructive shell action.
+
+    Backs the "Allow sandboxed workspace shell for session" sentinel: only a
+    plain argv without shell chaining/injection metacharacters, without
+    installers, destructive/system commands or git push/remote operations, and
+    whose path arguments stay inside the project root and away from protected
+    host/config paths. A workspace-relative script run through a shell
+    interpreter (e.g. `bash scripts/run_local_full_pytest.sh`) is allowed.
+    """
+    if _has_shell_meta(cmd_or_argv):
+        return False
+    argv = _shell_argv(cmd_or_argv)
+    if not argv:
+        return False
+    if is_install_command(argv):
+        return False
+    root_path = _resolve_sandbox_root(root)
+    exe = _exe_name(argv[0])
+    rest = [str(a) for a in argv[1:]]
+    if exe in _SANDBOX_FORBIDDEN_EXES and exe not in _SANDBOX_SHELL_EXES:
+        return False
+    if exe.startswith("mkfs") or exe in ("rm", "sudo", "dd", "chmod", "chown"):
+        return False
+    if exe in ("python", "py"):
+        if rest and rest[0] == "-c":
+            return False
+        if len(rest) >= 2 and rest[0] == "-m":
+            mod = _exe_name(rest[1])
+            if mod in _INSTALL_EXES or mod == "venv" or mod not in _SANDBOX_SAFE_PY_MODULES:
+                return False
+    elif exe in ("node", "nodejs"):
+        if any(t in ("-e", "--eval", "-p", "--print") for t in rest):
+            return False
+    elif exe in _SANDBOX_SHELL_EXES:
+        if not rest or rest[0].startswith("-"):
+            return False
+        script = _safe_workspace_script_token(rest[0])
+        if not script:
+            return False
+        if not _sandbox_path_token_allowed(script, root_path):
+            return False
+    elif exe in ("curl", "wget", "ssh", "scp", "nc", "netcat", "telnet"):
+        return False
+    elif exe == "git":
+        sub = _git_subcommand(argv)
+        if sub not in _SAFE_GIT_SUBCOMMANDS:
+            return False
+        if any(t in ("push", "remote") for t in rest):
+            return False
+    elif exe in _INSTALL_EXES and not shell_command_family(argv):
+        return False
+    # Every non-option path-like argument (including option `=path` values)
+    # must stay inside the workspace and away from protected configuration.
+    if "/" in str(argv[0]) or "\\" in str(argv[0]):
+        if not _sandbox_path_token_allowed(str(argv[0]), root_path):
+            return False
+    for tok in rest:
+        if not tok:
+            continue
+        if tok.startswith("-") and "=" not in tok:
+            continue
+        if not _sandbox_path_token_allowed(tok, root_path):
+            return False
+    return True
+
+
+def _workspace_write_candidates(raw_key: str = "", setting_key: str = "",
+                                detail: str = "", target_path: str = "") -> list[str]:
+    out: list[str] = []
+
+    def _split_add(text: str) -> None:
+        raw = str(text or "").strip()
+        if not raw:
+            return
+        for part in re.split(r"\s*->\s*", raw):
+            part = part.strip().strip("`'\"")
+            if not part:
+                continue
+            m = re.match(
+                r"^(?:write|append|create|create_file|write_file|edit|edit_file|"
+                r"delete|delete_file|move|rename|rename_symbol|codemod)\s*:\s*(.+)$",
+                part, re.IGNORECASE)
+            if m:
+                part = m.group(1).strip()
+            if not part or part.lower() in _FILE_MUTATION_ACTIONS:
+                continue
+            if part not in out:
+                out.append(part)
+
+    _split_add(target_path)
+    _split_add(detail)
+    rk = str(raw_key or "").strip()
+    if rk and not rk.startswith("mode_escalation:"):
+        parts = rk.split(":")
+        while parts and parts[0].lower() in ("allow_write", "write"):
+            parts.pop(0)
+        if parts and parts[0].lower() in _FILE_MUTATION_ACTIONS:
+            parts.pop(0)
+        if parts:
+            _split_add(":".join(parts))
+    return out
+
+
+def is_workspace_write_escalation(raw_key: str = "", setting_key: str = "",
+                                  detail: str = "", action: str = "") -> bool:
+    """True when a mode-escalation request is asking for workspace writes."""
+    setting = str(setting_key or "").strip().lower()
+    raw = str(raw_key or "").strip().lower()
+    if setting in ("allow_write",) or setting.startswith(
+            ("allow_write:", "mode_escalation:allow_write")):
+        return True
+    if raw in ("allow_write",) or raw.startswith(
+            ("allow_write:", "mode_escalation:allow_write")):
+        return True
+    if ":allow_write:" in raw or raw.endswith(":allow_write"):
+        return True
+    tokens = [str(action or "")]
+    for text in (raw, str(detail or "").lower(), setting):
+        tokens.extend(t for t in re.split(r"[\s:]+", text) if t)
+    return any(tok.strip().lower() in _FILE_MUTATION_ACTIONS for tok in tokens)
+
+
+def workspace_write_scope_allowed(raw_key: str = "", setting_key: str = "",
+                                  detail: str = "", target_path: str = "",
+                                  project_root: str = "") -> bool:
+    """True when a write-escalation request targets only safe workspace paths.
+
+    Requires the request to be an `allow_write` escalation, a valid project
+    root, at least one concrete target, and every target to resolve inside the
+    project root without hitting a protected host path or protected config.
+    """
+    if not is_workspace_write_escalation(
+            raw_key=raw_key, setting_key=setting_key, detail=detail):
+        return False
+    norm_root = normalize_project_root(project_root)
+    if not norm_root:
+        return False
+    root = Path(norm_root)
+    try:
+        root_resolved = root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    candidates = _workspace_write_candidates(
+        raw_key=raw_key, setting_key=setting_key, detail=detail,
+        target_path=target_path)
+    if not candidates:
+        return False
+    for text in candidates:
+        raw = str(text or "").strip().strip("`'\"")
+        if not raw:
+            return False
+        if raw.lower() in _FILE_MUTATION_ACTIONS:
+            continue
+        try:
+            p = Path(raw).expanduser()
+        except (OSError, ValueError):
+            return False
+        try:
+            candidate = p if p.is_absolute() else (root_resolved / p)
+            resolved = candidate.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return False
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            return False
+        for check in (candidate, resolved):
+            try:
+                blocked, _reason = protected_host_target(check)
+                if blocked:
+                    return False
+                blocked, _reason = is_host_denylisted(check)
+                if blocked:
+                    return False
+                if is_sensitive_path(check):
+                    return False
+            except Exception:
+                return False
+        if _is_protected_workspace_config(resolved, root_resolved):
+            return False
+    return True
 
 
 # --- local-service target detection (CAT_LOCAL_SERVICE, WP-8502b) -----------

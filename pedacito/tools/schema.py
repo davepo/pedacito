@@ -530,6 +530,16 @@ def _prune_optional_actions(cfg, actions: list[str], *,
             # the one tool that turns a guess about a failure into evidence.
             kept.append(action)
             continue
+        if action == "task" and (
+                bool(getattr(cfg, "allow_subagents", False))
+                or getattr(cfg, "_delegation_plan", None) is not None) \
+                and security.permission_broker_active():
+            # WP-91001B: in a live GUI/Desktop broker run an explicit
+            # allow_subagents delegation grant must stay visible across
+            # stale-usage pruning. Bare headless/two-phase configs keep the
+            # historical pruning behavior (test_dynamic_tool_pruning_*).
+            kept.append(action)
+            continue
         if action == "run" and getattr(cfg, "allow_shell", False) and (
                 getattr(cfg, "_auto_step", 0)
                 or _RUN_VERIFY_RE.search(prompt)):
@@ -987,7 +997,7 @@ def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
     """The lean profile's 4-tool core: `read` and `done` always present,
     `write` gated by allow_write, `run` gated by allow_shell. The schema and
     the inspector read this same table, so neither can offer a tool the lean
-    core excludes."""
+    core excludes. `task` joins the core when delegation is enabled."""
     allow_write = bool(getattr(cfg, "allow_write", False))
     allow_shell = bool(getattr(cfg, "allow_shell", False))
     rows: list[tuple[str, str | None]] = []
@@ -998,6 +1008,10 @@ def _lean_offer_rows(cfg, core) -> list[tuple[str, str | None]]:
             rows.append((action, "config_disabled"))
         else:
             rows.append((action, None))
+    if "task" not in core and (
+            bool(getattr(cfg, "allow_subagents", False))
+            or getattr(cfg, "_delegation_plan", None) is not None):
+        rows.append(("task", None))
     return rows
 
 
@@ -1282,13 +1296,13 @@ def _extended_task_enabled(cfg) -> bool:
     """
     if cfg is None:
         return False
-    from ..prompts import is_lean_profile
-    if is_lean_profile(cfg):
-        return False
     if getattr(cfg, "_delegation_plan", None) is not None:
         return True
     if bool(getattr(cfg, "allow_subagents", False)):
         return True
+    from ..prompts import is_lean_profile
+    if is_lean_profile(cfg):
+        return False
     from ..prompts import pack_for
     pack = pack_for(cfg)
     tiny, compact_tier = _tier_gate(cfg, pack)

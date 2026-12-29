@@ -1823,7 +1823,39 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 else:
                     err = detail
                 job.terminal_status = "failed"
+                budget_stop = _budget_abort_stop_reason(
+                    err, getattr(job, "stop_reason", ""),
+                    getattr(job, "last_task_stop_reason", ""),
+                    getattr(job, "last_task_error", ""))
+                is_budget_abort = isinstance(e, BudgetExceeded) or bool(
+                    budget_stop)
                 if _owns_state(target_state, job):
+                    if is_budget_abort:
+                        stop = budget_stop or "budget_stop"
+                        if not job.stop_reason or job.stop_reason == "failed":
+                            job.stop_reason = stop
+                        try:
+                            feed_obj = getattr(job, "_feed", None)
+                            client_obj = getattr(job, "client", None)
+                            stats_obj = (_usage_stats(client_obj)
+                                         if client_obj is not None else {})
+                            metered = bool(
+                                int(stats_obj.get("tokens_in") or 0)
+                                or int(stats_obj.get("tokens_out") or 0)
+                                or float(stats_obj.get("cost") or 0.0))
+                            if ((feed_obj is not None
+                                 and getattr(feed_obj, "stream_mid", 0))
+                                    or metered
+                                    or getattr(job, "_aborted_assistant_mid", 0)):
+                                _finalize_aborted_assistant(
+                                    target_state, job, text=err,
+                                    stop_reason=stop, feed=feed_obj,
+                                    stats=stats_obj,
+                                    extra={"error": err[:600]})
+                        except Exception as exc:
+                            logger.debug(
+                                "Could not finalize aborted assistant turn: %s",
+                                exc)
                     target_state.add_message(
                         "error", err,
                         **_predispatch_error_fields(e, err),
@@ -2597,6 +2629,109 @@ def _job_inline_meta(job: Job | None) -> dict:
     return out
 
 
+def _budget_abort_stop_reason(*texts) -> str:
+    """Canonical stop_reason for an aborted/budget-stopped run."""
+    parts = [str(t) for t in texts
+             if t is not None and str(t).strip()]
+    if not parts:
+        return ""
+    low = " ".join(parts).lower()
+    if "max_total_model_calls" in low:
+        return "max_total_model_calls"
+    if "max_task_completion_tokens" in low or "output tokens >=" in low:
+        return "max_task_completion_tokens"
+    if "max_task_seconds" in low or "wall clock >=" in low:
+        return "max_task_seconds"
+    if "budget_stop" in low or "max_minutes" in low \
+            or "run_deadline" in low:
+        return "budget_stop"
+    if _is_budget_refusal_text(low) or "budget_exhausted" in low:
+        return "budget_stop"
+    return ""
+
+
+def _finalize_aborted_assistant(target_state, job, *, text: str = "",
+                               stop_reason: str = "", feed=None,
+                               stats: dict | None = None,
+                               extra: dict | None = None) -> int:
+    """Persist/finalize the partial assistant turn of a budget-aborted run.
+
+    Reuses an open streamed assistant row when present (upgrading it to role
+    `assistant` with real stats/stop_reason) instead of leaving an unmirrored
+    stream row or creating a duplicate. Falls back to adding one assistant
+    message when no stream is open. Idempotent per job.
+    """
+    state = target_state or getattr(job, "_state", None) or STATE
+    if state is None:
+        return 0
+    existing_mid = int(getattr(job, "_aborted_assistant_mid", 0) or 0) \
+        if job is not None else 0
+    if existing_mid:
+        try:
+            patch = {"stop_reason": str(stop_reason or "").strip()}
+            if isinstance(stats, dict) and stats:
+                patch["stats"] = stats
+            state.set_message(existing_mid, **patch)
+        except Exception:
+            pass
+        return existing_mid
+    client = getattr(job, "client", None) if job is not None else None
+    if stats is None:
+        stats = _usage_stats(client) if client is not None else {}
+    if not isinstance(stats, dict):
+        stats = {}
+    feed = feed if feed is not None else (
+        getattr(job, "_feed", None) if job is not None else None)
+    fields = dict(extra or {})
+    fields.setdefault("kind", "result")
+    fields.setdefault("level", "warn")
+    if stop_reason:
+        fields["stop_reason"] = str(stop_reason)
+    fields["stats"] = stats
+    if job is not None:
+        for key, value in _job_inline_meta(job).items():
+            fields.setdefault(key, value)
+    mid = 0
+    if feed is not None and getattr(feed, "stream_mid", 0):
+        try:
+            feed_mid = feed.end_stream()
+        except Exception:
+            feed_mid = int(getattr(feed, "stream_mid", 0) or 0)
+        if feed_mid:
+            try:
+                streamed = state.message_text(feed_mid)
+            except Exception:
+                streamed = ""
+            final_text = str(streamed or "").strip() or str(text or "").strip()
+            if final_text:
+                fields["text"] = final_text
+            try:
+                state.set_message(feed_mid, role="assistant", **fields)
+                mid = feed_mid
+            except Exception:
+                mid = 0
+    if not mid:
+        final_text = str(text or "").strip()
+        if not final_text and client is not None:
+            try:
+                final_text = str(getattr(client, "partial_text", "") or "").strip()
+            except Exception:
+                final_text = ""
+        if not final_text:
+            final_text = "Run stopped before completion."
+        try:
+            msg = state.add_message("assistant", final_text, **fields)
+            mid = int((msg or {}).get("id") or 0)
+        except Exception:
+            mid = 0
+    if job is not None and mid:
+        try:
+            job._aborted_assistant_mid = mid
+        except Exception:
+            pass
+    return mid
+
+
 _TOOL_PROTOCOL_ACTIONS = frozenset({
     "read", "write", "edit", "edit_file", "write_file", "delete", "delete_file",
     "move", "rename", "run", "shell", "command", "bash", "grep", "glob", "find",
@@ -2998,6 +3133,14 @@ class _Feed:
                           f"({f.get('stop_reason', '')}, "
                           f"{f.get('turns', 0)} turns, "
                           f"{f.get('tool_calls', 0)} tool calls)")
+        elif kind == "budget_stop":
+            reason = str(f.get("reason_code") or f.get("reason") or "").strip()
+            if self.job is not None and not self.job.stop_reason:
+                try:
+                    self.job.stop_reason = reason or "budget_stop"
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            self.activity("budget stop: " + (reason or "budget_stop"))
         elif kind == "recovery":
             self.activity(f"recovery: {f.get('signal', '')}")
         elif kind == "steer":
@@ -3164,6 +3307,10 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
             sess.client = client
     job.client = client
     feed = _Feed(client, job)
+    try:
+        job._feed = feed
+    except (AttributeError, TypeError, ValueError):
+        pass
     saved_cb, saved_echo = client.stream_callback, client.echo_stream
     saved_cancel = getattr(client, "cancel_event", _MISSING)
     saved_client_cfg = getattr(client, "cfg", _MISSING)
@@ -5367,6 +5514,26 @@ def _apply_security_choices(cfg, opts: dict) -> None:
     except (AttributeError, TypeError, ValueError) as exc:
         logger.debug("Could not set GUI secret-redaction options: %s", exc)
         pass
+    _apply_run_capability_opts(cfg, opts)
+
+
+def _apply_run_capability_opts(cfg, opts: dict) -> None:
+    """Apply explicit run-only capability toggles (e.g. allow_subagents).
+
+    The per-job config is already cloned by `_project`/`session`, so this only
+    affects the current run/tab and never mutates STATE.cfg or sibling tabs.
+    `safe_mode` still wins for subagent delegation.
+    """
+    if cfg is None or not isinstance(opts, dict):
+        return
+    if "allow_subagents" in opts:
+        value = bool(opts.get("allow_subagents"))
+        if value and bool(getattr(cfg, "safe_mode", False)):
+            value = False
+        try:
+            cfg.allow_subagents = value
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not apply allow_subagents option: %s", exc)
 
 
 def _extract_pin_list(values) -> list[str]:
@@ -5620,6 +5787,10 @@ def _security_post_run(root, cfg, files=None) -> None:
 def run_task(job: Job, opts: dict) -> None:
     """`ask`: gather, edit, and review or write. `write` is "review" (sign off
     in the page) or "apply" (write now, backups first)."""
+    try:
+        job._run_opts = dict(opts or {})
+    except Exception:
+        pass
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
@@ -5753,8 +5924,30 @@ def run_task(job: Job, opts: dict) -> None:
                         tr, reviewing=reviewing),
                     reviewing=reviewing)
                 return
+            tr_stop = _budget_abort_stop_reason(
+                getattr(tr, "budget_reason", ""),
+                getattr(job, "last_task_stop_reason", ""),
+                getattr(tr, "terminal_error", ""),
+                getattr(job, "stop_reason", ""))
+            is_budget_abort = bool(getattr(tr, "budget_hit", False)
+                                   or tr_stop)
             detail = budget.check_refusal(tr)
             if detail:
+                stop = tr_stop or _budget_abort_stop_reason(
+                    detail, getattr(job, "last_task_error", "")) \
+                    or "budget_stop"
+                job.terminal_status = job.terminal_status or "failed"
+                job.stop_reason = job.stop_reason or stop
+                _post_task_result(
+                    tr, client, reviewing, opts, job=job,
+                    stop_reason=stop, feed=feed, aborted=True)
+                if not getattr(job, "_aborted_assistant_mid", 0):
+                    _finalize_aborted_assistant(
+                        STATE, job, text=str(getattr(tr, "reply", "") or detail),
+                        stop_reason=stop, feed=feed,
+                        stats=getattr(tr, "stats", None) or _usage_stats(client),
+                        extra={"kind": "result", "level": "warn",
+                               **_route_fields(opts)})
                 raise BudgetExceeded(detail)
             _swap_index(tr.idx)
             if apply:
@@ -5762,8 +5955,26 @@ def run_task(job: Job, opts: dict) -> None:
                 # (tool writes, generated files) so the tree and symbol
                 # count are current the moment the job ends.
                 _refresh_index(p)
-            feed.end_stream()
-            _post_task_result(tr, client, reviewing, opts, job=job)
+            if is_budget_abort:
+                stop = tr_stop or _budget_abort_stop_reason(
+                    job.stop_reason, getattr(job, "last_task_error", "")) \
+                    or "budget_stop"
+                job.stop_reason = job.stop_reason or stop
+                if not job.terminal_status:
+                    job.terminal_status = "failed"
+                _post_task_result(
+                    tr, client, reviewing, opts, job=job,
+                    stop_reason=stop, feed=feed, aborted=True)
+                if not getattr(job, "_aborted_assistant_mid", 0):
+                    _finalize_aborted_assistant(
+                        STATE, job, text=str(getattr(tr, "reply", "") or stop),
+                        stop_reason=stop, feed=feed,
+                        stats=getattr(tr, "stats", None) or _usage_stats(client),
+                        extra={"kind": "result", "level": "warn",
+                               **_route_fields(opts)})
+            else:
+                feed.end_stream()
+                _post_task_result(tr, client, reviewing, opts, job=job)
     finally:
         active_lease = getattr(sess, "model_lease", None) if sess is not None else lease
         if sess is not None:
@@ -6369,7 +6580,8 @@ def _predispatch_result_error(tr) -> str:
 
 
 def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
-                      *, job: Job | None = None) -> None:
+                      *, job: Job | None = None, stop_reason: str = "",
+                      feed=None, aborted: bool = False) -> None:
     results = [{"file": r.file, "ok": r.ok, "message": r.message}
                for r in tr.results
                if r.ok or "renamed" not in (r.message or "")]
@@ -6401,10 +6613,19 @@ def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
     if not prose:
         # A reply made only of edit blocks still needs a visible result card.
         prose = head or "The task finished. See the diff and activity panes."
-    STATE.add_message("assistant", prose, kind="result", level=level,
-                      head=head, results=results, stats=tr.stats or
-                      _usage_stats(client), **_job_inline_meta(job),
-                      **_route_fields(opts or {}))
+    stats = tr.stats or _usage_stats(client)
+    extra = dict(kind="result", level=level, head=head, results=results,
+                 **_job_inline_meta(job), **_route_fields(opts or {}))
+    if stop_reason:
+        extra["stop_reason"] = str(stop_reason)
+    if aborted:
+        extra["aborted"] = True
+        mid = _finalize_aborted_assistant(
+            STATE, job, text=prose, stop_reason=stop_reason, feed=feed,
+            stats=stats, extra=extra)
+        if mid:
+            return
+    STATE.add_message("assistant", prose, **extra)
 
 
 SCRATCH_SYSTEM = """\
@@ -6621,6 +6842,10 @@ def run_auto(job: Job, opts: dict) -> None:
     and `allow_shell` (run/diagnose) for the run, even when the global config
     leaves those opt-ins off. The original values are restored afterwards;
     Plan-only keeps the user's real settings."""
+    try:
+        job._run_opts = dict(opts or {})
+    except Exception:
+        pass
     _ensure_index(job)
     p = _project()
     images = _extract_images(opts)
@@ -6758,6 +6983,17 @@ def run_auto(job: Job, opts: dict) -> None:
             code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
             detail = budget.check_refusal()
             if detail:
+                stop = _budget_abort_stop_reason(
+                    detail, getattr(job, "stop_reason", ""),
+                    getattr(job, "last_task_stop_reason", ""),
+                    getattr(job, "last_task_error", "")) or "budget_stop"
+                job.terminal_status = job.terminal_status or "failed"
+                job.stop_reason = job.stop_reason or stop
+                _finalize_aborted_assistant(
+                    STATE, job, text=detail, stop_reason=stop, feed=feed,
+                    stats=_usage_stats(client),
+                    extra={"kind": "result", "level": "warn", "auto": True,
+                           **_route_fields(opts)})
                 raise BudgetExceeded(detail)
             feed.end_stream()
     finally:
@@ -6800,8 +7036,19 @@ def run_auto(job: Job, opts: dict) -> None:
     # as success. Record the canonical verdict before the worker settles, even
     # when the worker has lost its slot (the verdict belongs to the job, not
     # the shared STATE).
+    auto_stop_reason = ""
     if code != 0:
         job.terminal_status = "failed"
+        auto_stop_reason = _budget_abort_stop_reason(
+            getattr(job, "stop_reason", ""),
+            getattr(job, "last_task_stop_reason", ""),
+            getattr(job, "last_task_error", ""))
+        if auto_stop_reason:
+            job.stop_reason = auto_stop_reason
+        elif not job.stop_reason:
+            job.stop_reason = (
+                str(getattr(job, "last_task_stop_reason", "") or "")
+                or "failed")
     elif apply and done and total and done < total:
         job.terminal_status = "partial"
     # WP-9103 3A-B2: a force-detached worker (job A) must never overwrite a
@@ -6847,12 +7094,15 @@ def run_auto(job: Job, opts: dict) -> None:
                                   **pd.banner_fields(), **_job_inline_meta(job),
                                   **_route_fields(opts))
             else:
-                STATE.add_message(
-                    "assistant", text, kind="result",
+                card = dict(
+                    kind="result",
                     level="ok" if code == 0 else "warn", auto=True,
                     files=changed, changed=changed, git=git_status,
                     stats=_usage_stats(client), **_job_inline_meta(job),
                     **_route_fields(opts))
+                if code != 0 and job.stop_reason:
+                    card["stop_reason"] = str(job.stop_reason)
+                STATE.add_message("assistant", text, **card)
         # E-03: persist a compact turn-failure ledger (exit code + gate blockers)
         # so a follow-up question in the same thread sees exactly why Auto stopped.
         if code != 0:

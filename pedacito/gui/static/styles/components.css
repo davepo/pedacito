@@ -1436,3 +1436,49 @@ body[data-mobile-ui="1"] .conn-banner { display: none !important; }
   .pair-qr { width: min(160px, 34vh); }
   .pair-code { font-size: 26px; }
 }
+
+/* --------------- WP-91001B: preset grants, preconfirm & lock banner ------ */
+/* Host-side per-device preset picker inside the Pair Phone modal. Selects
+   and inputs keep the 44px touch target; the Advanced disclosure collapses
+   the fine-grained capability toggles by default. */
+.pairPresetSelect { flex: 1 1 auto; min-width: 0; min-height: 44px;
+  font-size: 14px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--panel2);
+  color: var(--text); }
+.pairAdvanced { margin: 2px 0 6px; min-width: 0; }
+.pairAdvanced > summary { cursor: pointer; min-height: 44px; display: flex;
+  align-items: center; font-weight: 600; color: var(--muted);
+  list-style-position: inside; }
+.pairAdvanced > summary:hover { color: var(--text); }
+.pairAdvancedBody { padding: 4px 0 2px; min-width: 0; }
+.pair-grant-row { display: flex; gap: 8px; align-items: center;
+  flex-wrap: wrap; margin: 4px 0; }
+.pair-grant-row .muted { flex: 1 1 auto; min-width: 0; }
+.pair-cap-grid { display: flex; flex-wrap: wrap; gap: 4px 12px;
+  margin: 6px 0; min-width: 0; }
+.pair-cap { display: inline-flex; align-items: center; gap: 6px;
+  min-height: 44px; font-size: 13.5px; overflow-wrap: anywhere; }
+.pair-grant-grid { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.pair-grant-field { display: flex; flex-direction: column; gap: 4px;
+  flex: 1 1 160px; min-width: 0; }
+.pair-grant-field input { min-height: 44px; font-size: 14px;
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--panel2); color: var(--text); min-width: 0; }
+.pairGrantBtn { flex: none; }
+.mobile-btn[aria-disabled="true"]:disabled { opacity: 0.5;
+  cursor: default; }
+
+/* Host lock banner: stricter than the ordinary warn banner. */
+.mobile-lock-banner { background: color-mix(in srgb, var(--danger) 16%, transparent);
+  border-bottom: 1px solid var(--danger); color: var(--text); }
+
+/* Pre-confirmation summary panel (permission broker, mobile + desktop). */
+.preconfirm-panel { display: flex; flex-direction: column; gap: 4px;
+  margin: 8px 0; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--panel2); min-width: 0; }
+.preconfirm-row { display: flex; gap: 6px; align-items: baseline;
+  min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.preconfirm-label { flex: none; color: var(--muted); font-weight: 600; }
+.preconfirm-value { min-width: 0; overflow-wrap: anywhere; }
+.preconfirm-row .perm-diff { width: 100%; max-width: 100%;
+  overflow-x: auto; font-size: 11.5px; margin: 2px 0 0; }

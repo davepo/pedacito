@@ -3,7 +3,7 @@
 // Live permission broker modal (web, package install, shell, sensitive file,
 // external read/write diff review, local service, mode escalation).
 
-import { PDC, h, refreshState } from '../app.js';
+import { PDC, S, h, refreshState } from '../app.js';
 
 // ------------------------------------------------ live permission broker ---
 // A gated action (web fetch, pip install, unapproved shell/test command,
@@ -15,6 +15,7 @@ import { PDC, h, refreshState } from '../app.js';
 const PERM_LABELS = {
   web: 'Web Access', package_install: 'Package Install',
   shell: 'Shell Command', sensitive_file: 'Sensitive File Read',
+  test_execution: 'Test Execution',
   external_read: 'External Folder Read',
   external_write: 'External File Write',
   external_move: 'External Move',
@@ -33,6 +34,104 @@ function requestKey(pp) {
   return JSON.stringify([pp.session_id, pp.id, pp.created_at, pp.category]);
 }
 let permDeadlineMs = 0, permDeadlineId = '';
+
+// --- WP-91001B: remote-grant revision binding ------------------------------
+// A pending permission surfaced to a paired device (PDC.remote) is fence-bound
+// to (request id, current revision, device grant, nonce). The binding lives in
+// memory only -- it is never persisted to storage -- and is sent exactly once
+// with the decision. A stale revision answers 409, a replayed/consumed request
+// or revoked grant 403; the GUI surfaces the refusal, refreshes state and
+// NEVER retries silently or queues offline approvals.
+function permissionBindingOf(pp) {
+  if (!pp || typeof pp !== 'object') return null;
+  const revision = pp.revision != null ? pp.revision : pp.current_revision;
+  const grant = pp.device_grant_id != null ? pp.device_grant_id : pp.grant_id;
+  if (revision == null && grant == null && pp.nonce == null) return null;
+  return { revision: revision, grant_id: grant, nonce: pp.nonce };
+}
+
+const pendingBindings = new Map();      // request id -> {revision, grant_id, nonce}
+const remoteStatusFetches = new Set();  // in-flight status fetch keys (in-memory)
+// Host lock / network-loss safety for paired companions (in-memory only).
+let remoteHostLocked = false;
+let remoteOnline = (typeof navigator === 'undefined' || navigator.onLine !== false);
+function remoteControlBlocked() {
+  return !!PDC.remote && (remoteHostLocked || !remoteOnline
+    || !!(S && S.connLost));
+}
+function syncRemoteControlState() {
+  if (!permModal || !permModal.box) return;
+  const blocked = remoteControlBlocked();
+  const box = permModal.box;
+  box.querySelectorAll('.modal-foot button').forEach((b) => {
+    try {
+      b.disabled = blocked;
+      if (blocked) b.setAttribute('aria-disabled', 'true');
+      else b.removeAttribute('aria-disabled');
+    } catch (e) {}
+  });
+  const note = box.querySelector('#remoteLockNote');
+  if (note) {
+    note.style.display = blocked ? '' : 'none';
+    note.textContent = remoteHostLocked
+      ? PDC.t('gui.mobile.locked', null,
+          'The host computer is locked \u2014 device management and approvals are disabled until the host is unlocked.')
+      : PDC.t('gui.mobile.offline_note', null,
+          'You are offline. Mutating controls stay disabled until fresh host state is confirmed.');
+  }
+}
+function rememberPermissionBinding(pp) {
+  const id = pp && pp.id != null ? String(pp.id) : '';
+  const binding = permissionBindingOf(pp);
+  if (!id || !binding) return;
+  pendingBindings.set(id, binding);
+  if (pendingBindings.size > 64) {
+    pendingBindings.delete(pendingBindings.keys().next().value);
+  }
+}
+
+// Merge the host-safe pre-confirmation + binding fields from
+// GET /api/remote/status (confirmation) into a pending_permission payload from
+// /api/state. The local state poll carries the request/diff for the modal; the
+// remote status carries the revision/grant/nonce binding and the human
+// consequences/max-new-spend summary. Never persisted anywhere.
+function mergePendingWithRemoteStatus(pp, statusPayload) {
+  const base = Object.assign({}, pp || {});
+  const src = (statusPayload && typeof statusPayload === 'object')
+    ? (statusPayload.confirmation
+       || statusPayload.pending_permission || null) : null;
+  if (!src || typeof src !== 'object') return base;
+  const srcId = src.request_id != null ? src.request_id
+    : (src.id != null ? src.id : '');
+  if (srcId && base.id != null && String(srcId) !== String(base.id)) return base;
+  const keys = ['revision', 'current_revision', 'device_grant_id', 'grant_id',
+    'nonce', 'target_file', 'target_path', 'target_session', 'session_id',
+    'diff_hunk', 'diff_preview', 'consequences', 'max_new_spend',
+    'action_summary', 'detail', 'category', 'request'];
+  for (const k of keys) {
+    if (src[k] != null && src[k] !== '') base[k] = src[k];
+  }
+  if (!base.target_path && base.target_file) base.target_path = base.target_file;
+  if (!base.diff_preview && base.diff_hunk) base.diff_preview = base.diff_hunk;
+  if (!base.action_summary && base.request) base.action_summary = base.request;
+  return base;
+}
+
+function absorbRemoteStatus(statusPayload) {
+  if (!PDC.remote || !S || !S.status) return null;
+  if (statusPayload && typeof statusPayload === 'object') {
+    remoteHostLocked = !!(statusPayload.locked || statusPayload.host_locked);
+    syncRemoteControlState();
+  }
+  const pp = S.status.pending_permission || null;
+  if (!pp || pp.id == null) return null;
+  const merged = mergePendingWithRemoteStatus(pp, statusPayload);
+  if (merged !== pp) {
+    S.status.pending_permission = merged;
+    rememberPermissionBinding(merged);
+  }
+  return merged;
+}
 
 function stopPermExtras() {
   if (permCountdownTimer) { clearInterval(permCountdownTimer); permCountdownTimer = null; }
@@ -82,6 +181,59 @@ function renderPermDiff(diffText) {
   }
   draw();
   return wrap;
+}
+
+// --- WP-91001B: pre-confirmation summary panel ------------------------------
+// Before any confirmation (permission / diff approve) the exact request, the
+// target file/session, the diff preview, the consequences and the maximum new
+// spend are shown in one labelled panel (#mobilePreconfirm, data-preconfirm
+// fields) inside the SAME modal as the decision buttons -- no confirm path
+// bypasses it. Fields the pending payload does not carry render as an honest
+// em dash instead of being invented.
+function preconfirmRow(label, value, field) {
+  return h('div', { class: 'preconfirm-row', 'data-preconfirm': field },
+    h('span', { class: 'preconfirm-label', text: label + ': ' }),
+    (value == null || value === '') ? h('span', { class: 'preconfirm-value muted', text: '\u2014' })
+      : h('span', { class: 'preconfirm-value' }, value));
+}
+
+function preconfirmBlock(pp) {
+  if (!pp || typeof pp !== 'object') return null;
+  const rows = [
+    preconfirmRow(
+      PDC.t('gui.mobile.preconfirm.request', null, 'Exact request'),
+      pp.action_summary || pp.request || pp.detail || '', 'request'),
+  ];
+  const target = pp.target_path || pp.target_file || pp.target || '';
+  rows.push(preconfirmRow(
+    PDC.t('gui.mobile.preconfirm.target', null, 'Target'), target, 'target'));
+  const session = pp.target_session || pp.session_id || '';
+  rows.push(preconfirmRow(
+    PDC.t('gui.mobile.preconfirm.session', null, 'Session'), session, 'session'));
+  const diff = pp.diff_preview || pp.diff_hunk || '';
+  rows.push(diff
+    ? h('div', { class: 'preconfirm-row', 'data-preconfirm': 'diff' },
+        h('span', { class: 'preconfirm-label', text:
+          PDC.t('gui.mobile.preconfirm.diff', null, 'Diff preview') + ':' }),
+        renderPermDiff(diff))
+    : preconfirmRow(
+        PDC.t('gui.mobile.preconfirm.diff', null, 'Diff preview'), '', 'diff'));
+  rows.push(preconfirmRow(
+    PDC.t('gui.mobile.preconfirm.consequences', null, 'Consequences'),
+    pp.consequences || '', 'consequences'));
+  let spendText = '';
+  if (pp.max_new_spend != null && pp.max_new_spend !== '') {
+    spendText = (typeof pp.max_new_spend === 'number'
+      && isFinite(pp.max_new_spend))
+      ? '$' + pp.max_new_spend.toFixed(2) : String(pp.max_new_spend);
+  }
+  rows.push(preconfirmRow(
+    PDC.t('gui.mobile.preconfirm.max_spend', null, 'Max new spend'),
+    spendText, 'max_new_spend'));
+  return h('div', { id: 'mobilePreconfirm', class: 'preconfirm-panel',
+    role: 'group',
+    'aria-label': PDC.t('gui.mobile.preconfirm.aria', null,
+      'Pre-confirmation summary: review before approving') }, rows);
 }
 
 // ------------------------------------------------ external move/delete -----
@@ -154,6 +306,13 @@ let extStep = 1;
 function decidePermission(id, decision) {
   const key = permShownId;
   if (!key || answered.has(key)) return;
+  if (remoteControlBlocked()) {
+    // Never queue or send an offline/locked-host approval; keep the modal
+    // open until a fresh host state is confirmed.
+    PDC.toast(PDC.t('gui.perm.refused_403', null,
+      'This decision is not permitted for this device grant.'), true);
+    return;
+  }
   answered.add(key);
   if (answered.size > 64) answered.delete(answered.values().next().value);
   stopPermExtras();
@@ -161,22 +320,94 @@ function decidePermission(id, decision) {
   // A remote/PWA session approves/denies through the remote permission endpoint
   // (read-only mode still permits it); the local GUI uses the loopback route.
   const path = PDC.remote ? '/api/remote/permission' : '/api/permission/decide';
-  PDC.api(path, { id: id, decision: decision }).then((j) => {
+  // WP-91001B: a paired-device decision carries the full binding (request id,
+  // current revision, device grant, nonce) exactly once. When the pending
+  // payload predates the binding fields the request degrades gracefully to
+  // the plain body -- the backend then enforces its own policy.
+  const body = { id: id, decision: decision };
+  if (PDC.remote) {
+    const binding = pendingBindings.get(String(id));
+    if (binding) {
+      if (binding.revision != null) {
+        body.revision = binding.revision;
+        body.current_revision = binding.revision;
+      }
+      if (binding.grant_id != null) {
+        body.device_grant_id = binding.grant_id;
+        body.grant_id = binding.grant_id;
+      }
+      if (binding.nonce != null) body.nonce = binding.nonce;
+    }
+  }
+  PDC.api(path, body).then((j) => {
     // GUI-05: surface the backend refusal / 409 detail instead of discarding
     // the JSON response (Always-Allow refusal, session mismatch, stale slot).
     if (!j || !j.ok) {
       answered.delete(key);
-      PDC.toast(j?.detail || 'This permission request could not be decided.', true);
+      if (j && j._status === 409) {
+        // Stale revision / already-consumed request: show it, refresh, and
+        // never retry silently -- a fresh state must be confirmed first.
+        PDC.toast(j?.detail || PDC.t('gui.perm.stale_revision', null,
+          'Decision refused: the host state changed. A fresh confirmation will be requested.'), true);
+      } else if (j && j._status === 403) {
+        PDC.toast(j?.detail || PDC.t('gui.perm.refused_403', null,
+          'This decision is not permitted for this device grant.'), true);
+      } else {
+        PDC.toast(j?.detail || 'This permission request could not be decided.', true);
+      }
     } else if (j && j.detail) {
       PDC.toast(j.detail, true);
     }
+    pendingBindings.delete(String(id));
     refreshState();
-  }, () => { answered.delete(key); refreshState(); });
+  }, () => { answered.delete(key); pendingBindings.delete(String(id)); refreshState(); });
 }
 
 function syncPermissionModal(s) {
   const pp = s.pending_permission || null;
   if (pp && pp.id) {
+    // A paired companion needs the host revision/grant/nonce binding before it
+    // may show (or answer) the confirmation. Fetch the read-only remote status
+    // once, merge the pre-confirmation payload, then show the modal; never
+    // answer from stale local-only fields.
+    const fetchKey = String(pp.session_id || '') + '|' + String(pp.id) + '|'
+      + String(pp.created_at || '');
+    if (PDC.remote && !permissionBindingOf(pp)
+        && !remoteStatusFetches.has(fetchKey)) {
+      remoteStatusFetches.add(fetchKey);
+      PDC.api('/api/remote/status').then((j) => {
+        remoteStatusFetches.delete(fetchKey);
+        let merged = pp;
+        if (j && j.ok !== false
+            && !(j._status && Number(j._status) >= 400)) {
+          merged = mergePendingWithRemoteStatus(pp, j);
+          if (S && S.status && S.status.pending_permission
+              && String(S.status.pending_permission.id) === String(pp.id)) {
+            S.status.pending_permission = merged;
+          }
+          remoteHostLocked = !!(j.locked || j.host_locked);
+          rememberPermissionBinding(merged);
+          syncRemoteControlState();
+        }
+        if (PDC.remote && merged === pp) {
+          // A response marker or mismatch must not block a fresh fetch next
+          // poll; never remember an unbound decision.
+          remoteStatusFetches.delete(fetchKey);
+        }
+        if (S && S.status && S.status.pending_permission
+            && String(S.status.pending_permission.id) === String(pp.id)) {
+          showPermissionModal(merged, S.status);
+        }
+      }, () => {
+        remoteStatusFetches.delete(fetchKey);
+        if (S && S.status && S.status.pending_permission
+            && String(S.status.pending_permission.id) === String(pp.id)) {
+          showPermissionModal(pp, S.status);
+        }
+      });
+      return;
+    }
+    if (PDC.remote) rememberPermissionBinding(pp);
     showPermissionModal(pp, s);
   } else if (!pp && permShownId) {            // answered/timed out: close it
     permShownId = '';
@@ -196,6 +427,17 @@ function standardButtons(pp, btn) {
     btn(PDC.t('gui.perm.allow_session', null, 'Allow for Session'), 'allow_session',
       { noPicard: true, noPersona: true, title: 'Shortcut: S' }),
   ];
+  // WP-91001B / Plan 04: shell & test-execution requests get an explicit
+  // sandboxed-workspace-shell session grant. It never appears for blocked,
+  // external, package_install, local_service or mode categories (those keep
+  // their own, narrower tiers), and the PolicyEngine hard denylist is
+  // enforced server-side regardless of this choice.
+  const cat0 = String(pp.category || '');
+  if (cat0 === 'shell' || cat0 === 'test_execution') {
+    buttons.push(btn(PDC.t('gui.perm.allow_sandbox_shell', null,
+      'Allow sandboxed workspace shell for session'), 'allow_sandbox_shell',
+      { noPicard: true, noPersona: true }));
+  }
   if (pp.suggested_pattern && pp.project_root) {
     buttons.push(btn(PDC.t('gui.perm.allow_project', { pattern: pp.suggested_pattern },
       "Allow '" + pp.suggested_pattern + "' in this project"), 'allow_project',
@@ -448,6 +690,7 @@ function showExtBrokerModal(pp, s, key) {
 function showPermissionModal(pp, s) {
   const key = requestKey(pp);
   if (answered.has(key) || permShownId === key) return;
+  rememberPermissionBinding(pp);
   stopPermExtras();
   if (permModal) { const prev = permModal; permModal = null; prev.close(); }
   permShownId = key;
@@ -460,6 +703,10 @@ function showPermissionModal(pp, s) {
     showExtBrokerModal(pp, s, key);
     return;
   }
+  // WP-91001B: a paired device grant may only answer allow_once or deny --
+  // blanket approvals are refused server-side with 403, so the modal never
+  // offers them from a remote/PWA session in the first place.
+  const remoteGrant = !!PDC.remote;
   const isExtWrite = cat === 'external_write';
   const blocked = isExtWrite && pp.always_allow_blocked;
   const isMode = cat === 'mode_escalation';
@@ -477,6 +724,17 @@ function showPermissionModal(pp, s) {
     h('p', { class: 'perm-sum', text: pp.action_summary || 'The model requests this action.' }),
     pp.reason ? h('p', { class: 'perm-why' }, h('b', { text: 'Why: ' }), pp.reason) : null,
   ];
+  // WP-91001B: the consolidated pre-confirmation summary rides in the same
+  // modal as the decision buttons (fields fall back to an em dash when the
+  // pending payload omits them).
+  const preconfirm = preconfirmBlock(pp);
+  if (preconfirm) children.push(preconfirm);
+  if (remoteGrant) {
+    const lockNote = h('p', { id: 'remoteLockNote', class: 'perm-risk',
+      'aria-live': 'polite' });
+    lockNote.style.display = remoteControlBlocked() ? '' : 'none';
+    children.push(lockNote);
+  }
 
   if (isExtWrite) {
     children.push(
@@ -545,6 +803,15 @@ function showPermissionModal(pp, s) {
         'model to proceed with local project files only.' }));
   }
 
+  // WP-91001B / Plan 04: "Allow for Session" on a shell or test command
+  // grants the safe command family (e.g. pytest, git, ruff) for the session,
+  // not the verbatim arguments. Say so explicitly next to the buttons.
+  if (!remoteGrant && (cat === 'shell' || cat === 'test_execution')) {
+    children.push(h('p', { class: 'perm-risk small-text', text:
+      PDC.t('gui.perm.allow_family_session', null,
+        'Allow for Session approves this safe command family for the rest of the session.') }));
+  }
+
   // Explicit global-config warning copy for shell/package install (GUI-05):
   // "Always Allow" flips a user-level config knob that applies to ALL projects.
   if (cat === 'shell' || cat === 'package_install') {
@@ -556,6 +823,7 @@ function showPermissionModal(pp, s) {
   let resolved = false;
   const choose = (decision) => {
     if (resolved || permShownId !== key || (blocked && decision !== 'deny')) return;
+    if (remoteControlBlocked()) return;
     resolved = true;
     stopPermExtras();
     PDC.decidePermission(pp.id, decision);
@@ -564,7 +832,8 @@ function showPermissionModal(pp, s) {
   // Live countdown + queue count ("1 of N pending") + shortcut legend.
   const totalPending = Math.max(1, Number(s.pending_permission_count) || 1);
   const canProjectAllow = !isExtWrite && !isLocalSvc && !isMode && !!(pp.suggested_pattern && pp.project_root);
-  const shortcutHint = blocked ? 'N / Esc = Deny' : canProjectAllow
+  const shortcutHint = remoteGrant ? 'Shortcuts: Y = Allow Once \u00B7 N / Esc = Deny'
+    : blocked ? 'N / Esc = Deny' : canProjectAllow
     ? 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 P = Project \u00B7 N / Esc = Deny'
     : 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 N / Esc = Deny';
   const queueLine = h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:11.5px' },
@@ -581,13 +850,26 @@ function showPermissionModal(pp, s) {
     extra || {});
 
   let buttons;
-  if (blocked) {
+  if (remoteGrant) {
+    // WP-91001B: device grants answer allow_once or deny -- nothing else.
+    buttons = [
+      btn(PDC.t('gui.perm.allow_once', null, 'Allow Once'), 'allow_once',
+        { primary: true, noPicard: true, noPersona: true, title: 'Shortcut: Y' }),
+      btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny',
+        { danger: true, noPicard: true, noPersona: true, title: 'Shortcut: N or Esc' }),
+    ];
+  } else if (blocked) {
     buttons = [btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny', { danger: true, title: 'Shortcut: N or Esc' })];
   } else if (isMode) {
     const action = pp.setting_key ? 'Enable capability' : 'Switch mode';
     buttons = [
       btn(action + ' once', 'allow_once', { primary: true, title: 'Shortcut: Y' }),
-      btn(action + ' for session', 'allow_session', { title: 'Shortcut: S' }),
+      // WP-91001B: a session-scoped mode grant enables in-workspace writes
+      // for the whole session (backend enforces the scope).
+      btn(pp.setting_key ? action + ' for session'
+        : PDC.t('gui.perm.allow_workspace_session', null,
+          'Allow writes in this workspace for session'),
+        'allow_session', { title: 'Shortcut: S' }),
       btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny', { danger: true, title: 'Shortcut: N or Esc' }),
     ];
   } else if (isExtWrite) {
@@ -630,9 +912,12 @@ function showPermissionModal(pp, s) {
     const t = (target && target.tagName) || '';
     if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || (target && target.isContentEditable)) return;
     const k = (e.key || '').toLowerCase();
+    // On a device grant only Y (allow once) and N/Esc (deny) exist: the
+    // session/project buttons are never rendered, so their shortcuts are
+    // inert too.
     if (k === 'y' && !blocked) { e.preventDefault(); e.stopPropagation(); choose('allow_once'); }
-    else if (k === 's' && !blocked) { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
-    else if (k === 'p' && canProjectAllow) { e.preventDefault(); e.stopPropagation(); choose('allow_project'); }
+    else if (k === 's' && !blocked && !remoteGrant) { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
+    else if (k === 'p' && canProjectAllow && !remoteGrant) { e.preventDefault(); e.stopPropagation(); choose('allow_project'); }
     else if (k === 'n' || k === 'escape') { e.preventDefault(); e.stopPropagation(); choose('deny'); }
   };
   document.addEventListener('keydown', permKeydown, true);
@@ -642,6 +927,7 @@ function showPermissionModal(pp, s) {
   permModal = PDC.modal(title, body, buttons,
     { narrow: !(isExtWrite && pp.diff_preview), locked: true,
       onClose: () => { permModal = null; permShownId = ''; stopPermExtras(); } });
+  syncRemoteControlState();
   const primaryBtn = permModal && permModal.box && permModal.box.querySelector('.modal-foot button.primary');
   if (primaryBtn && primaryBtn.focus) primaryBtn.focus();
 
@@ -669,4 +955,15 @@ function showPermissionModal(pp, s) {
   }
 }
 
-export { PERM_LABELS, decidePermission, renderPermDiff, showPermissionModal, syncPermissionModal };
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    remoteOnline = true;
+    syncRemoteControlState();
+  });
+  window.addEventListener('offline', () => {
+    remoteOnline = false;
+    syncRemoteControlState();
+  });
+}
+
+export { PERM_LABELS, absorbRemoteStatus, decidePermission, mergePendingWithRemoteStatus, renderPermDiff, showPermissionModal, syncPermissionModal };

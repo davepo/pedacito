@@ -477,6 +477,7 @@ class TurnNode:
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd: float = 0.0
+    stop_reason: str = ""
     created_at: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -1866,6 +1867,7 @@ CREATE TABLE IF NOT EXISTS turns (
     tokens_in INTEGER NOT NULL DEFAULT 0,
     tokens_out INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
+    stop_reason TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
@@ -2163,6 +2165,12 @@ class SessionStore(SQLiteStore):
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_staged_reviews_session"
             " ON staged_reviews(session_id, status, created_at)")
+        turn_cols = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(turns)").fetchall()}
+        if "stop_reason" not in turn_cols:
+            self._conn.execute(
+                "ALTER TABLE turns ADD COLUMN"
+                " stop_reason TEXT NOT NULL DEFAULT ''")
         branch_cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(branches)").fetchall()}
         for name, decl in (
@@ -2609,6 +2617,14 @@ class SessionStore(SQLiteStore):
     def _turn_from_row(row: sqlite3.Row | None) -> TurnNode | None:
         if row is None:
             return None
+        keys = set(row.keys())
+        meta = SessionStore._loads(
+            row["metadata_json"] if "metadata_json" in keys else "{}")
+        stop_reason = ""
+        if "stop_reason" in keys:
+            stop_reason = str(row["stop_reason"] or "")
+        if not stop_reason and isinstance(meta, dict):
+            stop_reason = str(meta.get("stop_reason") or "")
         return TurnNode(
             turn_id=str(row["turn_id"]),
             session_id=str(row["session_id"]),
@@ -2623,8 +2639,9 @@ class SessionStore(SQLiteStore):
             tokens_in=int(row["tokens_in"]),
             tokens_out=int(row["tokens_out"]),
             cost_usd=float(row["cost_usd"]),
+            stop_reason=stop_reason,
             created_at=float(row["created_at"]),
-            metadata=SessionStore._loads(row["metadata_json"]),
+            metadata=meta,
         )
 
     # -- session lifecycle -------------------------------------------------
@@ -3967,6 +3984,7 @@ class SessionStore(SQLiteStore):
                     branch_name: str | None = None, parent_turn_id: str | None = None,
                     model: str = "", profile: str = "", checkpoint_id: str = "",
                     tokens_in: int = 0, tokens_out: int = 0, cost_usd: float = 0.0,
+                    stop_reason: str = "",
                     metadata: dict | None = None) -> TurnNode:
         role = str(role or "user").strip().lower()
         if role not in _TURN_ROLES:
@@ -3983,7 +4001,8 @@ class SessionStore(SQLiteStore):
                 sid, role, content, branch_name=branch_name,
                 parent_turn_id=parent_turn_id, model=model, profile=profile,
                 checkpoint_id=checkpoint_id, tokens_in=tokens_in,
-                tokens_out=tokens_out, cost_usd=cost_usd, metadata=metadata)
+                tokens_out=tokens_out, cost_usd=cost_usd,
+                stop_reason=stop_reason, metadata=metadata)
 
     def _append_turn_tx(self, sid: str, role: str, content: str, *,
                         branch_name: str | None = None,
@@ -3991,6 +4010,7 @@ class SessionStore(SQLiteStore):
                         model: str = "", profile: str = "",
                         checkpoint_id: str = "", tokens_in: int = 0,
                         tokens_out: int = 0, cost_usd: float = 0.0,
+                        stop_reason: str = "",
                         metadata: dict | None = None) -> TurnNode:
         """Append one turn and advance both heads (caller holds a
         ``write_transaction``)."""
@@ -4042,12 +4062,16 @@ class SessionStore(SQLiteStore):
                 pass
         # WP-9902: if a caller attached usage stats in metadata but did not
         # pass explicit columns, populate the durable turn metrics from them.
+        stop_s = str(stop_reason or "").strip()[:160]
+        meta_for_write = metadata
+        meta_obj = dict(metadata) if isinstance(metadata, dict) else {}
+        if not stop_s:
+            stop_s = str(meta_obj.get("stop_reason") or "").strip()[:160]
         if role == "assistant" and not (tokens_in or tokens_out or cost_usd):
             try:
-                _meta_obj = dict(metadata) if isinstance(metadata, dict) else {}
                 _candidates = []
-                for _cand in (_meta_obj.get("stats"), _meta_obj.get("usage"),
-                              _meta_obj):
+                for _cand in (meta_obj.get("stats"), meta_obj.get("usage"),
+                              meta_obj):
                     if isinstance(_cand, dict):
                         _candidates.append(_cand)
                 for _st in _candidates:
@@ -4067,16 +4091,19 @@ class SessionStore(SQLiteStore):
                         break
             except (TypeError, ValueError, AttributeError):
                 pass
+        if stop_s:
+            meta_obj["stop_reason"] = stop_s
+            meta_for_write = meta_obj
         self._conn.execute(
             "INSERT INTO turns"
             "(turn_id, session_id, branch_name, parent_turn_id, seq,"
             " role, content, model, profile, checkpoint_id, tokens_in,"
-            " tokens_out, cost_usd, created_at, metadata_json)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " tokens_out, cost_usd, stop_reason, created_at, metadata_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tid, sid, branch, parent, seq, role, redacted,
              model_s, profile_s, str(checkpoint_id or ""),
              int(tokens_in or 0), int(tokens_out or 0), float(cost_usd or 0.0),
-             now, self._redact_json(metadata)))
+             stop_s, now, self._redact_json(meta_for_write)))
         self._conn.execute(
             "INSERT INTO branches(session_id, branch_name, head_turn_id,"
             " parent_branch, fork_turn_id, summary, worktree_path,"

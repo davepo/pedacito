@@ -383,6 +383,22 @@ def _approve_command(cfg, command, root, *, install_refusal="",
     return argv, ""
 
 
+def _revalidate_active_policy_grants(cfg, root) -> None:
+    """Let the active permission hook expire session grants on policy change.
+
+    A live workspace-write session grant may set `cfg.allow_write=True` in
+    memory; without this call a later write could skip the broker entirely and
+    never notice that managed/project policy tightened.
+    """
+    try:
+        hook = security.permission_handler()
+        fn = getattr(hook, "revalidate_policy_grants", None)
+        if callable(fn):
+            fn(cfg, root)
+    except Exception:
+        pass
+
+
 _PY_WRITE_CODE_RE = re.compile(
     r"(?i)(?:open\s*\(\s*[^)]*['\"][wa]x?['\"]|\.write_text\s*\(|"
     r"\.write_bytes\s*\(|os\.remove\s*\(|os\.unlink\s*\(|"
@@ -4347,6 +4363,7 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
                                    _as_text(step.get("file")),
                                    _as_text(step.get("size")))
     if action in MUTATING_ACTIONS:
+        _revalidate_active_policy_grants(cfg, getattr(index, "root", ""))
         if not getattr(cfg, "allow_write", False):
             target_desc = _as_text(step.get("file", "")).strip()
             if action == MOVE_ACTION and step.get("to"):

@@ -1712,6 +1712,47 @@ def _external_write_covered(run_allow, session_allow, key: str) -> bool:
     return False
 
 
+def _workspace_write_covered(run_allow, session_allow, info: dict,
+                             root: str) -> bool:
+    """True when a workspace-write session sentinel covers this request."""
+    sentinel = (security.CAT_MODE_ESCALATION,
+                security.WORKSPACE_WRITE_SENTINEL)
+    if sentinel not in session_allow and sentinel not in run_allow:
+        return False
+    return security.workspace_write_scope_allowed(
+        raw_key=str(info.get("key") or ""),
+        setting_key=str(info.get("setting_key") or ""),
+        detail=str(info.get("detail") or ""),
+        target_path=str(info.get("target_path") or ""),
+        project_root=str(root or ""),
+    )
+
+
+def _shell_request_covered(run_allow, session_allow, category: str,
+                           cmd: str, root: str) -> bool:
+    """True when a shell/test request is covered by a safe command family
+    grant or the sandboxed workspace-shell session sentinel."""
+    if category not in (security.CAT_SHELL, security.CAT_TEST_EXECUTION):
+        return False
+    if not cmd:
+        return False
+    families = (security.CAT_SHELL, security.CAT_TEST_EXECUTION)
+    fam = security.shell_command_family(cmd)
+    if fam:
+        fkey = (category, security.SHELL_FAMILY_PREFIX + fam)
+        alt_key = (security.CAT_SHELL if category == security.CAT_TEST_EXECUTION
+                   else security.CAT_TEST_EXECUTION,
+                   security.SHELL_FAMILY_PREFIX + fam)
+        for grp in (run_allow, session_allow):
+            if fkey in grp or alt_key in grp:
+                return True
+    if any((cat, security.SANDBOX_WORKSPACE_SHELL_SENTINEL)
+           in session_allow for cat in families):
+        if security.sandbox_workspace_shell_allowed(cmd, root=root or None):
+            return True
+    return False
+
+
 def _taint_quarantined(capability: str, detail: str = "") -> bool:
     """True when the active session turn is taint-quarantined for `capability`."""
     try:
@@ -1933,6 +1974,9 @@ class State:
         self.session_allow: set[tuple[str, str]] = set()
         # Loopback ports approved for `CAT_LOCAL_SERVICE` commands this session.
         self.local_service_ports: set[int] = set()
+        # Live (never persisted) allow_write flips from a workspace-write
+        # session grant; restored only when session grants reset.
+        self._transient_allow_write_cfgs: list[tuple[object, bool]] = []
         self._policy_fingerprint: str | None = None
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
@@ -2144,9 +2188,7 @@ class State:
             self._usage_report_root_task_id = ""
             # A project switch must not leak session/run grants -- especially
             # external-read/write directory grants -- into the newly opened folder.
-            self.session_allow.clear()
-            self.run_allow.clear()
-            self.local_service_ports.clear()
+            self.clear_session_grants()
             self._policy_fingerprint = None
             self.threads = {r["id"]: r for r in records}
             if records:
@@ -2827,6 +2869,8 @@ class State:
                         "turn_id": t.turn_id,
                         "session_store_id": sess.session_id,
                     }
+                    if str(getattr(t, "stop_reason", "") or "").strip():
+                        msg["stop_reason"] = str(t.stop_reason)
                 new_msgs.append(msg)
 
             # The store mirrors user/assistant turns, not the review card.
@@ -2857,6 +2901,7 @@ class State:
             imported = len(new_msgs)
             out_tid = target_rec["id"]
         self._recover_review()
+        self.clear_session_grants()
         self.bus.publish("msgs_clear")
         self.save_active_thread(force=True)
         self.bus.publish("status")
@@ -2876,6 +2921,7 @@ class State:
             rec = self._new_thread_locked()
             self.threads = {rec["id"]: rec}
             self._attach_thread(rec)
+        self.clear_session_grants()
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
 
@@ -3131,7 +3177,11 @@ class State:
                         # persisted assistant turn (user turns stay unmetered).
                         tokens_in = tokens_out = 0
                         cost_usd = 0.0
+                        stop_reason = ""
                         if role == "assistant":
+                            stop_reason = str(
+                                m.get("stop_reason")
+                                or m.get("abort_stop_reason") or "").strip()
                             stats = m.get("stats")
                             if isinstance(stats, dict):
                                 try:
@@ -3147,8 +3197,12 @@ class State:
                                 except (TypeError, ValueError):
                                     tokens_in = tokens_out = 0
                                     cost_usd = 0.0
+                                if not stop_reason:
+                                    stop_reason = str(
+                                        stats.get("stop_reason") or "").strip()
                         new_turns.append(
-                            (mid, role, text, tokens_in, tokens_out, cost_usd))
+                            (mid, role, text, tokens_in, tokens_out, cost_usd,
+                             stop_reason))
                 if not new_turns:
                     return
                 # WP-9704: every mirrored turn records the effective model and
@@ -3207,7 +3261,8 @@ class State:
                         branch_name = str(sess.active_branch or "main")
                     if _is_store_session_deleted(root, sid):
                         return
-                    for mid, role, text, tok_in, tok_out, cost_usd in new_turns:
+                    for (mid, role, text, tok_in, tok_out, cost_usd,
+                         stop_reason) in new_turns:
                         turn = store.append_turn(
                             sid, role, text,
                             branch_name=branch_name or None,
@@ -3216,6 +3271,7 @@ class State:
                             tokens_in=int(tok_in or 0),
                             tokens_out=int(tok_out or 0),
                             cost_usd=float(cost_usd or 0.0),
+                            stop_reason=stop_reason,
                         )
                         created_turns.append((mid, turn.turn_id))
             except Exception as exc:
@@ -3328,6 +3384,7 @@ class State:
             rec = self._new_thread_locked(profile)
             self.threads[rec["id"]] = rec
             self._attach_thread(rec)
+        self.clear_session_grants()
         self.save_active_thread(force=True)
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
@@ -3347,6 +3404,7 @@ class State:
                 return False
             self._attach_thread(rec)
         self._recover_review()
+        self.clear_session_grants()
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
         return True
@@ -4076,7 +4134,8 @@ class State:
         if kind in ("tool_start", "tool_done"):
             self._record_tool_timeline(kind, f)
             return
-        if kind in ("subagent_started", "subagent_finished", "subagent_failed",
+        if kind in ("subagent_start", "subagent_started",
+                    "subagent_finished", "subagent_failed",
                     "subagent_evidence"):
             self._record_subagent_event(kind, f)
             return
@@ -4283,7 +4342,8 @@ class State:
             if job is None:
                 return
             job_id = job.id
-            sid = str(f.get("session_id") or f.get("id") or f"sub-{len(job.subagents) + 1}")
+            sid = str(f.get("session_id") or f.get("child_id")
+                      or f.get("id") or f"sub-{len(job.subagents) + 1}")
             role = str(f.get("role") or "subagent")
             matched = None
             for item in job.subagents:
@@ -4294,7 +4354,10 @@ class State:
                 matched = {
                     "session_id": sid,
                     "role": role,
-                    "task": safety.redact(str(f.get("task") or ""))[:200],
+                    "task": safety.redact(str(
+                        f.get("task") or f.get("brief") or ""))[:200],
+                    "profile": str(f.get("profile") or ""),
+                    "model": str(f.get("model") or ""),
                     "status": "running",
                     "ok": None,
                     "error": "",
@@ -4699,12 +4762,70 @@ class State:
         with self.lock:
             self.run_allow.clear()
 
+    def _grant_live_allow_write(self) -> None:
+        """Set allow_write=True on live/current-session config in memory only."""
+        with self.lock:
+            targets: list[object] = []
+            if self.cfg is not None:
+                targets.append(self.cfg)
+            agent = getattr(self, "agent", None)
+            agent_cfg = getattr(agent, "cfg", None) if agent is not None else None
+            if agent_cfg is not None:
+                targets.append(agent_cfg)
+            try:
+                sess = session_ctx.current_session()
+                sess_cfg = getattr(sess, "cfg", None) if sess is not None else None
+                if sess_cfg is not None:
+                    targets.append(sess_cfg)
+            except Exception:
+                pass
+            seen: set[int] = set()
+            tracked = {id(cfg) for cfg, _orig in self._transient_allow_write_cfgs}
+            for cfg in targets:
+                if cfg is None or id(cfg) in seen:
+                    continue
+                seen.add(id(cfg))
+                if not hasattr(cfg, "allow_write"):
+                    continue
+                if id(cfg) not in tracked:
+                    try:
+                        orig = bool(getattr(cfg, "allow_write", False))
+                    except Exception:
+                        orig = False
+                    self._transient_allow_write_cfgs.append((cfg, orig))
+                    tracked.add(id(cfg))
+                try:
+                    if not getattr(cfg, "allow_write", False):
+                        setattr(cfg, "allow_write", True)
+                except Exception:
+                    pass
+
+    def _restore_transient_allow_write_locked(self) -> None:
+        entries = list(self._transient_allow_write_cfgs)
+        self._transient_allow_write_cfgs.clear()
+        for cfg, orig in entries:
+            try:
+                if not orig and getattr(cfg, "allow_write", False):
+                    setattr(cfg, "allow_write", False)
+            except Exception:
+                pass
+
+    def reset_session_grants(self) -> None:
+        """Explicit session-clear helper: drop all session-scoped grants.
+
+        Called only on a real session clear (project switch / new thread /
+        policy change), never between Auto steps or subagent calls.
+        """
+        with self.lock:
+            self.session_allow.clear()
+            self.local_service_ports.clear()
+            self._restore_transient_allow_write_locked()
+
     def clear_session_grants(self) -> None:
         """W074: expire all run- and session-scoped grants when policy changes."""
         with self.lock:
             self.run_allow.clear()
-            self.session_allow.clear()
-            self.local_service_ports.clear()
+            self.reset_session_grants()
 
     def revalidate_policy_grants(self, cfg=None, root=None) -> bool:
         """W074: recompute policy fingerprint and expire session grants on change.
@@ -4728,8 +4849,7 @@ class State:
             elif fp != self._policy_fingerprint:
                 self._policy_fingerprint = fp
                 self.run_allow.clear()
-                self.session_allow.clear()
-                self.local_service_ports.clear()
+                self.reset_session_grants()
                 changed = True
         return changed
 
@@ -4745,11 +4865,13 @@ class State:
         raw_key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
         project_root = str(info.get("project_root") or "")
+        with self.lock:
+            fallback_root = str(self.root or "")
+        scope_root = project_root or fallback_root
+        shell_cmd = str(info.get("detail") or raw_key or "")
         if category == security.CAT_MODE_ESCALATION:
-            with self.lock:
-                fallback_root = str(self.root or "")
             key = security._broker_key(security.mode_escalation_scope_key(
-                raw_key, setting_key, project_root or fallback_root))
+                raw_key, setting_key, scope_root))
         else:
             key = raw_key
         # GUI-05: raise the silent 4,000-char diff clip so the modal's
@@ -4821,17 +4943,82 @@ class State:
                         self._record_local_service_ports(service_ports)
                         return True, ""
             else:
-                if ((category, key) in self.run_allow
-                        or (category, key) in self.session_allow):
+                if category == security.CAT_MODE_ESCALATION and \
+                        _workspace_write_covered(
+                            self.run_allow, self.session_allow, info,
+                            scope_root):
                     cap = security._CATEGORY_CAPABILITY.get(category)
                     if cap is None or not _taint_quarantined(
                             cap, target_path or raw_key or key):
+                        self._grant_live_allow_write()
+                        return True, ""
+                if category in (security.CAT_SHELL,
+                                security.CAT_TEST_EXECUTION) and \
+                        _shell_request_covered(
+                            self.run_allow, self.session_allow, category,
+                            shell_cmd, scope_root):
+                    cap = security._CATEGORY_CAPABILITY.get(category)
+                    if cap is None or not _taint_quarantined(
+                            cap, target_path or shell_cmd or key):
+                        return True, ""
+                if ((category, key) in self.run_allow
+                        or (category, key) in self.session_allow):
+                    # A write-escalation grant is session-wide for safe
+                    # in-workspace targets only: never let the legacy exact
+                    # root-scoped key auto-approve an out-of-tree, sensitive
+                    # or protected-config target (Invariant 5).
+                    write_scope_ok = True
+                    if category == security.CAT_MODE_ESCALATION and \
+                            security.is_workspace_write_escalation(
+                                raw_key=raw_key, setting_key=setting_key,
+                                detail=str(info.get("detail") or "")):
+                        write_scope_ok = security.workspace_write_scope_allowed(
+                            raw_key=raw_key, setting_key=setting_key,
+                            detail=str(info.get("detail") or ""),
+                            target_path=target_path,
+                            project_root=scope_root)
+                    cap = security._CATEGORY_CAPABILITY.get(category)
+                    if write_scope_ok and (
+                            cap is None or not _taint_quarantined(
+                                cap, target_path or raw_key or key)):
                         return True, ""
                 if category == security.CAT_EXTERNAL_READ and _external_read_covered(
                         self.run_allow, self.session_allow, key):
                     return True, ""
             self._perm_seq += 1
             pid = f"perm-{self._perm_seq}"
+            # WP-91001B: the pre-confirmation summary shown before any mobile
+            # approval must carry the exact target/session, diff, consequences
+            # and the maximum new spend this run may still incur.
+            target_file = target_path or str(info.get("target_file") or "")
+            target_session = str(info.get("target_session")
+                                 or self.session_id or "")
+            consequences = str(info.get("consequences")
+                               or info.get("warning") or "").strip()
+            if not consequences:
+                consequence_target = (target_file
+                                      or str(info.get("detail") or "").strip()
+                                      or str(info.get("action_summary") or "")
+                                      .strip() or category)
+                consequences = (
+                    "Approving lets the paused action proceed: "
+                    + consequence_target[:300])
+            max_new_spend = info.get("max_new_spend")
+            if max_new_spend is None:
+                max_new_spend = info.get("max_spend")
+            if max_new_spend is None:
+                try:
+                    cap = float(getattr(eff_cfg, "max_cost", 0.0) or 0.0) \
+                        if eff_cfg is not None else 0.0
+                    spent = 0.0
+                    client_obj = getattr(self, "client", None)
+                    if client_obj is not None and isinstance(
+                            getattr(client_obj, "stats", None), dict):
+                        spent = float(client_obj.stats.get("cost") or 0.0)
+                    max_new_spend = round(max(0.0, cap - spent), 4) \
+                        if cap > 0 else 0.0
+                except (TypeError, ValueError, AttributeError):
+                    max_new_spend = 0.0
             req = {"id": pid, "session_id": self.session_id, "category": category,
                    "action_summary": str(info.get("action_summary") or ""),
                    "detail": str(info.get("detail") or ""),
@@ -4842,7 +5029,12 @@ class State:
                    "project_root": str(info.get("project_root") or ""),
                    "key": key, "created_at": time.time(),
                    "diff_preview": diff_preview,
+                   "diff_hunk": diff_preview,
                    "target_path": target_path,
+                   "target_file": target_file,
+                   "target_session": target_session,
+                   "consequences": consequences,
+                   "max_new_spend": max_new_spend,
                    "always_allow_blocked": always_allow_blocked,
                    "always_allow_block_reason": always_allow_block_reason,
                    "service_ports": list(service_ports),
@@ -4968,6 +5160,45 @@ class State:
                         self.session_allow.add((category, key))
                     else:
                         self.run_allow.add((category, key))
+                if (category == security.CAT_MODE_ESCALATION
+                        and decision == "allow_session"
+                        and security.workspace_write_scope_allowed(
+                            raw_key=raw_key, setting_key=setting_key,
+                            detail=str(info.get("detail") or ""),
+                            target_path=target_path,
+                            project_root=scope_root)):
+                    with self.lock:
+                        self.session_allow.add(
+                            (security.CAT_MODE_ESCALATION,
+                             security.WORKSPACE_WRITE_SENTINEL))
+                    self._grant_live_allow_write()
+                elif (decision == "allow_session"
+                      and category in (security.CAT_SHELL,
+                                       security.CAT_TEST_EXECUTION)):
+                    fam = security.shell_command_family(shell_cmd)
+                    if fam:
+                        with self.lock:
+                            self.session_allow.add(
+                                (category,
+                                 security.SHELL_FAMILY_PREFIX + fam))
+            self.bus.publish("status")
+            return True, ""
+        if decision == "allow_sandbox_shell":
+            if ext_broker or category not in (
+                    security.CAT_SHELL, security.CAT_TEST_EXECUTION) \
+                    or not security.sandbox_workspace_shell_allowed(
+                        shell_cmd, root=scope_root):
+                self.bus.publish("status")
+                return False, security.DENIED_MESSAGE
+            with self.lock:
+                self.session_allow.add((category, key))
+                self.session_allow.add(
+                    (category, security.SANDBOX_WORKSPACE_SHELL_SENTINEL))
+            fam = security.shell_command_family(shell_cmd)
+            if fam:
+                with self.lock:
+                    self.session_allow.add(
+                        (category, security.SHELL_FAMILY_PREFIX + fam))
             self.bus.publish("status")
             return True, ""
         if decision == "allow_always":
@@ -6997,6 +7228,10 @@ _gui_permission_hook.active_external_write_roots = (
 )
 _gui_permission_hook.active_local_service_ports = (
     lambda: STATE.active_local_service_ports()
+)
+_gui_permission_hook.revalidate_policy_grants = (
+    lambda cfg=None, root=None: STATE.revalidate_policy_grants(
+        cfg=cfg, root=root)
 )
 
 

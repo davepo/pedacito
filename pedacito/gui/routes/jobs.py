@@ -351,6 +351,12 @@ def _remote_revoke_device(q, body=None):
         return 404, {"ok": False, "detail": "remote workspace mode is not active"}
     return REMOTE_MANAGER.handle_revoke_device(body or {})
 
+@post("/api/remote/grant-device")
+def _remote_grant_device(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_grant(body or {})
+
 @post("/api/remote/pair")
 def _remote_pair(q, body=None):
     if REMOTE_MANAGER is None:

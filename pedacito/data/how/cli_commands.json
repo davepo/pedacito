@@ -4808,8 +4808,8 @@
   },
   {
     "name": "remote",
-    "usage": "pedacito remote pair|devices|revoke [DEVICE_ID] [--url URL] [--all] [--qr-out FILE] [--name NAME] [--json]",
-    "summary": "Manage a running remote workspace over its loopback-only admin endpoints: `pair` issues a fresh 6-digit single-use pairing code with the auto-detected LAN/Tailscale address-only QR SVG and manual URL, `devices` lists paired devices with active/revoked state, and `revoke` disconnects one device or every active device immediately. New pairings are strictly view-only by default: permission responses, writes and shell actions are refused with HTTP 403; pairing codes never appear in QR payloads or URLs.",
+    "usage": "pedacito remote pair|devices|revoke|grant [DEVICE_ID] [PRESET] [--preset PRESET] [--project PATH] [--session ID] [--ttl-seconds SECONDS] [--capability CAP] [--url URL] [--all] [--qr-out FILE] [--name NAME] [--json]",
+    "summary": "Manage a running remote workspace over its loopback-only admin endpoints: `pair` issues a fresh 6-digit single-use pairing code with the auto-detected LAN/Tailscale address-only QR SVG and manual URL, `devices` lists paired devices with active/revoked state and preset grant status, `revoke` disconnects one device or every active device immediately, and `grant` assigns a scoped preset grant (view_only, pause_approve or followup_approve) with granular capabilities, optional project/session scope and time bound. New pairings are strictly view-only by default: permission responses, writes and shell actions are refused with HTTP 403; blanket approvals, credentials, policy edits, budget raises and unrestricted shell are forbidden for every mobile grant; pairing codes never appear in QR payloads or URLs.",
     "keywords": [
       "remote",
       "pair phone",
@@ -4817,6 +4817,9 @@
       "qr",
       "devices",
       "revoke",
+      "grant",
+      "preset",
+      "capabilities",
       "disconnect",
       "mobile",
       "pwa",
@@ -4826,17 +4829,42 @@
       "pedacito remote pair --url http://127.0.0.1:8756",
       "pedacito remote pair --qr-out pair.svg",
       "pedacito remote devices --json",
+      "pedacito remote grant DEVICE_ID pause_approve",
       "pedacito remote revoke DEVICE_ID",
       "pedacito remote revoke --all"
     ],
     "flags": [
       {
-        "flag": "pair|devices|revoke",
-        "help": "the action (default: pair); pair issues a fresh 6-digit code + address-only QR, devices lists active/revoked devices, revoke disconnects one device or --all"
+        "flag": "pair|devices|revoke|grant",
+        "help": "the action (default: pair); pair issues a fresh 6-digit code + address-only QR, devices lists active/revoked devices, revoke disconnects one device or --all, grant assigns or inspects a scoped preset grant"
       },
       {
         "flag": "DEVICE_ID",
-        "help": "device id to revoke (with revoke)"
+        "help": "device id to revoke or grant"
+      },
+      {
+        "flag": "PRESET",
+        "help": "with grant: view_only, pause_approve (Pause & Approve Diffs) or followup_approve (Follow-up + Approve)"
+      },
+      {
+        "flag": "--preset PRESET",
+        "help": "with grant: preset name (view_only, pause_approve or followup_approve)"
+      },
+      {
+        "flag": "--project PATH",
+        "help": "with grant: scope the grant to this project path"
+      },
+      {
+        "flag": "--session ID",
+        "help": "with grant: scope the grant to this session id"
+      },
+      {
+        "flag": "--ttl-seconds SECONDS",
+        "help": "with grant: time bound in seconds (bounded by the device token expiry)"
+      },
+      {
+        "flag": "--capability CAP",
+        "help": "with grant: restrict to a granular capability (repeatable)"
       },
       {
         "flag": "--url URL",

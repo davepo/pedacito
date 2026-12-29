@@ -2842,12 +2842,87 @@ def _cmd_remote(args) -> int:
                              else ("revoked" if dev.get("revoked")
                                    else "expired"))
                     ro = "read-only" if dev.get("read_only") else "read-write"
+                    preset = str(dev.get("preset")
+                                 or ("view_only" if dev.get("read_only", True)
+                                     else "pause_approve"))
+                    label = str(dev.get("preset_label") or "")
+                    preset_txt = f"{preset} ({label})" if label else preset
+                    grant_id = str(dev.get("grant_id") or "")
+                    grant_exp = dev.get("grant_expires_at",
+                                        dev.get("expires_at", 0))
+                    caps = ",".join(str(c)
+                                    for c in (dev.get("capabilities") or []))
                     lines.append(
                         f"  - {dev.get('id', '')}  {dev.get('name', '')}  "
-                        f"[{state}, {ro}]  last_seen={dev.get('last_seen', 0)}"
+                        f"[{state}, {ro}]  preset={preset_txt}"
+                        f"  grant_id={grant_id or '-'}"
+                        f"  grant_expires_at={grant_exp}"
+                        f"  capabilities={caps or 'none'}"
+                        f"  last_seen={dev.get('last_seen', 0)}"
                         f"  expires_at={dev.get('expires_at', 0)}")
                 human = "\n".join(lines)
             _emit(payload, human)
+            return 0
+        if action == "grant":
+            from .. import remote_server
+            device_id = str(getattr(args, "device_id", None) or "").strip()
+            raw_preset = getattr(args, "preset", None)
+            preset = remote_server.normalize_grant_preset(raw_preset)
+            if not device_id or not preset:
+                print("remote grant needs DEVICE_ID and PRESET "
+                      "(view_only, pause_approve, followup_approve)",
+                      file=sys.stderr)
+                return 2
+            body: dict = {"device_id": device_id, "preset": preset}
+            caps: list[str] = []
+            for item in (getattr(args, "capability", None) or []):
+                for part in str(item or "").split(","):
+                    cap = part.strip()
+                    if cap:
+                        caps.append(cap)
+            if caps:
+                body["capabilities"] = caps
+            project = str(getattr(args, "project", "") or "").strip()
+            if project:
+                body["project_id"] = project
+            session = str(getattr(args, "session", "") or "").strip()
+            if session:
+                body["session_id"] = session
+            ttl_s = getattr(args, "ttl_s", None)
+            if ttl_s is not None:
+                body["ttl_s"] = (int(ttl_s) if float(ttl_s).is_integer()
+                                 else float(ttl_s))
+            status, payload = remote_connect.remote_request(
+                base_url, "POST", "/api/remote/grant-device", body)
+            if status != 200 or not payload.get("ok"):
+                detail = payload.get("detail") or f"HTTP {status}"
+                print(f"remote grant failed: {detail}", file=sys.stderr)
+                return 1
+            device_out = payload.get("device") if isinstance(
+                payload.get("device"), dict) else {}
+            out_device_id = str(device_out.get("id")
+                                or payload.get("device_id") or device_id)
+            out_preset = str(payload.get("preset") or preset)
+            out_label = str(payload.get("preset_label") or "")
+            out_caps = payload.get("capabilities")
+            if not isinstance(out_caps, list):
+                out_caps = device_out.get("capabilities") or []
+            out_exp = (payload.get("grant_expires_at")
+                       or device_out.get("grant_expires_at") or 0)
+            lines = [
+                f"device: {out_device_id}",
+                f"preset: {out_preset}"
+                + (f" ({out_label})" if out_label else ""),
+                f"capabilities: {', '.join(str(c) for c in out_caps) or 'none'}",
+                f"expires_at: {out_exp}",
+            ]
+            if payload.get("grant_id"):
+                lines.insert(2, f"grant_id: {payload.get('grant_id')}")
+            if payload.get("project_id"):
+                lines.append(f"project_id: {payload.get('project_id')}")
+            if payload.get("session_id"):
+                lines.append(f"session_id: {payload.get('session_id')}")
+            _emit(payload, "\n".join(lines))
             return 0
         if action == "revoke":
             if bool(getattr(args, "all", False)):

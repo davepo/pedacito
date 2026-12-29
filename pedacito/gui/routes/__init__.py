@@ -80,6 +80,7 @@ _ROUTE_ORDER = {
         '/api/remote/pair',
         '/api/remote/pair-code',
         '/api/remote/revoke-device',
+        '/api/remote/grant-device',
         '/api/remote/revoke',
         '/api/remote/permission',
         '/api/deps/install',

@@ -1853,13 +1853,48 @@ COMMAND_SPECS = [
     ]},
     {"name": "remote", "help": t_("cli.cmd.remote"), "args": [
         arg(("action",), nargs="?", default="pair",
-            choices=["pair", "devices", "revoke"],
+            choices=["pair", "devices", "revoke", "grant"],
             help=ot_("cli.remote.help.action",
-                     "pair (issue a fresh code), devices (list paired devices) "
-                     "or revoke (disconnect one device or --all)")),
+                     "pair (issue a fresh code), devices (list paired devices), "
+                     "revoke (disconnect one device or --all) or grant (assign "
+                     "or inspect a scoped device grant)")),
         arg(("device_id",), nargs="?", default=None, metavar="DEVICE_ID",
             help=ot_("cli.remote.help.device_id",
-                     "device id to revoke (with revoke)")),
+                     "device id to revoke or grant")),
+        arg(("preset",), nargs="?", default=SUPPRESS, metavar="PRESET",
+            choices=("view_only", "view-only", "pause_approve",
+                     "pause-approve", "pause-approve-diffs",
+                     "pause_approve_diffs", "followup_approve",
+                     "followup-approve", "follow-up-approve",
+                     "follow_up_approve"),
+            help=ot_("cli.remote.help.preset",
+                     "with grant: view_only, pause_approve (Pause & Approve "
+                     "Diffs) or followup_approve (Follow-up + Approve)")),
+        arg(("--preset",), dest="preset", default=None, metavar="PRESET",
+            choices=("view_only", "view-only", "pause_approve",
+                     "pause-approve", "pause-approve-diffs",
+                     "pause_approve_diffs", "followup_approve",
+                     "followup-approve", "follow-up-approve",
+                     "follow_up_approve"),
+            help=ot_("cli.remote.help.preset",
+                     "with grant: view_only, pause_approve (Pause & Approve "
+                     "Diffs) or followup_approve (Follow-up + Approve)")),
+        arg(("--project",), default="", metavar="PATH",
+            help=ot_("cli.remote.help.project",
+                     "with grant: scope the grant to this project path")),
+        arg(("--session",), default="", metavar="ID",
+            help=ot_("cli.remote.help.session",
+                     "with grant: scope the grant to this session id")),
+        arg(("--ttl-seconds", "--ttl"), dest="ttl_s", type=float,
+            default=None, metavar="SECONDS",
+            help=ot_("cli.remote.help.ttl",
+                     "with grant: time bound in seconds (bounded by the "
+                     "device token expiry)")),
+        arg(("--capability",), dest="capability", action="append",
+            default=[], metavar="CAP",
+            help=ot_("cli.remote.help.capability",
+                     "with grant: restrict to a granular capability "
+                     "(repeatable)")),
         arg(("--url",), default=None, metavar="URL",
             help=ot_("cli.remote.help.url",
                      "remote workspace base URL (default: http://127.0.0.1:8756 "

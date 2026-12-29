@@ -840,7 +840,88 @@ def task_requests_cli_behavior(task: str) -> bool:
         text))
 
 
-def _cli_parse_command(raw: str):
+_CLI_SCRIPT_SUFFIXES = (".py", ".pyw", ".js", ".mjs", ".cjs", ".sh")
+_JS_ESM_RE = re.compile(r"(?m)^\s*(?:import\s|export\s)")
+_PY_MAIN_GUARD_RE = re.compile(
+    r"(?m)^\s*if\s+__name__\s*==\s*(['\"])__main__\1\s*:")
+
+
+def _package_json_bin_scripts(root: Path) -> set[str]:
+    """Normalized `bin` entry paths declared in `<root>/package.json`."""
+    out: set[str] = set()
+    try:
+        raw = (Path(root) / "package.json").read_text(
+            encoding="utf-8", errors="replace")
+        data = json.loads(raw)
+    except (OSError, ValueError, TypeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    bin_field = data.get("bin")
+    values: list[str] = []
+    if isinstance(bin_field, str):
+        values.append(bin_field)
+    elif isinstance(bin_field, dict):
+        values.extend(str(v) for v in bin_field.values() if isinstance(v, str))
+    for value in values:
+        rel = fileio.normalise_rel(value.strip().lstrip("./"))
+        if rel:
+            out.add(rel.lower())
+    return out
+
+
+def _is_cli_script_entrypoint(root, rel: str, content=None) -> bool:
+    """True only for real executable CLI entrypoints.
+
+    Non-entrypoint library/package modules (`pedacito/remote_server.py`,
+    `pedacito/gui/routes/__init__.py`), browser ES modules (`mobile.js`) and
+    data assets (`.css`/`.json`) must never be invoked as standalone CLI
+    scripts by `python <file>` / `node <file>`.
+    """
+    rel_s = fileio.normalise_rel(str(rel or ""))
+    if not rel_s:
+        return False
+    suffix = Path(rel_s).suffix.lower()
+    if suffix not in _CLI_SCRIPT_SUFFIXES:
+        return False
+    root_path = Path(root) if root is not None else Path(".")
+    path = root_path / rel_s
+    text = content
+    if text is None:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+    text = str(text or "")
+    stripped = text.lstrip("\ufeff")
+    if suffix in (".py", ".pyw"):
+        if Path(rel_s).name.lower() == "__main__.py":
+            return True
+        if stripped.startswith("#!"):
+            return True
+        if _PY_MAIN_GUARD_RE.search(text):
+            return True
+        return False
+    if suffix in (".js", ".mjs", ".cjs"):
+        if stripped.startswith("#!"):
+            return True
+        if _JS_ESM_RE.search(text):
+            # Browser ES module without a shebang -- not a standalone CLI.
+            return False
+        try:
+            if path.is_file() and (path.stat().st_mode & 0o111):
+                return True
+        except OSError:
+            pass
+        if rel_s.lower() in _package_json_bin_scripts(root_path):
+            return True
+        return False
+    if suffix == ".sh":
+        return True
+    return False
+
+
+def _cli_parse_command(raw: str, root=None):
     """(argv, script_token) for one command string, or None."""
     text = str(raw or "").strip().strip("`'\"")
     text = re.sub(r"^\s*(?:\$|>|Command\s*:|Run\s*:)\s*", "", text,
@@ -870,7 +951,7 @@ def _cli_parse_command(raw: str):
         if len(argv) < 2 or argv[1].startswith("-"):
             return None
         script = argv[1]
-        if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
+        if not re.search(r"\.(?:py|pyw)$", script, re.IGNORECASE):
             return None
         if _cli_has_placeholder_args(argv[2:]):
             return None
@@ -879,7 +960,7 @@ def _cli_parse_command(raw: str):
         if len(argv) < 2 or argv[1].startswith("-"):
             return None
         script = argv[1]
-        if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
+        if not re.search(r"\.(?:js|mjs|cjs)$", script, re.IGNORECASE):
             return None
         if _cli_has_placeholder_args(argv[2:]):
             return None
@@ -895,6 +976,15 @@ def _cli_parse_command(raw: str):
             argv = ["bash", *argv]
     else:
         return None
+    if root is not None:
+        rel = _cli_script_rel(Path(root), script)
+        if rel:
+            try:
+                exists = (Path(root) / rel).is_file()
+            except OSError:
+                exists = False
+            if exists and not _is_cli_script_entrypoint(Path(root), rel):
+                return None
     # A shell metacharacter or a prose word glued into the command means
     # this was an illustrative phrase, not a runnable invocation.
     if any(tok in ("&&", "||", "|", ";", ">", "<") for tok in argv):
@@ -902,7 +992,7 @@ def _cli_parse_command(raw: str):
     return argv, script
 
 
-def _cli_commands_from_task(task: str) -> list[tuple[list[str], str]]:
+def _cli_commands_from_task(task: str, root=None) -> list[tuple[list[str], str]]:
     """Explicit CLI invocations named in the task, deduplicated in order."""
     text = str(task or "")
     if not text:
@@ -926,7 +1016,7 @@ def _cli_commands_from_task(task: str) -> list[tuple[list[str], str]]:
     out: list[tuple[list[str], str]] = []
     seen: set[tuple[str, ...]] = set()
     for raw in raw_candidates:
-        parsed = _cli_parse_command(raw)
+        parsed = _cli_parse_command(raw, root=root)
         if parsed is None:
             continue
         argv, script = parsed
@@ -992,7 +1082,7 @@ def cli_target_files(root: Path, task: str, files,
         return []
     wanted = {fileio.path_key(str(f)) for f in (files or ()) if str(f)}
     explicit = {_cli_script_rel(root, s)
-                for _argv, s in _cli_commands_from_task(task)}
+                for _argv, s in _cli_commands_from_task(task, root=root)}
     explicit = {r for r in explicit if r}
     out: list[str] = []
     seen: set[str] = set()
@@ -1011,6 +1101,8 @@ def cli_target_files(root: Path, task: str, files,
             continue
         text = _read_cli_text(root, rel, after_by_file)
         if not text:
+            continue
+        if not _is_cli_script_entrypoint(root, rel, text):
             continue
         if is_explicit or _CLI_MARKER_RE.search(text):
             out.append(rel)
@@ -1041,12 +1133,23 @@ def validate_requested_cli_behavior(root, task: str, files,
                 files_set.add(rel)
     if not files_set:
         return []
-    raw_commands = _cli_commands_from_task(task)
+    raw_commands = _cli_commands_from_task(task, root=root)
     commands: list[tuple[list[str], str, bool]] = []
     for argv, script in raw_commands:
         rel = _cli_script_rel(root, script)
         if not rel or not any(_same_rel(rel, f) for f in files_set):
             continue
+        content = _read_cli_text(root, rel, after_by_file)
+        if content:
+            if not _is_cli_script_entrypoint(root, rel, content):
+                continue
+        else:
+            low_rel = rel.lower()
+            if not low_rel.endswith(_CLI_SCRIPT_SUFFIXES):
+                continue
+            if (run_base / rel).is_file() and not \
+                    _is_cli_script_entrypoint(root, rel, ""):
+                continue
         if not (run_base / rel).is_file():
             return [(rel, f"requested CLI behavior failed: CLI script "
                           f"`{rel}` does not exist after the edit")]
@@ -1059,6 +1162,9 @@ def validate_requested_cli_behavior(root, task: str, files,
     if not commands:
         fallback_help = True
         for rel in target_files[:2]:
+            content = _read_cli_text(root, rel, after_by_file)
+            if not _is_cli_script_entrypoint(root, rel, content):
+                continue
             if not (run_base / rel).is_file():
                 continue
             low = rel.lower()

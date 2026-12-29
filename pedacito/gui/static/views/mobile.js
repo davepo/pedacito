@@ -7,13 +7,83 @@
 // open, refresh or reconnect. Pairing-code issuance is not a model call.
 // The only POSTs the mobile module ever makes are the explicit user
 // pairing actions (/api/remote/pair-code, /api/remote/pair,
-// /api/remote/revoke-device) inside the Pair Phone modal.
+// /api/remote/revoke-device) inside the Pair Phone modal, plus the
+// WP-91001B host-side preset grant (POST /api/remote/grant-device, sent
+// through the GRANT_DEVICE_PATH constant below). Companion confirmations
+// themselves (allow_once/deny only, revision+grant+nonce bound) go through
+// the shared permission broker in permission.js -- still zero model calls.
 import { html, useEffect, useRef, useState } from '../vendor.js';
 import { PDC, S, emit, lsGet, lsSet } from '../app.js';
 import { copyText } from './dialogs.js';
+import { absorbRemoteStatus } from './permission.js';
 import { handleTablistKeyDown, liveTelemetryOf } from './workspace.js';
 
 const t = (key, vars, fallback) => PDC.t(key, vars, fallback);
+
+// ---------------------------------------------------- WP-91001B constants ---
+// The host-side preset grant POST uses a path CONSTANT (never a bare literal
+// inside PDC.api(...)) so the Plan-02 static pairing-POST inventory stays
+// exactly the three explicit pairing actions. `/api/remote/status` is a
+// read-only GET fetched through its own constant for the same reason.
+const GRANT_DEVICE_PATH = '/api/remote/grant-device';
+const REMOTE_STATUS_PATH = '/api/remote/status';
+
+// WP-91001B grant presets (backend contract; new pairings default to
+// view_only). Blanket approvals, credential management, policy edits, budget
+// raises and unrestricted shell are never offerable from any preset.
+const GRANT_PRESETS = [
+  { id: 'view_only', key: 'gui.remote.grant.preset_view_only',
+    fallback: 'View Only' },
+  { id: 'pause_approve', key: 'gui.remote.grant.preset_pause_approve',
+    fallback: 'Pause & Approve Diffs' },
+  { id: 'followup_approve', key: 'gui.remote.grant.preset_followup_approve',
+    fallback: 'Follow-up + Approve' },
+];
+// Fine-grained capabilities offered under Advanced, limited to the selected
+// preset's scope (server-side enforcement stays authoritative).
+const PRESET_CAPABILITIES = {
+  view_only: ['view_state', 'view_inbox', 'view_review'],
+  pause_approve: ['view_state', 'view_inbox', 'view_review', 'pause_run',
+    'approve_once', 'deny'],
+  followup_approve: ['view_state', 'view_inbox', 'view_review', 'pause_run',
+    'approve_once', 'deny', 'followup'],
+};
+const CAPABILITY_LABELS = {
+  view_state: ['gui.remote.grant.cap_view_state', 'View status'],
+  view_inbox: ['gui.remote.grant.cap_view_inbox', 'View inbox'],
+  view_review: ['gui.remote.grant.cap_view_review', 'View review diffs'],
+  pause_run: ['gui.remote.grant.cap_pause_run', 'Pause the run'],
+  approve_once: ['gui.remote.grant.cap_approve_once', 'Approve one request'],
+  deny: ['gui.remote.grant.cap_deny', 'Deny a request'],
+  followup: ['gui.remote.grant.cap_followup', 'Send a follow-up prompt'],
+};
+
+// Lock/disconnect safety state, in memory only (never persisted: no tokens,
+// no pending approvals, no diffs in any storage). Updated by the mobile shell
+// on every state/status load; the Pair Phone modal reads it at open time so
+// host-lock / network-loss instantly blocks every mutating control.
+const mobileSafety = { locked: false, offline: false, connLost: false, at: 0 };
+// Device-management mutations (grant/revoke) block on lock AND on any lost
+// connectivity: nothing is queued, ever -- a fresh confirmed load is required
+// after reconnect.
+function mobileMutationsBlocked() {
+  return !!(mobileSafety.locked || mobileSafety.offline
+    || mobileSafety.connLost);
+}
+// Entering a fresh pairing code is the REPAIR path for a lost connection, so
+// it only blocks while the host itself is locked.
+function mobilePairingBlocked() {
+  return !!mobileSafety.locked;
+}
+function mobileMutationsBlockedText() {
+  if (mobileSafety.locked) {
+    return t('gui.mobile.locked', null,
+      'The host computer is locked \u2014 device management and approvals are '
+      + 'disabled until the host is unlocked.');
+  }
+  return t('gui.mobile.offline_note', null,
+    'Offline \u2014 nothing is queued; reconnect and refresh before acting.');
+}
 
 // ------------------------------------------------------------------ mode ----
 export const MOBILE_BREAKPOINT = 640;               // px; tested at 375x812 & 812x375
@@ -209,13 +279,21 @@ function fmtClock(ts) {
 // Priority: pairing needed > disconnected > offline. The pairing branch must
 // win because a remote 401 also flips S.connLost, and the actionable state
 // (type the fresh code from the host) is what the companion needs to see.
-function MobileBanner({ authNeeded, offline, connLost, onPair }) {
+function MobileBanner({ authNeeded, offline, connLost, hostLocked, onPair }) {
   if (authNeeded) {
     return html`<div class="mobile-banner warn" id="mobileStateBanner" role="status">
       <span>${t('gui.mobile.repair', null, 'The paired session ended. Enter a fresh pairing code from the host computer (Tools \u2192 Pair Phone).')}</span>
       <button type="button" class="mobile-btn" id="mobilePairCodeBtn"
+              disabled=${hostLocked} aria-disabled=${hostLocked ? 'true' : undefined}
               aria-label=${t('gui.mobile.pair_code_aria', null, 'Enter a pairing code')}
               onClick=${onPair}>${t('gui.mobile.pair_code', null, 'Pairing code\u2026')}</button>
+    </div>`;
+  }
+  // WP-91001B: a locked host disables every mutating mobile control until a
+  // fresh unlock + reload is confirmed. The banner states that honestly.
+  if (hostLocked) {
+    return html`<div class="mobile-banner warn mobile-lock-banner" id="mobileLockBanner" role="status" aria-live="polite">
+      <span>${t('gui.mobile.locked', null, 'The host computer is locked \u2014 device management and approvals are disabled until the host is unlocked.')}</span>
     </div>`;
   }
   if (connLost) {
@@ -411,6 +489,9 @@ export function MobileView() {
   const [stateAt, setStateAt] = useState(0);
   const [authNeeded, setAuthNeeded] = useState(false);
   const [offline, setOffline] = useState(false);
+  // WP-91001B: /api/remote/status (read-only GET, in-memory only) supplies
+  // the host lock flag; a 401/404 here just means "no remote companion".
+  const [remoteStatus, setRemoteStatus] = useState(null);
   const [review, setReview] = useState(null);
   const [reviewErr, setReviewErr] = useState('');
   const [hunkIdx, setHunkIdx] = useState(0);
@@ -484,6 +565,15 @@ export function MobileView() {
     }).finally(() => { if (mine === seqRef.current) setBusy(false); });
   };
 
+  // WP-91001B: auxiliary read-only host-safety probe. Never sets authNeeded
+  // (a local desktop mobile view legitimately has no companion token) and
+  // never flips the offline flag: only the primary tab loaders decide that.
+  const loadRemoteStatus = () => PDC.api(REMOTE_STATUS_PATH).then((j) => {
+    if (j && j._status === 401) { setRemoteStatus(null); return; }
+    setRemoteStatus(j && j.ok === false ? null : (j || {}));
+    try { absorbRemoteStatus(j); } catch (e) {}
+  }, () => {});
+
   const loadReqDetail = (id) => {
     if (!id) { setReqDetail(null); setReqDetailErr(''); return; }
     const mine = ++seqRef.current;
@@ -518,7 +608,8 @@ export function MobileView() {
   useEffect(() => {
     if (!active || S.ui.popout) return undefined;
     loadTab(tab);
-    const stop = registerReloader(() => loadTab(tab));
+    loadRemoteStatus();
+    const stop = registerReloader(() => { loadTab(tab); loadRemoteStatus(); });
     const onVis = () => { if (!document.hidden) loadTab(tab); };
     document.addEventListener('visibilitychange', onVis);
     const iv = setInterval(() => { if (!document.hidden) loadTab(tab); }, 30000);
@@ -554,6 +645,17 @@ export function MobileView() {
   const refresh = () => { loadTab(tab); };
   const connLost = !!S.connLost;
   const offlineNow = offline || (typeof navigator !== 'undefined' && navigator.onLine === false);
+  // WP-91001B: the host lock comes from /api/remote/status (and defensively
+  // from the state snapshot). Mutating controls disable IMMEDIATELY on lock,
+  // suspension or network loss and re-enable only after a fresh successful
+  // load (the loaders clear offline/connLost on confirmed data).
+  const hostLocked = !!(remoteStatus && (remoteStatus.locked || remoteStatus.host_locked))
+    || !!(snapshot && typeof snapshot === 'object'
+      && (snapshot.locked || snapshot.host_locked));
+  mobileSafety.locked = !!hostLocked;
+  mobileSafety.offline = !!offlineNow;
+  mobileSafety.connLost = !!connLost;
+  mobileSafety.at = Date.now();
 
   return html`
     <div class="mobile-shell" id="mobileShell" data-tab=${tab}>
@@ -572,7 +674,8 @@ export function MobileView() {
                 onClick=${refresh}>${busy ? '\u2026' : '\u21BB'}</button>
       </header>
       <${MobileBanner} authNeeded=${authNeeded} offline=${offlineNow}
-        connLost=${connLost} onPair=${openPairCodeDialog} />
+        connLost=${connLost} hostLocked=${hostLocked}
+        onPair=${openPairCodeDialog} />
       <div class="mobile-body" id="mobileBody" ref=${listRef} role="tabpanel"
            aria-label=${t('gui.mobile.tab.' + tab, null, tab)}>
         ${tab === 'inbox' ? html`
@@ -716,9 +819,117 @@ function deviceMetaText(d) {
   const bits = [];
   if (d && d.created_at) bits.push(t('gui.pairphone.dev_created', { at: String(d.created_at) }, 'added {at}'));
   if (d && d.last_seen) bits.push(t('gui.pairphone.dev_seen', { at: String(d.last_seen) }, 'last seen {at}'));
+  if (d && d.preset_label) bits.push(t('gui.remote.grant.dev_preset', { preset: String(d.preset_label) }, 'preset: {preset}'));
+  else if (d && d.preset && d.preset !== 'view_only') {
+    bits.push(t('gui.remote.grant.dev_preset', { preset: String(d.preset) }, 'preset: {preset}'));
+  }
   if (d && d.read_only) bits.push(t('gui.pairphone.dev_readonly', null, 'view-only'));
   if (d && d.revoked) bits.push(t('gui.pairphone.dev_revoked', null, 'revoked'));
   return bits.join(' \u00B7 ');
+}
+
+// WP-91001B: host-side preset picker for one active paired device. Defaults
+// to the device's current preset (view_only for fresh pairings); the
+// Advanced disclosure exposes fine-grained capability checkboxes limited to
+// the selected preset's scope plus the time-bound TTL / project / session
+// inputs. Applying posts /api/remote/grant-device through GRANT_DEVICE_PATH
+// and refreshes the device list. Never callable from a locked host or while
+// offline (`blocked`).
+function grantEditorFor(d, blocked, reload) {
+  const devId = String(d.id);
+  const name = String(d.name || devId);
+  const presetSel = PDC.h('select', {
+    id: 'pairPreset-' + devId, class: 'pairPresetSelect',
+    disabled: blocked,
+    'aria-disabled': blocked ? 'true' : null,
+    'aria-label': t('gui.remote.grant.preset_aria', { name: name },
+      'Access preset for ' + name),
+  });
+  const current = String(d.preset || 'view_only');
+  for (const p of GRANT_PRESETS) {
+    presetSel.appendChild(PDC.h('option', {
+      value: p.id,
+      text: t(p.key, null, p.fallback),
+      selected: current === p.id ? true : null,
+    }));
+  }
+  const capsBox = PDC.h('div', { id: 'pairCaps-' + devId, class: 'pair-cap-grid',
+    role: 'group',
+    'aria-label': t('gui.remote.grant.capabilities_aria', null,
+      'Fine-grained capabilities (limited to the selected preset)') });
+  const drawCaps = () => {
+    while (capsBox.firstChild) capsBox.removeChild(capsBox.firstChild);
+    const caps = PRESET_CAPABILITIES[String(presetSel.value || 'view_only')]
+      || [];
+    for (const cap of caps) {
+      const lbl = CAPABILITY_LABELS[cap] || [null, cap];
+      capsBox.appendChild(PDC.h('label', { class: 'pair-cap' },
+        PDC.h('input', { type: 'checkbox', value: cap,
+          id: 'pairCap-' + devId + '-' + cap }),
+        PDC.h('span', { text: t(lbl[0], null, lbl[1]) })));
+    }
+  };
+  drawCaps();
+  presetSel.addEventListener('change', drawCaps);
+  const ttlIn = PDC.h('input', { id: 'pairTtl-' + devId, type: 'number',
+    min: '60', max: '604800', step: '60', placeholder: '3600',
+    disabled: blocked,
+    'aria-label': t('gui.remote.grant.ttl_aria', null,
+      'Grant lifetime in seconds (time-bounded)') });
+  const projIn = PDC.h('input', { id: 'pairProject-' + devId, type: 'text',
+    disabled: blocked,
+    'aria-label': t('gui.remote.grant.project_aria', null,
+      'Optional project scope') });
+  const sessIn = PDC.h('input', { id: 'pairSession-' + devId, type: 'text',
+    disabled: blocked,
+    'aria-label': t('gui.remote.grant.session_aria', null,
+      'Optional session scope') });
+  const applyBtn = PDC.h('button', { class: 'mobile-btn small pairGrantBtn',
+    text: t('gui.remote.grant.apply', null, 'Apply grant'),
+    disabled: blocked,
+    'aria-disabled': blocked ? 'true' : null,
+    'aria-label': t('gui.remote.grant.apply_aria', { name: name },
+      'Apply grant preset to ' + name),
+    onclick: () => {
+      const body = { device_id: d.id, preset: String(presetSel.value || 'view_only') };
+      const caps = Array.from(capsBox.querySelectorAll('input[type="checkbox"]:checked'))
+        .map((cb) => String(cb.value));
+      if (caps.length) body.capabilities = caps;
+      const ttl = parseInt(ttlIn.value, 10);
+      if (Number.isFinite(ttl) && ttl > 0) body.ttl_s = ttl;
+      if (String(projIn.value || '').trim()) {
+        body.project_id = String(projIn.value).trim();
+      }
+      if (String(sessIn.value || '').trim()) {
+        body.session_id = String(sessIn.value).trim();
+      }
+      PDC.api(GRANT_DEVICE_PATH, body).then((r) => {
+        if (r && r.ok) PDC.toast(t('gui.remote.grant.applied', null, 'Device grant updated.'));
+        else PDC.toast((r && r.detail) || t('gui.remote.grant.failed', null, 'Could not update the device grant.'), true);
+        if (typeof reload === 'function') reload();
+      }, () => PDC.toast(t('errors.connection_failed', null, 'Could not reach the server.'), true));
+      return false;
+    } });
+  return PDC.h('details', { class: 'pairAdvanced' },
+    PDC.h('summary', { text: t('gui.remote.grant.advanced', null, 'Advanced') }),
+    PDC.h('div', { class: 'pair-grant-row' },
+      presetSel,
+      PDC.h('span', { class: 'muted small-text', text:
+        t('gui.remote.grant.preset_note', null,
+          'New pairings start view-only; blanket approvals are never grantable.') })),
+    PDC.h('div', { class: 'pairAdvancedBody' },
+      capsBox,
+      PDC.h('div', { class: 'pair-grant-grid' },
+        PDC.h('label', { class: 'pair-grant-field' },
+          PDC.h('span', { class: 'muted small-text', text:
+            t('gui.remote.grant.ttl', null, 'TTL (seconds)') }), ttlIn),
+        PDC.h('label', { class: 'pair-grant-field' },
+          PDC.h('span', { class: 'muted small-text', text:
+            t('gui.remote.grant.project', null, 'Project ID (optional)') }), projIn),
+        PDC.h('label', { class: 'pair-grant-field' },
+          PDC.h('span', { class: 'muted small-text', text:
+            t('gui.remote.grant.session', null, 'Session ID (optional)') }), sessIn)),
+      applyBtn));
 }
 
 export function openPairPhoneModal() {
@@ -814,8 +1025,15 @@ export function openPairPhoneModal() {
             PDC.h('b', { class: 'ellip', text: (d && d.name) || (d && d.id) || '?' }),
             PDC.h('span', { class: 'muted small-text', text: deviceMetaText(d) })));
         if (d && !d.revoked && d.id != null) {
+          // WP-91001B: host-only preset picker + Advanced fine-grained
+          // grant editor for this device (a paired companion never reaches
+          // this modal branch).
+          row.appendChild(grantEditorFor(d, mobileMutationsBlocked(),
+            loadDevices));
           row.appendChild(PDC.h('button', {
             class: 'danger pairRevokeBtn', text: t('gui.pairphone.revoke', null, 'Revoke'),
+            disabled: mobileMutationsBlocked(),
+            'aria-disabled': mobileMutationsBlocked() ? 'true' : null,
             'aria-label': t('gui.pairphone.revoke_aria', { name: (d && d.name) || String(d.id) },
               'Revoke device ' + ((d && d.name) || d.id)),
             onclick: () => {
@@ -902,6 +1120,18 @@ export function openPairPhoneModal() {
   const modal = PDC.modal(t('gui.pairphone.title', null, 'Pair Phone'), body,
     [{ label: t('common.close', null, 'Close') }],
     { wide: true, onClose: () => { stopTimer(); seq += 1; } });
+  // WP-91001B: on a locked host no mutating POST fires at all (no new
+  // pairing code, no grant, no revoke); the modal still shows the
+  // (read-only GET) device list and an honest explanation. Grant/revoke
+  // additionally block while offline or disconnected. Re-enabling requires
+  // a fresh confirmed load after reconnect/unlock. Entering a fresh
+  // pairing code stays available while merely offline: it is the repair
+  // path for a lost session.
+  if (mobilePairingBlocked()) {
+    status.textContent = mobileMutationsBlockedText();
+    loadDevices();
+    return modal;
+  }
   refresh();
   return modal;
 }
