@@ -296,6 +296,82 @@ def test_no_followup_when_every_clause_is_addressed(tmp_path):
     assert len(client.chat_calls) == 2
 
 
+# ------------------------------------ T03 regression: follow-up cannot revert
+T03_TASK = ("Rename function f in alpha.py to f_renamed and update its caller "
+            "comment; also rename g in beta.py to g_renamed.")
+T03_HUNK_ALPHA = (
+    "--- FILE: alpha.py SYMBOL f\n<<<<<<< SEARCH\n=======\n"
+    "def f_renamed():\n    return 'a'\n>>>>>>> REPLACE\n")
+T03_HUNK_ALPHA_REVERSE = (
+    "--- FILE: alpha.py SYMBOL f_renamed\n<<<<<<< SEARCH\n=======\n"
+    "def f():\n    return 'a'\n>>>>>>> REPLACE\n")
+T03_HUNK_BETA = (
+    "--- FILE: beta.py SYMBOL g\n<<<<<<< SEARCH\n=======\n"
+    "def g_renamed():\n    return 'b'\n>>>>>>> REPLACE\n")
+T03_BAD_BETA = (
+    "--- FILE: beta.py SYMBOL g\n<<<<<<< SEARCH\n"
+    "def g():\n    return 'b'\n")
+
+
+def test_coverage_followup_cannot_revert_a_primary_rename(tmp_path):
+    """T03: primary renames alpha f->f_renamed (beta failed malformed); the
+    coverage follow-up emits a reverse alpha edit while correctly renaming
+    beta. The reverse hunk must be rejected, keeping alpha's primary rename
+    and landing beta, with no error findings and exactly one follow-up pass."""
+    root, idx, cfg = _two_file_project(tmp_path)
+    cfg.repair_rounds = 1
+    (root / "alpha.py").write_text(
+        "def f():\n    return 'a'\n", encoding="utf-8")
+    (root / "beta.py").write_text(
+        "def g():\n    return 'b'\n", encoding="utf-8")
+    idx = index_mod.reindex_file(idx, "alpha.py", cfg, save=False)
+    idx = index_mod.reindex_file(idx, "beta.py", cfg, save=False)
+    client = SeqModel([
+        T03_HUNK_ALPHA,
+        T03_BAD_BETA,
+        T03_BAD_BETA,
+        T03_HUNK_ALPHA_REVERSE,
+        T03_HUNK_BETA,
+    ])
+    agent = Agent(idx, client, cfg)
+    events = []
+    agent._emit = lambda name, **kw: events.append((name, kw))
+    # Simulate the observed T03 coverage targets: alpha (caller comment) then
+    # beta (rename g). Without anchors in this direct call, the ordinary
+    # deterministic seeding only resolves beta; pin both targets explicitly.
+    agent._coverage_intents = lambda seeds: [
+        {"file": "alpha.py", "symbol": "",
+         "intended_change": "update its caller comment"},
+        {"file": "beta.py", "symbol": "",
+         "intended_change": "rename g to g_renamed"},
+    ]
+    intents = [
+        {"file": "alpha.py", "symbol": "f",
+         "intended_change": "rename f to f_renamed"},
+        {"file": "beta.py", "symbol": "g",
+         "intended_change": "rename g to g_renamed"},
+    ]
+
+    results, reply, findings = agent.apply_edit_intents(
+        T03_TASK, "", intents, verbose=False)
+
+    alpha = (root / "alpha.py").read_text(encoding="utf-8")
+    beta = (root / "beta.py").read_text(encoding="utf-8")
+    assert "def f_renamed():" in alpha
+    assert "def f():" not in alpha
+    assert "def g_renamed():" in beta
+    assert not [f for f in findings if f.severity == "error"]
+    assert sum(1 for name, _ in events if name == "coverage_followup") == 1
+    # The reverse hunk was rejected cleanly; beta's follow-up edit landed.
+    assert "[FAILED alpha.py" in reply
+    assert "[EDITED beta.py" in reply
+    assert any(not r.ok and r.file == "alpha.py"
+               and ("revert" in r.message or "drop content" in r.message
+                    or "reintroduce" in r.message or "remove" in r.message)
+               for r in results)
+    assert any(r.ok and r.file == "beta.py" for r in results)
+
+
 # ------------------------------------- bounded small-model recovery (WP-D)
 def test_prose_and_malformed_incremental_replays_recover_with_target_prompts(
         tmp_path):

@@ -1009,11 +1009,22 @@ def annotate_model_record(rec: dict, *, installed: bool = True,
         size_gb=(rec.get("size_gb")
                  if rec.get("size_gb") is not None else None),
         vram_gb=vram_gb, ram_gb=ram_gb, auto_detect=auto_detect)
+    # A RAM-budget verdict (VRAM unknown) must never claim "Fits VRAM": the
+    # remembered RAM fallback used to badge 27B+ models as VRAM-fit on hosts
+    # where the GPU was never detected. Keep the badge honest at the surface
+    # every scan/GUI/TUI consumer reads.
+    label = fit["fit_label"]
+    if fit.get("fit_basis") == "ram":
+        if fit["classification"] == "fits":
+            label = "Fits RAM"
+        elif fit["classification"] == "tight":
+            label = "Tight (RAM)"
+        fit = {**fit, "fit_label": label, "label": label}
     rec.update({
         "fit": fit["classification"],
         "fit_class": fit["classification"],
         "fit_classification": fit["classification"],
-        "fit_label": fit["fit_label"],
+        "fit_label": label,
         "fits": fit["fits"],
         "fit_recommended": fit["recommended"],
         "fit_info": fit,

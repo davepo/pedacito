@@ -1710,6 +1710,130 @@ def incremental_receipt(rel: str, symbol: str, ok: bool,
     tail = f" -- {reason}" if reason else ""
     return f"[FAILED {name}{tail}]"
 
+
+def _followup_file_key(agent, rel: str) -> str:
+    root = getattr(getattr(agent, "index", None), "root", None)
+    try:
+        return fileio.path_key(fileio.normalise_rel(str(rel or "")), root=root)
+    except Exception:
+        return str(rel or "").replace("\\", "/").lower()
+
+
+def _followup_norm_text(text: str) -> str:
+    return "\n".join(
+        line.rstrip() for line in str(text or "").replace("\r\n", "\n")
+        .replace("\r", "\n").splitlines()).strip("\n")
+
+
+def _followup_identifiers(text: str) -> set[str]:
+    return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(text or "")))
+
+
+def _followup_defined_names(text: str) -> set[str]:
+    return set(re.findall(
+        r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        str(text or "")))
+
+
+def _build_followup_guard(agent, primary_results) -> dict:
+    """Snapshot every successful primary edit so the optional coverage
+    follow-up cannot silently revert/regress work that already landed."""
+    guard: dict = {}
+    for r in primary_results or ():
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "").strip()
+        if not rel:
+            continue
+        before = str(getattr(r, "before", "") or "")
+        after = str(getattr(r, "after", "") or "")
+        if not before and not after:
+            continue
+        key = _followup_file_key(agent, rel)
+        guard.setdefault(key, []).append({
+            "file": rel, "before": before, "after": after,
+            "deleted": bool(getattr(r, "deleted", False)),
+        })
+    return guard
+
+
+def _followup_regression_reason(agent, guard: dict, results) -> str:
+    """Non-empty reason when a follow-up edit would undo a primary edit.
+
+    Detects a full revert to the pre-primary content, removal of a definition
+    a primary hunk introduced, reintroduction of an old definition/line a
+    primary hunk removed, or dropping identifiers/content the primary added
+    (e.g. changing `def f_renamed()` back to `def f()`)."""
+    if not guard:
+        return ""
+    for r in results or ():
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "").strip()
+        if not rel:
+            continue
+        protected = guard.get(_followup_file_key(agent, rel))
+        if not protected:
+            continue
+        if getattr(r, "deleted", False):
+            return (f"coverage follow-up for {rel} would delete a file with "
+                    "an already-applied primary edit; keeping the primary "
+                    "work")
+        new_after = str(getattr(r, "after", "") or "")
+        new_norm = _followup_norm_text(new_after)
+        new_line_set = {ln.rstrip() for ln in new_after.splitlines()
+                        if ln.strip()}
+        new_ids = _followup_identifiers(new_after)
+        new_defs = _followup_defined_names(new_after)
+        for snap in protected:
+            if snap.get("deleted"):
+                continue
+            before = str(snap.get("before") or "")
+            after = str(snap.get("after") or "")
+            if not after or before == after:
+                continue
+            if new_norm == _followup_norm_text(before):
+                return (f"coverage follow-up for {rel} would revert the "
+                        "already-applied primary edit; keeping the primary "
+                        "work")
+            before_lines = {ln.rstrip() for ln in before.splitlines()
+                            if ln.strip()}
+            after_lines = {ln.rstrip() for ln in after.splitlines()
+                           if ln.strip()}
+            removed = before_lines - after_lines
+            added = after_lines - before_lines
+            before_defs = _followup_defined_names(before)
+            after_defs = _followup_defined_names(after)
+            for name in sorted(after_defs - before_defs):
+                if name not in new_defs:
+                    return (f"coverage follow-up for {rel} would remove "
+                            f"already-applied definition {name!r}; keeping "
+                            "the primary edit")
+            for name in sorted(before_defs - after_defs):
+                if name in new_defs and name not in after_defs:
+                    return (f"coverage follow-up for {rel} would reintroduce "
+                            f"the old definition {name!r} removed by the "
+                            "primary edit; keeping the primary edit")
+            for line in sorted(removed):
+                if line in new_line_set:
+                    return (f"coverage follow-up for {rel} would reintroduce "
+                            "a line the primary edit removed "
+                            f"({line.strip()[:80]!r}); keeping the primary "
+                            "edit")
+            for line in sorted(added):
+                stripped = line.strip()
+                if not stripped or stripped.startswith(
+                        ("#", "//", "/*", "*")):
+                    continue
+                ids = _followup_identifiers(line)
+                if ids and not ids.issubset(new_ids):
+                    missing = ", ".join(sorted(ids - new_ids)[:3])
+                    return (f"coverage follow-up for {rel} would drop "
+                            "content the primary edit added "
+                            f"({stripped[:80]!r}; missing {missing}); "
+                            "keeping the primary edit")
+    return ""
+
 def coverage_scope_keys(agent) -> set | None:
     """C4-M5: the file keys an OPTIONAL coverage follow-up may target.
 
@@ -1946,7 +2070,8 @@ def _micro_step_protocol_cap_active(agent) -> bool:
 
 def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        backup_dir=None, verbose: bool = False,
-                       _followup: bool = False):  # noqa: C901
+                       _followup: bool = False,
+                       _primary_results: list | None = None):  # noqa: C901
     """Apply a planned intent list one symbol at a time.
 
     Each target is resolved against the CURRENT index/disk, its exact source
@@ -1976,6 +2101,8 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
     results_all: list = []
     findings_all: list = []
     receipts: list[str] = []
+    primary_guard = (_build_followup_guard(agent, _primary_results)
+                     if _followup and _primary_results else {})
     attempts = 1 + max(0, min(int(getattr(agent.cfg, "repair_rounds", 2)
                                        or 0), 3))
     # A rejected hunk already spent its budget once: every re-ask gets a
@@ -2102,6 +2229,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
         # instead of looping three times.
         protocol_limiters: dict[str, guards_mod.MicroStepRetryLimiter] = {}
         accepted = None
+        regression_rejected = False
         shell_done = False             # BUG-207: satisfied by a shell edit
         for attempt in range(attempts):
             if agent._task_budget_exceeded("incremental edit"):
@@ -2151,6 +2279,15 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 hunk_results = [Result(
                     False, rel, "the incremental hunk was truncated at the "
                                 "output limit")]
+            if clean and primary_guard:
+                regression = _followup_regression_reason(
+                    agent, primary_guard, hunk_results)
+                if regression:
+                    regression_rejected = True
+                    clean = False
+                    hunk_results = [Result(False, rel, regression)]
+                    hunk_findings = []
+                    errors = []
             if clean:
                 # BUG-208: snapshot the file and its definition names before
                 # writing, so a hunk that clobbers an earlier whole-file
@@ -2167,6 +2304,27 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                     pre_bytes = None
                 applied = agent._apply_once(reply, False, backup_dir,
                                             allow_whole_file=not symbol)
+                if (applied and all(getattr(r, "ok", False) for r in applied)
+                        and primary_guard):
+                    post_regression = _followup_regression_reason(
+                        agent, primary_guard, applied)
+                    if post_regression:
+                        # The write landed but would undo a successful
+                        # primary edit: restore the pre-hunk bytes/index and
+                        # reject this follow-up target cleanly.
+                        regression_rejected = True
+                        if pre_bytes is not None:
+                            try:
+                                fileio.write_bytes(target_path, pre_bytes)
+                                index_mod.reindex_file(agent.index, rel,
+                                                       agent.cfg, save=False)
+                            except Exception:
+                                pass
+                        hunk_results = [Result(False, rel,
+                                               post_regression)]
+                        hunk_findings = []
+                        errors = []
+                        applied = []
                 if applied and all(getattr(r, "ok", False) for r in applied):
                     try:
                         index_mod.reindex_file(agent.index, rel, agent.cfg,
@@ -2252,6 +2410,12 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                        errors=len(errors),
                        failed=sum(1 for r in hunk_results
                                   if not getattr(r, "ok", False)))
+            if regression_rejected:
+                # A follow-up hunk that would undo a primary edit is rejected
+                # once; re-asking cannot make the already-landed work safer.
+                last_results = hunk_results
+                last_findings = hunk_findings
+                break
             # C5-H6: a repeated identical no-op (SEARCH == REPLACE, or a block
             # whose file already holds its replacement) is a stall, not a
             # re-anchor miss. Re-asking the same null edit again only burns a
@@ -2464,6 +2628,56 @@ def _optional_followup_fits(agent, phase: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _refresh_followup_gathered(agent, gathered: str, results) -> str:
+    """Refresh the coverage follow-up's source/read context from disk.
+
+    The primary batch has already mutated the files by the time the optional
+    follow-up runs, so the turn-start `gathered` snapshot can be stale. Append
+    the current on-disk text of every file the primary batch changed (and
+    reindex it), replacing any previous refreshed block. Best-effort: stub
+    agents without an index/root keep `gathered` unchanged."""
+    files: list[str] = []
+    for r in results or ():
+        if not (getattr(r, "ok", False) and getattr(r, "file", "")):
+            continue
+        rel = fileio.normalise_rel(str(r.file))
+        if rel and rel not in files:
+            files.append(rel)
+    root = getattr(getattr(agent, "index", None), "root", None)
+    if not files or root is None:
+        return gathered
+    try:
+        from .. import index as index_mod
+    except Exception:
+        index_mod = None
+    marker = "[CURRENT ON-DISK STATE (refreshed for coverage follow-up)]"
+    blocks: list[str] = []
+    for rel in files:
+        path = Path(root) / rel
+        try:
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        blocks.append(
+            f"--- CURRENT ON-DISK STATE (refreshed after primary edits): "
+            f"{rel}\n{text.rstrip()}")
+        if index_mod is not None:
+            try:
+                index_mod.reindex_file(agent.index, rel, agent.cfg,
+                                       save=False)
+            except Exception:
+                pass
+    if not blocks:
+        return gathered
+    base = str(gathered or "").rstrip()
+    if marker in base:
+        base = base.split(marker, 1)[0].rstrip()
+    prefix = (base + "\n\n") if base else ""
+    return prefix + marker + "\n" + "\n\n".join(blocks)
+
+
 def coverage_pass(agent, task: str, gathered: str, results: list,
                    reply: str, findings: list, backup_dir=None,
                    verbose: bool = False):
@@ -2539,10 +2753,13 @@ def coverage_pass(agent, task: str, gathered: str, results: list,
                       file=sys.stderr)
         if followup:
             try:
+                followup_gathered = _refresh_followup_gathered(
+                    agent, gathered, results)
                 more_results, more_reply, more_findings = \
                     agent.apply_edit_intents(
-                        task, gathered, followup, backup_dir=backup_dir,
-                        verbose=verbose, _followup=True)
+                        task, followup_gathered, followup,
+                        backup_dir=backup_dir, verbose=verbose,
+                        _followup=True, _primary_results=list(results))
             except BudgetExhausted as exc:
                 # The remaining-budget clamp fired inside the follow-up. The
                 # edits from the main batch are already written and valid;

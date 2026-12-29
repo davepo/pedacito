@@ -1094,17 +1094,39 @@ def _scan_auth() -> dict:
 
 
 def _ask_vram(label: str, base_url: str, args) -> int:
-    """The VRAM of the machine running this server, asked once per server."""
-    if getattr(args, "vram_gb", None):
-        return int(args.vram_gb)
+    """The VRAM of the machine running this server, asked once per server.
+
+    An explicit --vram-gb (including 0) always wins. Otherwise the local
+    hardware snapshot supplies the default and non-interactive answer, so a
+    scan does not fall back to unbounded system RAM for fit classification on
+    a machine whose GPU is detectable. With --yes the detected VRAM is used
+    when available (0 keeps the legacy unknown-VRAM behavior)."""
+    explicit = getattr(args, "vram_gb", None)
+    if explicit is not None:
+        try:
+            return int(explicit)
+        except (TypeError, ValueError):
+            pass
+    detected = 0
+    try:
+        mem = discovery.detected_hardware_memory()
+        v = float(mem.get("vram_gb") or 0)
+        if v > 0:
+            detected = int(round(v))
+    except Exception:
+        detected = 0
+    default = str(detected) if detected > 0 else "0"
     if getattr(args, "yes", False):
-        return 0                       # non-interactive: leave VRAM unset
+        return detected
     raw = _ask(f"GPU VRAM on the '{label}' server machine ({base_url}), in GB",
-               "0")
+               default)
     try:
         return int(raw)
     except ValueError:
-        return 0
+        try:
+            return int(default)
+        except ValueError:
+            return 0
 
 
 def _scan_filter(models: list[dict], args) -> list[dict]:
@@ -1124,33 +1146,153 @@ def _scan_filter(models: list[dict], args) -> list[dict]:
     return out
 
 
-def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dict]:
-    """Let the user pick models from one server's list."""
+def _scan_model_image(m: dict) -> bool:
     from .. import imagegen
+    try:
+        return bool(imagegen.is_image_model(
+            str(m.get("id") or ""), labels=m.get("labels"),
+            recipe=m.get("recipe"), modality=m.get("modality")))
+    except Exception:
+        return False
+
+
+def _scan_model_params_b(m: dict) -> float:
+    try:
+        from .. import setup_wizard
+        info = setup_wizard.model_fit_info(str(m.get("id") or ""))
+        return float(info.get("total_params_b") or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _scan_model_too_large(m: dict) -> bool:
+    """True when a scanned model must never be a safe default: the fit
+    classifier marked it too large or explicitly not recommended, or its
+    recorded fits=false."""
+    if str(m.get("fit_class") or m.get("fit") or "").lower() == "too_large":
+        return True
+    info = m.get("fit_info") if isinstance(m.get("fit_info"), dict) else {}
+    if str(info.get("classification") or info.get("fit_class") or "").lower() \
+            == "too_large":
+        return True
+    if m.get("fit_recommended") is False or info.get("recommended") is False:
+        return True
+    if m.get("fits") is False or info.get("fits") is False:
+        return True
+    return False
+
+
+def _scan_model_sort_key(m: dict, index: int = 0) -> tuple:
+    """Safety-first ordering for scan defaults: non-image, fitting, small
+    (4B/<=9B class), loaded, then smallest. `too_large` sorts last."""
+    fit_class = str(m.get("fit_class") or m.get("fit") or "").lower()
+    info = m.get("fit_info") if isinstance(m.get("fit_info"), dict) else {}
+    if not fit_class:
+        fit_class = str(info.get("classification")
+                        or info.get("fit_class") or "").lower()
+    fit_rank = {"fits": 0, "tight": 1, "unknown": 2,
+                "too_large": 3}.get(fit_class, 2)
+    if _scan_model_too_large(m):
+        fit_rank = max(fit_rank, 3)
+    params = _scan_model_params_b(m)
+    size_b = 0
+    try:
+        size_b = int(m.get("size_bytes") or 0)
+    except (TypeError, ValueError):
+        size_b = 0
+    if params > 0:
+        small_rank = 0 if params <= 9.0 else 1
+        param_key = params
+    else:
+        small_rank = 0 if 0 < size_b <= 9 * (1024 ** 3) else (
+            1 if size_b else 2)
+        param_key = float("inf")
+    loaded_rank = 0 if m.get("loaded") is True else 1
+    image_rank = 1 if _scan_model_image(m) else 0
+    return (image_rank, fit_rank, small_rank, loaded_rank, param_key,
+            size_b if size_b > 0 else float("inf"), index)
+
+
+def _recommended_scan_models(models: list[dict]) -> list[dict]:
+    """The safe recommended default selection for the interactive picker.
+
+    One model: never too_large, preferring a non-image fitting small/4B-class
+    model (loaded first among equals). Pressing Enter selects only this; the
+    explicit `all` answer remains available."""
+    fresh = [m for m in models if not m.get("already_imported")] or list(models)
+    safe = [(i, m) for i, m in enumerate(fresh)
+            if not _scan_model_too_large(m)]
+    if not safe:
+        return []
+    safe.sort(key=lambda pair: _scan_model_sort_key(pair[1], pair[0]))
+    non_image = [m for _i, m in safe if not _scan_model_image(m)]
+    if non_image:
+        return [non_image[0]]
+    return [safe[0][1]]
+
+
+def _honest_fit_label(m: dict) -> str:
+    """The fit badge, never claiming VRAM fit for a RAM-fallback verdict."""
+    label = str(m.get("fit_label") or "")
+    info = m.get("fit_info") if isinstance(m.get("fit_info"), dict) else {}
+    basis = str(info.get("fit_basis") or m.get("fit_basis") or "")
+    cls = str(m.get("fit_class") or info.get("classification") or "").lower()
+    if basis == "ram":
+        if cls == "fits" and label in ("", "Fits VRAM"):
+            return "Fits RAM"
+        if cls == "tight":
+            return "Tight (RAM)"
+    return label
+
+
+def _interactive_pick(label: str, base_url: str, models: list[dict]) -> list[dict]:
+    """Let the user pick models from one server's list.
+
+    The default (pressing Enter) is the safe recommended model, never `all`:
+    too-large models are excluded and a small fitting (4B-class) model wins
+    over server order. Typing `all` still selects every fresh model."""
+    recommended = _recommended_scan_models(models)
+    recommended_ids = {id(m) for m in recommended}
     print(f"\n{label}  {base_url}  ({len(models)} model(s))")
     for i, m in enumerate(models, 1):
         mark = "*" if m.get("loaded") else " "
         bits = [f"{i:>2}) {mark} {m['id']}"]
-        if imagegen.is_image_model(m["id"], labels=m.get("labels"),
-                                   recipe=m.get("recipe"),
-                                   modality=m.get("modality")):
+        if id(m) in recommended_ids:
+            bits.append("[recommended]")
+        if _scan_model_image(m):
             bits.append("[image]")
         if m.get("size_bytes"):
             bits.append(f"{m['size_bytes'] / (1024 ** 3):.1f} GB")
         if m.get("installed_locally") or m.get("installed"):
             bits.append(f"[{m.get('installed_label') or 'Already installed locally'}]")
-        fit_label = m.get("fit_label")
+        fit_label = _honest_fit_label(m)
         if fit_label and m.get("fit_class") in ("fits", "tight", "too_large"):
             bits.append(f"[{fit_label}]")
         if m.get("already_imported"):
             bits.append("[already imported]")
         print("  " + "  ".join(bits))
-    raw = _ask("Choose models (numbers, comma-separated, or 'all')", "all")
-    if raw.strip().lower() in ("", "all"):
+    rec_nums = [str(i) for i, m in enumerate(models, 1)
+                if id(m) in recommended_ids]
+    if rec_nums:
+        default = ",".join(rec_nums)
+        rec_names = ", ".join(m["id"] for m in recommended)
+        prompt = ("Choose models (numbers, comma-separated, 'all', or Enter "
+                  f"for recommended: {rec_names})")
+    else:
+        default = ""
+        prompt = ("Choose models (numbers, comma-separated, or 'all'; no safe "
+                  "recommended default)")
+    raw = _ask(prompt, default)
+    low = str(raw or "").strip().lower()
+    if low == "all":
         fresh = [m for m in models if not m.get("already_imported")]
         return fresh or models
+    if low in ("", "recommended", "rec"):
+        return recommended if rec_nums or not low else []
+    if low == default.lower() and rec_nums:
+        return recommended
     picks: set[int] = set()
-    for part in raw.split(","):
+    for part in str(raw).split(","):
         part = part.strip()
         if not part:
             continue
@@ -1456,7 +1598,9 @@ def _choose_default_profile(args, valid_default: str,
                             candidates: list[str]) -> str:
     """Choose the default pointer for an import. Existing valid default is
     kept by default; `--keep-default` always keeps it; `--yes` never steals it
-    when one exists. With no existing default the first selected profile wins."""
+    when one exists. With no existing default the first candidate wins, and
+    callers order candidates safety-first (small fitting model, not server
+    order)."""
     if getattr(args, "keep_default", False):
         return valid_default
     if getattr(args, "provider", None):
@@ -1599,6 +1743,7 @@ def _cmd_models_scan(args) -> int:
     except ConfigError:
         flat_new, profiles_new = {}, {}
     candidates: list[str] = []
+    candidate_meta: dict[str, dict] = {}
     for m in selected:
         skey = discovery.normalize_url(str(m.get("base_url") or ""))
         mid = str(m.get("id") or "")
@@ -1610,6 +1755,14 @@ def _cmd_models_scan(args) -> int:
             if pkey == skey and str(body.get("model") or "") == mid \
                     and pname not in candidates:
                 candidates.append(pname)
+                candidate_meta.setdefault(pname, m)
+    # With no existing valid default, rank the candidates safety-first so the
+    # default_profile is the small fitting/4B model instead of whichever large
+    # model happened to be first in server order.
+    ranked = list(enumerate(candidates))
+    ranked.sort(key=lambda pair: _scan_model_sort_key(
+        candidate_meta.get(pair[1], {}), pair[0]))
+    candidates = [name for _i, name in ranked]
     chosen_default = _choose_default_profile(args, valid_default, candidates)
     current_explicit = str(flat_new.get("default_profile") or "").strip()
     default_changed = False

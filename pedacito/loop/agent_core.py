@@ -1042,7 +1042,8 @@ class Agent:
 
     def apply_edit_intents(self, task: str, gathered: str, intents: list[dict],
                            backup_dir=None, verbose: bool = False,
-                           _followup: bool = False):
+                           _followup: bool = False,
+                           _primary_results: list | None = None):
         if not self._attempt_is_current():
             return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
                     "", [])
@@ -1062,7 +1063,8 @@ class Agent:
                          for f in stale], "", [])
             results, reply, findings = _answer_mod.apply_edit_intents(
                 self, task, gathered, intents, backup_dir=backup_dir,
-                verbose=verbose, _followup=_followup)
+                verbose=verbose, _followup=_followup,
+                _primary_results=_primary_results)
             for r in results or ():
                 if getattr(r, "ok", False) and getattr(r, "file", ""):
                     self.invalidate_files(r.file, reason="edit_applied")

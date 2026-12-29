@@ -2048,6 +2048,46 @@ def _setup_base_url(rec_choice: dict | None, running: dict | None,
     return default_url
 
 
+def _resolve_setup_model_in_text(text: str, label, model: str) -> str:
+    """Resolve an explicit `setup --model` value that names an existing
+    profile in `text` to that profile's real server model id.
+
+    A scan registers sanitized profile names like
+    `qwen3_5-4b-3d-coder-q8-0` while the server's real id (which calibration
+    and doctor must use) is `Qwen3.5-4B-3D-Coder-Q8_0`. Passing the profile
+    name to `setup --model` used to append a bogus lowercase profile whose
+    model the server 404s; resolving it here reuses the scanned profile.
+    """
+    requested = str(model or "").strip()
+    if not requested or not str(text or "").strip():
+        return requested
+    try:
+        _flat, profiles = config_editor.validate_text(text, str(label))
+    except config.ConfigError:
+        return requested
+    body = profiles.get(requested)
+    if not isinstance(body, dict):
+        low = requested.lower()
+        for name, candidate in profiles.items():
+            if str(name).lower() == low and isinstance(candidate, dict):
+                body = candidate
+                break
+    real = str((body or {}).get("model") or "").strip()
+    return real or requested
+
+
+def _resolve_setup_model_reference(target: Path, model: str) -> str:
+    """File wrapper for :func:`_resolve_setup_model_in_text` (best effort)."""
+    requested = str(model or "").strip()
+    if not requested or not target.is_file():
+        return requested
+    try:
+        existing = target.read_text(encoding="utf-8-sig")
+    except OSError:
+        return requested
+    return _resolve_setup_model_in_text(existing, target, requested)
+
+
 def _write_setup_config(
     target: Path,
     *,
@@ -2060,6 +2100,12 @@ def _write_setup_config(
 ) -> tuple[bool, str, str]:
     """Write or update `target` with the selected profile. Returns (ok, profile_name, error).
 
+    The selected local model's profile always becomes `default_profile`, so
+    `setup --model <id>` switches away from a previously scanned default (for
+    example a 27B model) and `pedacito doctor` probes what setup selected.
+    An explicit `model` matching an existing profile name resolves to that
+    profile's real server model id.
+
     With ``offline=True`` the two network-warm settings are pinned off in the
     same write: ``check_for_updates`` (PyPI) and
     ``auto_refresh_model_catalog`` (models.dev).  The result is a config that
@@ -2070,6 +2116,7 @@ def _write_setup_config(
                     if target.is_file() else "")
     except OSError as exc:
         return False, "", f"Cannot read {target.as_posix()}: {exc}"
+    model = _resolve_setup_model_in_text(existing, target, model)
 
     provider = _RUNTIME_PROVIDERS.get(runtime, "")
     entry = {
@@ -2098,8 +2145,7 @@ def _write_setup_config(
                     break
             if not profile_name:
                 profile_name = next(iter(profiles), "default")
-            current_default = str(_flat.get("default_profile") or "").strip()
-            if not current_default or current_default not in profiles:
+            if profile_name:
                 text = config_editor.set_values(
                     text, {"default_profile": profile_name})
 
@@ -3121,6 +3167,11 @@ def _run_setup_impl(
 
     target_cfg = (Path(config_path) if config_path is not None
                   else Path(config.USER_CONFIG))
+    if model:
+        # `setup --model` may name a scanned profile (sanitized profile name)
+        # instead of the server's real model id; resolve before calibration
+        # and config writing so the scanned profile is reused, not duplicated.
+        model = _resolve_setup_model_reference(target_cfg, model)
     config_option = _config_option(target_cfg)
     is_interactive = (
         offline_dir is None
