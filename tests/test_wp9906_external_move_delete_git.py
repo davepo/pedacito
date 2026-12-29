@@ -1237,7 +1237,11 @@ def test_tui_ext_move_two_step_default_block_then_explicit_one_shot(
         assert "Allowed once" in msg
         rendered = re.sub(r"\s+", " ", out.getvalue())
         assert "Approve One-Time Move" in rendered
-        assert f"{targets[0]['src']} -> {targets[0]['dst']}" in rendered
+        # The renderer wraps long paths (e.g. macOS pytest tmpdirs) with a
+        # continuation indent; compare ignoring whitespace so the canonical
+        # src -> dst pair must still be present in full.
+        pair = f"{targets[0]['src']} -> {targets[0]['dst']}"
+        assert re.sub(r"\s+", "", pair) in re.sub(r"\s+", "", out.getvalue())
         assert "/undo" in rendered
         assert not sess._session_allows and not sess._run_allows
         assert not sess._external_write_allows

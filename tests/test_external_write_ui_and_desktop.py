@@ -977,8 +977,11 @@ def test_tui_ext_move_delete_two_step_gate(tmp_path, monkeypatch):
         assert allowed is True
         rendered = re.sub(r"\s+", " ", out.getvalue())
         assert "Approve One-Time Move" in rendered
-        assert f"{move_targets[0]['src']} -> {move_targets[0]['dst']}" \
-            in rendered
+        # The renderer wraps long paths (e.g. macOS pytest tmpdirs) with a
+        # continuation indent; compare ignoring whitespace so the canonical
+        # src -> dst pair must still be present in full.
+        pair = f"{move_targets[0]['src']} -> {move_targets[0]['dst']}"
+        assert re.sub(r"\s+", "", pair) in re.sub(r"\s+", "", out.getvalue())
         assert "/undo" in rendered
         assert "Always Allow" not in rendered.replace("cannot be remembered",
                                                       "")

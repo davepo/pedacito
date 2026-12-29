@@ -820,10 +820,15 @@ def test_sh_orchestrated_preflight_is_honest_blocked(tmp_path):
     assert all(c["status"] == "BLOCKED" for c in res["cases"]), res["cases"]
     assert all("preflight blocked" in c["detail"] for c in res["cases"])
     # missing candidate wheel is also an honest BLOCKED
-    pdc = tmp_path / "bin" / "pdc"
-    pdc.parent.mkdir(parents=True)
-    pdc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    pdc.chmod(0o755)
+    if sys.platform == "win32":
+        # CreateProcess cannot run a POSIX shebang script; use a real PE
+        # executable (--version exits 0) to exercise the missing-wheel path.
+        pdc = Path(sys.executable)
+    else:
+        pdc = tmp_path / "bin" / "pdc"
+        pdc.parent.mkdir(parents=True)
+        pdc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        pdc.chmod(0o755)
     res2 = orch.run(str(tmp_path / "missing.whl"), str(tmp_path / "scratch"),
                     pdc=str(pdc), python=sys.executable,
                     out_dir=str(tmp_path / "out2"))

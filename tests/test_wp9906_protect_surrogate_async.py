@@ -93,6 +93,11 @@ def _isolated_local_env(monkeypatch):
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) on Windows calls TerminateProcess, not a probe;
+        # reuse the production OpenProcess/GetExitCodeProcess check.
+        from pedacito.workspace import _pid_alive as workspace_pid_alive
+        return workspace_pid_alive(int(pid))
     try:
         os.kill(int(pid), 0)
     except OSError:
