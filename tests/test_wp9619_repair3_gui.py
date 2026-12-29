@@ -15,6 +15,7 @@ from pedacito.gui import server as gui_server  # noqa: E402
 def test_shutdown_response_flushed_before_shutdown_callback(monkeypatch):
     events: list[dict] = []
     state = {"write_started": False, "sent": False, "body": b""}
+    done = threading.Event()
 
     orig_send = gui_server._Handler._send
 
@@ -32,6 +33,7 @@ def test_shutdown_response_flushed_before_shutdown_callback(monkeypatch):
             "write_started": state["write_started"],
             "sent": state["sent"],
         })
+        done.set()
 
     monkeypatch.setattr(gui_server, "shutdown_server", fake_shutdown)
 
@@ -71,6 +73,9 @@ def test_shutdown_response_flushed_before_shutdown_callback(monkeypatch):
             content_length = response.getheader("Content-Length")
         finally:
             conn.close()
+        # post-response work runs after _send returns on the handler (or its
+        # shutdown thread); wait so state/events are populated before asserts.
+        assert done.wait(5.0), "shutdown callback did not run"
     finally:
         srv.shutdown()
         serve_thread.join(timeout=5.0)
