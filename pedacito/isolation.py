@@ -46,6 +46,8 @@ from . import instances
 
 ENV_ISOLATED = "PEDACITO_ISOLATED"
 ENV_PROTECT_CONFIG = "PEDACITO_PROTECT_CONFIG"
+ENV_GUI_BACKEND = "PEDACITO_GUI_BACKEND"
+ENV_PROTECT_CONFIG_WRAPPED = "PEDACITO_PROTECT_CONFIG_WRAPPED"
 ENV_ISOLATION_BACKEND = "PEDACITO_ISOLATION_BACKEND"
 ENV_ISOLATION_ROOT = "PEDACITO_ISOLATION_ROOT"
 ENV_ISOLATION_CHILD = "PEDACITO_ISOLATION_CHILD"
@@ -217,6 +219,228 @@ def _platform_name() -> str:
     if _is_linux():
         return "linux"
     return sys.platform or "unknown"
+
+
+def _env_flag(name: str, env=None) -> bool:
+    env_map = os.environ if env is None else env
+    return str(env_map.get(name, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def is_gui_backend_process(env=None) -> bool:
+    """True when this process is the spawned confined GUI backend child."""
+    return _env_flag(ENV_GUI_BACKEND, env)
+
+
+def is_protect_config_wrapped(env=None) -> bool:
+    """True when an external OS wrapper already confines this process."""
+    return _env_flag(ENV_PROTECT_CONFIG_WRAPPED, env)
+
+
+def split_gui_protect_config_supported(platform: str | None = None) -> bool:
+    """Linux and macOS support an unconfined desktop shell + confined backend."""
+    plat = (platform if platform is not None else _platform_name())
+    text = str(plat or "").strip().lower()
+    return text.startswith("linux") or text.startswith("darwin")
+
+
+def defer_protect_config_for_split_gui(args, *, protect_config: bool = False,
+                                       env=None, platform: str | None = None,
+                                       isolated: bool = False) -> bool:
+    """True when the CLI parent GUI shell must defer protect-config to a child.
+
+    The parent QtWebEngine shell stays unconfined; the spawned backend child
+    enforces Landlock/Seatbelt and inherits the boundary for all agent work.
+    Isolated runs keep their existing single-process boundary.
+    """
+    if str(getattr(args, "cmd", "") or "") != "gui":
+        return False
+    env_map = os.environ if env is None else env
+    requested = bool(protect_config) or _env_flag(ENV_PROTECT_CONFIG, env_map)
+    if not requested:
+        return False
+    if is_gui_backend_process(env_map):
+        return False
+    if isolated:
+        return False
+    return split_gui_protect_config_supported(platform)
+
+
+def split_gui_protect_config_plan(project=None, *, env=None
+                                  ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Protected paths and writable roots for a split GUI backend child.
+
+    Mirrors the CLI protect-config plan without mutating process state, for
+    spawn-time Seatbelt/bubblewrap wrappers.  Runtime directories are created
+    before the wrapper/Landlock boundary so the backend can write state,
+    cache, logs, locks, sockets, workers and temp files.
+    """
+    ident = instances.frozen_identity()
+    if ident is None:
+        if env is not None:
+            ident = instances.resolve_instance(env=env)
+        else:
+            ident = instances.get_instance_identity()
+    protected = _dedupe_paths(
+        [ident.config_dir, ident.user_config, ident.themes_file])
+    project_roots: list[Path] = []
+    if project:
+        try:
+            candidate = _real(Path(str(project)).expanduser())
+        except Exception:
+            candidate = None
+        if candidate is not None and candidate.exists():
+            project_roots.append(
+                candidate if candidate.is_dir() else candidate.parent)
+    cwd = _real(os.getcwd())
+    if not project_roots and not _looks_like_pedacito_source(cwd):
+        project_roots.append(cwd)
+    runtime_dirs = [
+        ident.state_dir, ident.cache_dir, ident.logs_dir,
+        ident.locks_dir, ident.sockets_dir, ident.workers_dir, ident.tmp_dir,
+    ]
+    for rt_dir in runtime_dirs:
+        rp = _real(rt_dir)
+        if any(_within(prot, rp) or _within(rp, prot)
+               for prot in protected):
+            continue
+        if not rp.exists():
+            try:
+                rp.mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError:
+                pass
+    roots = _filter_write_roots([*project_roots, *runtime_dirs], protected)
+    if not roots:
+        roots = _filter_write_roots((cwd,), protected)
+    return tuple(protected), tuple(roots)
+
+
+def process_group_spawn_kwargs() -> dict:
+    """Popen kwargs placing a child in its own process group/session."""
+    kwargs: dict = {}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if flags:
+            kwargs["creationflags"] = flags
+    return kwargs
+
+
+def terminate_process_group(proc, *, timeout: float = 5.0):
+    """Terminate a child process and its process group; never raises."""
+    if proc is None:
+        return None
+    try:
+        rc = proc.poll()
+    except Exception:
+        rc = None
+    if rc is not None:
+        return rc
+    pid = getattr(proc, "pid", None)
+    if os.name == "posix" and hasattr(os, "killpg"):
+        import signal as _signal
+        pgid = pid
+        try:
+            if pid:
+                pgid = os.getpgid(pid)
+        except OSError:
+            pgid = pid
+        try:
+            if pgid:
+                os.killpg(pgid, _signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (OSError, ProcessLookupError):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            return proc.wait(timeout=timeout)
+        except Exception:
+            pass
+        try:
+            if pgid:
+                os.killpg(pgid, _signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+        try:
+            return proc.wait(timeout=timeout)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                return proc.wait(timeout=2.0)
+            except Exception:
+                return proc.poll()
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        return proc.wait(timeout=timeout)
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        return proc.wait(timeout=timeout)
+    except Exception:
+        return proc.poll()
+
+
+def arm_parent_death_signal(*, env=None) -> bool:
+    """Linux: SIGTERM a split GUI backend child if its parent process dies.
+
+    Only acts in the spawned confined GUI backend (``PEDACITO_GUI_BACKEND=1``)
+    on Linux; a portable no-op elsewhere.  Also exits immediately if the parent
+    already disappeared during cold start (reparented / ppid changed).
+    """
+    if not _is_linux():
+        return False
+    env_map = os.environ if env is None else env
+    if not is_gui_backend_process(env_map):
+        return False
+    try:
+        import ctypes
+        import signal as _signal
+    except Exception:
+        return False
+    try:
+        parent_pid = int(os.getppid())
+        if parent_pid <= 1:
+            os._exit(128 + int(_signal.SIGTERM))
+            return True
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+        except TypeError:
+            libc = ctypes.CDLL(None)
+        prctl = getattr(libc, "prctl", None)
+        if prctl is None:
+            return False
+        prctl.restype = ctypes.c_int
+        prctl.argtypes = [
+            ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_ulong, ctypes.c_ulong,
+        ]
+        # PR_SET_PDEATHSIG = 1
+        rc = int(prctl(1, int(_signal.SIGTERM), 0, 0, 0))
+        if rc != 0:
+            return False
+        if int(os.getppid()) != parent_pid or int(os.getppid()) == 1:
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(128 + int(_signal.SIGTERM))
+        return True
+    except Exception:
+        return False
 
 
 def _real(path: Path | str) -> Path:
@@ -1809,6 +2033,104 @@ def _seatbelt_child_profile(root: Path, paths: tuple[Path, ...],
     return "\n".join(lines)
 
 
+def _seatbelt_protect_config_profile(write_roots, protected_paths) -> str:
+    """Seatbelt profile for the GUI backend child: writes only allowed roots,
+    reads and network stay allowed, protected configuration is write-denied."""
+    def q(value) -> str:
+        text = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{text}"'
+
+    roots = _dedupe_paths(write_roots)
+    paths = _dedupe_paths(protected_paths)
+    lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    allow = [f"(subpath {q(p)})" for p in roots]
+    allow.extend(['(literal "/dev/null")', '(literal "/dev/tty")'])
+    lines.append("(allow file-write* " + " ".join(allow) + ")")
+    for p in paths:
+        try:
+            is_dir = p.is_dir() and not p.is_symlink()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            lines.append(f"(deny file-write* (subpath {q(p)}))")
+        else:
+            lines.append(f"(deny file-write* (literal {q(p)}))")
+    return "\n".join(lines)
+
+
+def protect_config_requires_wrapper(backend: str | None = None, *,
+                                    env=None) -> bool:
+    """True when the selected protect-config backend needs a spawn wrapper."""
+    caps = select_backend(MODE_PROTECT_CONFIG, requested=backend, env=env)
+    return caps.backend in ("seatbelt", "bwrap")
+
+
+def wrap_protect_config_argv(target_argv: list[str], *,
+                             write_roots=(),
+                             protected_paths=None,
+                             backend: str | None = None,
+                             network: bool = True,
+                             cwd: Path | str | None = None
+                             ) -> tuple[list[str], str]:
+    """Return ``(wrapped_argv, detail)`` for a protect-config backend child.
+
+    Landlock is applied in-process by the child, so its argv is returned
+    unchanged.  Seatbelt and bubblewrap cannot restrict an already-running
+    process, so the child is wrapped at spawn time with writes restricted to
+    ``write_roots`` and protected configuration paths write-denied (reads and
+    network remain available to the GUI backend).
+    """
+    paths = _dedupe_paths(
+        protected_paths if protected_paths is not None
+        else _PROTECT_STATE.paths)
+    if not paths:
+        return list(target_argv), ""
+    requested_backend = str(backend or "").strip().lower()
+    if requested_backend in ("seatbelt", "bwrap"):
+        backend_name = requested_backend
+    else:
+        backend_name = select_backend(
+            MODE_PROTECT_CONFIG, requested=backend).backend
+    roots = _dedupe_paths(write_roots or (Path.cwd(),))
+    if backend_name == "seatbelt":
+        exe = shutil.which("sandbox-exec")
+        if not exe:
+            raise IsolationUnsupportedError("sandbox-exec is not available")
+        profile = _seatbelt_protect_config_profile(roots, paths)
+        return [exe, "-p", profile, "--", *target_argv], (
+            "Seatbelt profile denying writes to protected configuration")
+    if backend_name == "bwrap":
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            raise IsolationUnsupportedError("bubblewrap (bwrap) is not available")
+        args = [bwrap, "--die-with-parent", "--new-session", "--unshare-pid",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--tmpfs", "/tmp"]
+        tmp = _real("/tmp")
+        for prefix in dict.fromkeys((_real(sys.prefix), _real(sys.base_prefix))):
+            if prefix != tmp and _within(prefix, tmp):
+                args += ["--ro-bind", str(prefix), str(prefix)]
+        if not network:
+            args.append("--unshare-net")
+        for p in roots:
+            if p.exists():
+                args += ["--bind", str(p), str(p)]
+        for p in paths:
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    args += ["--ro-bind", str(p), str(p)]
+                elif p.is_file() and not p.is_symlink():
+                    args += ["--ro-bind", str(p), str(p)]
+            except OSError:
+                continue
+        if cwd is not None:
+            args += ["--chdir", str(cwd)]
+        return args + ["--", *target_argv], (
+            "bubblewrap read-only bind of protected configuration")
+    return list(target_argv), (
+        f"{backend_name} enforces protect-config in-process")
+
+
 # ---------------------------------------------------------------------------
 # protected configuration state and owner path
 # ---------------------------------------------------------------------------
@@ -2561,6 +2883,17 @@ def activate_protect_config(paths, *, apply_os: bool = False,
         _harden_protected_settings(protected)
     if not apply_os:
         return info
+    if is_protect_config_wrapped():
+        # An external sandbox-exec/bwrap wrapper already established the OS
+        # boundary at spawn time; keep the logical protected paths and
+        # in-process guards without trying to re-apply a backend.
+        tmp = _protect_config_tmp_dir(protected)
+        if tmp is not None:
+            _export_protect_config_tmp_env(tmp)
+            info["tmp_dir"] = str(tmp)
+        info["os_enforced"] = True
+        info["wrapped"] = True
+        return info
     if caps.backend == "landlock":
         protect_tmp = _protect_config_tmp_dir(protected)
         raw_roots = list(write_roots or (Path.cwd(),))
@@ -2589,6 +2922,10 @@ def activate_protect_config(paths, *, apply_os: bool = False,
         raise IsolationUnsupportedError(
             "OS-enforced --protect-config requires Landlock on this host "
             "(bubblewrap-only cannot restrict the already-running parent)")
+    elif caps.backend == "seatbelt":
+        raise IsolationUnsupportedError(
+            "OS-enforced --protect-config on macOS requires the "
+            "sandbox-exec split GUI backend wrapper")
     else:
         raise IsolationUnsupportedError(
             f"backend {caps.backend!r} does not support OS-enforced "
@@ -2709,6 +3046,8 @@ def enforce_after_parse(args, raw_argv, *, isolated_env=None,
     if iso is None and str(env_map.get(ENV_ISOLATED, "")) in ("1", "true", "yes", "on"):
         iso = load_isolated_from_env(env_map)
         _CLI_ENV = iso
+    protect_requested = bool(protect_config) or _env_flag(
+        ENV_PROTECT_CONFIG, env_map)
     prebound_gui = False
     try:
         if iso is not None:
@@ -2731,19 +3070,30 @@ def enforce_after_parse(args, raw_argv, *, isolated_env=None,
             result["isolated"] = True
             result["isolation"] = info
             if info.get("reexec"):
-                if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
-                        "1", "true", "yes", "on"):
+                if protect_requested:
                     iso.environment[ENV_PROTECT_CONFIG] = "1"
                 target = [sys.executable, "-m", "pedacito", *[str(a) for a in raw_argv]]
                 reexec_isolated(iso, target, env=env_map, cwd=os.getcwd())
-        if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
-                "1", "true", "yes", "on"):
+        if protect_requested:
             try:
                 ident = instances.frozen_identity()
                 if ident is None:
                     ident = instances.get_instance_identity()
                 for root in _explicit_project_roots(args, raw_argv):
                     enforce_external_bootstrap(root, mode=MODE_PROTECT_CONFIG)
+                if defer_protect_config_for_split_gui(
+                        args, protect_config=protect_requested, env=env_map,
+                        isolated=iso is not None):
+                    # Thin unconfined GUI shell: validate the backend exists
+                    # now, but leave logical configuration and OS confinement
+                    # to the spawned backend child (never configure this parent
+                    # so QtWebEngine keeps its Chromium sandbox intact and the
+                    # native-desktop refusal sees no active protected paths).
+                    select_backend(MODE_PROTECT_CONFIG, env=env_map)
+                    result["protect_config"] = True
+                    result["protect_config_deferred"] = True
+                    result["split_protect_config"] = True
+                    return result
                 extra = [ident.config_dir, ident.user_config, ident.themes_file]
                 explicit = getattr(args, "config", None)
                 if explicit:
@@ -2793,14 +3143,44 @@ def enforce_after_parse(args, raw_argv, *, isolated_env=None,
                 if not roots:
                     roots = _filter_write_roots((cwd,), paths)
                 protect_backend = None
+                protect_env = env_map
                 if iso is not None:
                     # In an isolated child ENV_ISOLATION_BACKEND records the
                     # isolation backend (e.g. bwrap), which need not support
                     # protect-config; select the parent-boundary backend normally.
-                    protect_backend = select_backend(
-                        MODE_PROTECT_CONFIG,
-                        env={k: v for k, v in env_map.items()
-                             if k != ENV_ISOLATION_BACKEND}).backend
+                    protect_env = {k: v for k, v in env_map.items()
+                                   if k != ENV_ISOLATION_BACKEND}
+                caps_protect = select_backend(
+                    MODE_PROTECT_CONFIG, env=protect_env)
+                if iso is not None:
+                    protect_backend = caps_protect.backend
+                if (caps_protect.backend in ("seatbelt", "bwrap")
+                        and not is_protect_config_wrapped(env_map)):
+                    # Seatbelt/bubblewrap cannot restrict this running process;
+                    # re-exec under the wrapper, marking the child so it applies
+                    # only the logical protected paths/in-process guards.
+                    target = [sys.executable, "-m", "pedacito",
+                              *[str(a) for a in raw_argv]]
+                    wrapped_argv, _detail = wrap_protect_config_argv(
+                        target, write_roots=roots, protected_paths=paths,
+                        backend=caps_protect.backend, network=True,
+                        cwd=os.getcwd())
+                    exec_env = dict(env_map)
+                    exec_env[ENV_PROTECT_CONFIG] = "1"
+                    exec_env[ENV_PROTECT_CONFIG_WRAPPED] = "1"
+                    try:
+                        selected = (instances.frozen_identity()
+                                    or instances.get_instance_identity())
+                        if selected.kind == "named":
+                            exec_env[instances.ENV_INSTANCE] = selected.name
+                    except Exception:
+                        pass
+                    try:
+                        os.execvpe(wrapped_argv[0], wrapped_argv, exec_env)
+                    except OSError as exc:
+                        raise IsolationBackendError(
+                            "failed to start protect-config backend "
+                            f"{caps_protect.backend!r}: {exc}") from exc
                 info = activate_protect_config(
                     paths, apply_os=True, write_roots=roots,
                     backend=protect_backend)
@@ -2869,10 +3249,12 @@ __all__ = [
     "ENV_ISOLATE_ALLOW_PORTS",
     "ENV_ISOLATE_KEEP",
     "ENV_ISOLATED",
+    "ENV_GUI_BACKEND",
     "ENV_ISOLATION_BACKEND",
     "ENV_ISOLATION_CHILD",
     "ENV_ISOLATION_ROOT",
     "ENV_PROTECT_CONFIG",
+    "ENV_PROTECT_CONFIG_WRAPPED",
     "ISOLATED_ENV_ALLOWLIST",
     "IsolatedEnvironment",
     "IsolationBackendError",
@@ -2884,6 +3266,7 @@ __all__ = [
     "activate_protect_config",
     "active_isolated_environment",
     "apply_isolated_environment",
+    "arm_parent_death_signal",
     "available_backends",
     "backend_capabilities",
     "before_file_write",
@@ -2891,6 +3274,7 @@ __all__ = [
     "cleanup_isolated_environment",
     "configure_protect_config",
     "create_isolated_environment",
+    "defer_protect_config_for_split_gui",
     "enforce_after_parse",
     "enforce_external_bootstrap",
     "enforce_isolated",
@@ -2898,6 +3282,8 @@ __all__ = [
     "finish_cli_isolation",
     "guard_config_write",
     "in_owner_config_change",
+    "is_gui_backend_process",
+    "is_protect_config_wrapped",
     "is_protected_config_path",
     "isolation_enforced",
     "isolation_status",
@@ -2910,14 +3296,20 @@ __all__ = [
     "protected_config_paths",
     "protected_read_refusal",
     "protected_write_refusal",
+    "process_group_spawn_kwargs",
+    "protect_config_requires_wrapper",
     "reexec_isolated",
     "reset_backend_cache",
     "reset_isolation_state",
     "reset_protect_config",
     "sanitized_environment",
     "select_backend",
+    "split_gui_protect_config_plan",
+    "split_gui_protect_config_supported",
     "supported_modes",
+    "terminate_process_group",
     "verify_owner_only_paths",
     "wrap_child_argv",
     "wrap_isolated_argv",
+    "wrap_protect_config_argv",
 ]

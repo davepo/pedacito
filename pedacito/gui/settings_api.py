@@ -674,6 +674,7 @@ def _retarget_profile_prefs(old_name: str, new_name: str | None) -> None:
                 pass
 
 
+@_isolation.owner_action
 def save_profile_order(
     which: str,
     *,
@@ -778,6 +779,7 @@ def _capability_preset_payload(eff_cfg, out: dict) -> dict:
     return state
 
 
+@_isolation.owner_action
 def apply_capability_preset(
     which: str = "user",
     preset: str = "",
@@ -824,6 +826,7 @@ def payload() -> dict:
     persona_packs = personas_mod.list_persona_packs(lang=lang)
     persona_labels = personas_mod.persona_labels_map(eff_cfg, lang=lang)
     out = {
+        "ok": True,
         "schema": settings.schema(),
         # Universal settings must always carry a concrete effective value:
         # the open project's resolved one when there is a config, else the
@@ -983,6 +986,7 @@ def _changes_clean(changes: dict) -> dict:
     return cleaned
 
 
+@_isolation.owner_action
 def apply_changes(which: str, profile: str | None, changes: dict,
                   removes: list[str],
                   expected_revision: str | None = None) -> dict:
@@ -1056,6 +1060,7 @@ def apply_changes(which: str, profile: str | None, changes: dict,
     return payload()
 
 
+@_isolation.owner_action
 def profile_action(which: str, action: str, name: str, values: dict,
                    source: str = "",
                    expected_revision: str | None = None) -> dict:
@@ -1094,6 +1099,7 @@ def profile_action(which: str, action: str, name: str, values: dict,
     return payload()
 
 
+@_isolation.owner_action
 def rename_profile(which: str, old_name: str, new_name: str,
                    expected_revision: str | None = None) -> dict:
     """Rename `[profiles.OLD]` to `[profiles.NEW]` in place (comments and
@@ -1395,6 +1401,7 @@ def create_hosted_config(
     return payload()
 
 
+@_isolation.owner_action
 def trust_project_config() -> dict:
     path = config_path("project")
     if not path.exists():
@@ -1853,6 +1860,7 @@ def save_theme(name: str,
             "created": created, "revision": revision}
 
 
+@_isolation.owner_action
 def save_high_contrast(on: bool) -> dict:
     """Persist `gui_high_contrast` in the user config and the shared
     `themes.json` flag, so the TUI follows the same toggle. Cosmetic: nothing
@@ -1877,6 +1885,7 @@ def save_high_contrast(on: bool) -> dict:
             "revision": revision}
 
 
+@_isolation.owner_action
 def save_language(lang: str) -> dict:
     """Persist `language` in the user config and reflect it in the live
     language state only. Purely UI/cosmetic, so nothing is reloaded or
@@ -1911,6 +1920,7 @@ def save_language(lang: str) -> dict:
 
 # --- dual-GPU Scout + Architect pairing ---------------------------------------
 
+@_isolation.owner_action
 def configure_scout(body: dict) -> dict:
     """Save a Scout + Architect pairing through `configure_scout_architect`.
 

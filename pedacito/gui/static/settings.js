@@ -1,6 +1,6 @@
-// Settings: edit profiles and every setting in the user or project config
-// file. The server patches the TOML text in place (comments survive), checks
-// it with the loader's own rules, and keeps the old file as <name>.bak.
+// Settings: edit profiles and every setting in the user or project config file. The server
+// patches the TOML text in place (comments survive), checks it with the loader's own rules,
+// and keeps the old file as <name>.bak.
 import {
   HC, SCAN, currentCalibration, modelError, modelField,
   autotuneTab as renderAutotuneTab, buildHcRender, calTitle,
@@ -119,40 +119,46 @@ import {
     }
   }
   function fetchSettingsPayload() {
-    var ms = (typeof window !== 'undefined' && window.PDC_SETTINGS_LOAD_TIMEOUT_MS)
-      || SETTINGS_LOAD_TIMEOUT_MS;
+    var ms = (typeof window !== 'undefined' && window.PDC_SETTINGS_LOAD_TIMEOUT_MS) || SETTINGS_LOAD_TIMEOUT_MS;
     var ctl = null;
     try { if (typeof AbortController !== 'undefined') ctl = new AbortController(); } catch (e) {}
-    if (settingsLoadAbort) {
-      try { settingsLoadAbort.abort(); } catch (e) {}
-    }
+    if (settingsLoadAbort) { try { settingsLoadAbort.abort(); } catch (e) {} }
     settingsLoadAbort = ctl;
     var timedOut = false;
     var headers = {};
-    if (PDC.remote && PDC.remote.token) {
-      headers['Authorization'] = 'Bearer ' + PDC.remote.token;
-      if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
-    }
+    if (PDC.remote && PDC.remote.token) headers['Authorization'] = 'Bearer ' + PDC.remote.token;
+    if (PDC.remote && PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
     var opts = { method: 'GET', headers: headers };
     if (ctl) opts.signal = ctl.signal;
-    var timer = setTimeout(function () {
-      timedOut = true;
-      if (ctl) { try { ctl.abort(); } catch (e) {} }
-    }, ms);
-    return fetch('/api/settings', opts).then(function (r) {
-      return r.json().then(function (j) {
-        if (!j || typeof j !== 'object') j = { ok: false, detail: 'invalid settings response' };
-        j._status = r.status;
-        return j;
-      }, function () {
-        return { ok: false, detail: 'invalid settings response', _status: r.status };
+    // The promise must ALWAYS settle: when AbortController is unavailable the timer cannot cancel
+    // the fetch itself, so settle the wrapper manually instead of leaving the modal on "Loading…".
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var finish = function (fn, arg) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (settingsLoadAbort === ctl) settingsLoadAbort = null;
+        fn(arg);
+      };
+      var timer = setTimeout(function () {
+        timedOut = true;
+        if (ctl) { try { ctl.abort(); } catch (e) {} }
+        finish(reject, new Error(t('settings.load_timeout', null, 'The settings request timed out.')));
+      }, ms);
+      fetch('/api/settings', opts).then(function (r) {
+        r.json().then(function (j) {
+          if (!j || typeof j !== 'object') j = { ok: false, detail: 'invalid settings response' };
+          j._status = r.status;
+          finish(resolve, j);
+        }, function () {
+          finish(resolve, { ok: false, detail: 'invalid settings response', _status: r.status });
+        });
+      }, function (err) {
+        // An abort fired by the timer above reads as a timeout; an abort from openSettings()
+        // superseding this load surfaces as-is and the caller's stale-sequence guard drops it.
+        finish(reject, timedOut ? new Error(t('settings.load_timeout', null, 'The settings request timed out.')) : err);
       });
-    }, function (err) {
-      if (timedOut) throw new Error(t('settings.load_timeout', null, 'The settings request timed out.'));
-      throw err;
-    }).finally(function () {
-      clearTimeout(timer);
-      if (settingsLoadAbort === ctl) settingsLoadAbort = null;
     });
   }
   function showSettingsLoadError(instance, detail) {
@@ -160,8 +166,7 @@ import {
     var msg = detail || t('settings.load_failed', null, 'Could not load settings.');
     var retry = h('button', {
       id: 'settingsRetryBtn', type: 'button', class: 'small',
-      text: t('common.retry', null, 'Retry'),
-      onclick: function () { loadSettings(instance); },
+      text: t('common.retry', null, 'Retry'), onclick: function () { loadSettings(instance); },
     });
     var box = h('div', { id: 'settingsLoadError', class: 'note-box err', role: 'alert' },
       h('div', { text: msg }),
@@ -184,36 +189,48 @@ import {
       render();
     }).catch(function (err) {
       if (seq !== settingsLoadSeq || X !== instance || !document.body.contains(instance.body)) return;
+      // A superseded load (openSettings/retry aborts the old fetch, or a live state-poll refresh
+      // completed first) must never clobber an already rendered modal with a stale error box.
+      if (instance.data) return;
       var detail = (err && err.message) || t('settings.load_failed', null, 'Could not load settings.');
       showSettingsLoadError(instance, detail);
     });
   }
   PDC.openSettings = function (opts) {
-    opts = opts || {};
+    // Never fail silently: if anything here throws (modal creation, module init, reset helpers),
+    // surface a visible error instead of leaving a dead click or a forever-"Loading…" modal.
+    try {
+      openSettingsInner(opts || {});
+    } catch (e) {
+      X = null;
+      try { closeExistingSettingsModal(); } catch (e2) {}
+      var detail = (e && (e.message || String(e))) || 'unknown error';
+      var msg = t('gui.settings_open_failed', { detail: detail }, 'Could not open Settings: ' + detail);
+      PDC.toast(msg, true);
+      try {
+        PDC.modal(t('gui.settings', null, 'Settings'),
+          h('div', { id: 'settingsOpenError', class: 'note-box err', role: 'alert', text: msg }),
+          [{ label: t('common.close', null, 'Close') }], { narrow: true });
+      } catch (e3) {}
+    }
+  };
+  function openSettingsInner(opts) {
     closeExistingSettingsModal();
     resetMcp(); resetPolicy();
-    if (settingsLoadAbort) {
-      try { settingsLoadAbort.abort(); } catch (e) {}
-      settingsLoadAbort = null;
-    }
+    if (settingsLoadAbort) { try { settingsLoadAbort.abort(); } catch (e) {} settingsLoadAbort = null; }
     settingsLoadSeq++;
-    // WP-9900 Slice 2B: default to the Essential view. Legacy deep links
-    // (opts.tab 'discovery'/'profiles'/'all'/'autotune'/'credentials'/'mcp'/
-    // 'updates') auto-enable the Advanced toggle; 'raw' is always reachable.
+    // WP-9900 Slice 2B: default to the Essential view. Legacy deep links (opts.tab
+    // 'discovery'/'profiles'/'all'/'autotune'/'credentials'/'mcp'/'updates') auto-enable
+    // the Advanced toggle; 'raw' is always reachable.
     var reqTab = opts.tab || 'essential';
     var showAdv = false;
     if (typeof opts.showAdvanced === 'boolean') showAdv = opts.showAdvanced;
-    else {
-      try { showAdv = sessionStorage.getItem('pedacito_show_advanced') === '1'; }
-      catch (e) { showAdv = false; }
-    }
+    else { try { showAdv = sessionStorage.getItem('pedacito_show_advanced') === '1'; } catch (e) { showAdv = false; } }
     if (ADV_TAB_IDS[reqTab]) showAdv = true;
     else if (reqTab !== 'raw') reqTab = 'essential';
     X = { data: null, which: opts.which || 'user',
-          tab: reqTab, profile: opts.profile || '',
-          target: opts.target || '', pending: {},
-          showAdvanced: !!showAdv, _advTab: ADV_TAB_IDS[reqTab] ? reqTab : 'discovery',
-          presetBusy: '',
+          tab: reqTab, profile: opts.profile || '', target: opts.target || '', pending: {},
+          showAdvanced: !!showAdv, _advTab: ADV_TAB_IDS[reqTab] ? reqTab : 'discovery', presetBusy: '',
           rawDraft: {}, rawConflict: null, revisions: {}, conflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
@@ -221,13 +238,13 @@ import {
     UPD = { data: null, loaded: false, busy: false, err: '' };
     DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
     CAT = { data: null, loaded: false, busy: '', err: '', note: '',
-            diff: null, pinRev: '', bundleText: '', bundleName: '',
-            pickMode: 'import' };
+            diff: null, pinRev: '', bundleText: '', bundleName: '', pickMode: 'import' };
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
     if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
-    X.body = X.modal.body;
+    X.body = X.modal && X.modal.body;
+    if (!X.body) throw new Error('the settings modal could not be created');
     loadSettings(X);
-  };
+  }
   function hasDirtyEdits() {
     if (!X) return false;
     if (X.pending && Object.keys(X.pending).length > 0) return true;
@@ -239,10 +256,7 @@ import {
       }
     }
     var rawEl = X.body && X.body.querySelector('#rawText');
-    if (rawEl) {
-      var f = file();
-      if (rawEl.value !== ((f && f.text) || '')) return true;
-    }
+    if (rawEl && rawEl.value !== ((file() && file().text) || '')) return true;
     return false;
   }
   PDC.rerenderSettings = function () {
@@ -256,24 +270,20 @@ import {
   };
   PDC.syncSettingsFromState = function (status) {
     if (!X || !X.data || !X.body || !document.body.contains(X.body) || !status) return;
-    // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash`
-    // instead. Never overwrite `X.data.calibration` with `{}` when the field is
-    // absent (doing so strips `is_hosted` from every hosted profile in Settings).
-    // app.js carries the previous full catalog forward on a lite poll.
-    var hasCalObj = !!(!status.calibration_hash && status.calibration && typeof status.calibration === 'object'
-      && Object.keys(status.calibration).length);
+    // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash` instead.
+    // Never overwrite `X.data.calibration` with `{}` when the field is absent (doing so
+    // strips `is_hosted` from every hosted profile); app.js carries the previous full
+    // catalog forward on a lite poll.
+    var hasCalObj = !!(!status.calibration_hash && status.calibration
+      && typeof status.calibration === 'object' && Object.keys(status.calibration).length);
     var cal = hasCalObj ? status.calibration : (X.data.calibration || {});
-    var fingerprint = status.calibration_hash
-      ? 'h:' + String(status.calibration_hash)
+    var fingerprint = status.calibration_hash ? 'h:' + String(status.calibration_hash)
       : JSON.stringify(Object.keys(cal).sort().map(function (name) {
-          var item = cal[name] || {};
-          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted, item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated, item.calibration_partial, item.calibration_counts, item.score_measured, item.image_error || '', item.notes || []];
+          var item = cal[name] || {}; return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted, item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated, item.calibration_partial, item.calibration_counts, item.score_measured, item.image_error || '', item.notes || []];
         }));
-    var job = status.job && status.job.kind === 'calibrate'
-      ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
+    var job = status.job && status.job.kind === 'calibrate' ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
     var changed = liveCalFingerprint !== null && fingerprint !== liveCalFingerprint;
-    var finished = !!liveCalJob && !job;
-    var jobChanged = job !== liveCalJob;
+    var finished = !!liveCalJob && !job, jobChanged = job !== liveCalJob;
     liveCalFingerprint = fingerprint;
     liveCalJob = job;
     if (hasCalObj) X.data.calibration = cal;
@@ -295,10 +305,7 @@ import {
       PDC.rerenderSettings();
     }).catch(function () {}).finally(function () {
       liveSettingsBusy = false;
-      if (liveSettingsAgain) {
-        liveSettingsAgain = false;
-        refreshSettingsSnapshot();
-      }
+      if (liveSettingsAgain) { liveSettingsAgain = false; refreshSettingsSnapshot(); }
     });
   }
   function file() { return X.data[X.which]; }
@@ -335,9 +342,8 @@ import {
   function conflictBanner() {
     var c = X.conflict;
     var revNote = (c.expectedRevision || c.currentRevision)
-      ? ' (' + (c.expectedRevision ? c.expectedRevision.slice(0, 8) : '?')
-        + ' \u2192 ' + (c.currentRevision ? c.currentRevision.slice(0, 8) : '?') + ')'
-      : '';
+      ? ' (' + (c.expectedRevision ? c.expectedRevision.slice(0, 8) : '?') + ' \u2192 '
+        + (c.currentRevision ? c.currentRevision.slice(0, 8) : '?') + ')' : '';
     return h('div', { id: 'settingsConflictBanner', class: 'note-box err', role: 'alert', style: 'margin-bottom:10px' },
       h('div', { style: 'font-weight:700;margin-bottom:4px', text: t('settings.conflict.title', null, 'Settings conflict') }),
       h('div', { id: 'settingsConflictDetail', class: 'small-text', text: c.detail + revNote }),
@@ -345,15 +351,12 @@ import {
       h('div', { class: 'row', style: 'margin-top:8px' },
         h('button', {
           id: 'settingsConflictReloadBtn', type: 'button', class: 'small primary',
-          text: t('settings.conflict.reload', null, 'Reload'),
-          onclick: reloadSettingsAfterConflict,
+          text: t('settings.conflict.reload', null, 'Reload'), onclick: reloadSettingsAfterConflict,
         })));
   }
   var revisionWaiters = [];
   function trackRevisionWrite(promise) {
-    if (!promise || typeof promise.then !== 'function') {
-      return Promise.resolve(null);
-    }
+    if (!promise || typeof promise.then !== 'function') return Promise.resolve(null);
     var tracked = promise.then(function (j) {
       if (j && j.ok && typeof j.revision === 'string' && j.revision && X) {
         if (!X.revisions) X.revisions = {};
@@ -362,8 +365,7 @@ import {
       return j;
     }, function () { return null; });
     var clear = function () {
-      var i = revisionWaiters.indexOf(tracked);
-      if (i >= 0) revisionWaiters.splice(i, 1);
+      var i = revisionWaiters.indexOf(tracked); if (i >= 0) revisionWaiters.splice(i, 1);
     };
     revisionWaiters.push(tracked);
     tracked.then(clear, clear);
@@ -386,11 +388,9 @@ import {
             X.rawConflict = {
               which: targetWhich,
               detail: j.detail || 'The config file changed since you loaded it.',
-              expectedRevision: j.expected_revision || '',
-              currentRevision: j.current_revision || '',
+              expectedRevision: j.expected_revision || '', currentRevision: j.current_revision || '',
               currentText: j.current_text || '',
-              submittedText: j.submitted_text || ((payload && payload.text) || ''),
-              showCompare: true,
+              submittedText: j.submitted_text || ((payload && payload.text) || ''), showCompare: true,
             };
             render();
             PDC.toast(X.rawConflict.detail, true);
@@ -399,8 +399,7 @@ import {
           if (j && j._status === 409 && structured) {
             var which = (payload && payload.file) || X.which;
             X.conflict = {
-              url: url,
-              which: which,
+              url: url, which: which,
               detail: j.detail || t('settings.conflict.detail', null, 'The config file changed since you loaded it. Reload before saving.'),
               expectedRevision: j.expected_revision || (req && req.expected_revision) || fileRevision(which) || '',
               currentRevision: j.current_revision || '',
@@ -683,8 +682,8 @@ import {
         }
       },
     });
-    // WP-9900 Slice 2B: Essential first; advanced tabs appear only when the
-    // Show Advanced Settings toggle is on; Raw TOML stays reachable always.
+    // WP-9900 Slice 2B: Essential first; advanced tabs appear only when the Show
+    // Advanced Settings toggle is on; Raw TOML stays reachable always.
     [['essential', t('settings.tab.essential', null, 'Essential')],
      ['discovery', t('settings.tab.discovery', null, 'Model discovery')],
      ['profiles', t('settings.tab.profiles', null, 'Profiles')],
@@ -768,8 +767,8 @@ import {
       onchange: function () { X.which = which; X.pending = {}; X.profile = ''; X.target = ''; pickDefaults(); render(); },
     }), label);
   }
-  // WP-9900 Slice 2B: single Show Advanced Settings switch. Toggling never
-  // clears X.pending / X.rawDraft, so unsaved edits survive the round-trip.
+  // WP-9900 Slice 2B: single Show Advanced Settings switch. Toggling never clears
+  // X.pending / X.rawDraft, so unsaved edits survive the round-trip.
   function advancedSwitch() {
     var on = !!X.showAdvanced;
     var lbl = on ? t('settings.advanced.hide', null, 'Hide Advanced Settings')
@@ -810,8 +809,8 @@ import {
       applySavedData: function (j) { setSettingsData(j); X.pending = {}; pickDefaults(); render(); },
     });
   }
-  // WP-9900 Slice 2B: context handed to the Essential view module. X is read
-  // through getX() because openSettings() reassigns it on every open.
+  // WP-9900 Slice 2B: context handed to the Essential view module. X is read through
+  // getX() because openSettings() reassigns it on every open.
   var ESSCTX = {
     getX: function () { return X; },
     t: t,
@@ -896,9 +895,7 @@ import {
       h('th', { text: '' }));
     var tbody = h('tbody', {});
     hcVisible().forEach(function (m) {
-      var nm = HC.name[m.id] === undefined
-        ? (m.suggested_profile_name || sanitizeName(String(m.id).split('/').pop()))
-        : HC.name[m.id];
+      var nm = HC.name[m.id] === undefined ? (m.suggested_profile_name || sanitizeName(String(m.id).split('/').pop())) : HC.name[m.id];
       var name = h('input', { type: 'text', class: 'mono', value: nm, disabled: !!m.already_imported, autocomplete: 'off', spellcheck: false });
       name.addEventListener('input', function () {
         var fixed = sanitizeName(name.value);
@@ -1098,8 +1095,7 @@ import {
     var names = [].concat(org.groups.local, org.groups.hosted, org.groups.image);
     var current = (f.settings || {});
     if (!PAIR.architect || names.indexOf(PAIR.architect) < 0) {
-      PAIR.architect = (X.data.active_profile && names.indexOf(X.data.active_profile) >= 0)
-        ? X.data.active_profile
+      PAIR.architect = (X.data.active_profile && names.indexOf(X.data.active_profile) >= 0) ? X.data.active_profile
         : (current.default_profile && names.indexOf(current.default_profile) >= 0 ? current.default_profile : (names[0] || ''));
     }
     if (!PAIR.scout) {
@@ -1337,8 +1333,8 @@ import {
     });
   }
   function pendingFor(key) { return X.pending[key]; }
-  // Rebuilt views must show the preserved pending count (the Show Advanced
-  // toggle round-trips without clearing X.pending).
+  // Rebuilt views must show the preserved pending count (the Show Advanced toggle
+  // round-trips without clearing X.pending).
   function paintPendingBtn(btn) {
     if (!btn) return;
     var n = Object.keys(X.pending).length;

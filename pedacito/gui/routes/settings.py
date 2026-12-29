@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from . import get, post
 from ._context import *  # noqa: F403
+from ... import isolation as _isolation
 
 @get("/api/settings")
 def _settings(q, body=None):
@@ -423,8 +424,20 @@ def _security_ack(q, body):
     if body.get("all"):
         status = security.security_status(root, cfg, use_cache=False)
         values = values + [f["fingerprint"] for f in status.get("findings", [])]
+    wanted = security._normalise_fingerprints(values)
     acknowledged = security.acknowledge_findings(root, values)
     security.clear_security_cache(root)
+    if wanted:
+        disk = security._read_ack_file(root)
+        missing = sorted(wanted - disk)
+        if missing:
+            ack_path = Path(str(root)) / ".pedacito" / "security_ack.json"
+            detail = (
+                f"Could not persist security acknowledgements to {ack_path}; "
+                f"{len(missing)} fingerprint(s) were not written.")
+            return 500, {"ok": False, "detail": detail,
+                         "acknowledged": sorted(acknowledged),
+                         "missing": missing}
     return 200, {
         "ok": True,
         "acknowledged": sorted(acknowledged),
@@ -903,7 +916,8 @@ def _conflict_reply(e: settings_api.RawConfigConflictError) -> tuple[int, dict]:
 def _settings_write(fn):
     def route(q, body):
         try:
-            data = fn(body)
+            with _isolation.owner_config_change():
+                data = fn(body)
         except settings_api.RawConfigConflictError as e:
             return _conflict_reply(e)
         except ConfigError as e:
@@ -975,10 +989,12 @@ post("/api/settings/trust")(_settings_write(
 def _profiles_rename(q, body):
     """Rename a profile; `rename_profile` already reloads STATE synchronously."""
     try:
-        return 200, {"ok": True, **settings_api.rename_profile(
-            body.get("file", "user"), str(body.get("old_name", "")),
-            str(body.get("new_name", "")),
-            expected_revision=_expected_rev(body))}
+        with _isolation.owner_config_change():
+            data = settings_api.rename_profile(
+                body.get("file", "user"), str(body.get("old_name", "")),
+                str(body.get("new_name", "")),
+                expected_revision=_expected_rev(body))
+        return 200, {"ok": True, **data}
     except settings_api.RawConfigConflictError as e:
         return _conflict_reply(e)
     except ConfigError as e:
@@ -988,7 +1004,9 @@ def _profiles_rename(q, body):
 def _settings_scout(q, body):
     """Save a Scout + Architect pairing; `configure_scout` already reloads STATE."""
     try:
-        return 200, {"ok": True, **settings_api.configure_scout(dict(body or {}))}
+        with _isolation.owner_config_change():
+            data = settings_api.configure_scout(dict(body or {}))
+        return 200, {"ok": True, **data}
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
@@ -997,9 +1015,10 @@ def _theme(q, body):
     """Persist the GUI colorscheme in the user config. Cosmetic only: no
     project reload, no jobs touched."""
     try:
-        res = settings_api.save_theme(
-            str(body.get("gui_theme", "")),
-            expected_revision=_expected_rev(body))
+        with _isolation.owner_config_change():
+            res = settings_api.save_theme(
+                str(body.get("gui_theme", "")),
+                expected_revision=_expected_rev(body))
         return 200, {"ok": True, **res,
                      "revision": res.get("revision", "")}
     except settings_api.RawConfigConflictError as e:
@@ -1022,7 +1041,9 @@ def _settings_language(q, body):
     """Persist the interface language in the user config. UI-only: no
     project reload, no jobs touched."""
     try:
-        res = settings_api.save_language(str((body or {}).get("language", "")))
+        with _isolation.owner_config_change():
+            res = settings_api.save_language(
+                str((body or {}).get("language", "")))
         return 200, {"ok": True, **res,
                      "revision": res.get("revision", ""),
                      "catalogs": i18n.all_catalogs()}
@@ -1057,19 +1078,20 @@ def _themes(q, body=None):
 def _themes_select(q, body):
     """Activate a theme. A project with an override updates that override."""
     name = str((body or {}).get("name") or "").strip()
-    try:
-        themes_mod.set_active_theme(name, STATE.root)
-    except ValueError as e:
-        raise ConfigError(str(e)) from e
-    active = themes_mod.get_active_theme_name(STATE.root)
-    low = active.lower()
-    if low in config_mod._ENUM_FIELDS["gui_theme"]:
-        if not themes_mod._project_theme_name(STATE.root):
-            settings_api.save_theme(low)
-        else:
-            with STATE.lock:
-                if STATE.cfg is not None:
-                    STATE.cfg.gui_theme = low
+    with _isolation.owner_config_change():
+        try:
+            themes_mod.set_active_theme(name, STATE.root)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
+        active = themes_mod.get_active_theme_name(STATE.root)
+        low = active.lower()
+        if low in config_mod._ENUM_FIELDS["gui_theme"]:
+            if not themes_mod._project_theme_name(STATE.root):
+                settings_api.save_theme(low)
+            else:
+                with STATE.lock:
+                    if STATE.cfg is not None:
+                        STATE.cfg.gui_theme = low
     return 200, _themes_payload()
 
 @post("/api/themes/high-contrast")
@@ -1081,7 +1103,8 @@ def _themes_high_contrast(q, body):
     raw = body.get("on", body.get("enabled"))
     if not isinstance(raw, bool):
         raise ConfigError("on must be true or false")
-    res = settings_api.save_high_contrast(raw)
+    with _isolation.owner_config_change():
+        res = settings_api.save_high_contrast(raw)
     out = _themes_payload()
     out["revision"] = res.get("revision", "")
     return 200, out
@@ -1090,12 +1113,13 @@ def _themes_high_contrast(q, body):
 def _themes_save(q, body):
     """Validate, store and activate a user-created theme."""
     body = body or {}
-    try:
-        themes_mod.save_custom_theme(str(body.get("name") or ""),
-                                     body.get("tokens"), STATE.root)
-        themes_mod.set_active_theme(str(body.get("name") or ""), STATE.root)
-    except ValueError as e:
-        raise ConfigError(str(e)) from e
+    with _isolation.owner_config_change():
+        try:
+            themes_mod.save_custom_theme(str(body.get("name") or ""),
+                                         body.get("tokens"), STATE.root)
+            themes_mod.set_active_theme(str(body.get("name") or ""), STATE.root)
+        except ValueError as e:
+            raise ConfigError(str(e)) from e
     return 200, _themes_payload()
 
 @post("/api/themes/delete")
@@ -1104,10 +1128,11 @@ def _themes_delete(q, body):
     name = str((body or {}).get("name") or "").strip()
     if not name:
         raise ConfigError("theme name is required")
-    if not themes_mod.delete_custom_theme(name):
-        if name in themes_mod.BUILTIN_THEMES:
-            raise ConfigError(f"{name!r} is a built-in theme and cannot be deleted")
-        raise ConfigError(f"no custom theme named {name!r}")
+    with _isolation.owner_config_change():
+        if not themes_mod.delete_custom_theme(name):
+            if name in themes_mod.BUILTIN_THEMES:
+                raise ConfigError(f"{name!r} is a built-in theme and cannot be deleted")
+            raise ConfigError(f"no custom theme named {name!r}")
     return 200, _themes_payload()
 
 @post("/api/settings/autotune")

@@ -1426,8 +1426,10 @@ def _dispatch_main(argv=None) -> int:
     # Freeze the instance identity BEFORE language/config path lookup and
     # before importing pedacito.config or anything that logs.  Fail closed
     # with exit 2 rather than silently falling back to personal paths.
-    from .. import instances as _instances_mod
     from .. import isolation as _isolation
+    # Linux split GUI backend only: die with the parent shell (cold-start safe).
+    _isolation.arm_parent_death_signal()
+    from .. import instances as _instances_mod
     isolated_env = None
     protect_config = False
     try:
@@ -1495,11 +1497,12 @@ def _dispatch_main(argv=None) -> int:
                 "--execution-mode"
                 if _raw_exec is not None and str(_raw_exec).strip()
                 else "--loop")
+    _enforce_result: dict = {}
     try:
-        _isolation.enforce_after_parse(
+        _enforce_result = _isolation.enforce_after_parse(
             args, raw_argv, isolated_env=isolated_env,
             protect_config=protect_config or bool(
-                env_iso_flag(_isolation.ENV_PROTECT_CONFIG)))
+                env_iso_flag(_isolation.ENV_PROTECT_CONFIG))) or {}
     except (_instances_mod.InstanceError, _isolation.IsolationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1756,10 +1759,13 @@ def _dispatch_main(argv=None) -> int:
     # even when no valid config exists yet.
     if args.cmd == "gui":
         from .. import gui as gui_mod
-        gui_mod.run(port=args.port, open_browser=args.open_browser,
-                    project=args.project, profile=args.profile,
-                    browser_only=getattr(args, "browser_only", False))
-        return 0
+        code = gui_mod.run(
+            port=args.port, open_browser=args.open_browser,
+            project=args.project, profile=args.profile,
+            browser_only=getattr(args, "browser_only", False),
+            split_protect_config=bool(
+                _enforce_result.get("split_protect_config")))
+        return 0 if code is None else int(code)
 
     # Workflows/workspaces are inert local data: list/validate/status need no
     # model or index, but run/resume/index load a (light) config inside their

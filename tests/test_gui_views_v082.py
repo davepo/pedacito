@@ -203,6 +203,21 @@ def test_moved_views_render_without_page_errors_in_a_real_browser(gui):  # noqa:
             page.on("console", lambda msg: errors.append(f"console: {msg.text}")
                     if msg.type == "error" else None)
 
+            # app.js opens an auto-setup Settings modal (callSettings
+            #({_autoSetup:true})) whenever /api/state reports needs_setup and
+            # sessionStorage 'pedacito_setup_shown' is unset. On a fresh gui
+            # fixture that soft modal mounts asynchronously -- sometimes right
+            # after the HelpDrawer focuses #helpInput -- and steals its focus,
+            # so the "#helpInput:focus" wait raced and flaked under xdist/CPU
+            # load. Seed the suppression key via an init script (runs before
+            # the page's own scripts on every navigation, independent of when
+            # the async state response lands) so the modal never mounts on
+            # either navigation; the help/benchmarks/popout assertions and the
+            # zero-console/page-errors assertion are unchanged.
+            page.add_init_script(
+                "try { sessionStorage.setItem('pedacito_setup_shown', '1'); }"
+                " catch (e) {}")
+
             page.goto(base, wait_until="domcontentloaded", timeout=15000)
             page.wait_for_selector("#helpBtn", state="attached", timeout=15000)
 

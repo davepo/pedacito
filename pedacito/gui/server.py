@@ -13,6 +13,7 @@ server (CSRF).
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import base64
 import dataclasses
@@ -1220,8 +1221,398 @@ def create_server(port: int = 0) -> LocalHTTPServer:
     return srv
 
 
+_SPLIT_BACKEND_URL_RE = re.compile(r"http://127\.0\.0\.1:\d+/?")
+_SPLIT_READY_TIMEOUT = 25.0
+_SPLIT_HEALTH_TIMEOUT = 10.0
+
+
+def _is_gui_backend_process() -> bool:
+    try:
+        from .. import isolation
+        return bool(isolation.is_gui_backend_process())
+    except Exception:
+        return False
+
+
+def _split_backend_argv(port: int, open_browser: bool,
+                        project: str | None, profile: str | None,
+                        browser_only: bool) -> list[str]:
+    argv = [sys.executable, "-m", "pedacito", "gui"]
+    if project:
+        argv.append(str(project))
+    if profile:
+        argv += ["--profile", str(profile)]
+    argv += ["--port", str(int(port or 0))]
+    # The confined backend never opens a browser or desktop shell.
+    argv.append("--no-open")
+    if browser_only:
+        argv.append("--browser")
+    return argv
+
+
+def _split_backend_env() -> dict[str, str]:
+    from .. import instances, isolation
+    env = dict(os.environ)
+    env[isolation.ENV_PROTECT_CONFIG] = "1"
+    env[isolation.ENV_GUI_BACKEND] = "1"
+    env.pop(isolation.ENV_PROTECT_CONFIG_WRAPPED, None)
+    try:
+        ident = instances.frozen_identity() or instances.get_instance_identity()
+        if getattr(ident, "kind", "") == "named":
+            env[instances.ENV_INSTANCE] = ident.name
+    except Exception:
+        pass
+    return env
+
+
+class _BackendProcessHandle:
+    """Lightweight server-like handle for a split confined backend child.
+
+    ``already_serving`` tells ``desktop._run_native_shell`` not to start a local
+    serving thread; ``shutdown``/``server_close`` terminate the child's process
+    group if a caller explicitly stops it.
+    """
+
+    already_serving = True
+
+    def __init__(self, proc: subprocess.Popen, url: str) -> None:
+        self.process = proc
+        self.url = url
+        parsed = urlparse(url)
+        self.server_address = (
+            parsed.hostname or "127.0.0.1",
+            int(parsed.port or 0),
+        )
+
+    def serve_forever(self) -> None:
+        try:
+            self.process.wait()
+        except Exception:
+            pass
+
+    def shutdown(self) -> None:
+        try:
+            from .. import isolation
+            isolation.terminate_process_group(self.process)
+        except Exception:
+            pass
+
+    def server_close(self) -> None:
+        self.shutdown()
+
+
+def _split_url_ready(url: str) -> bool:
+    """True when the backend HTTP server answers a simple loopback request."""
+    try:
+        import urllib.request
+        target = url.rstrip("/") + "/favicon.ico"
+        with urllib.request.urlopen(target, timeout=2.0) as resp:
+            return int(getattr(resp, "status", 200)) < 500
+    except Exception:
+        return False
+
+
+def _run_split_backend(port: int = 0, open_browser: bool = True,
+                       project: str | None = None,
+                       profile: str | None = None,
+                       browser_only: bool = False) -> int:
+    """Parent shell: spawn the confined backend, wait for its URL, run shell."""
+    from .. import isolation
+    global DESKTOP_ACTIVE
+    argv = _split_backend_argv(
+        port, open_browser, project, profile, browser_only)
+    env = _split_backend_env()
+    spawn_argv = list(argv)
+    try:
+        backend_name = isolation.select_backend(
+            isolation.MODE_PROTECT_CONFIG).backend
+        if backend_name in ("seatbelt", "bwrap"):
+            protected, write_roots = isolation.split_gui_protect_config_plan(
+                project)
+            wrapped_argv, _detail = isolation.wrap_protect_config_argv(
+                argv, write_roots=write_roots,
+                protected_paths=protected, backend=backend_name,
+                network=True, cwd=os.getcwd())
+            if wrapped_argv != argv:
+                spawn_argv = wrapped_argv
+                env[isolation.ENV_PROTECT_CONFIG_WRAPPED] = "1"
+    except Exception as exc:
+        print(f"ERROR: cannot prepare confined Pedacito backend: {exc}",
+              file=sys.stderr)
+        return 1
+    try:
+        proc = subprocess.Popen(
+            spawn_argv, env=env, cwd=os.getcwd(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            **isolation.process_group_spawn_kwargs(),
+        )
+    except OSError as exc:
+        print(f"ERROR: failed to start confined Pedacito backend: {exc}",
+              file=sys.stderr)
+        return 1
+
+    url_box = {"url": ""}
+    tail: list[str] = []
+    state_lock = threading.Lock()
+    ready = threading.Event()
+
+    def _pump(stream) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                if not line:
+                    break
+                text = line if line.endswith("\n") else line + "\n"
+                with state_lock:
+                    tail.append(text.rstrip("\n"))
+                    if len(tail) > 30:
+                        del tail[:-30]
+                try:
+                    sys.stderr.write(text)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                if not url_box["url"]:
+                    match = _SPLIT_BACKEND_URL_RE.search(line)
+                    if match:
+                        with state_lock:
+                            url_box["url"] = match.group(0)
+                        ready.set()
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    readers = [
+        threading.Thread(target=_pump, args=(proc.stdout,),
+                         name="pedacito-backend-stdout", daemon=True),
+        threading.Thread(target=_pump, args=(proc.stderr,),
+                         name="pedacito-backend-stderr", daemon=True),
+    ]
+    for thread in readers:
+        thread.start()
+
+    def _tail_text() -> str:
+        with state_lock:
+            return " | ".join(tail[-4:])
+
+    # Wait for the backend child to print its bound loopback URL.
+    deadline = time.monotonic() + _SPLIT_READY_TIMEOUT
+    url = ""
+    while time.monotonic() < deadline:
+        if ready.wait(0.1):
+            with state_lock:
+                url = url_box["url"]
+            break
+        if proc.poll() is not None:
+            for thread in readers:
+                thread.join(timeout=1.0)
+            detail = _tail_text()
+            print(
+                "ERROR: confined Pedacito backend exited before it was ready "
+                f"(exit {proc.returncode})"
+                + (f": {detail}" if detail else ""),
+                file=sys.stderr)
+            return 1
+    if not url:
+        print(
+            "ERROR: timed out waiting for the confined Pedacito backend URL",
+            file=sys.stderr)
+        isolation.terminate_process_group(proc)
+        return 1
+
+    # Verify the backend is actually accepting HTTP requests.
+    health_deadline = time.monotonic() + _SPLIT_HEALTH_TIMEOUT
+    healthy = False
+    while time.monotonic() < health_deadline:
+        if proc.poll() is not None:
+            break
+        if _split_url_ready(url):
+            healthy = True
+            break
+        time.sleep(0.1)
+    if not healthy:
+        for thread in readers:
+            thread.join(timeout=1.0)
+        detail = _tail_text()
+        print(
+            "ERROR: confined Pedacito backend did not become HTTP-ready"
+            + (f": {detail}" if detail else ""),
+            file=sys.stderr)
+        isolation.terminate_process_group(proc)
+        return 1
+
+    parent_terminating = threading.Event()
+    desktop_mod = None
+    desktop_result = None
+
+    def _monitor() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            return
+        if parent_terminating.is_set():
+            return
+        # #exitBtn or a backend crash must close the native desktop shell.
+        if desktop_mod is not None:
+            try:
+                desktop_mod.close_windows()
+            except Exception:
+                pass
+
+    monitor = threading.Thread(target=_monitor,
+                               name="pedacito-backend-monitor", daemon=True)
+    monitor.start()
+
+    prev_handlers: dict[int, object] = {}
+    cleanup_registered = False
+
+    def _cleanup_child() -> None:
+        try:
+            isolation.terminate_process_group(proc)
+        except Exception:
+            pass
+
+    def _signal_handler(signum, frame):
+        parent_terminating.set()
+        _cleanup_child()
+        if desktop_mod is not None:
+            try:
+                desktop_mod.close_windows()
+            except Exception:
+                pass
+        sigint = getattr(__import__("signal"), "SIGINT", 2)
+        sigterm = getattr(__import__("signal"), "SIGTERM", 15)
+        if signum == sigint:
+            if DESKTOP_ACTIVE:
+                return
+            raise KeyboardInterrupt
+        if signum == sigterm:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(128 + int(signum))
+        if not DESKTOP_ACTIVE:
+            raise SystemExit(128 + int(signum))
+
+    atexit.register(_cleanup_child)
+    cleanup_registered = True
+    try:
+        import signal as _signal_mod
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(_signal_mod, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    prev_handlers[sig] = _signal_mod.signal(sig, _signal_handler)
+                except (OSError, ValueError):
+                    pass
+    except Exception:
+        pass
+
+    try:
+        if proc.poll() is not None:
+            print(
+                "ERROR: confined Pedacito backend exited before the desktop "
+                f"shell launched (exit {proc.returncode})",
+                file=sys.stderr)
+            return 1
+        if not browser_only:
+            try:
+                from . import desktop as desktop_mod
+                DESKTOP_ACTIVE = True
+                try:
+                    handle = _BackendProcessHandle(proc, url)
+                    desktop_result = desktop_mod.launch_desktop(
+                        handle, url, project=project, profile=profile)
+                finally:
+                    DESKTOP_ACTIVE = False
+            except Exception as exc:
+                desktop_result = {"tier": 2, "native": False, "opened": False,
+                                  "blocking": False, "reason": str(exc)}
+        if desktop_result is not None and desktop_result.get("blocking") \
+                and desktop_result.get("opened"):
+            rc = proc.poll()
+            if rc is not None and rc != 0 and not parent_terminating.is_set():
+                print(
+                    f"ERROR: confined Pedacito backend exited with code {rc}",
+                    file=sys.stderr)
+                return 1
+            return 0
+        if desktop_result is not None and desktop_result.get("reason") \
+                and not browser_only:
+            print(_desktop_notice(desktop_result["reason"]),
+                  file=sys.stderr, flush=True)
+        if open_browser and desktop_result is None and browser_only:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        elif open_browser and desktop_result is not None \
+                and not (desktop_result.get("blocking")
+                         and desktop_result.get("opened")):
+            # Tier-2 fallback: the parent is unconfined, so the system
+            # browser can be opened normally by the parent process.
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                time.sleep(0.15)
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            return 0
+        if rc != 0 and not parent_terminating.is_set():
+            print(
+                f"ERROR: confined Pedacito backend exited with code {rc}",
+                file=sys.stderr)
+            return 1
+        return 0
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 0
+    finally:
+        parent_terminating.set()
+        _cleanup_child()
+        try:
+            monitor.join(timeout=2.0)
+        except Exception:
+            pass
+        for thread in readers:
+            try:
+                thread.join(timeout=1.0)
+            except Exception:
+                pass
+        if cleanup_registered:
+            try:
+                atexit.unregister(_cleanup_child)
+            except Exception:
+                pass
+        try:
+            import signal as _signal_mod
+            for sig, prev in prev_handlers.items():
+                try:
+                    _signal_mod.signal(sig, prev)
+                except (OSError, ValueError):
+                    pass
+        except Exception:
+            pass
+
+
 def run(port: int = 0, open_browser: bool = True, project: str | None = None,
-        profile: str | None = None, browser_only: bool = False) -> None:
+        profile: str | None = None, browser_only: bool = False,
+        split_protect_config: bool = False) -> int:
     """Start the GUI server; block until Ctrl-C or the page's Exit button.
     `project` (and `profile`) open that folder as soon as the server is up.
 
@@ -1229,8 +1620,24 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
     (`pedacito.gui.desktop.launch_desktop`): Tier 1 opens the native PySide6
     shell when `pedacito[desktop]` is installed; Tier 2 falls back to the
     default system browser (`webbrowser.open`).
+
+    When ``split_protect_config`` is set (and we are not already the spawned
+    ``PEDACITO_GUI_BACKEND=1`` child) the unconfined parent spawns a confined
+    backend child, waits for its loopback URL, and launches the native desktop
+    or browser against it.
     """
     global _RUN_ARGS, DESKTOP_ACTIVE, _PREBOUND_SERVER
+    backend_child = _is_gui_backend_process()
+    if backend_child:
+        try:
+            from .. import isolation
+            isolation.arm_parent_death_signal()
+        except Exception:
+            pass
+    if split_protect_config and not backend_child:
+        return _run_split_backend(
+            port=port, open_browser=open_browser, project=project,
+            profile=profile, browser_only=browser_only)
     if _PREBOUND_SERVER is not None:
         srv = _PREBOUND_SERVER
         _PREBOUND_SERVER = None
@@ -1241,7 +1648,8 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
                                 project=project, profile=profile,
                                 browser_only=browser_only)
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
-    print(f"pedacito gui running at {url}  (Ctrl-C to stop)", file=sys.stderr)
+    print(f"pedacito gui running at {url}  (Ctrl-C to stop)",
+          file=sys.stderr, flush=True)
     originals = install_tee()
     install_runner()
     install_permission_broker()
@@ -1254,7 +1662,7 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         jobs.spawn("project", "opening project",
                    lambda job: jobs.open_project(path, profile or "", job=job))
     desktop_result = None
-    if not browser_only:
+    if not browser_only and not backend_child:
         try:
             from . import desktop as desktop_mod
             DESKTOP_ACTIVE = True
@@ -1274,45 +1682,46 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         uninstall_runner()
         uninstall_tee(originals)
         STATE.bus.close()
-        return
-    _reason_text = str((desktop_result or {}).get("reason") or "").lower()
-    confined = (_protect_config_confined() or bool(
-        desktop_result and (desktop_result.get("skip_auto_open")
-                            or desktop_result.get("no_open")))
-        or "protect-config" in _reason_text or "protecting configuration"
-        in _reason_text)
-    if desktop_result is not None and desktop_result.get("reason"):
-        if confined:
-            fallback = (
-                "Desktop shell unavailable under --protect-config "
-                "({reason}); auto-open skipped because this process is "
-                "confined.").format(reason=desktop_result["reason"])
-            print(" ".join(str(fallback).splitlines()).strip(),
-                  file=sys.stderr)
-        else:
-            print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
-    if open_browser and confined:
-        # Under --protect-config (PR_SET_NO_NEW_PRIVS + read-only ~/.config)
-        # spawning a browser from this confined process crashes Chromium /
-        # Brave (SingletonLock + Wayland socket access). Behave like
-        # --no-open and print a clear clickable URL instead.
-        try:
-            lang = STATE.user_language()
-        except Exception:
-            lang = "en"
-        note = i18n.t("gui.protect_config.open_in_browser", lang=lang,
-                      url=url)
-        if note == "gui.protect_config.open_in_browser":
-            note = ("Auto-open skipped because --protect-config confines "
-                    "this process; open this URL in your browser: " + url)
-        note = " ".join(str(note).splitlines()).strip()
-        print(note, file=sys.stderr)
-        print(f"Open in browser: {url}", file=sys.stdout)
-    elif open_browser:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+        return 0
+    if not backend_child:
+        _reason_text = str((desktop_result or {}).get("reason") or "").lower()
+        confined = (_protect_config_confined() or bool(
+            desktop_result and (desktop_result.get("skip_auto_open")
+                                or desktop_result.get("no_open")))
+            or "protect-config" in _reason_text or "protecting configuration"
+            in _reason_text)
+        if desktop_result is not None and desktop_result.get("reason"):
+            if confined:
+                fallback = (
+                    "Desktop shell unavailable under --protect-config "
+                    "({reason}); auto-open skipped because this process is "
+                    "confined.").format(reason=desktop_result["reason"])
+                print(" ".join(str(fallback).splitlines()).strip(),
+                      file=sys.stderr)
+            else:
+                print(_desktop_notice(desktop_result["reason"]), file=sys.stderr)
+        if open_browser and confined:
+            # Under --protect-config (PR_SET_NO_NEW_PRIVS + read-only ~/.config)
+            # spawning a browser from this confined process crashes Chromium /
+            # Brave (SingletonLock + Wayland socket access). Behave like
+            # --no-open and print a clear clickable URL instead.
+            try:
+                lang = STATE.user_language()
+            except Exception:
+                lang = "en"
+            note = i18n.t("gui.protect_config.open_in_browser", lang=lang,
+                          url=url)
+            if note == "gui.protect_config.open_in_browser":
+                note = ("Auto-open skipped because --protect-config confines "
+                        "this process; open this URL in your browser: " + url)
+            note = " ".join(str(note).splitlines()).strip()
+            print(note, file=sys.stderr)
+            print(f"Open in browser: {url}", file=sys.stdout)
+        elif open_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -1326,6 +1735,7 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
         # after Ctrl-C). BaseServer.shutdown() waits for that loop to signal
         # its completion and deadlocks when called from the serving thread.
         srv.server_close()
+    return 0
 
 
 def _protect_config_confined() -> bool:

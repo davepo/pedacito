@@ -1516,7 +1516,7 @@ def close_windows() -> int:
     return _close_all_windows_direct(windows)
 
 
-def _make_shutdown_bridge() -> Any:
+def _make_shutdown_bridge(on_heartbeat: Any = None) -> Any:
     """A main-thread ``QObject`` handling ``close_all`` and main-thread tasks."""
     from PySide6.QtCore import QObject, Slot
 
@@ -1528,6 +1528,18 @@ def _make_shutdown_bridge() -> Any:
         @Slot()
         def drain_tasks(self) -> None:
             _drain_main_thread_tasks()
+
+        @Slot()
+        def heartbeat(self) -> None:
+            # A tiny Python-callable Qt slot wakes the Python interpreter
+            # periodically so pending signal handlers (Ctrl-C/SIGTERM) run
+            # even while the C++ Qt event loop is idle in ppoll.
+            _drain_main_thread_tasks()
+            if on_heartbeat is not None:
+                try:
+                    on_heartbeat()
+                except Exception:
+                    pass
 
     return _ShutdownBridge()
 
@@ -1834,8 +1846,28 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         return "failed"
+    try:
+        from PySide6.QtCore import QTimer
+    except Exception:
+        QTimer = None
 
     serve_thread: threading.Thread | None = None
+    heartbeat_timer: Any = None
+    shutdown_bridge: Any = None
+    already_serving = bool(getattr(server, "already_serving", False))
+
+    def _split_heartbeat() -> None:
+        if not already_serving:
+            return
+        proc = getattr(server, "process", None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                close_windows()
+        except Exception:
+            pass
+
     try:
         app = _ensure_qapplication()
         app.setApplicationName("Pedacito")
@@ -1851,8 +1883,18 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
 
         # The shutdown bridge lives on the Qt main thread (this thread), so a
         # worker-thread `close_windows()` or main-thread marshal can queue here.
-        _SHUTDOWN_BRIDGE = _make_shutdown_bridge()
+        shutdown_bridge = _make_shutdown_bridge(_split_heartbeat)
+        _SHUTDOWN_BRIDGE = shutdown_bridge
         _QT_MAIN_THREAD = threading.current_thread()
+
+        # Heartbeat timer (see _ShutdownBridge.heartbeat): keeps Python signal
+        # delivery responsive and notices a dead split backend child while the
+        # native window is open.
+        if QTimer is not None:
+            heartbeat_timer = QTimer()
+            heartbeat_timer.setInterval(200)
+            heartbeat_timer.timeout.connect(shutdown_bridge.heartbeat)
+            heartbeat_timer.start()
 
         loopback_url = _ensure_loopback_url(url, server)
         expected_port = urlparse(loopback_url).port
@@ -1888,14 +1930,22 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
 
         # Start serving right before navigating, so the first request cannot
         # race a not-yet-running HTTP thread, while earlier Qt setup failures
-        # never start a background serving thread at all.
-        serve_thread = threading.Thread(target=server.serve_forever,
-                                        name="pedacito-desktop-server",
-                                        daemon=True)
-        serve_thread.start()
+        # never start a background serving thread at all. Under split
+        # --protect-config the backend child already serves; never start a
+        # local server thread or stop a nonexistent local server.
+        if not already_serving:
+            serve_thread = threading.Thread(target=server.serve_forever,
+                                            name="pedacito-desktop-server",
+                                            daemon=True)
+            serve_thread.start()
         view.setUrl(QUrl(loopback_url))
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
+        if heartbeat_timer is not None:
+            try:
+                heartbeat_timer.stop()
+            except Exception:
+                pass
         _close_all_windows_direct(list(_WINDOWS), quit_app=False)
         _release_embedded_browser(browser_profile, page, view, window)
         _stop_serve_thread(server, serve_thread)
@@ -1918,6 +1968,11 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         return "failed"
     finally:
         _QT_LOOP_RUNNING = False
+        if heartbeat_timer is not None:
+            try:
+                heartbeat_timer.stop()
+            except Exception:
+                pass
         _cancel_pending_main_thread_tasks()
         _close_all_windows_direct(list(_WINDOWS), quit_app=False)
         _release_embedded_browser(browser_profile, page, view, window)
@@ -1928,11 +1983,12 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _ACTIVE_BROWSER_PROFILE = None
 
     _cleanup_desktop_runtime()
-    _stop_serve_thread(server, serve_thread)
-    try:
-        server.server_close()
-    except Exception:
-        pass
+    if not already_serving:
+        _stop_serve_thread(server, serve_thread)
+        try:
+            server.server_close()
+        except Exception:
+            pass
     return "started"
 
 

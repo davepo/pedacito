@@ -476,6 +476,50 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
 
             page.route("**/api/state*", _serve_state)
 
+            def _drive_until_notified(active_state, ended_state, job_id,
+                                      deadline_s=15.0):
+                """Drive the active->ended transition until the desktop
+                notification for the ended job fires, then return it.
+
+                The boot ``/api/snapshot`` is not routed, so under CPU load its
+                baseline (``job: null``) response can resolve between the two
+                ``refreshState`` calls and reset ``RT.lastJobId`` to 0, which
+                silently disables ``justEnded`` so the ended transition fires no
+                notification (the W089/W020 terminal alerts).  Re-seeding the
+                active job restores ``RT.lastJobId``; retry within the overall
+                deadline until the notification lands.  Explicit interval
+                polling keeps the waits deterministic for the stub-hidden tab
+                (rAF polling is throttled/paused there).
+                """
+                deadline = time.monotonic() + deadline_s
+                last_err = None
+                while time.monotonic() < deadline:
+                    current_state[0] = active_state
+                    page.evaluate("() => window.PDC.refreshState()")
+                    try:
+                        page.wait_for_function(
+                            "(id) => window.PDC.S.status.job "
+                            "&& window.PDC.S.status.job.id === id",
+                            arg=job_id, timeout=2000, polling=100)
+                    except Exception as exc:  # late-snapshot race; re-seed
+                        last_err = exc
+                        continue
+                    before_n = page.evaluate("() => window.__NOTIFS__.length")
+                    current_state[0] = ended_state
+                    page.evaluate("() => window.PDC.refreshState()")
+                    try:
+                        page.wait_for_function(
+                            "(n) => window.__NOTIFS__.length > n",
+                            arg=before_n, timeout=2500, polling=100)
+                    except Exception as exc:  # late-snapshot race; re-seed
+                        last_err = exc
+                        continue
+                    return page.evaluate(
+                        "() => window.__NOTIFS__[window.__NOTIFS__.length - 1]")
+                raise AssertionError(
+                    f"terminal notification never fired for job {job_id}: "
+                    f"{last_err}")
+
             for idx, (term_fields, expected_substr) in enumerate(cases, start=100):
                 base_state = {
                     "session_id": "gui-default",
@@ -501,27 +545,7 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                     "engine": {"phase": "done"},
                     **term_fields,
                 }
-                current_state[0] = active_state
-                page.evaluate("() => window.PDC.refreshState()")
-                page.wait_for_function(
-                    "(id) => window.PDC.S.status.job && window.PDC.S.status.job.id === id",
-                    arg=idx,
-                    timeout=5000,
-                )
-                before_n = page.evaluate("() => window.__NOTIFS__.length")
-                current_state[0] = ended_state
-                page.evaluate("() => window.PDC.refreshState()")
-                page.wait_for_function(
-                    "(n) => window.__NOTIFS__.length > n",
-                    arg=before_n,
-                    timeout=10000,
-                    # Explicit interval polling: the default rAF polling is
-                    # throttled/paused for hidden/background tabs, which made
-                    # this wait flake under parallel (xdist) machine load
-                    # even though the notification fired on schedule.
-                    polling=100,
-                )
-                last = page.evaluate("() => window.__NOTIFS__[window.__NOTIFS__.length - 1]")
+                last = _drive_until_notified(active_state, ended_state, idx)
                 assert expected_substr in last["title"], (term_fields, last)
                 if term_fields["terminal_status"] != "done":
                     assert "Completed" not in last["title"]
@@ -530,44 +554,34 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                     assert doc_title.startswith("\u26A0 "), doc_title
 
             # W020: raw error paths & permission action_summary must NEVER leak to desktop Notification
-            current_state[0] = {
-                "session_id": "gui-default",
-                "root": str(tmp_path / "proj"),
-                "job": {
-                    "id": 999, "kind": "task", "title": "Edit /Users/alice/secret/.env",
-                    "started": time.time(), "cancelled": False, "cancelled_at": 0,
-                    "live_reasoning": "", "live_content": "",
-                    "live_tokens": 0, "live_tok_per_sec": 0,
-                    "stream_phase": "", "tool_timeline": [], "subagents": [],
+            secret_notif = _drive_until_notified(
+                {
+                    "session_id": "gui-default",
+                    "root": str(tmp_path / "proj"),
+                    "job": {
+                        "id": 999, "kind": "task", "title": "Edit /Users/alice/secret/.env",
+                        "started": time.time(), "cancelled": False, "cancelled_at": 0,
+                        "live_reasoning": "", "live_content": "",
+                        "live_tokens": 0, "live_tok_per_sec": 0,
+                        "stream_phase": "", "tool_timeline": [], "subagents": [],
+                    },
+                    "error": "",
+                    "engine": {"phase": "gather"},
+                    "threads": [],
+                    "gui_sessions": [],
                 },
-                "error": "",
-                "engine": {"phase": "gather"},
-                "threads": [],
-                "gui_sessions": [],
-            }
-            page.evaluate("() => window.PDC.refreshState()")
-            page.wait_for_function(
-                "() => window.PDC.S.status.job && window.PDC.S.status.job.id === 999",
-                timeout=5000,
+                {
+                    "session_id": "gui-default",
+                    "root": str(tmp_path / "proj"),
+                    "job": None,
+                    "error": "/Users/alice/secret/repo.py: Token sk-secret-123456 failed",
+                    "terminal_status": "failed",
+                    "engine": {"phase": "done"},
+                    "threads": [],
+                    "gui_sessions": [],
+                },
+                999,
             )
-            before_n = page.evaluate("() => window.__NOTIFS__.length")
-            current_state[0] = {
-                "session_id": "gui-default",
-                "root": str(tmp_path / "proj"),
-                "job": None,
-                "error": "/Users/alice/secret/repo.py: Token sk-secret-123456 failed",
-                "terminal_status": "failed",
-                "engine": {"phase": "done"},
-                "threads": [],
-                "gui_sessions": [],
-            }
-            page.evaluate("() => window.PDC.refreshState()")
-            page.wait_for_function(
-                "(n) => window.__NOTIFS__.length > n",
-                arg=before_n,
-                timeout=5000,
-            )
-            secret_notif = page.evaluate("() => window.__NOTIFS__[window.__NOTIFS__.length - 1]")
             assert "Run failed" in secret_notif["title"]
             combined = secret_notif["title"] + " " + secret_notif["body"]
             assert "/Users/alice" not in combined

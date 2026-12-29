@@ -5254,12 +5254,67 @@ def _status_prune() -> None:
         _STATUS_CACHE.pop(k, None)
 
 
+def _status_workspace_file_sig(base: Path) -> tuple:
+    """Fast bounded file-metadata signature for the secret scanner's workspace.
+
+    Mirrors `_iter_workspace_files` filters/caps (`_SKIP_SCAN_DIRS`,
+    `_MAX_SCAN_FILES`, `_MAX_SCAN_BYTES`, never following symlinks/junctions)
+    without `resolve()` on every entry, keeping GUI `/api/state` polling cheap.
+    """
+    workspace: list[tuple[str, int, int]] = []
+    stack: list[tuple[Path, str]] = [(base, "")]
+    seen = 0
+    dirs_seen = 0
+    while stack and seen < _MAX_SCAN_FILES and dirs_seen < _MAX_SCAN_FILES:
+        directory, prefix = stack.pop()
+        dirs_seen += 1
+        try:
+            entries = sorted(os.scandir(directory),
+                             key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if seen >= _MAX_SCAN_FILES:
+                break
+            try:
+                if entry.is_symlink():
+                    continue
+                if os.name == "nt" and is_junction_or_reparse(
+                        Path(entry.path)):
+                    continue
+                name = entry.name
+                rel = f"{prefix}/{name}" if prefix else name
+                if entry.is_dir(follow_symlinks=False):
+                    if name.lower() not in _SKIP_SCAN_DIRS:
+                        stack.append((Path(entry.path), rel))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if st.st_size > _MAX_SCAN_BYTES:
+                    continue
+                seen += 1
+                workspace.append((rel, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+    workspace.sort(key=lambda item: item[0])
+    return tuple(workspace)
+
+
 def _status_stat_sig(root) -> tuple:
-    """Cheap O(1) stat signature over files that alter workspace security status."""
+    """Bounded stat signature over files that alter workspace security status.
+
+    Includes the fixed `.gitignore`/ack/git files plus the scanned workspace
+    file metadata (same skip dirs, size cap and `_MAX_SCAN_FILES` bound as the
+    secret scan), so newly added, removed or modified workspace files (e.g.
+    `.env`) invalidate the stale-while-revalidate status cache promptly.
+    Stat failures are fail-safe: unreadable entries are skipped/None rather
+    than raising.
+    """
     if root is None:
         return ()
     base = Path(root)
-    sig: list[tuple[int, int] | None] = []
+    sig: list = []
     for rel in (
         Path(".gitignore"),
         Path(".pedacito") / "security_ack.json",
@@ -5271,6 +5326,12 @@ def _status_stat_sig(root) -> tuple:
             sig.append((st.st_mtime_ns, st.st_size))
         except OSError:
             sig.append(None)
+    try:
+        sig.append(("workspace", _status_workspace_file_sig(base)))
+    except Exception:
+        # Fail safe: an unreadable workspace gets a stable sentinel so the
+        # cache revalidates instead of crashing the status poll.
+        sig.append(("workspace", None))
     return tuple(sig)
 
 

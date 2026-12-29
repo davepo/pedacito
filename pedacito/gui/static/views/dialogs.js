@@ -779,7 +779,10 @@ function calibrateProfile(name) {
 
 function calibrateAllProfiles() {
   if (PDC.calibrateAll) { PDC.calibrateAll(); return; }
-  loadSettingsModule().then(() => { if (PDC.calibrateAll) PDC.calibrateAll(); });
+  loadSettingsModule().then(() => { if (PDC.calibrateAll) PDC.calibrateAll(); },
+    () => PDC.toast(PDC.t('gui.settings_load_failed',
+      { detail: 'the settings module failed to load' },
+      'Could not open Settings: the settings module failed to load.'), true));
 }
 
 const UPDATE_STAGE_RANK = { dev: 0, a: 1, alpha: 1, b: 2, beta: 2,
@@ -1852,6 +1855,14 @@ function modalFocusables(box) {
 
 function syncModalChrome() {
   const stack = PDC.modalStack || [];
+  // Prune entries whose overlay left the DOM without close() (direct removal
+  // of a stale `.settings-modal` overlay, body replacement, etc.). A leftover
+  // non-autoSetup entry keeps `shell.inert` true forever, so every click in
+  // the GUI — including the security banner buttons — looks dead.
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const entry = stack[i];
+    if (!entry || !entry.overlay || !entry.overlay.isConnected) stack.splice(i, 1);
+  }
   const hasModal = stack.length > 0;
   const blocking = stack.some((m) => !m.autoSetup);
   const top = hasModal ? stack[stack.length - 1] : null;

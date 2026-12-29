@@ -37,6 +37,7 @@ from typing import Any
 from .. import checkpoints, config as config_mod
 from .. import fileio
 from .. import i18n
+from .. import isolation as _isolation
 from .. import review as review_mod
 from .. import safety, security, session_ctx, themes as themes_mod, workspace
 from .. import update as update_mod
@@ -897,8 +898,15 @@ def remember_recent(root: str) -> None:
     recent = [root] + [r for r in load_recent() if r != root]
     recent = recent[:MAX_RECENT]
     try:
-        RECENT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RECENT_FILE.write_text(json.dumps(recent), encoding="utf-8")
+        with _isolation.owner_config_change():
+            if isinstance(RECENT_FILE, (str, os.PathLike)):
+                recent_path = Path(RECENT_FILE)
+                recent_path.parent.mkdir(parents=True, exist_ok=True)
+                fileio.write_bytes(
+                    recent_path, json.dumps(recent).encode("utf-8"))
+            else:
+                RECENT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                RECENT_FILE.write_text(json.dumps(recent), encoding="utf-8")
         st = RECENT_FILE.stat()
         with _recent_lock:
             _recent_cache = ((st.st_mtime_ns, st.st_size), recent)
@@ -4580,6 +4588,7 @@ class State:
             "project_root": str(root) if root is not None else "",
         }
 
+    @_isolation.owner_action
     def add_external_root(self, kind: str, value: str) -> tuple[bool, str]:
         """Append `value` to `allowed_read_roots`/`allowed_write_roots` and
         persist it strictly to the USER config (never the repo config)."""
@@ -4591,6 +4600,10 @@ class State:
             return False, "give a folder path"
         try:
             raw_path = Path(value).expanduser()
+            if not raw_path.is_absolute():
+                return False, (
+                    f"the path must be absolute (got {value!r}); "
+                    "choose an absolute folder path")
             resolved = raw_path.resolve()
         except (OSError, ValueError):
             return False, f"cannot resolve path: {value}"
@@ -4634,6 +4647,7 @@ class State:
         self.bus.publish("status")
         return True, ""
 
+    @_isolation.owner_action
     def revoke_external_grant(self, kind: str, value: str, *,
                               category: str = "", key: str = "") -> tuple[bool, str]:
         """Remove one entry: a configured root (read/write) or a live grant."""
