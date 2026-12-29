@@ -101,7 +101,9 @@ def test_pairing_code_shape_and_single_use():
     pm = rs.PairingManager(rs.RemoteTokenStore())
     code = pm.issue_code()
     assert len(code) == rs.PAIRING_CODE_LENGTH
-    assert all(c in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" for c in code)
+    # WP-91001: pairing codes are six NUMERIC digits (leading zeros are
+    # meaningful), not the old 8-char alphanumeric alphabet.
+    assert all(c in "0123456789" for c in code)
     assert pm.current_code() == code
     assert pm.verify_code(code) is True
     assert pm.current_code() is None

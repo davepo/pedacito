@@ -172,8 +172,8 @@ COMMAND_GROUPS = (
         "export", "new", "inbox")),
     ("Models & Config", (
         "models", "config", "profile", "profiles", "calibrate", "mcp",
-        "memory", "trust", "connect", "serve", "daemon", "instance", "procs", "lsp",
-        "tests", "parsers")),
+        "memory", "trust", "connect", "serve", "remote", "daemon", "instance",
+        "procs", "lsp", "tests", "parsers")),
     ("Advanced & Power Tools", (
         "commit", "pr", "issue", "review", "fix-ci", "diagnose", "files",
         "cost", "usage", "artifacts", "tools", "prompt", "rpc", "acp", "workspace",
@@ -1820,6 +1820,11 @@ COMMAND_SPECS = [
         arg(("--remote-write",), action="store_true",
             help="let remote/PWA sessions write files and run "
                  "commands (default is read-only review)"),
+        arg(("--qr-out",), dest="qr_out", metavar="PATH", default=SUPPRESS,
+            help=ot_("cli.serve.opt.qr_out",
+                     "write the address-only pairing QR SVG to PATH")),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS,
+            help=t_("cli.opt.lang")),
     ]},
     {"name": "procs", "help": t_("cli.cmd.procs"), "args": [
         arg(("action",), nargs="?", default="list", choices=["list", "logs", "stop"]),
@@ -1845,6 +1850,34 @@ COMMAND_SPECS = [
             help="do not open a browser; print the URL only"),
         arg(("--dry-run",), action="store_true",
             help="print the ssh command without running it"),
+    ]},
+    {"name": "remote", "help": t_("cli.cmd.remote"), "args": [
+        arg(("action",), nargs="?", default="pair",
+            choices=["pair", "devices", "revoke"],
+            help=ot_("cli.remote.help.action",
+                     "pair (issue a fresh code), devices (list paired devices) "
+                     "or revoke (disconnect one device or --all)")),
+        arg(("device_id",), nargs="?", default=None, metavar="DEVICE_ID",
+            help=ot_("cli.remote.help.device_id",
+                     "device id to revoke (with revoke)")),
+        arg(("--url",), default=None, metavar="URL",
+            help=ot_("cli.remote.help.url",
+                     "remote workspace base URL (default: http://127.0.0.1:8756 "
+                     "or PEDACITO_REMOTE_URL)")),
+        arg(("--all",), action="store_true",
+            help=ot_("cli.remote.help.all",
+                     "with revoke: disconnect every active device")),
+        arg(("--qr-out",), dest="qr_out", metavar="PATH", default=None,
+            help=ot_("cli.remote.help.qr_out",
+                     "with pair: write the address-only QR SVG to PATH")),
+        arg(("--name",), default="", metavar="NAME",
+            help=ot_("cli.remote.help.name",
+                     "optional label for the paired device")),
+        arg(("--json",), action="store_true",
+            help=ot_("cli.remote.help.json",
+                     "print machine-readable JSON")),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS,
+            help=t_("cli.opt.lang")),
     ]},
     {"name": "lsp", "help": t_("cli.cmd.lsp"), "args": [
         arg(("--file",), required=True, help="project-relative file"),

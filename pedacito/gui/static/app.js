@@ -28,6 +28,7 @@ import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAll
 import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
 
 import { openDiagnostics } from './views/diagnostics.js';
+import { MobileView, mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './views/mobile.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -2790,6 +2791,8 @@ function TopBar() {
                         title=${PDC.t('gui.menu.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)')}
                        action=${calibrateAllProfiles} />
             <${MenuItem} label=${PDC.t('gui.tools.diagnostics')} action=${openDiagnostics} />
+            <${MenuItem} label=${PDC.t('gui.menu.pair_phone', null, '\uD83D\uDCF1 Pair phone\u2026')} title=${PDC.t('gui.menu.pair_phone_title', null, 'QR code + 6-digit code to follow this workspace from a phone (view-only)')} action=${openPairPhoneModal} />
+            <${MenuItem} label=${mobilePrefLabel()} title=${PDC.t('gui.menu.switch_view_title', null, 'force the compact phone layout or return to the desktop view (your choice is remembered)')} action=${() => setViewModePref(nextViewModePref())} />
             <${MenuItem} label=${PDC.t('gui.menu.check_model', null, 'Check model (loads it)')} disabled=${!!j || !s.root} action=${checkModel} />
             <${MenuItem} label=${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(false)} />
             <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => confirmAiSummaries()} />
@@ -3231,6 +3234,7 @@ function App() {
                 tabIndex=${S.ui.view === 'right' ? 0 : -1}
                 data-view="right" class=${S.ui.view === 'right' ? 'on' : ''} onClick=${() => setView('right')}>${PDC.t('gui.panel.activity', null, 'Activity')}</button>
       </nav>
+      <${MobileView} />
       <${CommandPalette} />
     </div>`;
 }
@@ -3390,8 +3394,6 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
     else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
   });
-
 }
-
 
 export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

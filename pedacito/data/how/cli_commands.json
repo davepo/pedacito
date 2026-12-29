@@ -4757,7 +4757,7 @@
       }
     ],
     "notes": [
-      "Remote mode is opt-in and read-only by default: a remote/PWA session can review diffs, status and logs and approve/deny permission prompts, but cannot write files or run commands without --remote-write."
+      "Remote mode is opt-in and strictly view-only by default: a paired companion session can review diffs, status and logs but permission responses, writes and shell commands return HTTP 403; only --remote-write enables mutation. The Pair Phone QR/URL carry the address only (never the 6-digit code or a token)."
     ]
   },
   {
@@ -4804,6 +4804,68 @@
         "flag": "--dry-run",
         "help": "print the ssh command without running it"
       }
+    ]
+  },
+  {
+    "name": "remote",
+    "usage": "pedacito remote pair|devices|revoke [DEVICE_ID] [--url URL] [--all] [--qr-out FILE] [--name NAME] [--json]",
+    "summary": "Manage a running remote workspace over its loopback-only admin endpoints: `pair` issues a fresh 6-digit single-use pairing code with the auto-detected LAN/Tailscale address-only QR SVG and manual URL, `devices` lists paired devices with active/revoked state, and `revoke` disconnects one device or every active device immediately. New pairings are strictly view-only by default: permission responses, writes and shell actions are refused with HTTP 403; pairing codes never appear in QR payloads or URLs.",
+    "keywords": [
+      "remote",
+      "pair phone",
+      "pairing code",
+      "qr",
+      "devices",
+      "revoke",
+      "disconnect",
+      "mobile",
+      "pwa",
+      "view-only"
+    ],
+    "examples": [
+      "pedacito remote pair --url http://127.0.0.1:8756",
+      "pedacito remote pair --qr-out pair.svg",
+      "pedacito remote devices --json",
+      "pedacito remote revoke DEVICE_ID",
+      "pedacito remote revoke --all"
+    ],
+    "flags": [
+      {
+        "flag": "pair|devices|revoke",
+        "help": "the action (default: pair); pair issues a fresh 6-digit code + address-only QR, devices lists active/revoked devices, revoke disconnects one device or --all"
+      },
+      {
+        "flag": "DEVICE_ID",
+        "help": "device id to revoke (with revoke)"
+      },
+      {
+        "flag": "--url URL",
+        "help": "remote workspace base URL (default: http://127.0.0.1:8756 or PEDACITO_REMOTE_URL)"
+      },
+      {
+        "flag": "--all",
+        "help": "with revoke: disconnect every active device"
+      },
+      {
+        "flag": "--qr-out PATH",
+        "help": "with pair: write the address-only QR SVG to PATH"
+      },
+      {
+        "flag": "--name NAME",
+        "help": "optional label for the paired device"
+      },
+      {
+        "flag": "--json",
+        "help": "print machine-readable JSON"
+      },
+      {
+        "flag": "--lang LANG",
+        "help": "language for output and TLS guidance"
+      }
+    ],
+    "notes": [
+      "Pairing codes are 6 digits, short-lived and single-use; the QR payload and manual URL contain only the workspace address (no code, token or secret).",
+      "View-only companion sessions refuse permission responses, writes and shell actions with HTTP 403 even via direct API calls or desktop view."
     ]
   },
   {
@@ -5965,17 +6027,50 @@
       "pedacito inbox resume --session ses_123 --json"
     ],
     "flags": [
-      {"flag": "list|show|locate|revise|resume", "help": "inbox action; list is the default compact snapshot"},
-      {"flag": "--root PATH", "help": "project root"},
-      {"flag": "--json", "help": "print the JSON payload"},
-      {"flag": "--folder NAME", "help": "filter snapshot cards to one workspace folder"},
-      {"flag": "--group-by folder|project|status|tag", "help": "grouping key for the workspace hierarchy"},
-      {"flag": "--requirement / --clause ID", "help": "requirement id to locate or show"},
-      {"flag": "--review / --review-id ID", "help": "review id for show or revise"},
-      {"flag": "--session / --session-id ID", "help": "session id for locate, show, revise or resume"},
-      {"flag": "--rel PATH", "help": "file path for hunk revision"},
-      {"flag": "--hunk / --hunk-index N", "help": "hunk id or index to revise"},
-      {"flag": "--replacement / --text TEXT", "help": "replacement text for one hunk"}
+      {
+        "flag": "list|show|locate|revise|resume",
+        "help": "inbox action; list is the default compact snapshot"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      },
+      {
+        "flag": "--folder NAME",
+        "help": "filter snapshot cards to one workspace folder"
+      },
+      {
+        "flag": "--group-by folder|project|status|tag",
+        "help": "grouping key for the workspace hierarchy"
+      },
+      {
+        "flag": "--requirement / --clause ID",
+        "help": "requirement id to locate or show"
+      },
+      {
+        "flag": "--review / --review-id ID",
+        "help": "review id for show or revise"
+      },
+      {
+        "flag": "--session / --session-id ID",
+        "help": "session id for locate, show, revise or resume"
+      },
+      {
+        "flag": "--rel PATH",
+        "help": "file path for hunk revision"
+      },
+      {
+        "flag": "--hunk / --hunk-index N",
+        "help": "hunk id or index to revise"
+      },
+      {
+        "flag": "--replacement / --text TEXT",
+        "help": "replacement text for one hunk"
+      }
     ],
     "common": false
   },
@@ -6000,16 +6095,46 @@
       "pedacito supervision mode scheduler:s1 observe --json"
     ],
     "flags": [
-      {"flag": "status|mode|promote|demote|observe|log|observe-log|clear", "help": "supervision action; status is the default"},
-      {"flag": "TRIGGER", "help": "trigger id such as watcher:ID or scheduler:ID"},
-      {"flag": "VALUE", "help": "mode value observe or active"},
-      {"flag": "--kind watch|scheduler", "help": "trigger kind prefix"},
-      {"flag": "--trigger ID", "help": "filter observe-log rows or target a trigger"},
-      {"flag": "--limit N", "help": "maximum observe-log rows"},
-      {"flag": "--clear", "help": "clear the durable observe log"},
-      {"flag": "--state-dir PATH", "help": "override the supervision state directory"},
-      {"flag": "--root PATH", "help": "project root"},
-      {"flag": "--json", "help": "print the JSON payload"}
+      {
+        "flag": "status|mode|promote|demote|observe|log|observe-log|clear",
+        "help": "supervision action; status is the default"
+      },
+      {
+        "flag": "TRIGGER",
+        "help": "trigger id such as watcher:ID or scheduler:ID"
+      },
+      {
+        "flag": "VALUE",
+        "help": "mode value observe or active"
+      },
+      {
+        "flag": "--kind watch|scheduler",
+        "help": "trigger kind prefix"
+      },
+      {
+        "flag": "--trigger ID",
+        "help": "filter observe-log rows or target a trigger"
+      },
+      {
+        "flag": "--limit N",
+        "help": "maximum observe-log rows"
+      },
+      {
+        "flag": "--clear",
+        "help": "clear the durable observe log"
+      },
+      {
+        "flag": "--state-dir PATH",
+        "help": "override the supervision state directory"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      }
     ],
     "common": false
   },
@@ -6035,21 +6160,66 @@
       "pedacito compare integrate cmp_123 attempt-a --json"
     ],
     "flags": [
-      {"flag": "preview|run|dispatch|status|select|integrate|list", "help": "compare action; preview shows the ceiling before dispatch"},
-      {"flag": "COMPARE_ID", "help": "comparison run id"},
-      {"flag": "ATTEMPT_ID", "help": "attempt id for select or integrate"},
-      {"flag": "--root PATH", "help": "project root"},
-      {"flag": "--attempts / --attempt-spec JSON_OR_FILE", "help": "attempt descriptors (inline JSON or a file)"},
-      {"flag": "--model ID", "help": "model for an attempt (repeatable)"},
-      {"flag": "-n / --count N", "help": "number of attempts to preview or run"},
-      {"flag": "--max-cost USD", "help": "per-attempt maximum cost ceiling"},
-      {"flag": "--max-combined USD", "help": "combined ceiling; over-cap dispatch is refused"},
-      {"flag": "-t / --task TEXT", "help": "task/prompt text for each attempt"},
-      {"flag": "--compare-id ID", "help": "explicit comparison id"},
-      {"flag": "--apply", "help": "apply a verified integration (default is isolated verification only)"},
-      {"flag": "--no-verify", "help": "skip integration verification"},
-      {"flag": "--verify-command CMD", "help": "command for separately verified integration"},
-      {"flag": "--json", "help": "print the JSON payload"}
+      {
+        "flag": "preview|run|dispatch|status|select|integrate|list",
+        "help": "compare action; preview shows the ceiling before dispatch"
+      },
+      {
+        "flag": "COMPARE_ID",
+        "help": "comparison run id"
+      },
+      {
+        "flag": "ATTEMPT_ID",
+        "help": "attempt id for select or integrate"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root"
+      },
+      {
+        "flag": "--attempts / --attempt-spec JSON_OR_FILE",
+        "help": "attempt descriptors (inline JSON or a file)"
+      },
+      {
+        "flag": "--model ID",
+        "help": "model for an attempt (repeatable)"
+      },
+      {
+        "flag": "-n / --count N",
+        "help": "number of attempts to preview or run"
+      },
+      {
+        "flag": "--max-cost USD",
+        "help": "per-attempt maximum cost ceiling"
+      },
+      {
+        "flag": "--max-combined USD",
+        "help": "combined ceiling; over-cap dispatch is refused"
+      },
+      {
+        "flag": "-t / --task TEXT",
+        "help": "task/prompt text for each attempt"
+      },
+      {
+        "flag": "--compare-id ID",
+        "help": "explicit comparison id"
+      },
+      {
+        "flag": "--apply",
+        "help": "apply a verified integration (default is isolated verification only)"
+      },
+      {
+        "flag": "--no-verify",
+        "help": "skip integration verification"
+      },
+      {
+        "flag": "--verify-command CMD",
+        "help": "command for separately verified integration"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      }
     ],
     "common": false
   },
@@ -6068,15 +6238,42 @@
       "pedacito attempt-compare status cmp_123 --json"
     ],
     "flags": [
-      {"flag": "preview|run|dispatch|status|select|integrate|list", "help": "compare action; preview shows the combined ceiling before dispatch"},
-      {"flag": "--root PATH", "help": "project root"},
-      {"flag": "--attempts / --attempt-spec JSON_OR_FILE", "help": "attempt descriptors (inline JSON or a file)"},
-      {"flag": "--model ID", "help": "model for an attempt (repeatable)"},
-      {"flag": "-n / --count N", "help": "number of attempts to preview or run"},
-      {"flag": "--max-cost USD", "help": "per-attempt maximum cost ceiling"},
-      {"flag": "--max-combined USD", "help": "combined ceiling; over-cap dispatch is refused"},
-      {"flag": "--compare-id ID", "help": "explicit comparison id"},
-      {"flag": "--json", "help": "print the JSON payload"}
+      {
+        "flag": "preview|run|dispatch|status|select|integrate|list",
+        "help": "compare action; preview shows the combined ceiling before dispatch"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root"
+      },
+      {
+        "flag": "--attempts / --attempt-spec JSON_OR_FILE",
+        "help": "attempt descriptors (inline JSON or a file)"
+      },
+      {
+        "flag": "--model ID",
+        "help": "model for an attempt (repeatable)"
+      },
+      {
+        "flag": "-n / --count N",
+        "help": "number of attempts to preview or run"
+      },
+      {
+        "flag": "--max-cost USD",
+        "help": "per-attempt maximum cost ceiling"
+      },
+      {
+        "flag": "--max-combined USD",
+        "help": "combined ceiling; over-cap dispatch is refused"
+      },
+      {
+        "flag": "--compare-id ID",
+        "help": "explicit comparison id"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      }
     ],
     "common": false
   },
@@ -6099,13 +6296,34 @@
       "pedacito recipes retire my-recipe --reason \"no longer relevant\""
     ],
     "flags": [
-      {"flag": "list|show|promote|verify|retire|suggest", "help": "project recipe action"},
-      {"flag": "--problem / --fix / --verification-rationale TEXT", "help": "promote a verified fix with explicit rationale"},
-      {"flag": "--model-tier / --model-version TAG", "help": "model limitation the workaround compensated for"},
-      {"flag": "--scope / --target-file PATH", "help": "scope and files whose drift flags the recipe stale"},
-      {"flag": "--reason TEXT", "help": "retire reason"},
-      {"flag": "--task TEXT", "help": "suggest active recipes relevant to a task"},
-      {"flag": "--json", "help": "print the JSON payload"}
+      {
+        "flag": "list|show|promote|verify|retire|suggest",
+        "help": "project recipe action"
+      },
+      {
+        "flag": "--problem / --fix / --verification-rationale TEXT",
+        "help": "promote a verified fix with explicit rationale"
+      },
+      {
+        "flag": "--model-tier / --model-version TAG",
+        "help": "model limitation the workaround compensated for"
+      },
+      {
+        "flag": "--scope / --target-file PATH",
+        "help": "scope and files whose drift flags the recipe stale"
+      },
+      {
+        "flag": "--reason TEXT",
+        "help": "retire reason"
+      },
+      {
+        "flag": "--task TEXT",
+        "help": "suggest active recipes relevant to a task"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      }
     ],
     "common": false
   },
@@ -6130,12 +6348,30 @@
       "pedacito rules run --json"
     ],
     "flags": [
-      {"flag": "list|promote-sensor|sensors|run", "help": "rule/sensor action"},
-      {"flag": "--kind pytest|ruff|typecheck", "help": "deterministic sensor kind"},
-      {"flag": "--scope PATH", "help": "one or more target paths"},
-      {"flag": "--dry-run", "help": "preview without writing"},
-      {"flag": "--remove-from-source", "help": "remove the rule from rules.md/AGENTS.md after promotion"},
-      {"flag": "--json", "help": "print the JSON payload"}
+      {
+        "flag": "list|promote-sensor|sensors|run",
+        "help": "rule/sensor action"
+      },
+      {
+        "flag": "--kind pytest|ruff|typecheck",
+        "help": "deterministic sensor kind"
+      },
+      {
+        "flag": "--scope PATH",
+        "help": "one or more target paths"
+      },
+      {
+        "flag": "--dry-run",
+        "help": "preview without writing"
+      },
+      {
+        "flag": "--remove-from-source",
+        "help": "remove the rule from rules.md/AGENTS.md after promotion"
+      },
+      {
+        "flag": "--json",
+        "help": "print the JSON payload"
+      }
     ],
     "common": false
   }

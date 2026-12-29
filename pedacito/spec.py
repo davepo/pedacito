@@ -876,17 +876,99 @@ def _js_pattern_names(node) -> set[str]:
     return set()
 
 
-def _ts_param_count(params) -> tuple[int, int] | None:
+_JS_IDENT_BOUNDARY = r"(?![\w$])"
+
+
+def _js_mask_body_text(body: str) -> str:
+    """Blank string/template literals and comments before guard detection."""
+    return re.sub(
+        r"//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\""
+        r"|`(?:\\.|[^`\\])*`",
+        " ", str(body or ""), flags=re.S)
+
+
+def _js_param_guarded_in_body(body: str, name: str) -> bool:
+    """True when ``body`` explicitly guards ``name`` against absence."""
+    if not body or not name:
+        return False
+    clean = _js_mask_body_text(body)
+    n = re.escape(name)
+    pat = (
+        rf"(?<![\w$])if\s*\(\s*!?\s*{n}{_JS_IDENT_BOUNDARY}"
+        rf"|(?<![\w$])typeof\s+{n}{_JS_IDENT_BOUNDARY}"
+        rf"|(?<![\w$]){n}\s*(?:&&|\|\||\?\?)"
+        rf"|(?<![\w$]){n}\?\."
+        rf"|(?<![\w$]){n}\s*(?:===|!==|==|!=)\s*(?:undefined|null)\b"
+        rf"|(?:undefined|null)\s*(?:===|!==|==|!=)\s*{n}{_JS_IDENT_BOUNDARY}"
+    )
+    return re.search(pat, clean) is not None
+
+
+def _js_param_required_by_body(body: str, name: str) -> bool:
+    """True when the body uses ``name`` in a way that assumes it exists.
+
+    A parameter that is only forwarded to a helper (``callSettings(opts)``
+    passes ``opts`` to ``openWith`` where it is guarded) or never touched is
+    optional in JS. Direct member reads (``opts.full``), arithmetic, tests,
+    ``return name`` / arrow expression body, assignment, ``new name`` and
+    calling it as a function prove the body depends on a value.
+    """
+    if not body or not name:
+        return False
+    clean = _js_mask_body_text(body).strip()
+    if clean == name:
+        return True
+    n = re.escape(name)
+    pat = (
+        rf"(?<![\w$]){n}\s*\.(?!\.)"          # member read
+        rf"|(?<![\w$]){n}\s*\["             # subscript read
+        rf"|(?<![\w$]){n}\s*(?:[+\-*/%<>=!&|^]|<<|>>)"
+        rf"|(?<![\w$])return\s+{n}{_JS_IDENT_BOUNDARY}"
+        rf"|(?<![\w$])new\s+{n}{_JS_IDENT_BOUNDARY}"
+        rf"|\b(?:of|in)\s+{n}{_JS_IDENT_BOUNDARY}"  # for-of / for-in use
+        rf"|(?<![\w$]){n}\s*\("              # invoked as callback/function
+    )
+    return re.search(pat, clean) is not None
+
+
+def _js_param_optional_in_body(body: str, name: str) -> bool:
+    """True when the body treats ``name`` as an optional JS argument.
+
+    JavaScript parameters are not required unless the body actually depends
+    on them being present. Existing GUI helpers such as
+    ``loadFiles(force)``, ``refreshState(opts)``,
+    ``handleTablistKeyDown(e, opts)`` and ``callSettings(opts)`` guard or
+    merely forward the trailing parameter and are called with fewer
+    arguments. Treating only ``= default`` / ``?`` as optional falsely
+    rejected every one of those valid calls. A parameter the body reads or
+    computes with unguarded still counts as required.
+    """
+    if not body or not name:
+        return False
+    if _js_param_guarded_in_body(body, name):
+        return True
+    return not _js_param_required_by_body(body, name)
+
+
+def _ts_param_count(params, body_text: str = "") -> tuple[int, int] | None:
     """(min_required, max_args) for a parameter node, or None when arity
-    cannot be checked (rest parameter, unknown syntax)."""
+    cannot be checked (rest parameter, unknown syntax).
+
+    ``min_required`` honours JS optional trailing parameters: `= default`,
+    TS `?`, destructuring defaults and any trailing parameter the function
+    body guards as optional (``if (!p)``, ``p &&``, ``p ??``, ``p?.``,
+    ``p === undefined`` ...). A guarded middle parameter cannot be skipped by
+    a shorter call, so only the contiguous trailing optional run lowers the
+    minimum.
+    """
     if params is None:
         return (0, 0)
     if params.type == "identifier":
-        return (1, 1)
+        name = _ts_text(params).strip()
+        return (0 if _js_param_optional_in_body(body_text, name) else 1, 1)
     if params.type != "formal_parameters":
         return None
-    required = 0
-    total = 0
+    specs: list[bool] = []               # optional? in declaration order
     for param in params.named_children:
         if param.type == "comment":
             continue
@@ -899,21 +981,32 @@ def _ts_param_count(params) -> tuple[int, int] | None:
                 continue
             if any(n.type == "rest_pattern" for n in _walk_ts(pattern)):
                 return None
-            total += 1
             defaulted = param.child_by_field_name("value") is not None
-            if not (defaulted or kind == "optional_parameter"):
-                required += 1
+            names = _js_pattern_names(pattern)
+            body_optional = (
+                len(names) == 1
+                and _ts_text(pattern).strip() in names
+                and _js_param_optional_in_body(body_text, next(iter(names)))
+            )
+            specs.append(bool(defaulted or kind == "optional_parameter"
+                              or body_optional))
         elif kind == "identifier":
-            total += 1
-            required += 1
+            name = _ts_text(param).strip()
+            specs.append(_js_param_optional_in_body(body_text, name))
         elif kind == "assignment_pattern":
-            total += 1
+            specs.append(True)
         elif kind in ("object_pattern", "array_pattern"):
-            total += 1
-            required += 1
+            # A destructured param is optional only when it carries a default
+            # (`{a} = {}`), which the grammar represents as assignment_pattern.
+            specs.append(False)
         else:
             return None                  # unknown param shape: never guess
-    return (required, total)
+    total = len(specs)
+    last_required = -1
+    for i, optional in enumerate(specs):
+        if not optional:
+            last_required = i
+    return (last_required + 1, total)
 
 
 def _js_function_spec(node, name: str = ""):
@@ -926,7 +1019,8 @@ def _js_function_spec(node, name: str = ""):
     if body is not None and re.search(r"(?<![\w$.])arguments(?![\w$])",
                                       _ts_text(body)):
         return None                      # arguments[] makes arity opaque
-    count = _ts_param_count(params)
+    body_text = _ts_text(body) if body is not None else ""
+    count = _ts_param_count(params, body_text)
     if count is None:
         return None
     param_text = _ts_text(params) if params is not None else "()"

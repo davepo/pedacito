@@ -955,6 +955,7 @@ JS_GLOBAL_NAMES = JS_GLOBAL_NAMES | frozenset("""
     MessageEvent MessagePort OfflineAudioContext Selection SourceBuffer
     SourceBufferList StereoPannerNode StyleSheetList VisualViewport
     addEventListener alert close confirm dispatchEvent removeEventListener
+    caches clients registration self
 """.split())
 
 # Identifier shapes that are host globals by naming convention.

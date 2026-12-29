@@ -2129,6 +2129,19 @@ def run_gather(agent, task: str, verbose: bool = True,
     else:
         gather_text = prompts_mod.gather_system(
             agent.cfg, base if base is not None else GATHER_BASE, TOOL_HELP)
+    try:
+        from .. import delegation_plan as _dp_mod
+        _deleg_plan = getattr(agent.cfg, "_delegation_plan", None)
+        _roster = _dp_mod.build_profile_roster(agent.cfg, plan=_deleg_plan)
+        if _roster:
+            gather_text += "\n\n" + _roster
+            if _deleg_plan is not None:
+                gather_text += (
+                    "\nWhen delegating, call task with role=... and "
+                    "profile=... from this roster; the approved worker roster "
+                    "is dispatched automatically with the configured profile.")
+    except Exception:
+        pass
     pack = prompts_mod.pack_for(agent.cfg)
     override = prompts_mod.override_source(agent.cfg, "gather")
     try:

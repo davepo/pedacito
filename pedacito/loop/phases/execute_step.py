@@ -1261,6 +1261,30 @@ def _run_task_impl(root: Path, cfg, client, agent, idx, task: str, *,
     the prompt's own @mentions are always parsed by Agent.gather.
     `images` is an optional list of normalized image attachment dicts.
     """
+    # Explicit multi-model delegation in a direct task prompt (GUI Task,
+    # TUI/CLI task, or one coordinator step): attach the deterministic
+    # approved roster so gather dispatches task(role=..., profile=...) child
+    # workers instead of running a single-model pass. No-op when the prompt
+    # did not ask for delegation, allow_subagents is off, or a plan exists.
+    if not is_repair:
+        try:
+            from ..planner import maybe_attach_delegation_plan
+            maybe_attach_delegation_plan(task, cfg)
+        except Exception:
+            pass
+    # Refresh the per-task child-launch / model-call deadline at every task
+    # or repair-step entry. Multi-task Auto runs (and repairs after a task
+    # that reached its per-task wall clock) otherwise inherit an exhausted
+    # deadline and refuse trivial subprocesses with "run deadline passed
+    # before the child launched". Whole-run caps are still never extended
+    # (refresh_task_run_budget clamps to whole_run_deadline_monotonic).
+    try:
+        from ... import session_ctx
+        if session_ctx.current_run_budget(cfg) is not None:
+            from .prepare import refresh_task_run_budget
+            refresh_task_run_budget(cfg, 0)
+    except Exception:
+        pass
     if getattr(cfg, "safe_mode", False):
         # Re-apply at the task boundary: a caller that flipped a capability
         # on after config load still cannot escape --safe-mode.

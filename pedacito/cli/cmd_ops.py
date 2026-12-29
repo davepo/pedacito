@@ -2704,20 +2704,25 @@ def _cmd_serve(args) -> int:
         # LAN gate in remote_server.validate_bind still applies unchanged.
         allow_remote = bool(getattr(args, "allow_remote", False)) \
             or bool(getattr(cfg, "remote_allow", False))
+        kwargs = dict(
+            host=getattr(args, "host", None) or "127.0.0.1",
+            port=int(getattr(args, "port", None) or 0),
+            allow_remote=allow_remote,
+            tls_cert=getattr(args, "tls_cert", None),
+            tls_key=getattr(args, "tls_key", None),
+            tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
+            insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
+            remote_write=bool(getattr(args, "remote_write", False)),
+            token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
+            read_only=bool(getattr(cfg, "remote_read_only", True)),
+            root=str(root) if root is not None else None,
+            profile=getattr(args, "profile", None) or None)
+        if getattr(args, "qr_out", None):
+            kwargs["qr_out"] = getattr(args, "qr_out")
+        if getattr(args, "lang", None):
+            kwargs["lang"] = getattr(args, "lang")
         try:
-            return remote_server.run_remote(
-                host=getattr(args, "host", None) or "127.0.0.1",
-                port=int(getattr(args, "port", None) or 0),
-                allow_remote=allow_remote,
-                tls_cert=getattr(args, "tls_cert", None),
-                tls_key=getattr(args, "tls_key", None),
-                tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
-                insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
-                remote_write=bool(getattr(args, "remote_write", False)),
-                token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
-                read_only=bool(getattr(cfg, "remote_read_only", True)),
-                root=str(root) if root is not None else None,
-                profile=getattr(args, "profile", None) or None)
+            return remote_server.run_remote(**kwargs)
         except OSError as e:
             # R9 §5.1: an unassignable bind address (e.g. an unreachable
             # non-loopback IP) must print a clean one-line error and exit 2,
@@ -2760,6 +2765,141 @@ def _cmd_connect(args) -> int:
         dry_run=bool(getattr(args, "dry_run", False)))
 
 
+def _cmd_remote(args) -> int:
+    """`pedacito remote pair|devices|revoke`: manage a running remote
+    workspace through its loopback-local management endpoints."""
+    from .. import remote_connect
+    action = str(getattr(args, "action", "pair") or "pair").strip().lower()
+    base_url = (str(getattr(args, "url", None) or "").strip()
+                or remote_connect.default_remote_url())
+    json_out = bool(getattr(args, "json", False))
+
+    def _emit(payload: dict, human: str) -> None:
+        if json_out:
+            print(json.dumps(payload, ensure_ascii=False, indent=2,
+                             default=str))
+        else:
+            print(human)
+
+    try:
+        if action == "pair":
+            status, payload = remote_connect.remote_request(
+                base_url, "POST", "/api/remote/pair-code",
+                {"name": str(getattr(args, "name", "") or "")}
+                if getattr(args, "name", "") else {})
+            if status != 200 or not payload.get("ok"):
+                detail = payload.get("detail") or f"HTTP {status}"
+                print(f"remote pair failed: {detail}", file=sys.stderr)
+                return 1
+            qr_path_text = str(getattr(args, "qr_out", None) or "").strip()
+            saved_path = ""
+            if qr_path_text:
+                try:
+                    qr_path = Path(qr_path_text).expanduser()
+                    qr_path.parent.mkdir(parents=True, exist_ok=True)
+                    qr_path.write_text(payload.get("qr_svg") or "",
+                                       encoding="utf-8")
+                    saved_path = str(qr_path)
+                except OSError as exc:
+                    print(f"remote pair: could not write QR SVG to "
+                          f"{qr_path_text}: {exc}", file=sys.stderr)
+                    return 2
+            lines = []
+            lines.append(f"pairing code: {payload.get('code', '')}   "
+                         f"(valid {payload.get('expires_in', 300)}s, "
+                         "single use)")
+            for entry in payload.get("addresses") or []:
+                hostname = str(entry.get("hostname") or "")
+                extra = f"  ({hostname})" \
+                    if hostname and hostname != entry.get("address") else ""
+                lines.append(f"  [{entry.get('kind', 'lan')}] "
+                             f"{entry.get('url', '')}{extra}")
+            lines.append(f"address: {payload.get('primary_url', '')}")
+            lines.append("read-only: "
+                         + ("yes" if payload.get("read_only", True) else "no"))
+            guidance = (payload.get("tls") or {}).get("guidance") or ""
+            if guidance:
+                lines.append(f"TLS: {guidance}")
+            if saved_path:
+                lines.append(f"QR SVG saved: {saved_path}")
+            _emit(payload, "\n".join(lines))
+            return 0
+        if action == "devices":
+            status, payload = remote_connect.remote_request(
+                base_url, "GET", "/api/remote/devices")
+            if status != 200 or not payload.get("ok"):
+                detail = payload.get("detail") or f"HTTP {status}"
+                print(f"remote devices failed: {detail}", file=sys.stderr)
+                return 1
+            devices = payload.get("devices") or []
+            if not devices:
+                human = "No paired devices."
+            else:
+                lines = [f"Paired devices ({payload.get('active_count', 0)} "
+                         "active):"]
+                for dev in devices:
+                    state = ("active" if dev.get("active")
+                             else ("revoked" if dev.get("revoked")
+                                   else "expired"))
+                    ro = "read-only" if dev.get("read_only") else "read-write"
+                    lines.append(
+                        f"  - {dev.get('id', '')}  {dev.get('name', '')}  "
+                        f"[{state}, {ro}]  last_seen={dev.get('last_seen', 0)}"
+                        f"  expires_at={dev.get('expires_at', 0)}")
+                human = "\n".join(lines)
+            _emit(payload, human)
+            return 0
+        if action == "revoke":
+            if bool(getattr(args, "all", False)):
+                status, listing = remote_connect.remote_request(
+                    base_url, "GET", "/api/remote/devices")
+                if status != 200 or not listing.get("ok"):
+                    detail = listing.get("detail") or f"HTTP {status}"
+                    print(f"remote revoke failed: {detail}", file=sys.stderr)
+                    return 1
+                active = [dev for dev in (listing.get("devices") or [])
+                          if dev.get("active")]
+                revoked_ids: list[str] = []
+                failed: list[str] = []
+                for dev in active:
+                    did = str(dev.get("id") or "")
+                    if not did:
+                        continue
+                    st, res = remote_connect.remote_request(
+                        base_url, "POST", "/api/remote/revoke-device",
+                        {"device_id": did})
+                    if st == 200 and res.get("ok"):
+                        revoked_ids.append(did)
+                    else:
+                        failed.append(did)
+                payload = {"ok": not failed, "revoked": revoked_ids,
+                           "failed": failed}
+                human = (f"Revoked {len(revoked_ids)} active device(s)."
+                         if revoked_ids else "No active devices to revoke.")
+                if failed:
+                    human += f" Failed: {', '.join(failed)}"
+                _emit(payload, human)
+                return 0 if not failed else 1
+            device_id = str(getattr(args, "device_id", None) or "").strip()
+            if not device_id:
+                print("remote revoke needs DEVICE_ID or --all", file=sys.stderr)
+                return 2
+            status, payload = remote_connect.remote_request(
+                base_url, "POST", "/api/remote/revoke-device",
+                {"device_id": device_id})
+            if status != 200 or not payload.get("ok"):
+                detail = payload.get("detail") or f"HTTP {status}"
+                print(f"remote revoke failed: {detail}", file=sys.stderr)
+                return 1
+            _emit(payload, f"Revoked device {device_id}.")
+            return 0
+        print(f"unknown remote action: {action}", file=sys.stderr)
+        return 2
+    except remote_connect.ConnectError as exc:
+        print(f"remote: {exc}", file=sys.stderr)
+        return 2
+
+
 def _cmd_procs(args) -> int:
     """`pedacito procs`: list, show logs from, or stop background servers."""
     from .. import processes
@@ -2783,6 +2923,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_cmd_project', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_cmd_project', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_remote', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

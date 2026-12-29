@@ -1265,19 +1265,29 @@ duras:
   configure TLS (`--tls-cert` + `--tls-key`, o `--tls-self-signed` creando un certificado
   autofirmado efímero mediante `openssl` solo con argv), o se pase un `--insecure-lan-http`
   explícito para una VPN/túnel SSH de confianza (con una advertencia clara).
-- **Vinculación de dispositivos** (`PairingManager`): un código de un solo uso de 8
-  caracteres (TTL de 5 min, `hmac.compare_digest` en tiempo constante) se intercambia en
-  `POST /api/remote/pair` por un token portador HMAC-SHA256 de corta duración
-  (`remote_token_ttl_s`, por defecto 1 h, máximo 24 h), revocable en
-  `POST /api/remote/revoke`.
+- **Vinculación de dispositivos** (`PairingManager`): un código numérico de un solo uso
+  de 6 dígitos (TTL de 5 min, `hmac.compare_digest` en tiempo constante, limitado por
+  tasa) se intercambia en `POST /api/remote/pair` por un token portador HMAC-SHA256 de
+  corta duración (`remote_token_ttl_s`, por defecto 1 h, máximo 24 h), revocable en
+  `POST /api/remote/revoke` o por dispositivo mediante `POST /api/remote/revoke-device` /
+  `pdc remote revoke`. El SVG QR y la URL manual de Pair Phone codifican solo la dirección
+  del espacio de trabajo (LAN/Tailscale detectada automáticamente), nunca un token,
+  secreto ni código de vinculación; los endpoints de administración solo en loopback
+  listan los dispositivos vinculados y los revocan de inmediato.
 - **CSRF y limitación de velocidad**: las peticiones que mutan requieren
   `Authorization: Bearer <token>` y un `X-Pedacito-CSRF` coincidente; un token bucket por
   IP limita la vinculación (5 / 5 min) y las peticiones de API (120 / min), devolviendo
   HTTP 429.
-- **Solo lectura por defecto** (`remote_read_only = true`): las sesiones remotas/PWA
-  inspeccionan diffs, estado y registros y aprueban/deniegan avisos de permiso mediante
-  `POST /api/remote/permission`, pero no pueden escribir archivos ni ejecutar comandos de
-  shell salvo que se pase `--remote-write`.
+- **Solo lectura estricta por defecto** (`remote_read_only = true`): las nuevas
+  vinculaciones de acompañante rechazan las respuestas de permiso
+  (`POST /api/remote/permission`), todas las escrituras y todas las acciones de shell con
+  HTTP 403 incluso si se llaman directamente a la API o tras cambiar a la vista de
+  escritorio; solo la autorrevocación y la administración de vinculación local en loopback
+  siguen disponibles. `--remote-write` es una opción explícita del host.
+- **Guía TLS honesta**: la CLI y el modal Pair Phone explican en EN/ES que los
+  navegadores advierten sobre certificados autofirmados y cómo confiar en un certificado
+  real (CA local como mkcert, o un certificado HTTPS de Tailscale). Nunca aconsejan
+  saltarse las advertencias del navegador.
 - `remote_allow`, `remote_token_ttl_s` y `remote_read_only` son `EXEC_FIELDS`, por lo que
   una `.pedacito.toml` no confiable no puede habilitar un enlace remoto.
   `pdc connect usuario@host:/proyecto` abre un túnel `ssh -N -L` solo con argv y rechaza

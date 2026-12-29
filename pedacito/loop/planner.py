@@ -873,6 +873,168 @@ _DELEGATION_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit multi-model delegation directive for Auto mode. Kept deliberately
+# narrow: a bare mention of a `profile` (e.g. a user-profile UI task) must
+# never turn on delegation. A directive word plus available configured
+# profiles is required, and the caller must already have allow_subagents on.
+_EXPLICIT_DELEGATION_RE = re.compile(
+    r"\b(?:delegate|delegated|delegation|delegar|delegue|subagent|sub-agent|"
+    r"subagente|multi-model|multi\s+model|separate\s+(?:worker|model|profile)|"
+    r"orchestrat\w*|orquest\w*)\b",
+    re.IGNORECASE,
+)
+_PROFILE_TOKEN_STOP = frozenset({
+    "model", "models", "profile", "profiles", "worker", "workers", "agent",
+    "agents", "local", "hosted", "cloud", "remote", "high", "medium", "low",
+    "flash", "pro", "mini", "max", "base", "default", "instance", "server",
+})
+
+
+def _mentioned_profile_names(text: str, cfg) -> list[str]:
+    """Configured profile names explicitly named (or prefix-named) in text."""
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or not profiles:
+        return []
+    low = (text or "").lower()
+    prompt_tokens = {
+        t for t in re.findall(r"[a-z][a-z0-9]{2,}", low)
+        if t not in _PROFILE_TOKEN_STOP
+    }
+    out: list[str] = []
+    for name, body in profiles.items():
+        pname = str(name or "").strip()
+        if not pname:
+            continue
+        variants = [pname]
+        if isinstance(body, dict):
+            variants.extend(str(body.get(k) or "") for k in
+                            ("model", "display_name"))
+            aliases = body.get("aliases")
+            if isinstance(aliases, (list, tuple, set)):
+                variants.extend(str(a) for a in aliases)
+            elif isinstance(aliases, str):
+                variants.append(aliases)
+        hit = False
+        for variant in variants:
+            v = variant.strip().lower()
+            if len(v) < 3:
+                continue
+            if re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w.-])", low):
+                hit = True
+                break
+        if not hit and prompt_tokens:
+            name_tokens = [
+                t for t in re.split(r"[^a-z0-9]+", pname.lower())
+                if len(t) >= 3 and t not in _PROFILE_TOKEN_STOP
+            ]
+            if any(pt.startswith(tok) or tok.startswith(pt)
+                   for pt in prompt_tokens for tok in name_tokens):
+                hit = True
+        if hit:
+            out.append(pname)
+    return out
+
+
+def maybe_attach_delegation_plan(spec_text: str, cfg):
+    """Attach an approved DelegationRunPlan for an explicit prompt in Auto.
+
+    Deterministic and zero-LLM: when the goal explicitly asks to delegate to
+    configured subagent profiles and ``allow_subagents`` is enabled, resolve
+    the requested profiles through the existing ``delegation_plan`` builder
+    and store the resulting plan on ``cfg``. The normal gather path then
+    executes that approved roster through ``task(role=..., profile=...)`` (so
+    real ``subagent_start`` events are emitted) instead of silently running a
+    single-model serial PLAN.md loop. Returns the plan when attached, else
+    None. Invalid / unauthorized prompts leave existing behavior unchanged.
+    """
+    if cfg is None or not str(spec_text or "").strip():
+        return None
+    existing = getattr(cfg, "_delegation_plan", None)
+    if existing is not None:
+        return existing
+    if not bool(getattr(cfg, "allow_subagents", False)):
+        return None
+    if int(getattr(cfg, "_depth", 0) or 0) >= 1:
+        return None
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or not profiles:
+        return None
+    text = str(spec_text)
+    if not _EXPLICIT_DELEGATION_RE.search(text):
+        return None
+    try:
+        from .. import delegation_plan as dp
+    except Exception:
+        return None
+    try:
+        parsed = dp.parse_delegation_prompt(text)
+    except Exception:
+        parsed = None
+    worker_requests = list(getattr(parsed, "worker_requests", ()) or ()) \
+        if parsed is not None else []
+    parent_ref = str(getattr(parsed, "parent_ref", "") or "")
+
+    def _build(raw_workers):
+        try:
+            plan = dp.build_delegation_plan(
+                cfg, text, parent_ref=parent_ref, workers=raw_workers)
+        except Exception:
+            return None
+        if not getattr(plan, "valid", False):
+            return None
+        if not list(getattr(plan, "workers", ()) or ()):
+            return None
+        return plan
+
+    plan = _build(worker_requests) if worker_requests else None
+    if plan is None:
+        mentioned = _mentioned_profile_names(text, cfg)
+        if not mentioned:
+            return None
+        read_only = bool(re.search(
+            r"\b(?:research|explore|investigate|inspect|investigar|explorar)\b",
+            text, re.I)) and not re.search(
+            r"\b(?:refactor|edit|implement|fix|code|cambios|refactorizar)\b",
+            text, re.I)
+        role = "explore" if read_only else "general"
+        plan = _build([
+            {"profile": name, "role": role,
+             "brief": f"Delegated {role} stage for {name}"}
+            for name in mentioned
+        ])
+    if plan is None:
+        return None
+    try:
+        cfg._delegation_plan = plan
+        cfg._delegation_plan_executed = False
+    except Exception:
+        return None
+    return plan
+
+
+def _delegation_plan_note(plan) -> str:
+    """Compact planner-prompt note naming the approved profiles/workers."""
+    workers = list(getattr(plan, "workers", ()) or ())
+    if not workers:
+        return ""
+    rows = []
+    for i, w in enumerate(workers, 1):
+        prof = getattr(w, "profile", None)
+        pname = str(getattr(prof, "profile_name", "") or "")
+        model = str(getattr(prof, "model_id", "") or "")
+        role = str(getattr(w, "role", "") or "general")
+        rows.append(f"{i}. {role} on {pname} ({model})")
+    return (
+        "MULTI-PROFILE DELEGATION MODE -- the goal explicitly requested "
+        "multi-model subagent delegation and an approved worker roster is "
+        "attached to this run:\n" + "\n".join(rows) + "\n"
+        "The harness will execute those approved workers automatically "
+        "through task(role=..., profile=...) with the configured profiles. "
+        "Return ONE concise coordination task title (do not decompose the "
+        "goal into a single-model serial checklist); preserve every worker "
+        "role, profile name and target file scope in that title."
+    )
+
 
 def _is_verify_only_filler(task: str) -> bool:
     """True for a verification-only filler task (no edit verb, nothing to
@@ -1101,6 +1263,22 @@ def _discover_referenced_spec(root: Path | None, cfg, spec_text: str) -> str:
     return "\n\n".join(blocks)
 
 
+def _delegation_coordination_title(plan, body: str) -> str:
+    """Single Auto-plan title for an attached multi-profile roster."""
+    profs = []
+    for w in list(getattr(plan, "workers", ()) or ()):
+        prof = getattr(w, "profile", None)
+        name = str(getattr(prof, "profile_name", "") or "").strip()
+        if name and name not in profs:
+            profs.append(name)
+    first = next((ln.strip() for ln in str(body or "").splitlines()
+                  if ln.strip()), "delegated work")
+    title = ("Coordinate delegated multi-profile work"
+             + (f" ({', '.join(profs)})" if profs else "")
+             + f": {first[:420]}")
+    return title[:800]
+
+
 def generate_tasks(spec_text: str, client, cfg,
                    root: Path | None = None, with_deps: bool = False):
     """Ask the model to break `spec_text` into an ordered task list.
@@ -1122,6 +1300,14 @@ def generate_tasks(spec_text: str, client, cfg,
     body = spec_text.strip()[:budget]
     max_tokens = getattr(cfg, "max_tokens_plan", 2000)
     plan_system = PLAN_SYSTEM
+    delegation_plan = maybe_attach_delegation_plan(spec_text, cfg)
+    if delegation_plan is not None:
+        delegation_note = _delegation_plan_note(delegation_plan)
+        if delegation_note:
+            plan_system += "\n\n" + delegation_note
+        if client is None:
+            titles = [_delegation_coordination_title(delegation_plan, body)]
+            return (titles, [[]]) if with_deps else titles
     if _svc._simple_web_goal(body):
         plan_system += "\n\n" + WEB_PLAN_NOTE
     if root is not None and not _svc._mode_check_files(root):
@@ -1225,7 +1411,15 @@ def generate_tasks(spec_text: str, client, cfg,
     if not titles:
         first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
         only = [f"Address: {first[:200] or 'the requested change'}"]
+        if delegation_plan is not None:
+            only = [_delegation_coordination_title(delegation_plan, body)]
         return (only, [[]]) if with_deps else only
+    if delegation_plan is not None:
+        # One coordination task: the approved roster already carries the
+        # multi-profile worker split, so serial per-file tasks would only
+        # repeat the same work on the parent model.
+        titles = [_delegation_coordination_title(delegation_plan, body)]
+        return (titles, [[]]) if with_deps else titles
     if with_deps:
         return titles, _svc.deps_from(raw, len(titles))
     # TUI-02/TUI-05: prune filler and redundant tasks from a fresh plan. The

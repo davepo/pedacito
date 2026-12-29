@@ -12,8 +12,8 @@ Hard security invariants (all enforced here):
 1. A non-loopback bind is REFUSED unless `--allow-remote` is passed AND TLS is
    configured (`--tls-cert` + `--tls-key`, or `--tls-self-signed`), OR an
    explicit `--insecure-lan-http` is passed (which prints a loud warning).
-2. `PairingManager`: a one-time 8-character pairing code (5-min TTL, verified
-   with constant-time `hmac.compare_digest`) exchanges at `POST
+2. `PairingManager`: a one-time 6-digit numeric pairing code (5-min TTL,
+   verified with constant-time `hmac.compare_digest`) exchanges at `POST
    /api/remote/pair` for a short-lived HMAC-signed bearer token (default TTL
    1 h, capped at 24 h, revocable at `POST /api/remote/revoke`).
 3. CSRF & rate limiting: mutating remote requests require
@@ -62,14 +62,23 @@ __all__ = [
     "RemoteHandler",
     "RemoteServerError",
     "is_loopback_host",
+    "is_loopback_address",
     "validate_bind",
     "reachable_bind_host",
+    "detect_addresses",
+    "detect_local_addresses",
+    "discover_addresses",
+    "detect_lan_addresses",
+    "detect_tailscale_addresses",
+    "select_primary_url",
+    "tls_guidance",
+    "tls_guidance_text",
     "build_tls_context",
     "install_routes",
     "run_remote",
 ]
 
-PAIRING_CODE_LENGTH = 8
+PAIRING_CODE_LENGTH = 6
 PAIRING_CODE_TTL_S = 300.0
 DEFAULT_TOKEN_TTL_S = 3600
 MAX_TOKEN_TTL_S = 86400
@@ -90,8 +99,8 @@ API_RATE_WINDOW_S = 60.0
 STATIC_RATE_CAPACITY = 1200
 STATIC_RATE_WINDOW_S = 60.0
 
-# Unambiguous pairing alphabet: no 0/O, 1/I/L.
-_PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+# Pairing codes are six numeric digits (leading zeros are meaningful).
+_PAIRING_ALPHABET = "0123456789"
 
 _ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_session",
                       "allow_always", "allow_project", "deny")
@@ -188,6 +197,291 @@ def reachable_bind_host(bound_host: str) -> str:
 
 
 # -----------------------------------------------------------------------------
+# local network address discovery (offline-safe, never shell=True)
+# -----------------------------------------------------------------------------
+
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NETWORK = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+TLS_GUIDANCE_KEY = "gui.remote.tls_guidance"
+_TLS_GUIDANCE_FALLBACK = {
+    "en": ("Phone browsers warn about a self-signed certificate because they "
+           "cannot verify who owns the connection, and that warning protects "
+           "you. Do not continue past that warning. To remove it honestly, "
+           "serve Pedacito with a certificate your phone trusts: a local CA "
+           "certificate installed as a trusted profile on the phone (for "
+           "example mkcert), or a Tailscale HTTPS certificate for your "
+           "MagicDNS name (`tailscale cert <name>`)."),
+    "es": ("Los navegadores de teléfono muestran una advertencia con un "
+           "certificado autofirmado porque no pueden verificar quién controla "
+           "la conexión, y esa advertencia te protege. No continúes tras esa "
+           "advertencia. Para eliminarla de forma honesta, sirve Pedacito con "
+           "un certificado en el que tu teléfono confíe: un certificado de "
+           "una CA local instalado como perfil de confianza en el teléfono "
+           "(por ejemplo mkcert), o un certificado HTTPS de Tailscale para tu "
+           "nombre MagicDNS (`tailscale cert <name>`)."),
+}
+
+
+def tls_guidance_text(lang: str | None = None, *,
+                      enabled: bool = False) -> str:
+    """Plain-language, honest TLS certificate guidance (EN/ES).
+
+    Never advises clicking through or bypassing a browser certificate warning.
+    """
+    from . import i18n
+
+    code = i18n.normalize_lang(lang or "en")
+    text = i18n.t(TLS_GUIDANCE_KEY, lang=code)
+    if not text or text == TLS_GUIDANCE_KEY:
+        text = _TLS_GUIDANCE_FALLBACK.get(code, _TLS_GUIDANCE_FALLBACK["en"])
+    return text
+
+
+def tls_guidance(lang: str | None = None, *, enabled: bool = False) -> dict:
+    """Structured TLS guidance for the pair-code payload and CLI output."""
+    code = "en"
+    try:
+        from . import i18n
+        code = i18n.normalize_lang(lang or "en")
+    except Exception:
+        code = "en"
+    return {
+        "enabled": bool(enabled),
+        "guidance_key": TLS_GUIDANCE_KEY,
+        "guidance": tls_guidance_text(code, enabled=enabled),
+        "lang": code,
+    }
+
+
+def is_loopback_address(ip: str | None) -> bool:
+    """True for a loopback client IP (127.0.0.0/8, ::1, or IPv4-mapped ::1)."""
+    raw = str(ip or "").strip()
+    if raw.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(raw.partition("%")[0])
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return bool(addr.is_loopback)
+
+
+def _url_host(address: str) -> str:
+    value = str(address or "").strip()
+    if ":" in value and not (value.startswith("[") and value.endswith("]")):
+        return f"[{value}]"
+    return value
+
+
+def _is_rfc1918(address: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(address or "").strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in _RFC1918_NETWORKS)
+
+
+def _is_tailscale_ip(address: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(str(address or "").strip())
+    except ValueError:
+        return False
+    if addr.version == 4:
+        return addr in _TAILSCALE_NETWORK
+    return addr in _TAILSCALE_IPV6_NETWORK
+
+
+def _tailscale_status() -> dict:
+    """Best-effort `tailscale status --json` (argv-only, offline-safe)."""
+    exe = shutil.which("tailscale")
+    if not exe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [exe, "status", "--json"], capture_output=True, timeout=2.0,
+            shell=False, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads((proc.stdout or b"").decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _make_address_entry(kind: str, address: str, hostname: str, *,
+                        port: int, scheme: str) -> dict:
+    # Tailscale uses the MagicDNS hostname (needed for trusted HTTPS certs);
+    # LAN/loopback URLs use the concrete address so no name lookup is required.
+    url_host = hostname if (kind == "tailscale" and hostname) else address
+    return {
+        "kind": kind,
+        "address": str(address),
+        "hostname": str(hostname or ""),
+        "url": f"{scheme}://{_url_host(url_host)}:{int(port)}/",
+    }
+
+
+def detect_lan_addresses(port: int = 8756, *, scheme: str = "http",
+                         bind_host: str | None = None) -> list[dict]:
+    """Detect reachable local Wi-Fi/LAN RFC1918 IPv4 addresses."""
+    candidates: list[str] = []
+    bound = str(bind_host or "").strip()
+    if bound and bound not in ("0.0.0.0", "::", "") \
+            and not is_loopback_host(bound):
+        host = bound.strip("[]").partition("%")[0]
+        if _is_rfc1918(host):
+            candidates.append(host)
+
+    # Hostname resolution catches the main interface without spawning tools.
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = info[4][0]
+            if _is_rfc1918(addr):
+                candidates.append(addr)
+    except OSError:
+        pass
+
+    # A UDP connect() selects the outbound interface without sending a packet.
+    for target in (("10.255.255.255", 1), ("192.168.255.255", 1),
+                   ("172.31.255.255", 1), ("8.8.8.8", 53)):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(target)
+            addr = sock.getsockname()[0]
+            if _is_rfc1918(addr):
+                candidates.append(addr)
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for addr in candidates:
+        if addr not in seen:
+            seen.add(addr)
+            unique.append(addr)
+    try:
+        unique.sort(key=lambda a: tuple(int(p) for p in a.split(".")))
+    except ValueError:
+        unique.sort()
+    return [_make_address_entry("lan", addr, "", port=port, scheme=scheme)
+            for addr in unique]
+
+
+def detect_tailscale_addresses(port: int = 8756, *,
+                               scheme: str = "http") -> list[dict]:
+    """Detect the local node's private Tailscale IP and MagicDNS name."""
+    status = _tailscale_status()
+    self_info = status.get("Self") if isinstance(status.get("Self"), dict) \
+        else {}
+    ips = [str(x) for x in (self_info.get("TailscaleIPs") or [])
+           if _is_tailscale_ip(str(x))]
+    dns_name = str(self_info.get("DNSName") or "").strip().rstrip(".")
+    if not ips or not dns_name:
+        # Offline/hostname fallback: interface resolution or a *.ts.net name.
+        try:
+            hostname = socket.gethostname()
+            if not dns_name and hostname.lower().endswith(".ts.net"):
+                dns_name = hostname
+            for info in socket.getaddrinfo(hostname, None):
+                addr = info[4][0]
+                if _is_tailscale_ip(addr):
+                    ips.append(addr)
+        except OSError:
+            pass
+    chosen = ""
+    for addr in ips:
+        try:
+            if ipaddress.ip_address(addr).version == 4:
+                chosen = addr
+                break
+        except ValueError:
+            continue
+    if not chosen and ips:
+        chosen = ips[0]
+    address = chosen or dns_name
+    if not address:
+        return []
+    return [_make_address_entry("tailscale", address, dns_name,
+                                port=port, scheme=scheme)]
+
+
+def detect_addresses(port: int = 8756, *, scheme: str = "http",
+                     bind_host: str | None = None,
+                     include_loopback: bool = True) -> list[dict]:
+    """Detect reachable addresses with kinds lan/tailscale/loopback.
+
+    Wildcard/unset binds list every reachable LAN and Tailscale address plus
+    loopback. A concrete non-loopback bind only advertises that address (and
+    loopback); a loopback bind only advertises loopback, because advertising a
+    LAN URL for a loopback-only listener would be misleading.
+    """
+    bound = str(bind_host or "").strip()
+    port = int(port or 8756)
+    scheme = str(scheme or "http")
+    loopback = _make_address_entry("loopback", "127.0.0.1", "localhost",
+                                   port=port, scheme=scheme)
+    if is_loopback_host(bound):
+        return [loopback] if include_loopback else []
+    if bound and bound not in ("0.0.0.0", "::"):
+        host = bound.strip("[]").partition("%")[0]
+        kind = "tailscale" if _is_tailscale_ip(host) else "lan"
+        entries = [_make_address_entry(kind, bound, "", port=port,
+                                       scheme=scheme)]
+        if include_loopback:
+            entries.append(loopback)
+        return entries
+    entries = detect_lan_addresses(port, scheme=scheme, bind_host=bound)
+    entries.extend(detect_tailscale_addresses(port, scheme=scheme))
+    if include_loopback:
+        entries.append(loopback)
+    return entries
+
+
+# Friendly aliases for callers/tests.
+detect_local_addresses = detect_addresses
+discover_addresses = detect_addresses
+
+
+def select_primary_url(addresses: list[dict], *,
+                       bind_host: str | None = None) -> str:
+    """Pick the first usable URL (LAN, then Tailscale, then loopback)."""
+    entries = [a for a in (addresses or []) if isinstance(a, dict) and a.get("url")]
+    if not entries:
+        return ""
+    bound = str(bind_host or "").strip()
+    if bound and bound not in ("0.0.0.0", "::", "") \
+            and not is_loopback_host(bound):
+        for entry in entries:
+            if str(entry.get("address") or "").strip() == bound \
+                    or str(entry.get("hostname") or "").strip() == bound:
+                return str(entry["url"])
+    for preferred in ("lan", "tailscale", "loopback"):
+        for entry in entries:
+            if entry.get("kind") == preferred:
+                return str(entry["url"])
+    return str(entries[0]["url"])
+
+
+# -----------------------------------------------------------------------------
 # token bucket
 # -----------------------------------------------------------------------------
 
@@ -250,7 +544,13 @@ class RemoteTokenStore:
     ``token_id.expiry`` under a per-server secret. The matching CSRF value is a
     second HMAC over ``csrf:<token_id>``, returned alongside the token at
     pairing time and sent back in ``X-Pedacito-CSRF`` on mutating requests.
+
+    The store also keeps bounded device metadata (device id = token id, label,
+    timestamps, expiry, revocation) for one-click device listing and
+    revocation. Revoking a device kills its token immediately.
     """
+
+    DEVICE_REGISTRY_MAX = 256
 
     def __init__(self, *, secret: bytes | None = None,
                  default_ttl_s: int = DEFAULT_TOKEN_TTL_S,
@@ -259,6 +559,8 @@ class RemoteTokenStore:
         self._default_ttl = int(default_ttl_s)
         self._max_ttl = int(max_ttl_s)
         self._revoked: dict[str, float] = {}
+        self._devices: "OrderedDict[str, dict]" = OrderedDict()
+        self.read_only_default = True
         self._lock = threading.Lock()
 
     def _sign(self, token_id: str, expiry_s: str) -> str:
@@ -271,13 +573,32 @@ class RemoteTokenStore:
                         f"csrf:{token_id}".encode("utf-8"),
                         hashlib.sha256).hexdigest()
 
-    def issue(self, ttl_s: int | None = None) -> dict:
+    def issue(self, ttl_s: int | None = None, *,
+              device_name: str | None = None,
+              name: str | None = None,
+              read_only: bool | None = None) -> dict:
         ttl = int(ttl_s or self._default_ttl)
         ttl = max(1, min(ttl, self._max_ttl))
         token_id = secrets.token_urlsafe(32)
-        expiry = int(time.time()) + ttl
+        now = time.time()
+        expiry = int(now) + ttl
         expiry_s = str(expiry)
         token = f"{token_id}.{expiry_s}.{self._sign(token_id, expiry_s)}"
+        label = str(device_name or name or "Paired device").strip()[:80] \
+            or "Paired device"
+        device_read_only = (self.read_only_default if read_only is None
+                            else bool(read_only))
+        with self._lock:
+            self._prune_devices_locked(now)
+            self._devices[token_id] = {
+                "id": token_id,
+                "name": label,
+                "created_at": int(now),
+                "last_seen": int(now),
+                "expires_at": expiry,
+                "revoked": False,
+                "read_only": device_read_only,
+            }
         return {
             "token": token,
             "csrf": self._csrf_for(token_id),
@@ -302,6 +623,19 @@ class RemoteTokenStore:
             for tid, _ in earliest[:overflow]:
                 self._revoked.pop(tid, None)
 
+    def _prune_devices_locked(self, now: float) -> None:
+        limit = self.DEVICE_REGISTRY_MAX
+        if len(self._devices) <= limit:
+            return
+        for did in list(self._devices):
+            if len(self._devices) <= limit:
+                break
+            dev = self._devices.get(did) or {}
+            if dev.get("revoked") or int(dev.get("expires_at") or 0) <= now:
+                self._devices.pop(did, None)
+        while len(self._devices) > limit:
+            self._devices.popitem(last=False)
+
     def validate(self, token: str) -> bool:
         parsed = self._parse(token)
         if parsed is None:
@@ -310,6 +644,11 @@ class RemoteTokenStore:
         try:
             expiry = int(expiry_s)
         except ValueError:
+            return False
+        # compare_digest() refuses non-ASCII strings: an attacker-controlled
+        # header value must answer a clean 401, never an unhandled 500
+        # TypeError (same fail-closed pattern as daemon.py's bearer check).
+        if not sig.isascii():
             return False
         if not hmac.compare_digest(self._sign(token_id, expiry_s), sig):
             return False
@@ -322,6 +661,11 @@ class RemoteTokenStore:
                 if revoked_at > now:
                     return False
                 self._revoked.pop(token_id, None)
+            device = self._devices.get(token_id)
+            if device is not None:
+                if device.get("revoked"):
+                    return False
+                device["last_seen"] = int(now)
         return True
 
     def csrf_for(self, token: str) -> str:
@@ -341,6 +685,16 @@ class RemoteTokenStore:
         return hmac.compare_digest(expected.encode("utf-8"),
                                    str(csrf or "").encode("utf-8"))
 
+    def _revoke_id_locked(self, token_id: str, expiry: int,
+                          now: float) -> None:
+        self._prune_revoked_locked(now)
+        if expiry > now:
+            self._revoked[token_id] = float(expiry)
+        device = self._devices.get(token_id)
+        if device is not None:
+            device["revoked"] = True
+            device["revoked_at"] = int(now)
+
     def revoke(self, token: str) -> bool:
         parsed = self._parse(token)
         if parsed is None:
@@ -352,10 +706,51 @@ class RemoteTokenStore:
             return False
         now = time.time()
         with self._lock:
-            self._prune_revoked_locked(now)
-            if expiry > now:
-                self._revoked[token_id] = float(expiry)
+            self._revoke_id_locked(token_id, expiry, now)
         return True
+
+    def revoke_device(self, device_id: str) -> bool:
+        """Revoke a paired device by its id (token id). Returns False if unknown."""
+        did = str(device_id or "").strip()
+        if not did:
+            return False
+        now = time.time()
+        with self._lock:
+            device = self._devices.get(did)
+            if device is None:
+                return False
+            self._revoke_id_locked(did, int(device.get("expires_at") or 0), now)
+        return True
+
+    def device_id_for_token(self, token: str) -> str:
+        parsed = self._parse(token)
+        return parsed[0] if parsed is not None else ""
+
+    def list_devices(self) -> list[dict]:
+        """Bounded device registry with computed active/revoked flags."""
+        now = time.time()
+        with self._lock:
+            self._prune_devices_locked(now)
+            devices: list[dict] = []
+            for did, dev in self._devices.items():
+                revoked = bool(dev.get("revoked"))
+                expires_at = int(dev.get("expires_at") or 0)
+                active = (not revoked and expires_at > now
+                          and did not in self._revoked)
+                devices.append({
+                    "id": did,
+                    "name": str(dev.get("name") or "Paired device"),
+                    "created_at": int(dev.get("created_at") or 0),
+                    "last_seen": int(dev.get("last_seen") or 0),
+                    "expires_at": expires_at,
+                    "read_only": bool(dev.get("read_only", True)),
+                    "revoked": revoked,
+                    "active": active,
+                })
+        return devices
+
+    def active_count(self) -> int:
+        return sum(1 for device in self.list_devices() if device.get("active"))
 
 
 # -----------------------------------------------------------------------------
@@ -363,7 +758,7 @@ class RemoteTokenStore:
 # -----------------------------------------------------------------------------
 
 class PairingManager:
-    """One-time pairing codes exchanged for a short-lived signed token."""
+    """One-time 6-digit numeric pairing codes exchanged for a signed token."""
 
     def __init__(self, token_store: RemoteTokenStore, *,
                  code_ttl_s: float = PAIRING_CODE_TTL_S,
@@ -379,13 +774,24 @@ class PairingManager:
         self._consumed_expires = 0.0
         self._lock = threading.Lock()
 
-    def issue_code(self) -> str:
+    def issue_code_meta(self) -> dict:
+        """Issue a fresh numeric code and return code + expiry metadata."""
         code = "".join(secrets.choice(_PAIRING_ALPHABET)
                        for _ in range(self._code_length))
+        now = time.time()
+        expires_at = now + self._code_ttl
         with self._lock:
             self._code = code
-            self._code_expires = time.time() + self._code_ttl
-        return code
+            self._code_expires = expires_at
+        return {
+            "code": code,
+            "expires_at": expires_at,
+            "ttl_s": int(self._code_ttl),
+            "expires_in": max(0, int(expires_at - now)),
+        }
+
+    def issue_code(self) -> str:
+        return self.issue_code_meta()["code"]
 
     def current_code(self) -> str | None:
         with self._lock:
@@ -393,8 +799,17 @@ class PairingManager:
                 return self._code
             return None
 
+    @staticmethod
+    def _normalize(code) -> str:
+        return str(code or "").strip()
+
     def verify_code(self, code: str) -> bool:
-        supplied = str(code or "").upper()
+        supplied = self._normalize(code)
+        # compare_digest() refuses non-ASCII strings: a unicode "code" must be
+        # a clean rejection (403 invalid), never an unhandled 500 TypeError
+        # (same fail-closed pattern as daemon.py's bearer check).
+        if not supplied.isascii():
+            return False
         with self._lock:
             ok = (
                 self._code is not None
@@ -410,7 +825,11 @@ class PairingManager:
     def code_status(self, code: str) -> str:
         """Why a supplied code is not usable: ``"valid"``, ``"expired"``,
         ``"consumed"`` (already used once) or ``"invalid"``."""
-        supplied = str(code or "").upper()
+        supplied = self._normalize(code)
+        # Non-ASCII input can never match a numeric code: reject it cleanly
+        # instead of letting compare_digest() raise a 500 TypeError.
+        if not supplied.isascii():
+            return "invalid"
         with self._lock:
             if self._code is not None:
                 if time.time() > self._code_expires:
@@ -423,10 +842,14 @@ class PairingManager:
                 return "consumed"
             return "invalid"
 
-    def pair(self, code: str) -> dict | None:
+    def pair(self, code: str, device_name: str | None = None) -> dict | None:
         if not self.verify_code(code):
             return None
-        return self._token_store.issue(self._token_ttl_s)
+        try:
+            return self._token_store.issue(self._token_ttl_s,
+                                           device_name=device_name)
+        except TypeError:
+            return self._token_store.issue(self._token_ttl_s)
 
 
 # -----------------------------------------------------------------------------
@@ -460,10 +883,35 @@ class RemoteManager:
             STATIC_RATE_CAPACITY, STATIC_RATE_CAPACITY / STATIC_RATE_WINDOW_S)
         self.read_only = bool(read_only)
         self.secure = bool(secure)
+        try:
+            self.token_store.read_only_default = self.read_only
+        except Exception:
+            pass
+        # Network announcement metadata (configured by run_remote).
+        self.bind_host: str | None = None
+        self.port = 8756
+        self.scheme = "https" if self.secure else "http"
         self.relay = None                 # legacy attr; dead HMAC path removed (W049)
         self._local = threading.local()   # per-request validated token
         self._permission_receipts: "OrderedDict[str, tuple[str, float]]" = OrderedDict()
         self._receipt_lock = threading.Lock()
+
+    def configure_network(self, *, host: str | None = None,
+                          port: int | None = None,
+                          scheme: str | None = None) -> None:
+        """Record the bound address/port/scheme for address discovery."""
+        if host is not None:
+            self.bind_host = str(host)
+        if port is not None:
+            self.port = int(port)
+        if scheme is not None:
+            self.scheme = str(scheme)
+        elif self.secure:
+            self.scheme = "https"
+
+    def addresses(self) -> list[dict]:
+        return detect_addresses(self.port, scheme=self.scheme,
+                                bind_host=self.bind_host)
 
     # -- W049: bounded permission-decision receipts --------------------------
     def _receipt_lookup(self, request_id: str) -> str | None:
@@ -526,17 +974,43 @@ class RemoteManager:
         self._local.set_cookie = ""
         return cookie
 
+    _MANAGEMENT_PATHS = frozenset({
+        "/api/remote/pair-code",
+        "/api/remote/devices",
+        "/api/remote/revoke-device",
+    })
+
     def guard(self, handler, method: str) -> tuple[int, dict] | None:
         """The remote request gate. ``None`` = allowed (continue dispatch)."""
         path = urlparse(handler.path).path
         ip = _client_ip(handler)
         self._local.token = ""
         self._local.set_cookie = ""
+        self._local.local_admin = False
         if path == "/api/remote/pair":
             if not self.pair_limiter.allow(ip):
                 return 429, {"ok": False, "detail": "too many pairing attempts"}
             return None
-        is_remote_control = path.startswith("/api/remote/")
+        if path == "/api/remote/probe":
+            # Public remote-mode probe for the PWA shell (active/read_only
+            # only; never exposes tokens, devices, codes or project data).
+            if not self.api_limiter.allow(ip):
+                return 429, {"ok": False, "detail": "rate limit exceeded"}
+            return None
+        # Pairing-code/device management is loopback-local-admin ONLY. A
+        # remote (non-loopback) client can never mint codes or enumerate /
+        # revoke other devices, even with a valid bearer token.
+        if path in self._MANAGEMENT_PATHS:
+            if not is_loopback_address(ip):
+                return 403, {
+                    "ok": False,
+                    "detail": ("pairing and device management is only "
+                               "available from the local machine"),
+                }
+            if not self.api_limiter.allow(ip):
+                return 429, {"ok": False, "detail": "rate limit exceeded"}
+            self._local.local_admin = True
+            return None
         if not self._is_api_path(path):
             # Public static shell + SW precache: own generous bucket, never
             # charged to (or blocked by) the 120/min API quota.
@@ -553,12 +1027,22 @@ class RemoteManager:
         if not token or not self.token_store.validate(token):
             return 401, {"ok": False, "detail": "authorization required"}
         self._local.token = token
-        if method == "POST":
+        if method != "GET":
             csrf = handler.headers.get("X-Pedacito-CSRF")
             if not self.token_store.validate_csrf(token, csrf):
                 return 403, {"ok": False,
                              "detail": "missing or mismatched CSRF token"}
-            if self.read_only and not is_remote_control:
+            if self.read_only:
+                # Strict view-only: only revoking the current token is allowed;
+                # permission responses and every other mutation are refused.
+                if method == "POST" and path == "/api/remote/revoke":
+                    return None
+                if method == "POST" and path == "/api/remote/permission":
+                    return 403, {
+                        "ok": False,
+                        "detail": ("the remote session is read-only: "
+                                   "permission responses are disabled"),
+                    }
                 return 403, {"ok": False,
                              "detail": "the remote session is read-only"}
         return None
@@ -566,10 +1050,15 @@ class RemoteManager:
     # -- remote endpoints (called with the body already parsed as JSON) ------
 
     def handle_pair(self, body: dict) -> tuple[int, dict]:
-        code = str((body or {}).get("code") or "").strip()
+        body = body or {}
+        code = str(body.get("code") or "").strip()
         if not code:
             return 400, {"ok": False, "detail": "a pairing code is required"}
-        issued = self.pairing.pair(code)
+        device_name = body.get("device_name") or body.get("name")
+        try:
+            issued = self.pairing.pair(code, device_name=device_name)
+        except TypeError:
+            issued = self.pairing.pair(code)
         if issued is None:
             # W048: reject expired / reused one-time codes with clear re-pair
             # instructions (never echo the code back into shell or logs).
@@ -582,7 +1071,62 @@ class RemoteManager:
                      "token": issued["token"],
                      "csrf": issued["csrf"],
                      "expires_at": issued["expires_at"],
-                     "ttl_s": issued["ttl_s"]}
+                     "ttl_s": issued["ttl_s"],
+                     "device_id": issued.get("token_id", ""),
+                     "read_only": self.read_only}
+
+    def handle_pair_code(self, body: dict | None = None, *,
+                         lang: str | None = None) -> tuple[int, dict]:
+        """Issue a fresh 6-digit code plus address-only QR/URL payload."""
+        body = body or {}
+        meta = self.pairing.issue_code_meta()
+        addresses = self.addresses()
+        primary_url = select_primary_url(addresses, bind_host=self.bind_host)
+        if not primary_url:
+            addresses = detect_addresses(self.port, scheme=self.scheme,
+                                         bind_host=None)
+            primary_url = select_primary_url(addresses)
+        from .qr_svg import svg_for
+        chosen_lang = lang or body.get("lang")
+        if not chosen_lang:
+            try:
+                from . import i18n
+                chosen_lang = i18n.get_current_lang()
+            except Exception:
+                chosen_lang = "en"
+        guidance = tls_guidance(chosen_lang, enabled=self.secure)
+        return 200, {
+            "ok": True,
+            "code": meta["code"],
+            "expires_in": meta["expires_in"],
+            "expires_at": meta["expires_at"],
+            "ttl_s": meta["ttl_s"],
+            "addresses": addresses,
+            "primary_url": primary_url,
+            "manual_url": primary_url,
+            "qr_svg": svg_for(primary_url),
+            "read_only": self.read_only,
+            "tls": guidance,
+        }
+
+    def handle_devices(self) -> tuple[int, dict]:
+        devices = self.token_store.list_devices()
+        active = sum(1 for d in devices if d.get("active"))
+        return 200, {
+            "ok": True,
+            "devices": devices,
+            "active_count": active,
+            "read_only": self.read_only,
+        }
+
+    def handle_revoke_device(self, body: dict) -> tuple[int, dict]:
+        body = body or {}
+        device_id = str(body.get("device_id") or body.get("id") or "").strip()
+        if not device_id:
+            return 400, {"ok": False, "detail": "a device_id is required"}
+        if not self.token_store.revoke_device(device_id):
+            return 404, {"ok": False, "detail": f"unknown device {device_id!r}"}
+        return 200, {"ok": True, "revoked": True, "device_id": device_id}
 
     def handle_revoke(self, body: dict) -> tuple[int, dict]:
         token = getattr(self._local, "token", "") or str(
@@ -594,6 +1138,12 @@ class RemoteManager:
             (400, {"ok": False, "detail": "invalid token"})
 
     def handle_permission(self, body: dict) -> tuple[int, dict]:
+        if self.read_only:
+            return 403, {
+                "ok": False,
+                "detail": ("the remote session is read-only: "
+                           "permission responses are disabled"),
+            }
         body = body or {}
         request_id = str(body.get("request_id") or body.get("id") or "").strip()
         decision = str(body.get("decision") or "").strip().lower()
@@ -642,8 +1192,10 @@ class RemoteManager:
 
     def handle_status(self) -> tuple[int, dict]:
         token = getattr(self._local, "token", "") or ""
+        active = self.token_store.active_count()
         payload = {"ok": True, "read_only": self.read_only,
-                   "paired_devices": 1, "authenticated": bool(token)}
+                   "paired_devices": active, "devices_active": active,
+                   "authenticated": bool(token)}
         if token:
             csrf = self.token_store.csrf_for(token)
             if csrf:
@@ -680,6 +1232,24 @@ class RemoteHandler:
 
             def _pre_dispatch_guard(self, method: str):
                 return manager.guard(self, method)
+
+            def _refuse_other_method(self):
+                guard = manager.guard(self, getattr(self, "command", "POST"))
+                self._discard_request_body()
+                if guard is not None:
+                    self._json(*guard)
+                    return
+                self._json(405, {"ok": False,
+                                 "detail": "method not allowed"})
+
+            def do_PUT(self):
+                self._refuse_other_method()
+
+            def do_PATCH(self):
+                self._refuse_other_method()
+
+            def do_DELETE(self):
+                self._refuse_other_method()
 
             def _json(self, code, obj):
                 # Attach the HttpOnly pairing cookie (W046) when a pairing just
@@ -859,7 +1429,8 @@ def run_remote(*, host: str = "127.0.0.1", port: int = 0,
                tls_key: str | None = None, tls_self_signed: bool = False,
                insecure_lan_http: bool = False, remote_write: bool = False,
                token_ttl_s: int = DEFAULT_TOKEN_TTL_S, read_only: bool = True,
-               root: str | None = None, profile: str | None = None) -> int:
+               root: str | None = None, profile: str | None = None,
+               qr_out: str | None = None, lang: str | None = None) -> int:
     """Start the remote workspace server; returns a process exit code."""
     from .gui import server as server_mod
     from .local_server import LocalHTTPServer
@@ -892,17 +1463,37 @@ def run_remote(*, host: str = "127.0.0.1", port: int = 0,
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     bound_host, bound_port = srv.server_address[:2]
     scheme = "https" if ctx is not None else "http"
-    display_host = reachable_bind_host(bound_host)
-
-    code = manager.pairing.issue_code()
-    pairing_url = f"{scheme}://{display_host}:{bound_port}/?pair={code}"
-    print(f"pedacito remote workspace at {scheme}://{display_host}:"
-          f"{bound_port}/  (Ctrl-C to stop)", file=sys.stderr)
-    print(f"pairing code: {code}   (valid 5 minutes, single use)",
+    manager.configure_network(host=bound_host, port=bound_port, scheme=scheme)
+    _status, pairing = manager.handle_pair_code({}, lang=lang)
+    code = pairing["code"]
+    primary_url = pairing["primary_url"]
+    addresses = pairing.get("addresses") or []
+    print(f"pedacito remote workspace at {primary_url}  (Ctrl-C to stop)",
           file=sys.stderr)
-    print(f"pairing URI:  {pairing_url}", file=sys.stderr)
+    if addresses:
+        print("detected addresses:", file=sys.stderr)
+        for entry in addresses:
+            hostname = str(entry.get("hostname") or "")
+            extra = f"  hostname: {hostname}" \
+                if hostname and hostname != entry.get("address") else ""
+            print(f"  [{entry.get('kind', 'lan')}] {entry.get('url', '')}"
+                  f"{extra}", file=sys.stderr)
+    print(f"pairing code: {code}   (6 digits, valid 5 minutes, single use)",
+          file=sys.stderr)
     print(f"read-only: {'yes' if manager.read_only else 'no (--remote-write)'}",
           file=sys.stderr)
+    guidance = (pairing.get("tls") or {}).get("guidance") or ""
+    if guidance:
+        print(f"TLS certificate guidance: {guidance}", file=sys.stderr)
+    if qr_out:
+        try:
+            qr_path = Path(str(qr_out)).expanduser()
+            qr_path.parent.mkdir(parents=True, exist_ok=True)
+            qr_path.write_text(pairing.get("qr_svg") or "", encoding="utf-8")
+            print(f"QR saved: {qr_path}", file=sys.stderr)
+        except OSError as exc:
+            print(f"warning: could not write QR SVG to {qr_out}: {exc}",
+                  file=sys.stderr)
     if reason:
         print(f"note: {reason}", file=sys.stderr)
 

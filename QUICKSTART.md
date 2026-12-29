@@ -1492,8 +1492,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito workspace init\|list\|status\|index [--root DIR] [--json]` | Discover a multi-repo/monorepo workspace (in-tree members from `pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`, plus trusted external roots from `.pedacito/workspace.toml`), index each root and resolve cross-repo imports/symbols via `alias::rel` keys |
 | `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Apply a declarative persona (bundled `planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`, or your own). It can only narrow permissions, tools and budgets |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Start a named background server for the project |
-| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (device pairing, TLS, read-only review) |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Serve the secure remote workspace + mobile PWA (6-digit pairing, address-only QR, TLS, strict view-only companion) |
 | `pedacito connect user@host:/project [--port N] [--dry-run]` | Open an argv-only SSH tunnel to a remote workspace |
+| `pedacito remote pair\|devices\|revoke [DEVICE_ID] [--all] [--url URL] [--qr-out FILE] [--json]` | Issue a fresh pairing code + address-only QR, list paired phones, or disconnect one/all devices immediately |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | List, tail or stop the project's background servers. The list hides superseded stopped entries; `--all` shows them |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Ask the project's language server for definitions, references or hover |
 

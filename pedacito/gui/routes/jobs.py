@@ -308,11 +308,48 @@ def _desktop_capabilities(q, body=None):
 
 REMOTE_MANAGER = None
 
+@get("/api/remote/probe")
+def _remote_probe(q, body=None):
+    """Public mode probe for the PWA shell (always 200, no secrets)."""
+    if REMOTE_MANAGER is None:
+        return 200, {"ok": True, "active": False, "read_only": True}
+    return 200, {"ok": True, "active": True,
+                 "read_only": bool(getattr(REMOTE_MANAGER, "read_only", True))}
+
 @get("/api/remote/status")
 def _remote_status(q, body=None):
     if REMOTE_MANAGER is None:
         return 404, {"ok": False, "detail": "remote workspace mode is not active"}
     return REMOTE_MANAGER.handle_status()
+
+@get("/api/remote/devices")
+def _remote_devices(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_devices()
+
+@post("/api/remote/pair-code")
+def _remote_pair_code(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    lang = ""
+    try:
+        raw_lang = (q or {}).get("lang") or []
+        if isinstance(raw_lang, (list, tuple)):
+            lang = str(raw_lang[0] if raw_lang else "")
+        else:
+            lang = str(raw_lang or "")
+    except Exception:
+        lang = ""
+    if lang:
+        return REMOTE_MANAGER.handle_pair_code(body or {}, lang=lang)
+    return REMOTE_MANAGER.handle_pair_code(body or {})
+
+@post("/api/remote/revoke-device")
+def _remote_revoke_device(q, body=None):
+    if REMOTE_MANAGER is None:
+        return 404, {"ok": False, "detail": "remote workspace mode is not active"}
+    return REMOTE_MANAGER.handle_revoke_device(body or {})
 
 @post("/api/remote/pair")
 def _remote_pair(q, body=None):

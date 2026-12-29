@@ -36,8 +36,10 @@ from .planner import (
     mark_done,
     mark_failed,
     mark_unverified,
+    maybe_attach_delegation_plan,
     next_task,
     read_plan,
+    read_plan_goal,
     reopen_failed,
 )
 from .repair import (
@@ -464,6 +466,18 @@ class RunCoordinator:
         except Exception:
             resume_title = ""
         resume_task_lineage(root, cfg, resume_title)
+        # Explicit multi-model delegation prompt in Auto: attach the
+        # deterministic approved roster before any task runs so gather
+        # dispatches task(role=..., profile=...) children instead of a
+        # silent single-model serial loop.
+        try:
+            _deleg_prompt = goal
+            if not _deleg_prompt:
+                _deleg_prompt = read_plan_goal(plan_path)
+            if _deleg_prompt:
+                maybe_attach_delegation_plan(_deleg_prompt, cfg)
+        except Exception:
+            pass
         # Attach the run's explicit TaskRunContext (ARCH-23) before any model
         # work, so the legacy cfg._* blackboard and its isolated per-run home
         # agree for the whole run.
@@ -856,6 +870,23 @@ class RunCoordinator:
                       "to fail mid-plan; do not roll back valid partial fixes "
                       "for it)", "INFO")
 
+        def _refresh_step_budget() -> bool:
+            """Refresh per-step child-launch deadline; returns True expired.
+
+            A long task/repair step can consume its per-task wall clock right
+            before verification or the next repair round. Refresh from the
+            current max_task_seconds for each step so a trivial verification
+            command does not fail with "run deadline passed before the child
+            launched"; a whole-run max_minutes budget is never extended.
+            """
+            nonlocal run_budget
+            try:
+                run_budget, expired = _svc.refresh_task_run_budget(
+                    cfg, max_minutes, started_at=started_at)
+                return bool(expired)
+            except Exception:
+                return False
+
         def run_check(changed):
             if verify:
                 if verify_final and _open_task_count() > 1:
@@ -863,6 +894,7 @@ class RunCoordinator:
                     # is not due yet. Return as passed; the cheap gates inside
                     # _gated_check still vetoed this step before we got here.
                     return True, ""
+                _refresh_step_budget()
                 # cfg rides along so the check gets the configured environment
                 # (env_passthrough / scrub_env) and run_verify records the outcome
                 # in project memory exactly once.
@@ -876,6 +908,7 @@ class RunCoordinator:
                     cfg._verify_final_ok = ok
                 return ok, out
             if use_diag:
+                _refresh_step_budget()
                 return diagnostics.run_changed(root, cfg, changed)
             return True, ""
 
@@ -1863,6 +1896,7 @@ class RunCoordinator:
                             print(f"  [stopping repair: {_rep_bud}]", file=sys.stderr)
                             workspace.log_event(root, f"repair stopped: {_rep_bud}", "WARN")
                             break
+                    _refresh_step_budget()
                     repair_attempt = _advance_attempt()
                     repair_agent = Agent(idx, client, cfg)
                     bind_agent_attempt(repair_agent, cfg, repair_attempt)
@@ -2237,10 +2271,7 @@ class RunCoordinator:
             # inside the loop, so pay for it once now, for the record. Repair
             # and exit-code responsibility after the loop stays with the
             # caller (auto's post-run verification pass).
-            if (run_budget is not None
-                    and not getattr(run_budget, "is_whole_run_deadline", False)):
-                _svc.refresh_task_run_budget(
-                    cfg, max_minutes, started_at=started_at)
+            _refresh_step_budget()
             ok, out = _svc.run_verify(root, verify, cfg=cfg)
             cfg._verify_final_ran = True
             cfg._verify_final_ok = ok

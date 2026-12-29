@@ -1482,8 +1482,9 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito workspace init\|list\|status\|index [--root DIR] [--json]` | Descubre un espacio de trabajo multirepo/monorepo (miembros internos desde `pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`, más raíces externas confiables desde `.pedacito/workspace.toml`), indexa cada raíz y resuelve importaciones/símbolos entre repositorios vía claves `alias::rel` |
 | `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Aplica una persona declarativa (incluidas `planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`, o la tuya). Solo puede reducir permisos, herramientas y presupuestos |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
-| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |
+| `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de 6 dígitos, QR solo con dirección, TLS, acompañante estrictamente de solo lectura) |
 | `pedacito connect usuario@host:/proyecto [--port N] [--dry-run]` | Abre un túnel SSH solo con argv hacia un espacio de trabajo remoto |
+| `pedacito remote pair\|devices\|revoke [DEVICE_ID] [--all] [--url URL] [--qr-out FILE] [--json]` | Emite un código nuevo + QR solo con dirección, lista los teléfonos vinculados o desconecta uno/todos de inmediato |
 | `pedacito procs --root PROJ [logs\|stop NAME] [--all]` | Lista, sigue o detiene los servidores en segundo plano del proyecto. La lista oculta las entradas detenidas reemplazadas; `--all` las muestra |
 | `pedacito lsp --root PROJ --file F --line N --op definition` | Pregunta al servidor de lenguaje del proyecto por definiciones, referencias o información al pasar el cursor |
 

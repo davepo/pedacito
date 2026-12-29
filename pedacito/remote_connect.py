@@ -15,25 +15,33 @@ through the target string into the ssh argv.
 from __future__ import annotations
 
 import ipaddress
+import json
+import os
 import re
 import shutil
 import sys
 import webbrowser
 from pathlib import Path
+from urllib import error as urlerror
+from urllib import request as urlrequest
 
 from . import proc as proc_mod
 
 __all__ = [
     "DEFAULT_REMOTE_PORT",
+    "DEFAULT_REMOTE_URL",
     "POSIX_ONLY_SSH_FLAGS",
     "parse_target",
     "build_ssh_argv",
     "is_portable_ssh_argv",
+    "default_remote_url",
+    "remote_request",
     "connect",
     "ConnectError",
 ]
 
 DEFAULT_REMOTE_PORT = 8756
+DEFAULT_REMOTE_URL = "http://127.0.0.1:8756"
 
 # OpenSSH flags that only exist on POSIX builds; Windows OpenSSH rejects them
 # (or mis-parses them). They are never emitted by `build_ssh_argv`.
@@ -131,6 +139,51 @@ def is_portable_ssh_argv(argv) -> bool:
             if tok.startswith("-o") and flag in tok:
                 return False
     return True
+
+
+def default_remote_url() -> str:
+    """Base URL for the local remote-workspace management API."""
+    return (os.environ.get("PEDACITO_REMOTE_URL") or "").strip() \
+        or DEFAULT_REMOTE_URL
+
+
+def remote_request(base_url: str, method: str, path: str,
+                   body: dict | None = None, *, timeout: float = 5.0
+                   ) -> tuple[int, dict]:
+    """Call a running remote-workspace endpoint; returns ``(status, payload)``.
+
+    Raises :class:`ConnectError` when no server is reachable at `base_url` so
+    the CLI can print a clear message and exit 2.
+    """
+    base = str(base_url or "").strip() or default_remote_url()
+    url = base.rstrip("/") + "/" + str(path or "").lstrip("/")
+    data = None
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urlrequest.Request(url, data=data, headers=headers,
+                             method=str(method or "GET").upper())
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as response:
+            raw = response.read()
+            status = int(getattr(response, "status", 200) or 200)
+    except urlerror.HTTPError as exc:
+        status = int(exc.code or 0)
+        raw = exc.read() if hasattr(exc, "read") else b""
+    except (urlerror.URLError, OSError, TimeoutError) as exc:
+        detail = getattr(exc, "reason", None) or exc
+        raise ConnectError(
+            f"no remote workspace server reachable at {base} ({detail})"
+        ) from exc
+    try:
+        payload = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        payload = {"ok": False,
+                   "detail": raw.decode("utf-8", errors="replace")[:300]}
+    if not isinstance(payload, dict):
+        payload = {"ok": False, "detail": str(payload)[:300]}
+    return status, payload
 
 
 def connect(spec: str, *, port: int | None = None,

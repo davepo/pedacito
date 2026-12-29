@@ -1233,16 +1233,26 @@ mobile-review PWA, strictly opt-in and read-only by default. The hard invariants
   configured (`--tls-cert` + `--tls-key`, or `--tls-self-signed` minting an ephemeral
   self-signed certificate via argv-only `openssl`), or an explicit `--insecure-lan-http`
   is passed for a trusted VPN/SSH tunnel (with a loud warning).
-- **Device pairing** (`PairingManager`): a one-time 8-character code (5-min TTL,
-  constant-time `hmac.compare_digest`) exchanges at `POST /api/remote/pair` for a
-  short-lived HMAC-SHA256 bearer token (`remote_token_ttl_s`, default 1 h, capped 24 h),
-  revocable at `POST /api/remote/revoke`.
+- **Device pairing** (`PairingManager`): a one-time 6-digit numeric code (5-min TTL,
+  constant-time `hmac.compare_digest`, rate-limited) exchanges at `POST /api/remote/pair`
+  for a short-lived HMAC-SHA256 bearer token (`remote_token_ttl_s`, default 1 h, capped
+  24 h), revocable at `POST /api/remote/revoke` or per-device via
+  `POST /api/remote/revoke-device` / `pdc remote revoke`. The one-click Pair Phone QR SVG
+  and manual URL encode the auto-detected LAN/Tailscale workspace address only — never a
+  token, secret or pairing code — and the loopback-only management endpoints list paired
+  devices and revoke them immediately.
 - **CSRF & rate limiting**: mutating requests require `Authorization: Bearer <token>` and a
   matching `X-Pedacito-CSRF`; a per-IP token bucket limits pairing (5 / 5 min) and API
   requests (120 / min), returning HTTP 429.
-- **Read-only by default** (`remote_read_only = true`): remote/PWA sessions inspect diffs,
-  status and logs and approve/deny permission prompts via `POST /api/remote/permission`,
-  but cannot write files or run shell commands unless `--remote-write` is passed.
+- **Strict view-only by default** (`remote_read_only = true`): new companion pairings
+  refuse permission responses (`POST /api/remote/permission`), all writes and all shell
+  actions with HTTP 403 even when called directly against the API or after switching to
+  the desktop view; only self-revocation and loopback-admin pairing management remain
+  available. `--remote-write` is an explicit host-side opt-in.
+- **Honest TLS guidance**: the CLI and Pair Phone modal explain in EN/ES that browsers
+  warn about self-signed certificates and how to trust a real certificate (local CA such
+  as mkcert, or a Tailscale HTTPS certificate). They never advise bypassing browser
+  warnings.
 - `remote_allow`, `remote_token_ttl_s` and `remote_read_only` are `EXEC_FIELDS`, so an
   untrusted `.pedacito.toml` cannot enable a remote bind. `pdc connect user@host:/project`
   opens an argv-only `ssh -N -L` tunnel and rejects leading `-` targets, so SSH option

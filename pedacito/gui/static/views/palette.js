@@ -9,6 +9,7 @@ import { openIndexScopeModal } from './index_scope.js';
 import { openCheckpointsDialog, openGitDialog } from './review.js';
 import { openRunnerDrawer } from './runner_drawer.js';
 import { openImportDialog, openRecipesDialog, openSensorsDialog } from './dialogs.js';
+import { mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './mobile.js';
 
 function fuzzyScore(query, text) {
   const q = String(query || '').trim().toLowerCase();
@@ -157,7 +158,9 @@ function CommandPalette() {
       // WP-9904: rationale memory, deterministic sensors and safe import.
       { id: 'act-recipes', group: grpAction, label: PDC.t('gui.palette.recipes', null, 'Project Recipes (rationale memory)'), hint: 'Verify, retire, promote fixes', disabled: !s.root, run: openRecipesDialog },
       { id: 'act-sensors', group: grpAction, label: PDC.t('gui.palette.sensors', null, 'Rules \u2192 Deterministic Sensors'), hint: 'Promote rules, run sensors', disabled: !s.root, run: openSensorsDialog },
-      { id: 'act-import', group: grpAction, label: PDC.t('gui.palette.import', null, 'Import with Dry-Run Preview'), hint: 'Claude/Cursor/MCP \u2192 Pedacito', disabled: !s.root, run: openImportDialog }
+      { id: 'act-import', group: grpAction, label: PDC.t('gui.palette.import', null, 'Import with Dry-Run Preview'), hint: 'Claude/Cursor/MCP \u2192 Pedacito', disabled: !s.root, run: openImportDialog },
+      { id: 'act-pair-phone', group: grpAction, label: PDC.t('gui.palette.pair_phone', null, 'Pair Phone (QR + 6-digit code)'), hint: 'Follow this workspace from a phone (view-only)', run: openPairPhoneModal },
+      { id: 'act-view-mode', group: grpAction, label: mobilePrefLabel(), hint: 'Compact phone layout or desktop view', run: () => setViewModePref(nextViewModePref()) }
     );
 
     const activeProf = s.profile || s.default_profile || '';

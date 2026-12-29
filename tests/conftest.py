@@ -23,6 +23,15 @@ from pathlib import Path
 
 import pytest
 
+# Strip ambient PEDACITO_* instance vars BEFORE importing pedacito: modules
+# such as pedacito.config / pedacito.instances resolve instance identity and
+# user paths at import time, so a Landlock-confined `--instance builder
+# --protect-config` shell would otherwise leak its ambient configuration into
+# collection before the per-test autouse fixture gets a chance to delenv it.
+for _key in list(os.environ):
+    if _key.startswith("PEDACITO_"):
+        os.environ.pop(_key, None)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod
@@ -49,6 +58,26 @@ if os.name == "nt":
     _USER_SITE = _user_site if _user_site and Path(_user_site).is_dir() else None
 else:
     _USER_SITE = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_remote_manager_after_test():
+    """Clear the process-global remote manager installed by remote tests.
+
+    `RemoteManager` route installation writes ``gui.routes.jobs.REMOTE_MANAGER``
+    as a module global. Without teardown, later local-GUI tests in the same
+    pytest worker see a stale remote manager (``/api/remote/status`` answers
+    200 instead of 404 and the mobile PWA shell auto-activates).
+    """
+    yield
+    try:
+        from pedacito.gui import server as gui_server
+        from pedacito.gui.routes import jobs as gui_jobs
+
+        gui_server.REMOTE_MANAGER = None
+        gui_jobs.REMOTE_MANAGER = None
+    except Exception:
+        pass
 
 
 @pytest.fixture(autouse=True)
