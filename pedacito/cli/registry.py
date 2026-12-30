@@ -73,6 +73,7 @@ COMMAND_HANDLERS = {
     "tests": ("cmd_tools", "_cmd_tests"),
     "webcheck": ("cmd_tools", "_cmd_webcheck"),
     "domcheck": ("cmd_tools", "_cmd_domcheck"),
+    "visual": ("cmd_tools", "_cmd_visual"),
     "skills": ("cmd_tools", "_cmd_skills"),
     "evidence": ("cmd_tools", "_cmd_evidence"),
     "recipes": ("cmd_rules", "_cmd_recipes"),
@@ -156,7 +157,7 @@ GUARDED_EARLY_COMMANDS = ("workflow", "workspace", "diagnose", "diag")
 # `workflow` also appears here but is caught by the guarded early branch.
 LIGHT_COMMANDS = frozenset({
     "prune", "reset", "memory", "trust", "pkg", "create-skill", "tests",
-    "webcheck", "domcheck", "skills", "evidence", "recipes", "rules",
+    "webcheck", "domcheck", "visual", "skills", "evidence", "recipes", "rules",
     "plan", "autopsy", "debug-report",
     "tools", "prompt", "codemod", "workflow", "redteam", "artifacts",
     "rename", "undo", "checkpoints", "checkout", "tree", "export",

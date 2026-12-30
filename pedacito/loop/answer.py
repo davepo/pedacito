@@ -735,10 +735,19 @@ def _mark_truncated_prose_if_needed(agent, reply: str,
     if not raw_finish and bool(getattr(agent.client, "stream_truncated", False)):
         raw_finish = "incomplete_stream"
     terminal = normalize_finish_reason(raw_finish, content=reply)
-    try:
-        agent._emit("answer_truncated", finish=raw_finish, terminal=terminal)
-    except Exception:
-        pass
+    turn_token = getattr(agent, "_answer_turn_token", None)
+    if turn_token is None:
+        turn_token = 0
+    already = (getattr(agent, "_answer_truncated_token", None) == turn_token)
+    if not already:
+        try:
+            agent._answer_truncated_token = turn_token
+        except Exception:
+            pass
+        try:
+            agent._emit("answer_truncated", finish=raw_finish, terminal=terminal)
+        except Exception:
+            pass
     return _mark_incomplete_prose(reply, terminal)
 
 
@@ -747,6 +756,12 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
             include_edit_format: bool,
             images: list[dict] | None = None) -> str:
     agent._set_site("answer")
+    try:
+        agent._answer_turn_token = (
+            int(getattr(agent, "_answer_turn_token", 0) or 0) + 1)
+        agent._answer_truncated_token = None
+    except Exception:
+        pass
     if agent._task_budget_exceeded("answer"):
         # A clear no-edit verdict, not another 24k-token draft: the
         # outer loop reads the marker as a refusal to edit.
@@ -1075,6 +1090,117 @@ def _cli_script_rel(root: Path, script: str) -> str:
         return ""
 
 
+_CLI_VALIDATE_SUFFIXES = (".py", ".pyw", ".sh")
+
+
+def _is_package_library_script(rel: str) -> bool:
+    """True for an installed-package library module, never a CLI entrypoint."""
+    text = str(rel or "").replace("\\", "/").strip("/")
+    if not text:
+        return False
+    parts = [p for p in text.split("/") if p]
+    if not parts:
+        return False
+    suffix = Path(text).suffix.lower()
+    if suffix not in (".py", ".pyw"):
+        return False
+    return ("pedacito" in parts[:-1]) and parts[-1].lower() != "__main__.py"
+
+
+def _read_cli_candidate_text(root: Path, run_base: Path, rel: str,
+                             after_by_file: dict | None) -> str:
+    text = _read_cli_text(root, rel, after_by_file)
+    if text:
+        return text
+    try:
+        path = Path(run_base) / rel
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return ""
+
+
+def _is_genuine_cli_script(root: Path, rel: str, content: str) -> bool:
+    suffix = Path(rel).suffix.lower()
+    if suffix not in _CLI_VALIDATE_SUFFIXES:
+        return False
+    # An installed-package library module (`pedacito/*.py` other than
+    # `__main__.py`) is never a standalone CLI entrypoint: `python <file>`
+    # cannot run it (its relative imports need the package context), so a
+    # worker/main guard inside it must never make the static CLI gate fire
+    # (WP-9903: bare `browser.py` prose matched to `pedacito/browser.py`).
+    if _is_package_library_script(rel):
+        return False
+    if _is_cli_script_entrypoint(root, rel, content):
+        return True
+    if suffix in (".py", ".pyw") and content \
+            and _CLI_MARKER_RE.search(content):
+        return True
+    return False
+
+
+def _resolve_edited_cli_script(root: Path, rel: str, files_set: set[str],
+                               after_by_file: dict | None,
+                               run_base: Path) -> str:
+    """Resolve a prompt's bare/subpath script token to an edited file.
+
+    Exact match wins; otherwise match by suffix (`rel == bare` or
+    `rel.endswith('/' + bare)`), preferring a unique (or all) real CLI-marker
+    candidate over package library / static assets.
+    """
+    if not rel:
+        return ""
+    want_key = fileio.path_key(rel)
+    exact = [f for f in files_set
+             if fileio.path_key(str(f or "")) == want_key]
+    if exact:
+        return sorted(exact)[0]
+    bare = str(rel).replace("\\", "/").lstrip("./")
+    matches = []
+    for raw in files_set:
+        norm = str(raw or "").replace("\\", "/").lstrip("./")
+        if norm == bare or norm.endswith("/" + bare):
+            matches.append(str(raw))
+    matches = sorted(set(matches))
+    if not matches:
+        return ""
+    if len(matches) == 1:
+        return matches[0]
+
+    def _cli_match(path: str) -> bool:
+        content = _read_cli_candidate_text(root, run_base, path, after_by_file)
+        if not content:
+            return False
+        if _is_genuine_cli_script(root, path, content):
+            return True
+        return bool(Path(path).suffix.lower() in _CLI_VALIDATE_SUFFIXES
+                    and _CLI_MARKER_RE.search(content))
+
+    cli_matches = [f for f in matches if _cli_match(f)]
+    if len(cli_matches) == 1:
+        return cli_matches[0]
+    if cli_matches and len(cli_matches) == len(matches):
+        return cli_matches[0]
+    return cli_matches[0] if cli_matches else matches[0]
+
+
+def _rewrite_cli_script_arg(argv: list[str], script: str,
+                            rel: str) -> list[str]:
+    """Replace the parsed script token with the resolved project-relative path."""
+    target = str(script or "").strip()
+    rel_s = str(rel or "").strip()
+    if not target or not rel_s or target == rel_s:
+        return list(argv or ())
+    out = list(argv or ())
+    for i, tok in enumerate(out):
+        text = str(tok)
+        if text == target or text.strip("./") == target.strip("./"):
+            out[i] = rel_s
+            break
+    return out
+
+
 def cli_target_files(root: Path, task: str, files,
                      after_by_file: dict | None = None) -> list[str]:
     """Project files that carry the CLI behavior the task requested."""
@@ -1137,23 +1263,37 @@ def validate_requested_cli_behavior(root, task: str, files,
     commands: list[tuple[list[str], str, bool]] = []
     for argv, script in raw_commands:
         rel = _cli_script_rel(root, script)
-        if not rel or not any(_same_rel(rel, f) for f in files_set):
+        if not rel:
             continue
-        content = _read_cli_text(root, rel, after_by_file)
+        suffix = Path(rel).suffix.lower()
+        # Static assets and browser/data modules are never standalone CLI
+        # scripts: skip them entirely in this gate (never false gate_error).
+        if suffix not in _CLI_VALIDATE_SUFFIXES:
+            continue
+        related = any(_same_rel(rel, f) for f in files_set)
+        resolved = _resolve_edited_cli_script(
+            root, rel, files_set, after_by_file, run_base)
+        if resolved:
+            rel = resolved
+            related = True
+        if not related:
+            continue
+        content = _read_cli_candidate_text(
+            root, run_base, rel, after_by_file)
         if content:
-            if not _is_cli_script_entrypoint(root, rel, content):
+            if not _is_genuine_cli_script(root, rel, content):
                 continue
         else:
-            low_rel = rel.lower()
-            if not low_rel.endswith(_CLI_SCRIPT_SUFFIXES):
-                continue
-            if (run_base / rel).is_file() and not \
-                    _is_cli_script_entrypoint(root, rel, ""):
+            # A resolved package library/asset is never treated as a CLI
+            # script; a genuinely missing standalone .py/.sh keeps the honest
+            # missing-script failure below.
+            if _is_package_library_script(rel):
                 continue
         if not (run_base / rel).is_file():
             return [(rel, f"requested CLI behavior failed: CLI script "
                           f"`{rel}` does not exist after the edit")]
-        commands.append((argv, rel, False))
+        commands.append((_rewrite_cli_script_arg(argv, script, rel),
+                         rel, False))
         if len(commands) >= 2:
             break
     target_files = cli_target_files(root, task, sorted(files_set),
@@ -1162,16 +1302,17 @@ def validate_requested_cli_behavior(root, task: str, files,
     if not commands:
         fallback_help = True
         for rel in target_files[:2]:
-            content = _read_cli_text(root, rel, after_by_file)
-            if not _is_cli_script_entrypoint(root, rel, content):
+            if Path(rel).suffix.lower() not in _CLI_VALIDATE_SUFFIXES:
+                continue
+            content = _read_cli_candidate_text(
+                root, run_base, rel, after_by_file)
+            if not _is_genuine_cli_script(root, rel, content):
                 continue
             if not (run_base / rel).is_file():
                 continue
             low = rel.lower()
             if low.endswith((".py", ".pyw")):
                 commands.append(([sys.executable, rel, "--help"], rel, True))
-            elif low.endswith((".js", ".mjs", ".cjs")):
-                commands.append((["node", rel, "--help"], rel, True))
             elif low.endswith(".sh"):
                 commands.append((["bash", rel, "--help"], rel, True))
     if not commands:

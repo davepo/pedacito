@@ -1320,9 +1320,58 @@ class RunCoordinator:
                 _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
+            # WP-9903: an explicitly failed/aborted TaskResult must never fall
+            # through into a no-op / investigation done-tick path. This covers
+            # ok=False (interleaved gate/abort), outbound secret-scanner aborts,
+            # and max_task_completion_tokens stops with incomplete edits.
+            def _aborted_result_reason(result) -> str:
+                if result is None:
+                    return ""
+                err_text = " ".join(str(x or "") for x in (
+                    getattr(result, "terminal_error", ""),
+                    getattr(result, "error", ""),
+                    getattr(result, "budget_reason", ""),
+                ))
+                reply_tail = str(getattr(result, "reply", "") or "")[-600:]
+                if "Secrets were detected in the outbound prompt" in err_text \
+                        or "Secrets were detected in the outbound prompt" in reply_tail:
+                    return (str(getattr(result, "terminal_error", "") or "").strip()
+                            or "outbound secret-scanner abort")
+                if getattr(result, "ok", None) is False:
+                    return (str(getattr(result, "terminal_error", "") or "").strip()
+                            or str(getattr(result, "budget_reason", "") or "").strip()
+                            or "task result ok=False")
+                reason_low = str(
+                    getattr(result, "budget_reason", "") or "").lower()
+                if bool(getattr(result, "budget_hit", False)) \
+                        and "max_task_completion_tokens" in reason_low:
+                    results_r = getattr(result, "results", None) or ()
+                    incomplete = any(
+                        not bool(getattr(r, "ok", False)) for r in results_r)
+                    if not getattr(result, "settled",
+                                   getattr(result, "applied", False)):
+                        incomplete = True
+                    if incomplete:
+                        return (str(getattr(result, "budget_reason", "") or "").strip()
+                                or "max_task_completion_tokens with incomplete edits")
+                return ""
+
             if investigate:
                 # The report is the deliverable; there is no code change to apply
                 # or verify. A failed/empty run is still a failure.
+                abort_reason = _aborted_result_reason(tr)
+                if abort_reason:
+                    print(f"  [task aborted/incomplete ({abort_reason[:160]}) "
+                          "-- marking it failed, not done]", file=sys.stderr)
+                    workspace.log_event(
+                        root, f"task '{task[:60]}' ended aborted/incomplete "
+                              f"({abort_reason[:200]}); marking failed, not done",
+                        "ERROR")
+                    failed += 1
+                    if stop_on_fail:
+                        break
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
+                    continue
                 if (tr.reply or "").strip():
                     miss = _svc._evidence_failure(task, tr)
                     if miss:
@@ -1643,6 +1692,20 @@ class RunCoordinator:
                         # The repair refused to edit: remember that for the check
                         # that retries next.
                         repair_outcome[pending_check.pop()] = False
+                    abort_reason = _aborted_result_reason(tr)
+                    if abort_reason:
+                        print(f"  [task aborted/incomplete "
+                              f"({abort_reason[:160]}) -- marking it failed, "
+                              "not done]", file=sys.stderr)
+                        workspace.log_event(
+                            root, f"task '{task[:60]}' ended aborted/incomplete "
+                                  f"({abort_reason[:200]}); marking failed, "
+                                  "not done", "ERROR")
+                        failed += 1
+                        if stop_on_fail:
+                            break
+                        _svc.mark_failed(plan_path, task, notify=plan_changed)
+                        continue
                     mark_green(attempted, task)
                     _svc.mark_done(plan_path, task, notify=plan_changed)
                     done += 1
@@ -2255,6 +2318,20 @@ class RunCoordinator:
                     root, f"task unverified ({len(red_tasks)}): edits stand, "
                           "verification did not pass", "WARN")
                 notify(task)
+                continue
+
+            abort_reason = _aborted_result_reason(tr)
+            if abort_reason:
+                print(f"  [task aborted/incomplete ({abort_reason[:160]}) -- "
+                      "marking it failed, not done]", file=sys.stderr)
+                workspace.log_event(
+                    root, f"task '{task[:60]}' ended aborted/incomplete "
+                          f"({abort_reason[:200]}); marking failed, not done",
+                    "ERROR")
+                failed += 1
+                if stop_on_fail:
+                    break
+                _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
             mark_green(attempted, task)

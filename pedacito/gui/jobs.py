@@ -1760,7 +1760,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.control.worker_boundary(job.cancel_event, finishing=True)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
+                job.stop_reason = job.stop_reason or "Stopped by user"
                 if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
+                    _uninterruptible(_finalize_user_stopped_assistant,
+                                     target_state, job)
                     target_state.add_message(
                         "system", "Stopped. Anything already written can be "
                         "undone with Restore (project menu).", kind="cancelled")
@@ -1772,6 +1775,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.stream_phase = "stopped"
                 job.terminal_status = "cancelled"
                 if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
+                    _uninterruptible(_finalize_user_stopped_assistant,
+                                     target_state, job)
                     target_state.add_message(
                         "system", "Stopped by user. Anything already written can "
                         "be undone with Restore (project menu).",
@@ -1895,6 +1900,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             # fallback covers a plain clean return. A failed interleaved task
             # returns a TaskResult(ok=False) without raising; keep that honest
             # verdict on the job so the terminal finish event matches.
+            if (job.cancelled and _owns_state(target_state, job)
+                    and job.kind not in ("check", "check_model")
+                    and not getattr(job, "_aborted_assistant_mid", 0)):
+                _uninterruptible(_finalize_user_stopped_assistant,
+                                 target_state, job)
             if not job.terminal_status:
                 if (getattr(job, "last_task_ok", None) is False
                         and not job.cancelled):
@@ -2730,6 +2740,37 @@ def _finalize_aborted_assistant(target_state, job, *, text: str = "",
         except Exception:
             pass
     return mid
+
+
+def _finalize_user_stopped_assistant(target_state, job) -> int:
+    """Persist a stopped user turn's partial assistant row + metrics.
+
+    Mirrors the normal completion turn shape so ``sessions.db`` records the
+    partial assistant reply with its real ``tokens_in``/``tokens_out``/
+    ``cost_usd`` and ``stop_reason='Stopped by user'``.
+    """
+    if job is None:
+        return 0
+    stop_reason = (str(getattr(job, "stop_reason", "") or "").strip()
+                   or "Stopped by user")
+    client = getattr(job, "client", None)
+    stats = _usage_stats(client) if client is not None else {}
+    if isinstance(stats, dict) and "cost" in stats \
+            and "cost_usd" not in stats:
+        try:
+            stats["cost_usd"] = float(stats.get("cost") or 0.0)
+        except (TypeError, ValueError):
+            stats["cost_usd"] = 0.0
+    text = ""
+    if client is not None:
+        try:
+            text = str(getattr(client, "partial_text", "") or "")
+        except Exception:
+            text = ""
+    return _finalize_aborted_assistant(
+        target_state, job, text=text, stop_reason=stop_reason,
+        feed=getattr(job, "_feed", None), stats=stats,
+        extra={"kind": "result", "level": "warn", "cancelled": True})
 
 
 _TOOL_PROTOCOL_ACTIONS = frozenset({
@@ -4036,7 +4077,12 @@ def open_project(path: str, profile: str, announce: bool = True,
         if candidate:
             try:
                 probe = cli_mod._config(args_for(str(p), candidate))
-                if candidate in (probe.profiles or {}):
+                from ..config.profile_alias import (
+                    split_profile_effort_alias,
+                )
+                resolved_candidate, _effort = split_profile_effort_alias(
+                    candidate, probe.profiles or {})
+                if resolved_candidate in (probe.profiles or {}):
                     restored = candidate
             except (ConfigError, OSError, ValueError):
                 restored = ""
@@ -4334,8 +4380,12 @@ def switch_profile(profile: str) -> dict:
     args = args_for(str(root), profile)
     cfg = cli_mod._config(args)
     name = str(profile or "").strip()
-    if name and name not in (cfg.profiles or {}):
-        raise ConfigError(f"no profile named {name!r}")
+    if name:
+        from ..config.profile_alias import split_profile_effort_alias
+        resolved_name, _effort = split_profile_effort_alias(
+            name, cfg.profiles or {})
+        if resolved_name not in (cfg.profiles or {}):
+            raise ConfigError(f"no profile named {name!r}")
     client = LLMClient(cfg)
     agent = Agent(idx, client, cfg) if idx is not None else None
     with STATE.lock:
@@ -4381,14 +4431,19 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
     name = str(profile_name or "").strip()
     args = args_for(str(root), name or None)
     cfg = cli_mod._config(args)
-    if name and name not in (cfg.profiles or {}):
-        raise ConfigError(f"no profile named {name!r}")
+    resolved_name = name
+    if name:
+        from ..config.profile_alias import split_profile_effort_alias
+        resolved_name, _effort = split_profile_effort_alias(
+            name, cfg.profiles or {})
+        if resolved_name not in (cfg.profiles or {}):
+            raise ConfigError(f"no profile named {name!r}")
     # Isolate: clone so mutating this tab's profile/model never touches the
     # shared project config, USER_CONFIG, or a sibling tab's cfg.
     cfg = session_ctx.clone_config(cfg)
     if name:
         try:
-            cfg.active_profile = name
+            cfg.active_profile = resolved_name
         except (AttributeError, TypeError, ValueError) as exc:
             logger.debug("Could not set active GUI profile: %s", exc)
             pass
@@ -5536,6 +5591,23 @@ def _apply_run_capability_opts(cfg, opts: dict) -> None:
             logger.debug("Could not apply allow_subagents option: %s", exc)
 
 
+_TURN1_DELEGATION_PROMPT_RE = re.compile(
+    r"\b(?:delegat(?:e|ed|ion)|sub-?agents?|multi[- ]model|"
+    r"multi[- ]profile|multiple\s+(?:models?|workers?|profiles?|slices?)|"
+    r"turn[- ]1|spawn\s+(?:the\s+)?(?:assigned\s+)?"
+    r"workers?|parallel\s+(?:workers?|models?|sub-?agents?|slices?))\b",
+    re.IGNORECASE)
+
+
+def _prompt_requests_turn1_delegation(text: str) -> bool:
+    """True when the user prompt explicitly requests multi-model/worker
+    delegation (used to grant run-only `allow_subagents` for that run)."""
+    body = str(text or "")
+    if not body.strip() or not _TURN1_DELEGATION_PROMPT_RE.search(body):
+        return False
+    return True
+
+
 def _extract_pin_list(values) -> list[str]:
     if not values:
         return []
@@ -5813,6 +5885,19 @@ def run_task(job: Job, opts: dict) -> None:
     _apply_budget_options(cfg, opts)
     _apply_security_choices(cfg, opts)
     _set_pinned_refs(cfg, opts)
+    saved_allow_subagents_task = cfg.__dict__.get("allow_subagents", _MISSING)
+    _perm_task = str(getattr(cfg, "permission_mode", "") or "").lower()
+    _explicit_task_delegation = (
+        apply and not bool(getattr(cfg, "safe_mode", False))
+        and _perm_task not in ("plan", "read_only", "readonly")
+        and _prompt_requests_turn1_delegation(task)
+        and getattr(cfg, "_delegation_plan", None) is None
+        and not opts.get("_delegation_plan")
+        and not opts.get("_delegation_grants")
+        and not opts.get("delegation_grants")
+    )
+    if _explicit_task_delegation:
+        cfg.allow_subagents = True
     _report_pin_preflight(task, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
     _align_default_thinking(cfg, task, route="task")
@@ -5989,6 +6074,11 @@ def run_task(job: Job, opts: dict) -> None:
         cfg.creative_mode = saved_creative
         (cfg.hybrid_routing, cfg.architect_provider,
          cfg.architect_model) = saved_hybrid
+        if locals().get("_explicit_task_delegation"):
+            if saved_allow_subagents_task is _MISSING:
+                cfg.__dict__.pop("allow_subagents", None)
+            else:
+                cfg.allow_subagents = saved_allow_subagents_task
         _security_post_run(root, cfg)
 
 
@@ -6924,6 +7014,7 @@ def run_auto(job: Job, opts: dict) -> None:
     auto_optins = ("allow_write", "allow_shell")
     saved_optins = {name: cfg.__dict__.get(name, _MISSING)
                     for name in auto_optins}
+    saved_allow_subagents = cfg.__dict__.get("allow_subagents", _MISSING)
     has_delegation_grants = (
         opts.get("_delegation_plan") is not None
         or opts.get("_delegation_grants") is not None
@@ -6947,6 +7038,11 @@ def run_auto(job: Job, opts: dict) -> None:
     # is active, preserve the isolated preflight grants instead of forcing
     # allow_write=True / allow_shell=True (WP-9110 item 1.5).
     force_auto_optins = apply and not has_delegation_grants and not read_only_posture
+    explicit_delegation = (
+        apply and not has_delegation_grants and not read_only_posture
+        and not bool(getattr(cfg, "safe_mode", False))
+        and _prompt_requests_turn1_delegation(goal or plan_file)
+    )
     prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
     lease = leases_mod.default_lease_manager().acquire(
         sid, cfg.base_url, cfg.model, cfg=cfg,
@@ -6972,6 +7068,11 @@ def run_auto(job: Job, opts: dict) -> None:
             if force_auto_optins:
                 for name in auto_optins:
                     setattr(cfg, name, True)
+            if explicit_delegation:
+                # The prompt explicitly requested multi-model Turn-1
+                # delegation: grant run-only allow_subagents so the approved
+                # write-capable `general` roster attaches and executes.
+                cfg.allow_subagents = True
         if images:
             cfg._task_images = list(images)
         with session(p, job, interactive=False, lock=apply) as feed, \
@@ -7017,6 +7118,11 @@ def run_auto(job: Job, opts: dict) -> None:
                         cfg.__dict__.pop(name, None)
                     else:
                         setattr(cfg, name, value)
+            if explicit_delegation:
+                if saved_allow_subagents is _MISSING:
+                    cfg.__dict__.pop("allow_subagents", None)
+                else:
+                    cfg.allow_subagents = saved_allow_subagents
     git_status: dict = {}
     changed: list[str] = []
     if apply:

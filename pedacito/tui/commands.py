@@ -83,6 +83,39 @@ for _prefix, _completion in (("/as", "/ask "),
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 
+# --- WP-9903: /visual on-demand visual debugging ------------------------------
+# English fallbacks for `tui.visual.*` used until the locale catalogs carry
+# them (i18n.t degrades to the raw key when a translation is missing; these
+# keep the English text readable in every catalog state, then 4D parity adds
+# the translations).
+_TUI_VISUAL_FALLBACKS = {
+    "help": ("Visual debugging: capture a selected element with a real browser "
+             "viewport, preview the redacted outbound payload, and replay "
+             "before/after to verify a responsive repair."),
+    "usage": (
+        "Usage:\n"
+        "  /visual capture URL [--selector S] [--viewport WxH] "
+        "[--actions \"...\"] [--out path.png]\n"
+        "  /visual replay [CAPTURE_JSON] [--viewport WxH] [--selector S] "
+        "[--out path.png]\n"
+        "  /visual preview [CAPTURE_JSON] [--preview-out path.json]\n"
+        "  /visual send [TOKEN] --consent\n"
+        "  /visual help"),
+    "captured": ("Captured {url} (viewport {viewport}, selector {selector}). "
+                 "Stored as the last capture for /visual replay."),
+    "replayed": "Replayed capture (viewport {viewport}); before/after below.",
+    "capture_failed": "Visual capture failed: {err}",
+    "replay_failed": "Visual replay failed: {err}",
+    "preview": ("Redacted outbound payload preview (NOTHING has been sent). "
+                "Dispatch requires /visual send [TOKEN] --consent."),
+    "sent": "Dispatched with explicit consent (token {token}).",
+    "declined": "Declined \u2014 nothing was sent (zero outbound calls).",
+    "consent_required": ("Consent required: rerun \"/visual send [TOKEN] "
+                         "--consent\" to dispatch. Without --consent nothing "
+                         "is sent."),
+}
+
+
 # --- WP-9806A: shared rate formatting (TUI side) ------------------------------
 # A rate renders only for a real number: an explicit 0.0 is a valid price,
 # while None/'' mean "unknown" and must never read as $0.
@@ -5453,6 +5486,11 @@ class CommandsMixin:
         if cmd == "worktree":
             self._worktree(arg)
             return
+        if cmd == "visual":
+            # WP-9903: on-demand visual debugging (capture / redacted preview /
+            # consent-gated send / before-after replay).
+            self._visual_command(arg)
+            return
         if cmd == "tools":
             self._tools_command(arg)
             return
@@ -10317,6 +10355,331 @@ class CommandsMixin:
             self._append(f"  safety snapshot: {result['safety_id']}", "system")
         # F-02: the restored tree must be what the next turn indexes.
         self._refresh_index_after_rewind()
+
+    # --- WP-9903: /visual on-demand visual debugging ------------------------
+    @staticmethod
+    def _visual_flags(tokens):
+        """Split /visual tokens into (positional, flags). Accepts both
+        `--flag value` and `--flag=value`."""
+        positional, flags = [], {}
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.startswith("--"):
+                key, eq, val = tok[2:].partition("=")
+                if not eq and i + 1 < len(tokens) \
+                        and not tokens[i + 1].startswith("--"):
+                    val = tokens[i + 1]
+                    i += 1
+                flags.setdefault(key, val)
+            else:
+                positional.append(tok)
+            i += 1
+        return positional, flags
+
+    @staticmethod
+    def _visual_str(value):
+        """Compact, single-line rendering for a JSON-ish field value."""
+        if value is None:
+            return "-"
+        if isinstance(value, (dict, list)):
+            try:
+                return json.dumps(value)
+            except (TypeError, ValueError):
+                return str(value)
+        return str(value)
+
+    def _visual_command(self, arg: str) -> None:
+        """/visual — on-demand visual debugging (WP-9903): element capture
+        with a real viewport, redacted outbound preview, explicit-consent
+        dispatch and before/after replay. Runs under the existing
+        PolicyEngine/browser permissions; without `--consent` nothing is
+        ever dispatched."""
+        lang = self.lang
+
+        def tr(key, **kw):
+            text = i18n.t("tui.visual." + key, lang=lang, **kw)
+            if text == "tui.visual." + key:
+                text = _TUI_VISUAL_FALLBACKS.get(key, text)
+                if kw:
+                    try:
+                        text = text.format(**kw)
+                    except (KeyError, ValueError, IndexError):
+                        pass
+            return text
+
+        try:
+            tokens = shlex.split(str(arg or ""))
+        except ValueError:
+            tokens = str(arg or "").split()
+        sub = tokens[0].lower() if tokens else "help"
+        if sub in ("help", "?"):
+            self._append(tr("help") + "\n" + tr("usage"), "system")
+            return
+        if sub == "capture":
+            self._visual_capture_command(tokens[1:], tr)
+            return
+        if sub == "replay":
+            self._visual_replay_command(tokens[1:], tr)
+            return
+        if sub == "preview":
+            self._visual_preview_command(tokens[1:], tr)
+            return
+        if sub == "send":
+            self._visual_send_command(tokens[1:], tr)
+            return
+        self._append(tr("usage"), "error")
+
+    def _visual_capture_command(self, tokens, tr) -> None:
+        """/visual capture URL [--selector S] [--viewport WxH] ..."""
+        positional, flags = self._visual_flags(tokens)
+        url = positional[0] if positional else ""
+        selector = flags.get("selector") or None
+        viewport_raw = flags.get("viewport") or None
+        actions = flags.get("actions") or None
+        out_png = flags.get("out") or None
+        if not url:
+            self._append(tr("usage"), "error")
+            return
+
+        def work():
+            # Imported lazily: the backend module may land after this slice.
+            from .. import visual_debug
+            viewport = viewport_raw
+            if viewport_raw:
+                try:
+                    viewport = visual_debug.parse_viewport(viewport_raw)
+                except Exception:
+                    viewport = viewport_raw
+            return visual_debug.capture_visual(
+                url, selector=selector, viewport=viewport,
+                actions=actions, out_png=out_png)
+
+        def on_done(holder):
+            err = holder.get("error")
+            if err is not None:
+                self._append(tr("capture_failed", err=err), "error")
+                self._redraw(force=True)
+                return
+            res = holder.get("result")
+            res, cap = self._visual_capture_of(res)
+            if not cap:
+                self._append(tr("capture_failed", err=res), "error")
+                self._redraw(force=True)
+                return
+            self._last_visual_capture = res
+            el = cap.get("element") or {}
+            lines = [tr("captured",
+                        url=self._visual_str(cap.get("final_url") or cap.get("url") or url),
+                        viewport=self._visual_str(cap.get("viewport") or viewport_raw),
+                        selector=self._visual_str(el.get("selector") or selector))]
+            box = el.get("bounding_box")
+            if box:
+                lines.append("  element: " + self._visual_str(box))
+            if cap.get("overflow") is not None:
+                lines.append("  overflow: " + self._visual_str(cap.get("overflow")))
+            console = cap.get("console_errors") or []
+            network = cap.get("network_errors") or []
+            lines.append(f"  console errors: {len(console)}; "
+                         f"network errors: {len(network)}")
+            shot = cap.get("screenshot") or {}
+            if shot.get("path") or shot.get("sha256"):
+                lines.append(f"  screenshot: {shot.get('path') or '-'} "
+                             f"sha256={shot.get('sha256') or '-'}")
+            notice = cap.get("redaction_notice") or res.get("redaction_notice")
+            if notice:
+                lines.append("  " + self._visual_str(notice))
+            self._append("\n".join(_untrusted_text(ln) for ln in lines),
+                         "system")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
+
+    @staticmethod
+    def _visual_capture_of(res):
+        """Normalize a capture_visual result: (result, capture_dict)."""
+        if not isinstance(res, dict):
+            return {}, {}
+        cap = res.get("capture")
+        if isinstance(cap, dict):
+            return res, cap
+        if res.get("element") or res.get("screenshot"):
+            return res, res
+        return res, {}
+
+    def _visual_replay_command(self, tokens, tr) -> None:
+        """/visual replay [CAPTURE_JSON] [--viewport WxH] [--selector S] ..."""
+        positional, flags = self._visual_flags(tokens)
+        src = positional[0] if positional else ""
+        viewport_raw = flags.get("viewport") or None
+        selector = flags.get("selector") or None
+        out_png = flags.get("out") or None
+        base = getattr(self, "_last_visual_capture", None)
+
+        def work():
+            from .. import visual_debug
+            if src:
+                with open(src, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            else:
+                payload = base
+            if payload is None:
+                return {"_usage": True}
+            viewport = viewport_raw
+            if viewport_raw:
+                try:
+                    viewport = visual_debug.parse_viewport(viewport_raw)
+                except Exception:
+                    viewport = viewport_raw
+            return visual_debug.replay_visual_capture(
+                payload, viewport=viewport, selector=selector, out_png=out_png)
+
+        def on_done(holder):
+            err = holder.get("error")
+            if err is not None:
+                self._append(tr("replay_failed", err=err), "error")
+                self._redraw(force=True)
+                return
+            res = holder.get("result")
+            if not isinstance(res, dict) or res.get("_usage"):
+                self._append(tr("usage"), "error")
+                self._redraw(force=True)
+                return
+            self._last_visual_replay = res
+            comp = res.get("comparison") if isinstance(res.get("comparison"), dict) else {}
+            before = res.get("before") if isinstance(res.get("before"), dict) else {}
+            after = res.get("after") if isinstance(res.get("after"), dict) else {}
+            vp_after = after.get("viewport") or comp.get("geometry") or viewport_raw
+            lines = [tr("replayed", viewport=self._visual_str(
+                (vp_after.get("width"), vp_after.get("height"))
+                if isinstance(vp_after, dict) and vp_after.get("width") else vp_after))]
+            resolved = comp.get("overflow_resolved")
+            if resolved is not None:
+                lines.append("  overflow_resolved: "
+                             + ("yes" if resolved else "no"))
+            for name, box in (("before", before), ("after", after)):
+                if box.get("overflow") is not None:
+                    lines.append(f"  overflow[{name}]: "
+                                 + self._visual_str(box.get("overflow")))
+            for key in ("geometry", "console", "network"):
+                delta = comp.get(key)
+                if delta:
+                    lines.append(f"  {key} delta: " + self._visual_str(delta))
+            for name, box in (("before", before), ("after", after)):
+                shot = box.get("screenshot") if isinstance(box, dict) else None
+                if isinstance(shot, dict) and (shot.get("path") or shot.get("sha256")):
+                    lines.append(f"  screenshot[{name}]: "
+                                 f"{shot.get('path') or '-'} "
+                                 f"sha256={shot.get('sha256') or '-'}")
+            self._append("\n".join(_untrusted_text(ln) for ln in lines),
+                         "system")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
+
+    def _visual_preview_command(self, tokens, tr) -> None:
+        """/visual preview [CAPTURE_JSON] [--preview-out path.json]: print the
+        redacted outbound payload and one-use token (nothing is sent)."""
+        positional, flags = self._visual_flags(tokens)
+        src = positional[0] if positional else ""
+        out_path = flags.get("preview-out") or flags.get("preview_out") or None
+        base = getattr(self, "_last_visual_capture", None)
+
+        def work():
+            from .. import visual_debug
+            if src:
+                with open(src, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+            else:
+                payload = base
+            if payload is None:
+                return {"_usage": True}
+            return visual_debug.preview_visual_outbound(payload, root=self.root)
+
+        def on_done(holder):
+            err = holder.get("error")
+            if err is not None:
+                self._append(tr("replay_failed", err=err), "error")
+                self._redraw(force=True)
+                return
+            res = holder.get("result")
+            if not isinstance(res, dict) or res.get("_usage"):
+                self._append(tr("usage"), "error")
+                self._redraw(force=True)
+                return
+            prev = res.get("preview") if isinstance(res.get("preview"), dict) else res
+            self._last_visual_preview = {
+                "token": prev.get("token"),
+                "payload_sha256": prev.get("payload_sha256"),
+            }
+            lines = [tr("preview")]
+            body = prev.get("payload")
+            if out_path:
+                try:
+                    with open(out_path, "w", encoding="utf-8") as fh:
+                        fh.write(self._visual_str(body)
+                                 if not isinstance(body, (dict, list))
+                                 else json.dumps(body, indent=2))
+                    lines.append(f"  redacted payload -> {out_path}")
+                except OSError as exc:
+                    lines.append(f"  could not write preview: {exc}")
+            elif body is not None:
+                text = (json.dumps(body, indent=2)
+                        if isinstance(body, (dict, list))
+                        else self._visual_str(body))
+                if len(text) > 2400:
+                    text = text[:2400] + " …"
+                lines.append(text)
+            lines.append(f"  token: {prev.get('token') or '-'}")
+            lines.append(f"  payload_sha256: {prev.get('payload_sha256') or '-'}")
+            if prev.get("bytes") is not None:
+                lines.append(f"  bytes: {prev.get('bytes')}")
+            if prev.get("expires_at"):
+                lines.append(f"  expires_at: {prev.get('expires_at')}")
+            self._append("\n".join(_untrusted_text(ln) for ln in lines),
+                         "system")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
+
+    def _visual_send_command(self, tokens, tr) -> None:
+        """/visual send [TOKEN] --consent: dispatch the previewed payload.
+        Without --consent this refuses and sends nothing (zero calls)."""
+        positional, flags = self._visual_flags(tokens)
+        token = positional[0] if positional else ""
+        stored = getattr(self, "_last_visual_preview", None) or {}
+        if not token:
+            token = stored.get("token") or ""
+        consent = ("consent" in flags
+                   or str(flags.get("consent", "")).lower()
+                   in ("1", "true", "yes", "on"))
+        payload_sha = (flags.get("sha") or flags.get("payload-sha256")
+                       or stored.get("payload_sha256") or "")
+        if not token:
+            self._append(tr("usage"), "error")
+            return
+        if not consent:
+            # Explicit decline: zero outbound calls, full stop.
+            self._append(tr("declined"), "system")
+            self._append(tr("consent_required"), "error")
+            return
+
+        def work():
+            from .. import visual_debug
+            return visual_debug.dispatch_visual_outbound(
+                token, consent=True,
+                payload_sha256=payload_sha or None)
+
+        def on_done(holder):
+            err = holder.get("error")
+            if err is not None:
+                self._append(tr("capture_failed", err=err), "error")
+                self._redraw(force=True)
+                return
+            self._append(tr("sent", token=token), "receipt")
+            self._redraw(force=True)
+
+        self._dispatch_task(work, on_done)
 
     def _tools_command(self, arg: str) -> None:
         """/tools [TASK]: the same availability view as `pedacito tools`,

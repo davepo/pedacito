@@ -569,7 +569,12 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
                 pass                 # argparse reports the invalid choice
             else:
                 argv = _reorder_codemod_argv(argv)
-        return super().parse_args(argv, namespace)
+        parsed = super().parse_args(argv, namespace)
+        if (getattr(parsed, "cmd", None) == "visual"
+                and getattr(parsed, "visual_action", None) == "capture"
+                and getattr(parsed, "selector_opt", None) is not None):
+            parsed.selector = parsed.selector_opt
+        return parsed
 
 
 def _alias_help(parser, lang, command=None):

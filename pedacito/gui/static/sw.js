@@ -58,6 +58,7 @@ const SHELL = [
   '/views/settings_providers.js',
   '/views/themes.js',
   '/views/trace.js',
+  '/views/visual_debug.js',
   '/views/workspace.js',
   '/views/usage.js',
   '/static/views/agents.js',
@@ -88,6 +89,7 @@ const SHELL = [
   '/static/views/settings_providers.js',
   '/static/views/themes.js',
   '/static/views/trace.js',
+  '/static/views/visual_debug.js',
   '/static/views/workspace.js',
   '/static/views/usage.js',
 ];

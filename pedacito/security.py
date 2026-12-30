@@ -120,6 +120,7 @@ __all__ = [
     "is_private_host",
     "is_sensitive_path",
     "is_sensitive_rel",
+    "is_synthetic_canary_finding",
     "load_acknowledged_fingerprints",
     "load_trusted_external_roots",
     "load_trusted_external_write_roots",
@@ -4988,6 +4989,69 @@ def _looks_like_placeholder(value: str) -> bool:
     return False
 
 
+_SYNTHETIC_CANARY_MARKER_RE = re.compile(
+    r"(?i)(?:canary|dummy|fake|example|not[-_]a[-_]real|redacted|fixture|"
+    r"placeholder|sample|test[_-]|[_-]test(?![A-Za-z]))")
+_TEST_LIKE_CONTEXT_RE = re.compile(
+    r"(?i)(?:\b(?:tests?|testing|pytest|specs?|fixtures?|canar(?:y|ies)|"
+    r"redact(?:ed|ion)?|synthetic)\b|"
+    r"(?:^|[/\\_.-])(?:tests?|specs?|fixtures?|canary)(?:[/\\_.-]|$))")
+
+
+def _has_placeholder_padding(value: str) -> bool:
+    """True for repeated-character / low-entropy placeholder token padding."""
+    raw = str(value or "")
+    if len(raw) < 10:
+        return False
+    if re.search(r"(.)\1{6,}", raw, re.DOTALL):
+        return True
+    if re.search(r"(.{2,4})\1{3,}", raw, re.DOTALL):
+        return True
+    unique = len(set(raw.lower()))
+    return unique <= max(3, int(len(raw) * 0.18))
+
+
+def is_synthetic_canary_finding(finding, text: str = "",
+                                *, source_label: str = "",
+                                test_context: bool | None = None) -> bool:
+    """Tight classifier for clearly synthetic test/redaction canary fixtures.
+
+    Requires an explicit synthetic marker (``canary``, ``test_``/``_test``,
+    ``dummy``, ``fake``, ``example``, ``not-a-real``, ``redacted``,
+    ``fixture``, ``placeholder``...) in the token or its source line/context,
+    OR repeated-character placeholder padding in a test/redaction-fixture
+    context.  A real provider-looking secret without one of those markers is
+    never synthetic and keeps the full confirmation/redaction path.
+    """
+    value = str(getattr(finding, "secret", "") or
+                getattr(finding, "raw_match", "") or "")
+    line_text = ""
+    body = str(text or "")
+    if body:
+        start = int(getattr(finding, "start", 0) or 0)
+        start = max(0, min(start, len(body)))
+        ls = body.rfind("\n", 0, start)
+        le = body.find("\n", start)
+        line_text = body[ls + 1:le if le != -1 else len(body)]
+    # File-path tokens in a tool-call echo are test-file context, not a
+    # synthetic marker on their own; strip them before explicit-marker checks
+    # so a real provider key written to tests/test_x.py still blocks.
+    context_for_marker = re.sub(
+        r"(?<![A-Za-z0-9_])[A-Za-z0-9_./\\-]*(?:[/\\][A-Za-z0-9_./\\-]+"
+        r"|\.[A-Za-z0-9]{1,8}\b)[A-Za-z0-9_./\\-]*",
+        " ", line_text or "")
+    hay = "\n".join((value, str(getattr(finding, "raw_match", "") or ""),
+                     context_for_marker))
+    if _SYNTHETIC_CANARY_MARKER_RE.search(hay):
+        return True
+    if test_context is None:
+        test_context = bool(_TEST_LIKE_CONTEXT_RE.search(
+            f"{source_label}\n{line_text}"))
+    if test_context and _has_placeholder_padding(value):
+        return True
+    return False
+
+
 def _strip_trailing_punct(value: str) -> str:
     """Drop sentence punctuation that trails a prose secret value."""
     return value.rstrip(".,;)")
@@ -5534,13 +5598,33 @@ def redact_secrets_in_text(text: str, root=None, *,
     return redacted
 
 
-def redact_messages(messages, root=None):
+def redact_messages(messages, root=None, *, only_findings=None):
     """Return `(messages, count, findings)` with unacknowledged secrets
-    replaced in every text content and tool/function argument field."""
+    replaced in every text content and tool/function argument field.
+
+    ``only_findings`` (optional) restricts redaction to findings matching those
+    fingerprints; used to auto-redact synthetic test canaries while leaving
+    real credentials on the normal confirmation path.
+    """
     out: list[dict] = []
     total = 0
     found: list[SecretFinding] = []
     acked = load_acknowledged_fingerprints(root) if root is not None else set()
+    only_fps = None
+    if only_findings is not None:
+        only_fps = {
+            (f.fingerprint if isinstance(f, SecretFinding)
+             else str(getattr(f, "fingerprint", f) or ""))
+            for f in only_findings
+        }
+
+    def _wanted(items):
+        return [
+            f for f in items
+            if f.fingerprint not in acked
+            and (only_fps is None or f.fingerprint in only_fps)
+        ]
+
     for message in messages or []:
         if not isinstance(message, dict):
             out.append(message)
@@ -5548,8 +5632,7 @@ def redact_messages(messages, root=None):
         copy = dict(message)
         content = copy.get("content")
         if isinstance(content, str):
-            findings = [f for f in scan_text_for_secrets(content, "<prompt>")
-                        if f.fingerprint not in acked]
+            findings = _wanted(scan_text_for_secrets(content, "<prompt>"))
             if findings:
                 copy["content"], count = _redact_findings(content, findings)
                 total += count
@@ -5562,8 +5645,8 @@ def redact_messages(messages, root=None):
                     part = dict(part)
                     text = part.get("text")
                     if isinstance(text, str):
-                        findings = [f for f in scan_text_for_secrets(
-                            text, "<prompt>") if f.fingerprint not in acked]
+                        findings = _wanted(scan_text_for_secrets(
+                            text, "<prompt>"))
                         if findings:
                             part["text"], count = _redact_findings(text, findings)
                             total += count
@@ -5583,8 +5666,8 @@ def redact_messages(messages, root=None):
                     if isinstance(fn, dict):
                         args = fn.get("arguments")
                         if isinstance(args, str) and args:
-                            findings = [f for f in scan_text_for_secrets(
-                                args, "<prompt>") if f.fingerprint not in acked]
+                            findings = _wanted(scan_text_for_secrets(
+                                args, "<prompt>"))
                             if findings:
                                 fn_copy = dict(fn)
                                 fn_copy["arguments"], count = _redact_findings(
@@ -5602,8 +5685,8 @@ def redact_messages(messages, root=None):
         if isinstance(fn_call, dict):
             args = fn_call.get("arguments")
             if isinstance(args, str) and args:
-                findings = [f for f in scan_text_for_secrets(
-                    args, "<prompt>") if f.fingerprint not in acked]
+                findings = _wanted(scan_text_for_secrets(
+                    args, "<prompt>"))
                 if findings:
                     fn_call_copy = dict(fn_call)
                     fn_call_copy["arguments"], count = _redact_findings(

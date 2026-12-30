@@ -127,6 +127,7 @@ _SLASH_COMMANDS = [
     "/expand", "/collapse", "/steps",
     "/map", "/files",
     "/reset", "/sidebar", "/scroll", "/mouse", "/a11y", "/clear",
+    "/visual",
     "/quit", "/exit",
     *TUI_COMMAND_ALIASES,
 ]

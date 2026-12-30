@@ -540,6 +540,36 @@ def _split_base(base: str) -> tuple[str, list[str]]:
     return head, [b for b in re.split(r"\n(?=- )", rules)]
 
 
+def delegation_turn_rule(cfg) -> str:
+    """Explicit Turn-1 multi-model delegation instruction ('' when inactive).
+
+    Only emitted when delegation is actually enabled AND the run carries an
+    explicit multi-model/worker/slice delegation request (or an attached
+    approved roster). Default single-model prompts stay byte-identical.
+    """
+    if cfg is None or not bool(getattr(cfg, "allow_subagents", False)):
+        return ""
+    plan = getattr(cfg, "_delegation_plan", None)
+    task_text = str(getattr(cfg, "_task_text", "") or "")
+    explicit = plan is not None or bool(re.search(
+        r"(?i)\b(?:delegat(?:e|ed|ion)|sub-?agents?|multi[- ]model|"
+        r"multi[- ]profile|turn[- ]1|spawn\s+(?:the\s+)?(?:assigned\s+)?"
+        r"workers?|parallel\s+(?:workers?|models?|sub-?agents?|slices?))\b",
+        task_text))
+    if not explicit:
+        return ""
+    return (
+        "TURN-1 MULTI-MODEL DELEGATION: the user explicitly requested "
+        "multi-model / worker / slice delegation. On your FIRST turn spawn "
+        "the assigned workers IN PARALLEL with the `task` tool, passing an "
+        "explicit `role` (`general` for write-capable implementation work; "
+        "`explore`/`verifier` for read-only research/review), explicit "
+        "`profile` (or `model`) arguments (including <profile>-high/"
+        "-medium/-low aliases), and disjoint `evidence_scope` paths. Do not "
+        "self-execute the whole task serially on one model; wait for the "
+        "parallel workers, verify their result, and integrate.")
+
+
 def gather_system(cfg, base: str, tool_help_full: str, pack: str | None = None
                   ) -> str:
     """The gather system prompt for this run: `base` (GATHER_BASE or the
@@ -547,20 +577,26 @@ def gather_system(cfg, base: str, tool_help_full: str, pack: str | None = None
     or user override of `gather` replaces it outright."""
     override = load_override(cfg, "gather")
     if override:
-        return with_project_rules(override, cfg)
+        extra_rule = delegation_turn_rule(cfg)
+        text = with_project_rules(override, cfg)
+        return (text + "\n\n" + extra_rule) if extra_rule else text
     pack = pack or pack_for(cfg)
     enabled = _enabled(cfg)
     if pack == "tiny":
         extras = [t for k, t in _EXTRA_BULLETS if k in enabled
                   and k in ("context", "remember", "git", "question")] + [_TRUST_RULE]
-        return with_project_rules(_TINY_GATHER.format(
+        text = with_project_rules(_TINY_GATHER.format(
             help=tool_help_block(cfg, tool_help_full, pack),
             extra="\n".join(extras)), cfg)
+        rule = delegation_turn_rule(cfg)
+        return (text + "\n\n" + rule) if rule else text
     if pack == "small":
         extras = [t for k, t in _SMALL_EXTRA_BULLETS if k in enabled] + [_TRUST_RULE]
-        return with_project_rules(_SMALL_GATHER.format(
+        text = with_project_rules(_SMALL_GATHER.format(
             help=tool_help_block(cfg, tool_help_full, pack),
             extra="\n".join(extras)), cfg)
+        rule = delegation_turn_rule(cfg)
+        return (text + "\n\n" + rule) if rule else text
     head, bullets = _split_base(base)
     head = head.replace("{help}", "")
     # The `Actions:` listing inside `base` already embeds the full TOOL_HELP;
@@ -583,7 +619,9 @@ def gather_system(cfg, base: str, tool_help_full: str, pack: str | None = None
     body = [b for b in kept if b not in tail]
     body += [t for k, t in _EXTRA_BULLETS if k in enabled]
     body.append(_TRUST_RULE)
-    return with_project_rules(head + "Rules:\n" + "\n".join(body + tail), cfg)
+    text = with_project_rules(head + "Rules:\n" + "\n".join(body + tail), cfg)
+    rule = delegation_turn_rule(cfg)
+    return (text + "\n\n" + rule) if rule else text
 
 
 # --------------------------------------------------------------------------

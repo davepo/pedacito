@@ -865,12 +865,23 @@ def load(root: Path | None = None, explicit: Path | None = None,
         origin = "implicit [profiles.default]"
     if profile:
         inline_profile_thinking = ""
+        requested_profile_ref = str(profile or "").strip()
+        alias_profile = ""
+        alias_effort = ""
         if profile not in profiles:
             from .. import thinking as _thinking_mod
             clean_profile, maybe_level = _thinking_mod.parse_inline_thinking(profile)
             if maybe_level and clean_profile in profiles:
                 profile = clean_profile
                 inline_profile_thinking = maybe_level
+        if profile not in profiles:
+            from .profile_alias import split_profile_effort_alias
+            clean_profile, maybe_level = split_profile_effort_alias(
+                profile, profiles)
+            if maybe_level and clean_profile in profiles:
+                profile = clean_profile
+                alias_profile = requested_profile_ref
+                alias_effort = maybe_level
         if profile not in profiles:
             known = ", ".join(sorted(profiles)) or "(none defined)"
             # XDG_CONFIG_HOME can silently redirect the user config, so say
@@ -925,6 +936,13 @@ def load(root: Path | None = None, explicit: Path | None = None,
             cfg.thinking_level = _coerce("thinking_level", inline_profile_thinking)
             cfg.sources["thinking_level"] = (
                 f"{origin} ({profile}:{inline_profile_thinking})")
+            cfg._inline_profile_thinking = cfg.thinking_level
+        if alias_effort:
+            from .profile_alias import apply_profile_effort_alias
+            apply_profile_effort_alias(
+                cfg, alias_effort,
+                source=(f"{origin} (profile alias "
+                        f"'{alias_profile}')"))
             cfg._inline_profile_thinking = cfg.thinking_level
 
     # WP-9701 (S3): a profile declared with tier="hosted" is a hosted billing

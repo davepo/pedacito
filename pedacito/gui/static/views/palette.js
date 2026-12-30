@@ -8,6 +8,7 @@ import { openFileViewer } from './file_viewer.js';
 import { openIndexScopeModal } from './index_scope.js';
 import { openCheckpointsDialog, openGitDialog } from './review.js';
 import { openRunnerDrawer } from './runner_drawer.js';
+import { openVisualDebugModal } from './visual_debug.js';
 import { openImportDialog, openRecipesDialog, openSensorsDialog } from './dialogs.js';
 import { mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './mobile.js';
 
@@ -149,6 +150,9 @@ function CommandPalette() {
       { id: 'act-index', group: grpAction, label: PDC.t('gui.palette.quick_index', null, 'Quick Index (no summaries)'), hint: 'Rebuild structural index', disabled: busy || !s.root, run: () => buildIndex(false) },
       { id: 'act-clear-plan', group: grpAction, label: PDC.t('gui.palette.clear_plan', null, 'Clear Plan'), hint: 'Archive active PLAN.md', disabled: busy || !s.root || !(S.plan && S.plan.exists), run: clearPlanAction },
       { id: 'act-checkpoints', group: grpAction, label: PDC.t('gui.palette.checkpoints', null, 'Checkpoints / Undo'), hint: 'Inspect or restore snapshots', disabled: !s.root, run: openCheckpointsDialog },
+      // WP-9903: strictly on-demand visual debugging entry (Invariant 7: the
+      // default coding screen renders zero visual-debug controls).
+      { id: 'act-visual-debug', group: grpAction, label: PDC.t('gui.palette.visual_debug', null, 'Visual Debugging (Element Capture & Replay)'), hint: PDC.t('gui.palette.visual_debug_hint', null, 'Capture element, redacted preview, before/after replay'), disabled: !s.root, run: () => openVisualDebugModal() },
       { id: 'act-git', group: grpAction, label: PDC.t('gui.palette.git', null, 'Git: Commit & PR Draft'), hint: 'Stage, secret-scan, commit', disabled: !s.root, run: openGitDialog },
       { id: 'act-bench', group: grpAction, label: PDC.t('gui.palette.benchmarks', null, 'Benchmarks'), hint: 'Run diagnostics', run: openBenchmarks },
       { id: 'act-new-tab', group: grpAction, label: PDC.t('gui.palette.new_tab', null, 'New Session Tab'), hint: 'Open isolated GUI tab', run: newGuiSession },
@@ -345,4 +349,4 @@ function CommandPalette() {
     </div>`;
 }
 
-export { CommandPalette, openPalette, closePalette, fuzzyScore };
+export { CommandPalette, openPalette, closePalette, fuzzyScore, openVisualDebugModal };

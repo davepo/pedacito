@@ -180,7 +180,8 @@ COMMAND_GROUPS = (
         "bundle", "create-skill", "pkg", "audit", "import", "webcheck",
         "domcheck", "skills", "evidence", "recipes", "rules", "rename",
         "codemod", "image", "update", "deps", "dataset", "train", "distill",
-        "debug-report", "supervision", "compare", "attempt-compare")),
+        "debug-report", "supervision", "compare", "attempt-compare",
+        "visual")),
 )
 
 
@@ -2954,5 +2955,104 @@ COMMAND_SPECS = [
              ]},
         ], dest="rules_action", required=True,
             metavar="{list,promote-sensor,sensors,run}"),
+    ]},
+    {"name": "visual",
+     "help": "on-demand visual debugging: capture a selected DOM element "
+             "(redacted) and replay before/after geometry, overflow, console "
+             "errors and screenshots",
+     "description": "On-demand visual debugging over the same PolicyEngine and "
+                    "browser_eval_hosts gates as the in-run browser tool. "
+                    "`capture` records a selected element's selector, "
+                    "outerHTML excerpt, computed styles, bounding box, real "
+                    "viewport geometry, PNG screenshot, console and network "
+                    "errors; everything is union-redacted before it is "
+                    "printed or stored. `replay` re-captures a saved capture "
+                    "(or compares a stored after capture) and reports viewport "
+                    "geometry, overflow/clipping, console/network errors and "
+                    "screenshot changes. Loopback is allowed by default; "
+                    "external origins are refused unless named in "
+                    "browser_eval_hosts.",
+     "args": [
+        sub([
+            {"name": "capture",
+             "help": "capture one selected DOM element from a page as a "
+                     "redacted capture + PNG screenshot",
+             "args": [
+                 arg(("url",), help="http(s) URL to capture (loopback by "
+                                    "default; external hosts need "
+                                    "browser_eval_hosts)"),
+                 arg(("selector",), nargs="?", default="",
+                     help="CSS selector of the selected element "
+                          "(default: body)"),
+                 arg(("--selector",), dest="selector_opt", default=None,
+                     metavar="CSS", help="CSS selector (alias for the "
+                                         "positional selector)"),
+                 arg(("--actions",), default="", metavar="SPEC",
+                     help="browser action spec to run before the capture "
+                          "(e.g. \"click #menu; wait 1\")"),
+                 arg(("--viewport",), default=None, metavar="WxH",
+                     help="real viewport size, e.g. 375x667 or 320x640"),
+                 arg(("--wait",), type=float, default=None, metavar="SECONDS",
+                     help="settle delay before the capture (default 0.5)"),
+                 arg(("--timeout",), type=int, default=None,
+                     metavar="SECONDS", help="cap one page load (default 20)"),
+                 arg(("--headless",), dest="headless", action="store_true",
+                     default=None, help="capture headless (default)"),
+                 arg(("--no-headless",), dest="headless", action="store_false",
+                     default=None, help="capture in a headed browser"),
+                 arg(("--out",), default=None, metavar="PNG",
+                     help="write the post-paint screenshot here"),
+                 arg(("--save",), default=None, metavar="FILE",
+                     help="save the redacted capture JSON here"),
+                 arg(("--root",), default=None, help="project root"),
+                 arg(("--config",), metavar="FILE"),
+                 arg(("--profile",), metavar="NAME"),
+                 arg(("--json",), action="store_true",
+                     help="print the redacted capture as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+            {"name": "replay",
+             "help": "deterministic before/after replay comparing viewport "
+                     "geometry, overflow/clipping, console errors and "
+                     "screenshots",
+             "args": [
+                 arg(("capture_json",), nargs="?", default=None, metavar="FILE",
+                     help="capture JSON file from `visual capture --save` "
+                          "(or '-' for stdin)"),
+                 arg(("--before",), default=None, metavar="FILE",
+                     help="baseline capture JSON (alias for the positional "
+                          "capture file)"),
+                 arg(("--after",), default=None, metavar="FILE",
+                     help="stored after-capture JSON; omitted re-captures "
+                          "the baseline replay step"),
+                 arg(("--selector",), dest="selector", default=None,
+                     metavar="CSS", help="selector override when re-capturing"),
+                 arg(("--actions",), default="", metavar="SPEC",
+                     help="action spec override when re-capturing"),
+                 arg(("--viewport",), default=None, metavar="WxH",
+                     help="viewport override when re-capturing, e.g. 320x640"),
+                 arg(("--wait",), type=float, default=None, metavar="SECONDS",
+                     help="settle delay when re-capturing"),
+                 arg(("--timeout",), type=int, default=None,
+                     metavar="SECONDS", help="cap one page load"),
+                 arg(("--headless",), dest="headless", action="store_true",
+                     default=None, help="re-capture headless (default)"),
+                 arg(("--no-headless",), dest="headless", action="store_false",
+                     default=None, help="re-capture in a headed browser"),
+                 arg(("--out",), default=None, metavar="PNG",
+                     help="write the re-capture screenshot here"),
+                 arg(("--save",), default=None, metavar="FILE",
+                     help="save the replay comparison JSON here"),
+                 arg(("--root",), default=None, help="project root"),
+                 arg(("--config",), metavar="FILE"),
+                 arg(("--profile",), metavar="NAME"),
+                 arg(("--json",), action="store_true",
+                     help="print the replay comparison as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+        ], dest="visual_action", required=True,
+            metavar="{capture,replay}"),
     ]},
 ]  # COMMAND_SPECS_END

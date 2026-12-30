@@ -675,6 +675,11 @@ def apply_landlock(
 def main(argv: list[str] | None = None) -> None:
     if argv is None:
         argv = sys.argv[1:]
+    # Landlock's read set can hide ~/.gitconfig from the confined target
+    # (git then exits 128 with "Permission denied").  Default git to ignore
+    # system/global config unless the caller explicitly supplied an override.
+    os.environ.setdefault("GIT_CONFIG_NOSYSTEM", "1")
+    os.environ.setdefault("GIT_CONFIG_GLOBAL", "/dev/null")
     parsed = _parse_argv(argv)
     mode = parsed.mode
     root = parsed.root

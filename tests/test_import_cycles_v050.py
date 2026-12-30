@@ -29,6 +29,7 @@ CONFIG_MODULES = (
     "pedacito.config.budgets",
     "pedacito.config.loader",
     "pedacito.config.templates",
+    "pedacito.config.profile_alias",
 )
 
 

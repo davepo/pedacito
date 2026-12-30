@@ -670,11 +670,14 @@ def _json_catalog(schemas: list[dict]) -> str:
 
 
 _SUBAGENT_DELEGATION_RULE = """\
-- Delegation (`task`): when the user requests subagent delegation or isolated \
-multi-file work, call `task` with `role` (`"explore"`, `"general"`, or \
-`"verifier"`), optional `profile`, and `evidence_scope` (disjoint file paths). \
-Do not re-do work you delegated; verify and synthesize child results before \
-`finish`."""
+- Delegation (`task`): when the user requests subagent delegation, explicit \
+models/profiles, parallel workers, or isolated multi-file work, call `task` \
+on Turn 1 in parallel with explicit `role` (`"general"` = write-capable \
+coding worker; `"explore"`/`"verifier"` = read-only), `profile` (or `model`, \
+including `<profile>-high`/`-medium`/`-low` aliases), and disjoint \
+`evidence_scope` file paths. Do not self-execute the whole delegated task \
+serially; do not re-do work you delegated; verify and synthesize child \
+results before `finish`."""
 
 
 def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
@@ -692,6 +695,12 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
     if bool(getattr(cfg, "allow_subagents", False)) \
             and "task" in tool_names(schemas):
         text += "\n" + _SUBAGENT_DELEGATION_RULE
+        try:
+            rule = prompts.delegation_turn_rule(cfg) if prompts else ""
+        except Exception:
+            rule = ""
+        if rule:
+            text += "\n\n" + rule
     if not lean and prompts is not None:
         try:
             text = prompts.with_project_rules(text, cfg, root)

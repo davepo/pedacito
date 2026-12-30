@@ -2810,6 +2810,264 @@ def _cmd_domcheck(args) -> int:
     return 1 if errs else 0
 
 
+def _visual_cli_path(root, value):
+    """Resolve a CLI visual-debug path safely against ``root``."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if path.is_absolute():
+        return path
+    try:
+        from .. import security
+        return security.resolve_safe_path(root, path)
+    except Exception:
+        return (Path(root) / path).resolve()
+
+
+def _cmd_visual(args) -> int:
+    """`pdc visual capture|replay`: on-demand visual debugging.
+
+    `capture URL` captures one selected DOM element (selector, outerHTML
+    excerpt, computed styles, bounding box, real viewport geometry, PNG
+    screenshot, console/network errors) through the PolicyEngine and
+    browser_eval_hosts gates, union-redacting everything before output/save.
+    `replay CAPTURE_JSON` re-captures the saved step at the (optional)
+    overridden viewport/selector and reports the before/after comparison, or
+    compares a stored `--after` capture without launching a browser.
+    """
+    from .. import visual_debug as vd
+
+    action = str(getattr(args, "visual_action", "") or "").strip().lower()
+    root = _root(args)
+    try:
+        cfg = _light_config(args)
+    except Exception:
+        raise
+    want_json = bool(getattr(args, "json", False))
+    headless = getattr(args, "headless", None)
+    viewport = None
+    if getattr(args, "viewport", None):
+        try:
+            viewport = vd.parse_viewport(getattr(args, "viewport"))
+        except ValueError as exc:
+            msg = f"visual {action}: {exc}"
+            print(msg, file=sys.stderr)
+            if want_json:
+                print(json.dumps({"ok": False, "error": msg,
+                                  "detail": msg}, ensure_ascii=False))
+            return 2
+
+    if action == "capture":
+        url = str(getattr(args, "url", "") or "").strip()
+        selector_opt = getattr(args, "selector_opt", None)
+        selector = (str(selector_opt) if selector_opt is not None
+                    else str(getattr(args, "selector", "") or ""))
+        out_value = getattr(args, "out", None)
+        out_path = (_visual_cli_path(root, out_value)
+                    if out_value else None)
+        result = vd.capture_visual(
+            url, selector=selector or None, viewport=viewport,
+            actions=getattr(args, "actions", "") or "",
+            wait=(getattr(args, "wait", None)
+                  if getattr(args, "wait", None) is not None else 0.5),
+            out_png=out_path,
+            timeout=(getattr(args, "timeout", None)
+                     if getattr(args, "timeout", None) is not None else 20),
+            cfg=cfg, root=root, headless=headless)
+        if not result.get("ok"):
+            msg = str(result.get("error") or "visual capture failed")
+            print(f"visual capture: {msg}", file=sys.stderr)
+            if want_json:
+                print(json.dumps({"ok": False, "error": msg, "detail": msg,
+                                  "denied": bool(result.get("denied"))},
+                                 ensure_ascii=False))
+            return 2
+        capture = dict(result.get("capture") or {})
+        payload = {
+            "ok": True,
+            **capture,
+            "capture": capture,
+            "artifact": capture,
+            "action": "capture",
+            "redacted": bool(capture.get("redacted", True)),
+        }
+        saved = ""
+        save_value = getattr(args, "save", None)
+        if save_value:
+            save_path = _visual_cli_path(root, save_value)
+            try:
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                save_path.write_text(
+                    json.dumps(capture, ensure_ascii=False, indent=2,
+                               default=str) + "\n", encoding="utf-8")
+            except OSError as exc:
+                msg = f"visual capture: cannot save capture: {exc}"
+                print(msg, file=sys.stderr)
+                if want_json:
+                    print(json.dumps({"ok": False, "error": msg}))
+                return 2
+            saved = str(save_path)
+            payload["saved"] = saved
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2,
+                             default=str))
+            return 0
+        print(f"visual capture: {capture.get('url', url)} "
+              f"[{capture.get('selector') or 'body'}]")
+        if capture.get("title"):
+            print(f"  title: {capture['title']}")
+        box = capture.get("bounding_box") or {}
+        vp = capture.get("viewport") or {}
+        print("  viewport: {vw}x{vh} bbox: x={x} y={y} w={w} h={h}".format(
+            vw=vp.get("width"), vh=vp.get("height"), x=box.get("x"),
+            y=box.get("y"), w=box.get("width"), h=box.get("height")))
+        overflow = capture.get("overflow") or {}
+        if overflow:
+            print("  overflow: horizontal={h} vertical={v} amount={a} "
+                  "clipped={c}".format(
+                      h=overflow.get("horizontal"),
+                      v=overflow.get("vertical"),
+                      a=overflow.get("amount"),
+                      c=overflow.get("clipped")))
+        print(f"  console errors: {len(capture.get('console_errors') or [])} "
+              f"network errors: {len(capture.get('network_errors') or [])}")
+        shot_path = (capture.get("screenshot") or {}).get("path") or ""
+        if shot_path:
+            print(f"  screenshot: {shot_path}")
+        print(f"  redacted: {bool(capture.get('redacted', True))}")
+        if saved:
+            print(f"  saved: {saved}")
+        return 0
+
+    if action == "replay":
+        before_raw = getattr(args, "before", None)
+        capture_file = getattr(args, "capture_json", None)
+        before = None
+        if before_raw:
+            before_path = _visual_cli_path(root, before_raw)
+            try:
+                before = json.loads(
+                    Path(before_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                msg = f"visual replay: cannot read --before: {exc}"
+                print(msg, file=sys.stderr)
+                if want_json:
+                    print(json.dumps({"ok": False, "error": msg}))
+                return 2
+        elif capture_file:
+            try:
+                if str(capture_file) == "-":
+                    text = sys.stdin.read() if sys.stdin is not None else ""
+                else:
+                    path = _visual_cli_path(root, capture_file)
+                    text = Path(path).read_text(encoding="utf-8")
+                before = json.loads(text)
+            except (OSError, ValueError, AttributeError) as exc:
+                msg = f"visual replay: cannot read capture JSON: {exc}"
+                print(msg, file=sys.stderr)
+                if want_json:
+                    print(json.dumps({"ok": False, "error": msg}))
+                return 2
+        if before is None:
+            msg = ("visual replay: capture JSON path (or --before FILE) is "
+                   "required")
+            print(msg, file=sys.stderr)
+            if want_json:
+                print(json.dumps({"ok": False, "error": msg}))
+            return 2
+        after = None
+        after_value = getattr(args, "after", None)
+        if after_value:
+            after_path = _visual_cli_path(root, after_value)
+            try:
+                after = json.loads(
+                    Path(after_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                msg = f"visual replay: cannot read --after: {exc}"
+                print(msg, file=sys.stderr)
+                if want_json:
+                    print(json.dumps({"ok": False, "error": msg}))
+                return 2
+        out_value = getattr(args, "out", None)
+        out_path = _visual_cli_path(root, out_value) if out_value else None
+        action_override = getattr(args, "actions", "") or None
+        result = vd.replay_visual_capture(
+            before, after, cfg=cfg, root=root, viewport=viewport,
+            selector=getattr(args, "selector", None),
+            actions=action_override,
+            wait=getattr(args, "wait", None),
+            out_png=out_path,
+            timeout=(getattr(args, "timeout", None)
+                     if getattr(args, "timeout", None) is not None else 20),
+            headless=headless)
+        if not result.get("ok"):
+            msg = str(result.get("error") or "visual replay failed")
+            print(f"visual replay: {msg}", file=sys.stderr)
+            if want_json:
+                print(json.dumps({"ok": False, "error": msg, "detail": msg,
+                                  "denied": bool(result.get("denied"))},
+                                 ensure_ascii=False))
+            return 2
+        payload = dict(result)
+        payload["ok"] = True
+        payload["action"] = "replay"
+        comp = payload.get("comparison") or {}
+        changed_areas = []
+        if (comp.get("geometry") or {}).get("changed"):
+            changed_areas.append("geometry")
+        if (comp.get("viewport") or {}).get("changed"):
+            changed_areas.append("viewport")
+        if comp.get("overflow_resolved"):
+            changed_areas.append("overflow")
+        for key in ("console_errors", "network_errors"):
+            if (comp.get(key) or {}).get("changed"):
+                changed_areas.append(key)
+        if (comp.get("screenshots") or {}).get("changed"):
+            changed_areas.append("screenshots")
+        payload["changed_areas"] = changed_areas
+        saved = ""
+        save_value = getattr(args, "save", None)
+        if save_value:
+            save_path = _visual_cli_path(root, save_value)
+            try:
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                save_path.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2,
+                               default=str) + "\n", encoding="utf-8")
+            except OSError as exc:
+                msg = f"visual replay: cannot save comparison: {exc}"
+                print(msg, file=sys.stderr)
+                if want_json:
+                    print(json.dumps({"ok": False, "error": msg}))
+                return 2
+            saved = str(save_path)
+            payload["saved"] = saved
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2,
+                             default=str))
+            return 0
+        print(f"visual replay: status={payload.get('status')} "
+              f"resolved={str(bool(payload.get('resolved'))).lower()} "
+              f"replayed={str(bool(payload.get('replayed'))).lower()}")
+        print("  changed areas: " + (", ".join(changed_areas)
+                                     if changed_areas else "none"))
+        issues = payload.get("issues") or {}
+        for label in ("before", "after"):
+            items = issues.get(label) or []
+            print(f"  issues {label}: "
+                  + (", ".join(str(item) for item in items) or "none"))
+        screenshots = payload.get("screenshots") or {}
+        print("  screenshots changed: "
+              + str(bool(screenshots.get("changed"))).lower())
+        if saved:
+            print(f"  saved: {saved}")
+        return 0
+
+    print(f"visual: unknown action {action!r}", file=sys.stderr)
+    return 2
+
+
 def _cmd_skills(args) -> int:
     """`pedacito skills`: list, show, add, draft, override or rm skills.
 
@@ -5144,6 +5402,6 @@ def _cmd_evidence(args) -> int:
     return 2
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_evidence', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_visual', '_cmd_skills', '_cmd_evidence', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

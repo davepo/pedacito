@@ -13,6 +13,7 @@ returns an install hint.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import shutil
@@ -25,6 +26,186 @@ import urllib.request
 from pathlib import Path
 
 from . import proc
+
+_DEFAULT_VIEWPORT = {"width": 1280, "height": 800}
+_VIEWPORT_RE = re.compile(r"^\s*(\d+)\s*[xX\u00d7]\s*(\d+)\s*$")
+
+
+def parse_viewport(value=None):
+    """Normalise a browser viewport to ``{"width": w, "height": h}``.
+
+    Accepts ``None`` (the 1280x800 default), ``"320x640"`` / ``"320X640"``,
+    a mapping with ``width``/``height`` (or ``w``/``h``), or a 2-item
+    sequence. Both dimensions must be whole numbers in 1..10000.
+    """
+    if value is None:
+        return dict(_DEFAULT_VIEWPORT)
+    width = height = None
+    if isinstance(value, str):
+        m = _VIEWPORT_RE.match(value)
+        if not m:
+            raise ValueError(
+                f"viewport must be WxH (for example 320x640), got {value!r}")
+        width, height = int(m.group(1)), int(m.group(2))
+    elif isinstance(value, dict):
+        width = value.get("width", value.get("w"))
+        height = value.get("height", value.get("h"))
+    elif isinstance(value, (list, tuple)) and len(value) == 2:
+        width, height = value
+    else:
+        raise ValueError(
+            f"viewport must be WxH or {{width, height}}, got {value!r}")
+    if isinstance(width, bool) or isinstance(height, bool):
+        raise ValueError("viewport dimensions must be integers, not booleans")
+    try:
+        if isinstance(width, float) and not width.is_integer():
+            raise ValueError
+        if isinstance(height, float) and not height.is_integer():
+            raise ValueError
+        width, height = int(width), int(height)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"viewport dimensions must be whole numbers, got "
+            f"{width!r} x {height!r}") from None
+    if not (1 <= width <= 10000 and 1 <= height <= 10000):
+        raise ValueError(
+            f"viewport dimensions must be between 1 and 10000, got "
+            f"{width}x{height}")
+    return {"width": width, "height": height}
+
+
+def _viewport_string(viewport) -> str:
+    vp = parse_viewport(viewport)
+    return f"{vp['width']}x{vp['height']}"
+
+
+def _call_accepts_kwarg(fn, name: str) -> bool:
+    """True when ``fn`` accepts keyword ``name`` (explicitly or via **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY):
+            return True
+    return False
+
+
+_VISUAL_STYLE_PROPS = (
+    "display", "position", "box-sizing",
+    "width", "height", "min-width", "max-width", "min-height", "max-height",
+    "overflow", "overflow-x", "overflow-y",
+    "flex", "flex-direction", "grid-template-columns",
+    "margin", "padding", "border",
+    "font-size", "line-height", "white-space", "visibility", "z-index",
+    "opacity", "color", "background-color", "text-overflow", "transform",
+)
+
+
+def _element_probe_script(selector: str | None = None) -> str:
+    """In-page JS that collects one element's layout/overflow capture data."""
+    sel = str(selector or "body")
+    props = json.dumps(list(_VISUAL_STYLE_PROPS))
+    return (
+        "(() => {"
+        f" const sel = {json.dumps(sel)};"
+        " let el = null; let qerr = '';"
+        " try { el = document.querySelector(sel); }"
+        " catch (e) { qerr = String(e); el = null; }"
+        " const doc = document.documentElement || {};"
+        " const body = document.body || null;"
+        " const vw = Math.round(window.innerWidth || doc.clientWidth || 0);"
+        " const vh = Math.round(window.innerHeight || doc.clientHeight || 0);"
+        " const dsw = Math.max(Number(doc.scrollWidth || 0),"
+        "   body ? Number(body.scrollWidth || 0) : 0, vw);"
+        " const dsh = Math.max(Number(doc.scrollHeight || 0),"
+        "   body ? Number(body.scrollHeight || 0) : 0, vh);"
+        " const viewport = {width: vw, height: vh, scroll_width: dsw,"
+        "   scroll_height: dsh, inner_width: vw, inner_height: vh,"
+        "   client_width: Math.round(Number(doc.clientWidth || vw)),"
+        "   client_height: Math.round(Number(doc.clientHeight || vh))};"
+        " if (!el) { return {found: false, selector: sel, error: qerr,"
+        "   viewport: viewport, viewport_geometry: viewport,"
+        "   overflow: {horizontal: false, vertical: false, amount: 0,"
+        "     clipped: false, metrics: {overflowing_elements: 0}}}; }"
+        f" const props = {props};"
+        " const cs = getComputedStyle(el);"
+        " const styles = {};"
+        " for (const p of props) { styles[p] = cs.getPropertyValue(p); }"
+        " const r = el.getBoundingClientRect();"
+        " const box = {x: r.x, y: r.y, width: r.width, height: r.height,"
+        "   top: r.top, right: r.right, bottom: r.bottom, left: r.left};"
+        " const esw = Number(el.scrollWidth || 0);"
+        " const ecw = Number(el.clientWidth || 0);"
+        " const esh = Number(el.scrollHeight || 0);"
+        " const ech = Number(el.clientHeight || 0);"
+        " const ovx = Math.max(0, esw - ecw);"
+        " const ovy = Math.max(0, esh - ech);"
+        " const rightOver = Math.max(0, r.right - vw);"
+        " const leftOver = Math.max(0, -r.left);"
+        " const bottomOver = Math.max(0, r.bottom - vh);"
+        " const topOver = Math.max(0, -r.top);"
+        " const docOverX = Math.max(0, dsw - vw);"
+        " const docOverY = Math.max(0, dsh - vh);"
+        " const elOverX = Math.max(rightOver, leftOver, ovx);"
+        " const elOverY = Math.max(bottomOver, topOver, ovy);"
+        " const ox = (cs.overflowX || cs.overflow || '').toLowerCase();"
+        " const oy = (cs.overflowY || cs.overflow || '').toLowerCase();"
+        " const clipX = (ox === 'hidden' || ox === 'clip') && ovx > 0;"
+        " const clipY = (oy === 'hidden' || oy === 'clip') && ovy > 0;"
+        " const horizontal = elOverX > 0.5 || docOverX > 0.5;"
+        " const vertical = elOverY > 0.5 || docOverY > 0.5;"
+        " let overflowing = 0;"
+        " try {"
+        "   const all = document.querySelectorAll('*');"
+        "   const cap = Math.min(all.length, 600);"
+        "   for (let i = 0; i < cap; i++) {"
+        "     const nr = all[i].getBoundingClientRect();"
+        "     if (nr.width > 0 && (nr.right > vw + 1 || nr.left < -1)) {"
+        "       overflowing += 1; if (overflowing >= 50) break;"
+        "     }"
+        "   }"
+        " } catch (e) {}"
+        " const metrics = {inner_width: vw, inner_height: vh,"
+        "   document_scroll_width: dsw, document_scroll_height: dsh,"
+        "   document_client_width: Math.round(Number(doc.clientWidth || vw)),"
+        "   document_client_height: Math.round(Number(doc.clientHeight || vh)),"
+        "   element_scroll_width: esw, element_client_width: ecw,"
+        "   element_scroll_height: esh, element_client_height: ech,"
+        "   element_right: r.right, element_bottom: r.bottom,"
+        "   element_left: r.left, element_top: r.top,"
+        "   element_overflow_x_px: Math.round(elOverX),"
+        "   element_overflow_y_px: Math.round(elOverY),"
+        "   document_overflow_x_px: Math.round(docOverX),"
+        "   document_overflow_y_px: Math.round(docOverY),"
+        "   content_overflow_x_px: Math.round(ovx),"
+        "   content_overflow_y_px: Math.round(ovy),"
+        "   overflowing_elements: overflowing,"
+        "   document_horizontal_overflow: docOverX > 0.5,"
+        "   document_vertical_overflow: docOverY > 0.5,"
+        "   element_horizontal_overflow: elOverX > 0.5,"
+        "   element_vertical_overflow: elOverY > 0.5,"
+        "   clipped_horizontal: clipX, clipped_vertical: clipY};"
+        " const amount = Math.round(Math.max(elOverX, elOverY, docOverX, docOverY));"
+        " const overflow = {horizontal: horizontal, vertical: vertical,"
+        "   amount: amount, clipped: clipX || clipY,"
+        "   clipped_horizontal: clipX, clipped_vertical: clipY,"
+        "   scroll_width: esw, client_width: ecw,"
+        "   scroll_height: esh, client_height: ech, metrics: metrics,"
+        "   overflow_horizontal_px: Math.round(elOverX),"
+        "   overflow_vertical_px: Math.round(elOverY),"
+        "   overflow_total_px: amount};"
+        " return {found: true, selector: sel,"
+        "   outer_html: String(el.outerHTML || '').slice(0, 4000),"
+        "   computed_styles: styles, bounding_box: box, viewport: viewport,"
+        "   viewport_geometry: viewport, overflow: overflow, metrics: metrics,"
+        "   overflowing_elements: overflowing};"
+        " })()"
+    )
 
 # A URL printed by a dev server, including the bind-all 0.0.0.0 spelling
 # (`normalise_url` makes it openable).
@@ -281,14 +462,23 @@ def _canvas_info(page) -> str:
 
 
 def run(url: str, *, actions: str = "", wait: float = 3.0, out=None,
-        timeout: int = 20, headless: bool = True) -> tuple[bool, dict | str]:
+        timeout: int = 20, headless: bool = True,
+        viewport: dict | str | None = None, selector: str | None = None,
+        extract_element: bool = False) -> tuple[bool, dict | str]:
     """Open `url`, perform `actions`, wait, and capture a screenshot.
 
     Returns (True, info) where info has url/title/text/console/
-    network_errors/canvas/method on success, or (False, error_text). The
-    caller formats the observation.
+    network_errors/canvas/method/viewport on success, or (False, error_text).
+    The caller formats the observation. ``viewport`` resizes the actual page
+    (default 1280x800 when omitted); ``selector``/``extract_element`` ask the
+    same page session to record one element's computed styles, bounding box
+    and overflow/clipping metrics under ``visual_capture``.
     """
     url = normalise_url(url)
+    try:
+        vp = parse_viewport(viewport)
+    except ValueError as e:
+        return False, f"invalid viewport: {e}"
     out = Path(out) if out is not None else None
     if out is not None:
         try:
@@ -298,7 +488,10 @@ def run(url: str, *, actions: str = "", wait: float = 3.0, out=None,
 
     if available():
         return _run_playwright(url, actions=actions, wait=wait, out=out,
-                               timeout=timeout, headless=headless)
+                               timeout=timeout, headless=headless,
+                               viewport=vp, selector=selector,
+                               extract_element=bool(extract_element
+                                                    or selector))
 
     exe = chrome_executable()
     if not exe:
@@ -309,7 +502,8 @@ def run(url: str, *, actions: str = "", wait: float = 3.0, out=None,
                        "Install Playwright for interactions:\n"
                        "  pip install \"pedacito[browser]\"\n"
                        "  python -m playwright install chromium")
-    return _run_chrome(exe, url, wait=wait, out=out, timeout=timeout)
+    return _run_chrome(exe, url, wait=wait, out=out, timeout=timeout,
+                       viewport=vp)
 
 
 def _raced_eval(expr: str, timeout_s: int) -> str:
@@ -405,7 +599,10 @@ def _eval_syntax_error(arg: str, msg: str) -> str:
 
 
 def _run_playwright(url: str, *, actions: str, wait: float, out,
-                    timeout: int, headless: bool) -> tuple[bool, dict | str]:
+                    timeout: int, headless: bool,
+                    viewport: dict | str | None = None,
+                    selector: str | None = None,
+                    extract_element: bool = False) -> tuple[bool, dict | str]:
     """Run the Playwright session in a bounded worker subprocess.
 
     `page.evaluate()` has no timeout, and a synchronous infinite loop in page
@@ -417,13 +614,21 @@ def _run_playwright(url: str, *, actions: str, wait: float, out,
     A test-injected fake `playwright` module (no `__file__`) runs in-process
     so the injected page stays observable.
     """
+    vp = parse_viewport(viewport)
     try:
         import playwright
     except Exception:
         return False, install_hint()
     if getattr(playwright, "__file__", None) is None:
-        return _playwright_inproc(url, actions=actions, wait=wait, out=out,
-                                  timeout=timeout, headless=headless)
+        kw = {"actions": actions, "wait": wait, "out": out, "timeout": timeout,
+              "headless": headless}
+        if _call_accepts_kwarg(_playwright_inproc, "viewport"):
+            kw["viewport"] = vp
+        if _call_accepts_kwarg(_playwright_inproc, "selector"):
+            kw["selector"] = selector
+        if _call_accepts_kwarg(_playwright_inproc, "extract_element"):
+            kw["extract_element"] = bool(extract_element or selector)
+        return _playwright_inproc(url, **kw)
 
     dwell = max(0.0, float(wait or 0))
     for kind, arg in parse_actions(actions):
@@ -434,7 +639,12 @@ def _run_playwright(url: str, *, actions: str, wait: float, out,
     cap = int(max(1, timeout) + dwell + 15)
     cmd = [sys.executable, "-m", "pedacito.browser", "--worker",
            "--url", url, "--actions", actions or "",
-           "--wait", str(wait or 0), "--timeout", str(max(1, int(timeout)))]
+           "--wait", str(wait or 0), "--timeout", str(max(1, int(timeout))),
+           "--viewport", _viewport_string(vp)]
+    if selector:
+        cmd += ["--selector", str(selector)]
+    if extract_element or selector:
+        cmd.append("--extract-element")
     if out is not None:
         cmd += ["--out", str(Path(out).resolve())]
     if not headless:
@@ -484,12 +694,24 @@ def _worker_main(argv: list[str]) -> int:
     ap.add_argument("--wait", type=float, default=3.0)
     ap.add_argument("--out", default="")
     ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--viewport", default="")
+    ap.add_argument("--selector", default="")
+    ap.add_argument("--extract-element", dest="extract_element",
+                    action="store_true")
     ap.add_argument("--headed", action="store_true")
     a = ap.parse_args(argv)
+    try:
+        vp = parse_viewport(a.viewport or None)
+    except ValueError as exc:
+        payload = {"ok": False, "error": f"invalid viewport: {exc}"}
+        print(_WORKER_MARK + json.dumps(payload))
+        return 0
     ok, info = _playwright_inproc(
         a.url, actions=a.actions, wait=a.wait,
         out=Path(a.out) if a.out else None,
-        timeout=a.timeout, headless=not a.headed)
+        timeout=a.timeout, headless=not a.headed, viewport=vp,
+        selector=a.selector or None,
+        extract_element=bool(a.extract_element or a.selector))
     payload = {"ok": True, "info": info} if ok else {"ok": False,
                                                      "error": info}
     print(_WORKER_MARK + json.dumps(payload))
@@ -497,13 +719,20 @@ def _worker_main(argv: list[str]) -> int:
 
 
 def _playwright_inproc(url: str, *, actions: str, wait: float, out,
-                       timeout: int, headless: bool) -> tuple[bool, dict | str]:
+                       timeout: int, headless: bool,
+                       viewport: dict | str | None = None,
+                       selector: str | None = None,
+                       extract_element: bool = False) -> tuple[bool, dict | str]:
     """The actual Playwright session, called by the worker child (and in
     process when a test injects a fake playwright module)."""
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
         return False, install_hint()
+    try:
+        vp = parse_viewport(viewport)
+    except ValueError as e:
+        return False, f"invalid viewport: {e}"
 
     console: list[str] = []
     net_errors: list[str] = []
@@ -514,7 +743,7 @@ def _playwright_inproc(url: str, *, actions: str, wait: float, out,
             browser = pw.chromium.launch(headless=headless)
             try:
                 page = browser.new_page(
-                    viewport={"width": 1280, "height": 800})
+                    viewport={"width": vp["width"], "height": vp["height"]})
                 page.set_default_timeout(max(1, timeout) * 1000)
 
                 def on_console(msg):
@@ -605,11 +834,29 @@ def _playwright_inproc(url: str, *, actions: str, wait: float, out,
                             f"{kind} {str(arg)[:60]}: {str(e)[:160]}")
 
                 page.wait_for_timeout(int(max(0.0, float(wait or 0)) * 1000))
+                visual: dict | None = None
+                if selector or extract_element:
+                    try:
+                        visual = page.evaluate(
+                            _element_probe_script(selector or "body"))
+                    except Exception as ee:
+                        visual = {
+                            "found": False,
+                            "selector": selector or "body",
+                            "error": str(ee)[:200],
+                            "viewport": dict(vp),
+                            "viewport_geometry": dict(vp),
+                        }
+                    if not isinstance(visual, dict):
+                        visual = {"found": False,
+                                  "selector": selector or "body",
+                                  "viewport": dict(vp)}
                 if out is not None:
                     page.screenshot(path=str(out), full_page=False)
                 info = {
                     "method": "Playwright/Chromium",
                     "url": page.url,
+                    "final_url": page.url,
                     "title": page.title(),
                     "text": _page_text(page),
                     "canvas": _canvas_info(page),
@@ -619,7 +866,35 @@ def _playwright_inproc(url: str, *, actions: str, wait: float, out,
                     "network_errors": list(dict.fromkeys(net_errors))[:10],
                     "actions": action_log,
                     "action_errors": action_errors,
+                    "viewport": dict(vp),
                 }
+                if visual is not None:
+                    info["visual_capture"] = visual
+                    if visual.get("found"):
+                        info["element"] = {
+                            "selector": visual.get("selector")
+                            or selector or "body",
+                            "outer_html": visual.get("outer_html", ""),
+                            "computed_styles":
+                                visual.get("computed_styles") or {},
+                            "bounding_box":
+                                visual.get("bounding_box") or {},
+                            "found": True,
+                        }
+                    else:
+                        info["element"] = {
+                            "selector": visual.get("selector")
+                            or selector or "body",
+                            "outer_html": "",
+                            "computed_styles": {},
+                            "bounding_box": {},
+                            "found": False,
+                        }
+                    info["viewport_geometry"] = (
+                        visual.get("viewport_geometry")
+                        or visual.get("viewport") or dict(vp))
+                    info["overflow"] = visual.get("overflow") or {}
+                    info["metrics"] = visual.get("metrics") or {}
                 return True, info
             finally:
                 browser.close()
@@ -634,19 +909,25 @@ def _playwright_inproc(url: str, *, actions: str, wait: float, out,
 
 
 def _run_chrome(exe: str, url: str, *, wait: float, out,
-                timeout: int) -> tuple[bool, dict | str]:
+                timeout: int,
+                viewport: dict | str | None = None) -> tuple[bool, dict | str]:
     if out is None:
         return False, "the Chrome fallback needs an output screenshot path"
     u = str(url or "").strip()
     if not (u.startswith("http://") or u.startswith("https://")):
         return False, f"the Chrome fallback needs an http(s) URL, got {url!r}"
+    try:
+        vp = parse_viewport(viewport)
+    except ValueError as e:
+        return False, f"invalid viewport: {e}"
     budget = max(1000, int(float(wait or 0) * 1000) + 3000)
     detail = ""
     # Chrome 109+ prefers --headless=new; older builds only know --headless.
     for mode in ("--headless=new", "--headless"):
         cmd = [
             exe, mode, "--disable-gpu", "--hide-scrollbars",
-            "--window-size=1280,800", f"--virtual-time-budget={budget}",
+            f"--window-size={vp['width']},{vp['height']}",
+            f"--virtual-time-budget={budget}",
             f"--screenshot={out}", "--", url,
         ]
         try:
@@ -661,6 +942,7 @@ def _run_chrome(exe: str, url: str, *, wait: float, out,
             return True, {
                 "method": f"{Path(exe).name} {mode} (navigation only)",
                 "url": url,
+                "final_url": url,
                 "title": "",
                 "text": "",
                 "canvas": "",
@@ -668,6 +950,18 @@ def _run_chrome(exe: str, url: str, *, wait: float, out,
                 "network_errors": [],
                 "actions": [],
                 "action_errors": [],
+                "viewport": dict(vp),
+                "visual_capture": {
+                    "found": False,
+                    "selector": "",
+                    "outer_html": "",
+                    "computed_styles": {},
+                    "bounding_box": {},
+                    "viewport": dict(vp),
+                },
+                "element": {},
+                "viewport_geometry": dict(vp),
+                "overflow": {},
             }
         detail = (out_text or "").strip()
     return False, ("Chrome did not produce a screenshot: "

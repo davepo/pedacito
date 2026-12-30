@@ -802,10 +802,19 @@ def _child_context(
             if derived is not None:
                 if effort:
                     try:
-                        derived.thinking_level = effort
-                        derived.disable_thinking = (effort == "off")
+                        from .config.profile_alias import (
+                            apply_profile_effort_alias,
+                        )
+                        apply_profile_effort_alias(
+                            derived, effort,
+                            source=f"subagent profile alias '{profile}'")
                     except Exception:
-                        pass
+                        try:
+                            derived.thinking_level = effort
+                            derived.reasoning_effort = effort
+                            derived.disable_thinking = (effort == "off")
+                        except Exception:
+                            pass
                 from .llm import LLMClient
                 verifier_client = LLMClient(derived)
             else:
@@ -1046,10 +1055,21 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
                 child_cfg = derived
                 if resolved_effort:
                     try:
-                        child_cfg.thinking_level = resolved_effort
-                        child_cfg.disable_thinking = (resolved_effort == "off")
+                        from .config.profile_alias import (
+                            apply_profile_effort_alias,
+                        )
+                        apply_profile_effort_alias(
+                            child_cfg, resolved_effort,
+                            source=(f"subagent profile alias "
+                                    f"'{requested_profile}'"))
                     except Exception:
-                        pass
+                        try:
+                            child_cfg.thinking_level = resolved_effort
+                            child_cfg.reasoning_effort = resolved_effort
+                            child_cfg.disable_thinking = (
+                                resolved_effort == "off")
+                        except Exception:
+                            pass
                 if policy_res is not None and policy_res.selected_profile:
                     profile = policy_res.selected_profile
         elif policy_res is not None and policy_res.configured:
@@ -2710,6 +2730,26 @@ class SubagentScheduler:
         claimed_ok = bool(getattr(outcome, "ok", False))
         if isinstance(worker_report, dict):
             claimed_ok = bool(worker_report.get("ok", claimed_ok))
+        cost_usd = float(getattr(outcome, "cost_usd", 0.0) or 0.0)
+        if cost_usd <= 0.0:
+            # Settled cost may only be visible on the shared billing ledger
+            # (e.g. a runner that does not echo usage on its outcome). Use the
+            # same canonical child id as subagent_step / ledger.by_child.
+            try:
+                from . import billing as _billing
+                ledger = _billing.current_ledger(
+                    getattr(self.parent_ctx, "cfg", None))
+                if ledger is not None:
+                    ident = session_ctx.usage_lineage_identity(
+                        getattr(self.parent_ctx, "cfg", None))
+                    led = ledger.usage_for_child(
+                        str(outcome.child_id or spec.child_id or ""),
+                        root_task_id=str(ident.get("root_task_id") or ""),
+                    )
+                    if led.get("matched"):
+                        cost_usd = float(led.get("cost_usd") or 0.0)
+            except Exception:
+                pass
         _emit_event(self.parent_ctx, "subagent_finished",
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
@@ -2719,7 +2759,7 @@ class SubagentScheduler:
                     is_hosted=bool(target.get("is_hosted")),
                     ok=bool(outcome.ok), status=outcome.status,
                     files_touched=list(outcome.files_touched),
-                    cost_usd=outcome.cost_usd,
+                    cost_usd=cost_usd,
                     worktree_branch=outcome.worktree_branch,
                     cross_family=outcome.cross_family,
                     independent_verification=bool(

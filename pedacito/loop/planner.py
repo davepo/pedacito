@@ -879,8 +879,13 @@ _DELEGATION_WORD_RE = re.compile(
 # profiles is required, and the caller must already have allow_subagents on.
 _EXPLICIT_DELEGATION_RE = re.compile(
     r"\b(?:delegate|delegated|delegation|delegar|delegue|subagent|sub-agent|"
-    r"subagente|multi-model|multi\s+model|separate\s+(?:worker|model|profile)|"
-    r"orchestrat\w*|orquest\w*)\b",
+    r"subagente|multi-model|multi\s+model|multi-profile|separate\s+"
+    r"(?:worker|model|profile)|multiple\s+(?:models?|workers?|profiles?)|"
+    r"orchestrat\w*|orquest\w*|"
+    r"turn[- ]?1\s+(?:multi-model\s+)?delegation|"
+    r"spawn\s+(?:the\s+)?(?:assigned\s+)?workers?|"
+    r"parallel\s+(?:workers?|models?|subagents?|sub-agents?)|"
+    r"delegation\s+instructions?)\b",
     re.IGNORECASE,
 )
 _PROFILE_TOKEN_STOP = frozenset({
@@ -890,8 +895,9 @@ _PROFILE_TOKEN_STOP = frozenset({
 })
 
 
-def _mentioned_profile_names(text: str, cfg) -> list[str]:
-    """Configured profile names explicitly named (or prefix-named) in text."""
+def _mentioned_profile_refs(text: str, cfg) -> list[str]:
+    """Explicit profile references (base names, aliases, model IDs, effort
+    aliases like ``glm-5_3-flash-high``) named in text, in prompt order."""
     profiles = getattr(cfg, "profiles", None)
     if not isinstance(profiles, dict) or not profiles:
         return []
@@ -900,12 +906,12 @@ def _mentioned_profile_names(text: str, cfg) -> list[str]:
         t for t in re.findall(r"[a-z][a-z0-9]{2,}", low)
         if t not in _PROFILE_TOKEN_STOP
     }
-    out: list[str] = []
+    hits: list[tuple[int, str]] = []
     for name, body in profiles.items():
         pname = str(name or "").strip()
         if not pname:
             continue
-        variants = [pname]
+        variants: list[str] = [pname]
         if isinstance(body, dict):
             variants.extend(str(body.get(k) or "") for k in
                             ("model", "display_name"))
@@ -914,24 +920,40 @@ def _mentioned_profile_names(text: str, cfg) -> list[str]:
                 variants.extend(str(a) for a in aliases)
             elif isinstance(aliases, str):
                 variants.append(aliases)
-        hit = False
+        # Effort aliases resolve to the same configured base profile.
+        variants.extend(f"{pname}-{lvl}" for lvl in ("high", "medium", "low"))
+        matched_ref = ""
+        matched_pos = -1
         for variant in variants:
             v = variant.strip().lower()
             if len(v) < 3:
                 continue
-            if re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w.-])", low):
-                hit = True
-                break
-        if not hit and prompt_tokens:
+            m = re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w.-])", low)
+            if m and (matched_pos < 0 or m.start() < matched_pos):
+                matched_pos = m.start()
+                matched_ref = variant.strip()
+        if not matched_ref and prompt_tokens:
             name_tokens = [
                 t for t in re.split(r"[^a-z0-9]+", pname.lower())
                 if len(t) >= 3 and t not in _PROFILE_TOKEN_STOP
             ]
             if any(pt.startswith(tok) or tok.startswith(pt)
                    for pt in prompt_tokens for tok in name_tokens):
-                hit = True
-        if hit:
-            out.append(pname)
+                m = re.search(rf"(?<![\w.-]){re.escape(pname)}(?![\w.-])", low)
+                if m:
+                    matched_pos = m.start()
+                    matched_ref = pname
+        if matched_ref:
+            hits.append((matched_pos if matched_pos >= 0 else 10**9,
+                         matched_ref))
+    hits.sort(key=lambda item: item[0])
+    out: list[str] = []
+    seen: set[str] = set()
+    for _pos, ref in hits:
+        key = ref.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(ref)
     return out
 
 
@@ -960,8 +982,16 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
     if not isinstance(profiles, dict) or not profiles:
         return None
     text = str(spec_text)
-    if not _EXPLICIT_DELEGATION_RE.search(text):
-        return None
+    mentioned_probe = _mentioned_profile_refs(text, cfg)
+    explicit_delegation = bool(_EXPLICIT_DELEGATION_RE.search(text))
+    if not explicit_delegation:
+        # Also honor an explicit multi-model / Turn-1 / parallel slice prompt
+        # that names two or more configured profiles/workers without using
+        # the literal word "delegate".
+        if len(mentioned_probe) < 2 or not re.search(
+                r"(?i)\b(?:parallel|workers?|models?|turn[- ]?1|spawn|"
+                r"slices?|multi[- ]profile|profiles?)\b", text):
+            return None
     try:
         from .. import delegation_plan as dp
     except Exception:
@@ -988,7 +1018,7 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
 
     plan = _build(worker_requests) if worker_requests else None
     if plan is None:
-        mentioned = _mentioned_profile_names(text, cfg)
+        mentioned = mentioned_probe or _mentioned_profile_refs(text, cfg)
         if not mentioned:
             return None
         read_only = bool(re.search(
@@ -998,9 +1028,9 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
             text, re.I)
         role = "explore" if read_only else "general"
         plan = _build([
-            {"profile": name, "role": role,
-             "brief": f"Delegated {role} stage for {name}"}
-            for name in mentioned
+            {"profile": ref, "role": role,
+             "brief": f"Delegated {role} stage for {ref}"}
+            for ref in mentioned
         ])
     if plan is None:
         return None
@@ -1028,8 +1058,11 @@ def _delegation_plan_note(plan) -> str:
         "MULTI-PROFILE DELEGATION MODE -- the goal explicitly requested "
         "multi-model subagent delegation and an approved worker roster is "
         "attached to this run:\n" + "\n".join(rows) + "\n"
-        "The harness will execute those approved workers automatically "
-        "through task(role=..., profile=...) with the configured profiles. "
+        "On Turn 1 the harness/coordinator must dispatch these workers in "
+        "parallel via task(role=..., profile=..., model=...); use role "
+        "`general` for write-capable implementation workers and "
+        "`explore`/`verifier` for read-only research/review, with explicit "
+        "profile/model arguments and disjoint file scopes. "
         "Return ONE concise coordination task title (do not decompose the "
         "goal into a single-model serial checklist); preserve every worker "
         "role, profile name and target file scope in that title."

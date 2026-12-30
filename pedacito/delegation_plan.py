@@ -958,6 +958,7 @@ def resolve_profile_ref(
     orig_lower = raw_ref.lower()
     profile_keys_lower = {k.lower() for k in profiles}
     inline_effort = ""
+    alias_effort_used = False
     variant_stripped = ""
     if raw_ref.strip().lower() not in profile_keys_lower:
         if "#" in raw_ref:
@@ -984,6 +985,14 @@ def resolve_profile_ref(
                 raw_ref = head
                 if not inline_effort:
                     inline_effort = maybe_lvl
+        if raw_ref.lower() not in profile_keys_lower:
+            from .config.profile_alias import split_profile_effort_alias
+            base_ref, alias_lvl = split_profile_effort_alias(raw_ref, profiles)
+            if alias_lvl and base_ref in profiles:
+                raw_ref = base_ref
+                alias_effort_used = True
+                if not inline_effort:
+                    inline_effort = alias_lvl
     eff = thinking_effort or inline_effort
     eff = _EFFORT_ALIASES.get(eff.strip().lower(), eff.strip().lower()) if eff else ""
 
@@ -1215,7 +1224,7 @@ def resolve_profile_ref(
     thinking_ok, thinking_err = _check_thinking_effort(
         cfg, body, model_id, base_url, provider, eff,
     )
-    if not thinking_ok:
+    if not thinking_ok and not (alias_effort_used and not thinking_effort):
         issues.append(ValidationIssue(
             code="unsupported_thinking_effort",
             subject=chosen,

@@ -1482,3 +1482,50 @@ body[data-mobile-ui="1"] .conn-banner { display: none !important; }
 .preconfirm-value { min-width: 0; overflow-wrap: anywhere; }
 .preconfirm-row .perm-diff { width: 100%; max-width: 100%;
   overflow-x: auto; font-size: 11.5px; margin: 2px 0 0; }
+
+/* WP-9903 on-demand Visual Debugging modal (opened only from the Command
+   Palette / Tools menu -- never rendered on the default screen). */
+.vd-wrap { min-width: 0; }
+.vd { display: flex; flex-direction: column; gap: 12px; }
+.vd-form { display: flex; flex-direction: column; gap: 8px; }
+.vd-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.vd-field > span { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.vd-field input, .vd-field select { min-height: 30px; padding: 4px 8px;
+  border-radius: 7px; border: 1px solid var(--border);
+  background: var(--panel2); color: var(--text); min-width: 0; }
+.vd-error { border: 1px solid var(--danger); color: var(--danger);
+  border-radius: 7px; padding: 6px 9px; font-size: 12.5px;
+  overflow-wrap: anywhere; }
+.vd-section { display: flex; flex-direction: column; gap: 8px;
+  border-top: 1px solid var(--border); padding-top: 10px; }
+.vd-section h4 { margin: 0; font-size: 13px; }
+.vd-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.vd-kv { display: grid; grid-template-columns: minmax(90px, max-content) 1fr;
+  gap: 4px 10px; align-items: baseline; }
+.vd-kv > span { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.vd-kv code { overflow-wrap: anywhere; font-size: 11.5px; }
+.vd-shot-wrap, .vd-styles, .vd-outer { display: flex; flex-direction: column; gap: 4px; }
+.vd-shot { max-width: 100%; max-height: 300px; border: 1px solid var(--border);
+  border-radius: 8px; object-fit: contain; background: var(--panel2); }
+.vd-table { border-collapse: collapse; font-size: 11.5px; width: 100%; }
+.vd-table td { border-bottom: 1px solid var(--border); padding: 3px 8px;
+  overflow-wrap: anywhere; vertical-align: top; }
+.vd-pre { margin: 0; max-height: 260px; overflow: auto; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel2); font-size: 11.5px;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.vd-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+  min-width: 0; }
+@media (max-width: 760px) { .vd-cols { grid-template-columns: 1fr; } }
+.vd-list { margin: 4px 0 0; padding-left: 18px; }
+.vd-err-item { overflow-wrap: anywhere; }
+.vd-notice { border: 1px solid var(--border); border-radius: 7px;
+  padding: 6px 9px; overflow-wrap: anywhere; }
+.vd-ok { border-color: var(--success); color: var(--success); }
+.vd-consent { display: flex; gap: 8px; align-items: flex-start;
+  font-size: 12.5px; cursor: pointer; }
+.vd-consent input { margin-top: 2px; flex: none; }
+.vd-badge { align-self: flex-start; border: 1px solid var(--border);
+  border-radius: 999px; padding: 2px 10px; font-size: 11.5px; font-weight: 700; }
+.vd-badge.ok { border-color: var(--success); color: var(--success); }
+.vd-badge.warn { border-color: var(--warning); color: var(--warning); }

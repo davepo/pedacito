@@ -301,6 +301,132 @@ def _run_gate(cfg, command: str, root, *, decision=None) -> str:
     return ""
 
 
+_SAFE_COMMAND_ENV_KEYS = frozenset({
+    "PYTHONIOENCODING", "PYTHONUNBUFFERED", "PYTHONUTF8",
+    "PYTHONDONTWRITEBYTECODE", "PYTHONNOUSERSITE",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM",
+    "GIT_TERMINAL_PROMPT", "GIT_PAGER", "PAGER",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "GIT_DEFAULT_BRANCH",
+    "LC_ALL", "LANG", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE",
+    "LC_MONETARY", "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+    "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+    "TZ", "NO_COLOR", "FORCE_COLOR", "TERM", "COLORTERM",
+    "COLUMNS", "LINES",
+})
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_UNSAFE_ENV_KEY_RE = re.compile(
+    r"(?i)(?:secret|token|key|pass|credential|preload|library_path|"
+    r"pythonpath|pythonstartup|bash_env|dyld|node_options)")
+_LEADING_ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+
+
+def _strip_safe_env_prefix(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """Split leading allow-listed ``KEY=VALUE`` env assignments from argv.
+
+    Only a strict allowlist of safe non-secret keys is recognised.  An unsafe
+    or unknown prefix is left in place so PolicyEngine/allowlist validation
+    still sees the real command instead of silently stripping a barrier.
+    """
+    out = [str(a) for a in (argv or ())]
+    env: dict[str, str] = {}
+    while out:
+        m = _LEADING_ENV_ASSIGN_RE.match(out[0])
+        if not m:
+            break
+        key = m.group(1).upper()
+        if (key not in _SAFE_COMMAND_ENV_KEYS
+                or not _SAFE_ENV_KEY_RE.match(key)
+                or _UNSAFE_ENV_KEY_RE.search(key)):
+            break
+        env[key] = m.group(2)
+        out.pop(0)
+    return out, env
+
+
+def _sandbox_git_env_defaults(env: dict[str, str],
+                              explicit: dict[str, str] | None = None) -> dict:
+    """Ensure git works inside the Linux sandbox without its hidden config.
+
+    Explicit per-command env prefixes win; otherwise prefer an ambient user
+    value when present, and fall back to ``GIT_CONFIG_NOSYSTEM=1`` +
+    ``GIT_CONFIG_GLOBAL=/dev/null`` so Landlock/bwrap cannot turn a hidden
+    ``~/.gitconfig`` into git exit 128.
+    """
+    out = dict(env or {})
+    explicit = explicit or {}
+    for key, default in (("GIT_CONFIG_NOSYSTEM", "1"),
+                         ("GIT_CONFIG_GLOBAL", "/dev/null")):
+        if key in explicit:
+            continue
+        if key in out and str(out.get(key) or "").strip():
+            continue
+        ambient = os.environ.get(key, "")
+        out[key] = str(ambient) if str(ambient).strip() else default
+    return out
+
+
+_BOUNDED_VERIFY_EXES = frozenset({
+    "pytest", "py.test", "ruff", "unittest",
+    "quality_gate.py", "ci_preflight.py", "run_local_full_pytest.sh",
+})
+_BOUNDED_PY_MODULES = frozenset({
+    "pytest", "ruff", "unittest", "quality_gate", "ci_preflight",
+})
+
+
+def _is_bounded_verification_command(cmd: str, argv: list[str]) -> bool:
+    """True for bounded test/lint/verification runners that must not be killed
+    after ``shell_idle_seconds`` of silent collection/xdist work."""
+    args = [str(a) for a in (argv or ()) if str(a)]
+    if not args:
+        return False
+    head = Path(args[0]).name.lower()
+    if head.endswith(".exe"):
+        head = head[:-4]
+    # `scripts/run_local_full_pytest.sh` (or any path ending with it).
+    for tok in args[:2]:
+        norm = str(tok).replace("\\", "/").lower()
+        if norm.endswith("scripts/run_local_full_pytest.sh") \
+                or norm.endswith("/run_local_full_pytest.sh") \
+                or norm == "run_local_full_pytest.sh":
+            return True
+    # Direct bounded runner executables (pytest, ruff, unittest, scripts).
+    if head in _BOUNDED_VERIFY_EXES or head.endswith(".exe"):
+        base = head[:-4] if head.endswith(".exe") else head
+        if base in _BOUNDED_VERIFY_EXES:
+            return True
+    if head in ("quality_gate.py", "ci_preflight.py"):
+        return True
+    # Python: `python -m pytest|ruff|unittest|...` or `python path/quality_gate.py`.
+    is_python = bool(re.fullmatch(
+        r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", head))
+    if is_python:
+        for i in range(1, len(args)):
+            tok = str(args[i])
+            if tok == "-m" and i + 1 < len(args):
+                mod = str(args[i + 1]).strip().lower()
+                return mod in _BOUNDED_PY_MODULES or mod.endswith(
+                    (".quality_gate", ".ci_preflight"))
+            if tok.startswith("-"):
+                continue
+            base = Path(tok).name.lower()
+            if base in ("quality_gate.py", "ci_preflight.py",
+                        "run_local_full_pytest.sh"):
+                return True
+            if base in ("pytest", "ruff", "unittest"):
+                return True
+            return False
+    # `node --check ...` (syntax check is bounded).
+    if head in ("node", "nodejs"):
+        return any(str(a) == "--check" for a in args[1:])
+    # `bash scripts/run_local_full_pytest.sh` handled above; pytest/ruff via
+    # command text fallback for wrappers such as `env`? Keep safe: match
+    # basename anywhere at argv[0] only, plus explicit script path check.
+    return False
+
+
 def _approve_command(cfg, command, root, *, install_refusal="",
                      broker_prompt=True, require_allow_shell=True) -> tuple[list[str], str]:
     """The single canonical execution-approval gate (WP-8101).
@@ -340,7 +466,15 @@ def _approve_command(cfg, command, root, *, install_refusal="",
         return [], f"ERROR: could not parse command ({e})."
     if not argv:
         return [], "ERROR: run needs a `command`."
-    policy_err = _pkg_call("_policy_denied", cfg, "run", cmd, root=root)
+    # WP-9903: leading safe KEY=VALUE assignments are environment, not the
+    # executable. Strip only allow-listed prefixes BEFORE policy/allowlist/
+    # argv validation so PolicyEngine evaluates the real command argv.
+    argv, safe_env = _strip_safe_env_prefix(argv)
+    if not argv:
+        return [], "ERROR: run needs a `command`."
+    effective_cmd = proc.join_command(argv) if safe_env else cmd
+    policy_err = _pkg_call("_policy_denied", cfg, "run", effective_cmd,
+                           root=root)
     if policy_err:
         return [], policy_err
     denied = _allowlist_error(cfg, argv)
@@ -358,8 +492,9 @@ def _approve_command(cfg, command, root, *, install_refusal="",
         if denied and not overridable:
             return [], denied
         if broker and not proj_ok and (not allow or overridable or install):
-            summary = (f"Install packages: `{cmd[:120]}`" if install
-                       else f"Run command: `{cmd[:120]}`")
+            shown_cmd = effective_cmd
+            summary = (f"Install packages: `{shown_cmd[:120]}`" if install
+                       else f"Run command: `{shown_cmd[:120]}`")
             why = []
             if install:
                 why.append("installs third-party code from a package index")
@@ -370,14 +505,15 @@ def _approve_command(cfg, command, root, *, install_refusal="",
             allowed, msg = security.request_permission(
                 category=(security.CAT_PACKAGE_INSTALL if install
                           else security.CAT_SHELL),
-                action_summary=summary, detail=cmd, risk_level="high",
-                reason="; ".join(why), key=cmd, project_root=str(root))
+                action_summary=summary, detail=shown_cmd, risk_level="high",
+                reason="; ".join(why), key=effective_cmd,
+                project_root=str(root))
             if not allowed:
                 return [], msg
             denied = ""
     if denied:
         return [], denied
-    gate_err = _pkg_call("_run_gate", cfg, cmd, root)
+    gate_err = _pkg_call("_run_gate", cfg, effective_cmd, root)
     if gate_err:
         return [], gate_err
     return argv, ""
@@ -592,7 +728,16 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
 
     timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
     idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
+    if _is_bounded_verification_command(cmd, argv):
+        # Bounded test/lint/prepush runners may be silent during collection
+        # or xdist startup; keep the hard shell_timeout but never idle-kill.
+        idle = 0
     cap = max(200, _as_int(getattr(cfg, "max_shell_output_chars", 8000), 8000))
+    try:
+        _raw_argv_for_env = _split_command(cmd)
+        _env_stripped, cmd_env = _strip_safe_env_prefix(_raw_argv_for_env)
+    except Exception:
+        cmd_env = {}
 
     # WP-8502b: dynamic sandbox scope for THIS command only. A local admin CLI
     # or loopback port grant is approved through the broker (never silently
@@ -608,6 +753,10 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     plugin_retry_note = ""
     if _strict_ctx:
         resolved, env = _strict_resolved_execution_env(index.root)
+        if cmd_env:
+            env = {**env, **cmd_env}
+        if sys.platform.startswith("linux"):
+            env = _sandbox_git_env_defaults(env, cmd_env)
         res = _confinement.run_confined(
             argv, root=index.root, timeout=timeout, cwd=index.root,
             env=env, cfg=cfg, max_output=cap,
@@ -630,6 +779,10 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         except sandbox.SandboxRefused as e:
             return f"ERROR: {e}"
         resolved, env = _resolved_execution_env(cfg, index.root)
+        if cmd_env:
+            env = {**env, **cmd_env}
+        if box and sys.platform.startswith("linux"):
+            env = _sandbox_git_env_defaults(env, cmd_env)
         rc, out, stopped, _elapsed = proc.run(
             run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
             max_output=cap, env=env,
@@ -2972,8 +3125,19 @@ def _prepare_child_plan_item(
             if derived is None:
                 return None, f"ERROR: could not derive config for profile '{prof_res.profile_name}'."
             if prof_res.thinking_effort:
-                derived.thinking_level = prof_res.thinking_effort
-                derived.disable_thinking = (prof_res.thinking_effort == "off")
+                try:
+                    from ..config.profile_alias import (
+                        apply_profile_effort_alias,
+                    )
+                    apply_profile_effort_alias(
+                        derived, prof_res.thinking_effort,
+                        source=(f"subagent profile alias "
+                                f"'{eff_profile}'"))
+                except Exception:
+                    derived.thinking_level = prof_res.thinking_effort
+                    derived.reasoning_effort = prof_res.thinking_effort
+                    derived.disable_thinking = (
+                        prof_res.thinking_effort == "off")
             # Rank 1->4 contract: do NOT construct or probe/warmup child models
             # before SubagentScheduler suspends and unloads the parent model.
             item_client = None
@@ -3157,6 +3321,7 @@ def _run_prepared_child(
     parent_session_id: str = "",
     worktree_branch: str = "",
     emit_lifecycle: bool = True,
+    child_event_id: str = "",
 ) -> dict:
     """Execute one pre-validated child item using interleaved or two_phase."""
     import uuid as _uuid
@@ -3174,6 +3339,10 @@ def _run_prepared_child(
     history_text = prepared["history_text"]
     independent = bool(prepared["independent_verification"])
     sid = child_session_id or prepared["session_id"] or f"ses_{_uuid.uuid4().hex[:12]}"
+    # Canonical lifecycle/billing child key: the scheduler's stable spec id
+    # when present, otherwise the child session id. subagent_step,
+    # subagent_finished and BillingLedger.by_child all use this same key.
+    event_cid = str(child_event_id or "").strip() or sid
 
     if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
         return {
@@ -3258,8 +3427,8 @@ def _run_prepared_child(
     )
     try:
         child_cfg._action_role = str(role or "subagent")
-        child_cfg._action_child_id = str(sid)
-        child_cfg._child_task_id = str(sid)
+        child_cfg._action_child_id = str(event_cid)
+        child_cfg._child_task_id = str(event_cid)
         child_cfg._action_source = "subagent"
         child_cfg._action_source_override = ""
         child_cfg._subagent_role = str(role or "subagent")
@@ -3267,7 +3436,7 @@ def _run_prepared_child(
             from .. import session_ctx as _session_ctx
             _session_ctx.apply_usage_lineage(
                 child_cfg,
-                child_id=str(sid),
+                child_id=str(event_cid),
                 role=str(role or "subagent"),
                 actor=str(role or "subagent"),
                 site="subagent",
@@ -3282,7 +3451,7 @@ def _run_prepared_child(
         pass
     use_interleaved = _child_uses_interleaved(child_cfg, item_client)
     t0 = time.monotonic()
-    event_run_id = _child_event_run_id(parent_cfg, run_id, sid)
+    event_run_id = _child_event_run_id(parent_cfg, run_id, event_cid)
     usage_before = _usage_snapshot(item_client)
 
     if emit_lifecycle:
@@ -3292,7 +3461,7 @@ def _run_prepared_child(
             parent_agent=parent_agent,
             run_id=event_run_id,
             parent_session_id=parent_session_id,
-            child_id=sid,
+            child_id=event_cid,
             role=role,
             brief=brief[:200],
             profile=prof_res.profile_name,
@@ -3323,7 +3492,7 @@ def _run_prepared_child(
             parent_agent=parent_agent,
             run_id=event_run_id,
             parent_session_id=parent_session_id,
-            child_id=sid,
+            child_id=event_cid,
             step_index=step_counter[0],
             action=str(action_name or "step")[:60],
             summary=str(summary_text or "")[:200],
@@ -3454,7 +3623,7 @@ def _run_prepared_child(
     try:
         from .. import billing as _billing
         _attribution = _billing.use_child_attribution(
-            child_id=sid, role=str(role or "subagent"))
+            child_id=event_cid, role=str(role or "subagent"))
         try:
             proxy_ledger = _billing.current_ledger(parent_cfg)
             if proxy_ledger is None and item_client is not None:
@@ -3515,7 +3684,8 @@ def _run_prepared_child(
     if proxy_ledger is not None:
         try:
             led_usage = proxy_ledger.usage_for_child(
-                sid, root_task_id=str(getattr(proxy_ledger, "root_task_id", "") or ""))
+                event_cid,
+                root_task_id=str(getattr(proxy_ledger, "root_task_id", "") or ""))
             if led_usage.get("matched") and (
                 int(led_usage.get("tokens_in") or 0)
                 or int(led_usage.get("tokens_out") or 0)
@@ -3556,7 +3726,7 @@ def _run_prepared_child(
             parent_agent=parent_agent,
             run_id=event_run_id,
             parent_session_id=parent_session_id,
-            child_id=sid,
+            child_id=event_cid,
             role=role,
             profile=prof_res.profile_name,
             model=prof_res.model_id,
@@ -3579,6 +3749,7 @@ def _run_prepared_child(
         "ok": ok,
         "role": role,
         "session_id": sid,
+        "child_id": event_cid,
         "profile": prof_res.profile_name,
         "model": prof_res.model_id,
         "digest": digest,
@@ -3589,6 +3760,9 @@ def _run_prepared_child(
         "worktree_branch": worktree_branch,
         "independent_verification": independent,
         "cross_family": independent,
+        "tokens_in": int(child_usage.get("tokens_in") or 0),
+        "tokens_out": int(child_usage.get("tokens_out") or 0),
+        "cost_usd": float(child_usage.get("cost_usd") or 0.0),
     }
 
 
@@ -3779,6 +3953,7 @@ def make_subagent_runner(
                 run_id=run_id or str(getattr(parent_cfg, "_run_id", "") or ""),
                 parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
                 emit_lifecycle=False,
+                child_event_id=str(getattr(spec, "child_id", "") or ""),
             )
             if outcomes_meta is not None:
                 with queue_lock:
@@ -3793,6 +3968,10 @@ def make_subagent_runner(
                 verifier_family=res["profile"] if res["role"] == "verifier" else "",
                 cross_family=res["cross_family"],
                 error=res["error"],
+                child_id=str(getattr(spec, "child_id", "") or ""),
+                cost_usd=float(res.get("cost_usd") or 0.0),
+                tokens_used=int(res.get("tokens_in") or 0)
+                + int(res.get("tokens_out") or 0),
             )
         finally:
             if _fan_state is not None:

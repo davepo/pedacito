@@ -1275,6 +1275,17 @@ Each item below is a short tour of a v0.8.0 feature. The full reference is in [d
 
 Open the **Trace** panel in `pdc gui`. Pick the last run, filter by kind (LLM, Tools, Gates, Compaction, Errors) and select a span. You see the timing, the token counts and the redacted payload. Nothing leaves your machine.
 
+### Visual debugging (on demand)
+
+Inspect an element and verify a responsive fix without leaving the terminal:
+
+```bash
+pedacito visual capture http://127.0.0.1:8000/ --selector "#hero" --viewport 320x640 --out before.png --save cap.json
+pedacito visual replay cap.json --out after.png
+```
+
+The same on-demand flow lives in the TUI (`/visual capture|replay`) and the GUI Command Palette (`Ctrl+K`) / Project menu: capture shows computed styles, geometry, console/network errors and a redacted outbound preview that sends nothing until you explicitly consent; replay compares before/after overflow, clipping and screenshots.
+
 ### Create a skill with Creator Mode
 
 ```bash

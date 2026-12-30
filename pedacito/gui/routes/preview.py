@@ -110,6 +110,279 @@ def _runner_exec(q, body):
         return 400, {"ok": False, "detail": str(e)}
     return 200, result
 
+_VISUAL_CAPTURE_LOCK = threading.Lock()
+_VISUAL_CAPTURES: dict[str, dict] = {}
+
+
+def _visual_flag(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return bool(value)
+
+
+def _visual_body_first(body, *keys):
+    for key in keys:
+        if key in body and body[key] is not None:
+            return body[key]
+    return None
+
+
+def _visual_debug_context():
+    """``(cfg, root)`` for visual debug routes, honouring STATE."""
+    with STATE.lock:
+        root = STATE.root
+        cfg = STATE.cfg
+    if cfg is None:
+        for getter in ("global_config",):
+            try:
+                fn = getattr(STATE, getter, None)
+                if callable(fn):
+                    cfg = fn()
+                    if cfg is not None:
+                        break
+            except Exception:
+                pass
+    if cfg is None:
+        try:
+            cfg = _how_config()
+        except Exception:
+            cfg = None
+    return cfg, root
+
+
+def _visual_store_capture(capture):
+    import copy
+    import uuid
+    cid = "vis_" + uuid.uuid4().hex[:16]
+    with _VISUAL_CAPTURE_LOCK:
+        _VISUAL_CAPTURES[cid] = copy.deepcopy(capture)
+        if len(_VISUAL_CAPTURES) > 32:
+            for old in list(_VISUAL_CAPTURES)[:-32]:
+                _VISUAL_CAPTURES.pop(old, None)
+    return cid
+
+
+def _visual_lookup_capture(capture_id):
+    cid = str(capture_id or "").strip()
+    if not cid:
+        return None
+    with _VISUAL_CAPTURE_LOCK:
+        val = _VISUAL_CAPTURES.get(cid)
+        if val is None:
+            return None
+        import copy
+        return copy.deepcopy(val)
+
+
+def _visual_route_out_path(root, value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    return (Path(root) / p).resolve()
+
+
+def _visual_denied_reply(exc):
+    detail = str(exc)
+    return 403, {"ok": False, "denied": True, "detail": detail,
+                 "error": detail}
+
+
+def _visual_error_reply(exc):
+    detail = str(exc)
+    return 400, {"ok": False, "detail": detail, "error": detail}
+
+
+@post("/api/visual/capture")
+def _visual_capture(q, body):
+    """Capture one selected DOM element from a page (redacted + PNG)."""
+    from pedacito import visual_debug as vd
+    body = body or {}
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open.",
+                     "error": "No project is open."}
+    cfg, _state_root = _visual_debug_context()
+    url = str(body.get("url") or body.get("link") or "").strip()
+    if not url:
+        return 400, {"ok": False, "detail": "url is required.",
+                     "error": "url is required."}
+    selector = _visual_body_first(body, "selector", "element")
+    try:
+        viewport = body.get("viewport")
+        if isinstance(viewport, str) and not viewport.strip():
+            viewport = None
+    except Exception:
+        viewport = None
+    out_value = body.get("out_png") or body.get("out")
+    out_path = _visual_route_out_path(root, out_value) if out_value else None
+    wait = body.get("wait")
+    try:
+        timeout = int(body.get("timeout") or 20)
+    except (TypeError, ValueError):
+        timeout = 20
+    try:
+        result = vd.capture_visual(
+            url, selector=str(selector) if selector not in (None, "") else None,
+            viewport=viewport,
+            actions=body.get("actions") or "",
+            wait=0.5 if wait is None else wait,
+            out_png=out_path, timeout=timeout,
+            allowed_hosts=(body.get("allowed_hosts")
+                           if isinstance(body.get("allowed_hosts"), (list,
+                                                                     tuple))
+                           else None),
+            cfg=cfg, root=root,
+            headless=_visual_flag(body.get("headless")))
+    except vd.VisualDebugDenied as exc:
+        return _visual_denied_reply(exc)
+    except vd.VisualDebugError as exc:
+        return _visual_error_reply(exc)
+    except (OSError, ValueError, TypeError) as exc:
+        return _visual_error_reply(exc)
+    if not result.get("ok"):
+        msg = str(result.get("error") or "visual capture failed")
+        if result.get("denied"):
+            return 403, {"ok": False, "denied": True, "detail": msg,
+                         "error": msg}
+        return 400, {"ok": False, "detail": msg, "error": msg}
+    capture = dict(result.get("capture") or {})
+    cid = _visual_store_capture(capture)
+    capture["capture_id"] = cid
+    return 200, {
+        "ok": True,
+        **capture,
+        "capture": capture,
+        "artifact": capture,
+        "capture_id": cid,
+        "redacted": bool(capture.get("redacted", True)),
+    }
+
+
+@post("/api/visual/replay")
+def _visual_replay(q, body):
+    """Replay a capture (or compare stored before/after captures)."""
+    from pedacito import visual_debug as vd
+    body = body or {}
+    before = _visual_body_first(body, "capture", "before", "baseline",
+                                "artifact", "before_capture")
+    if before is None:
+        cid = body.get("capture_id")
+        if cid:
+            before = _visual_lookup_capture(cid)
+            if before is None:
+                return 400, {"ok": False, "detail": "No capture for that id.",
+                             "error": "No capture for that id."}
+    after = _visual_body_first(body, "after", "current", "after_capture")
+    if before is None:
+        return 400, {
+            "ok": False,
+            "detail": "`before` capture material is required.",
+            "error": "`before` capture material is required.",
+        }
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open.",
+                     "error": "No project is open."}
+    cfg, _state_root = _visual_debug_context()
+    out_value = body.get("out_png") or body.get("out")
+    out_path = _visual_route_out_path(root, out_value) if out_value else None
+    actions_value = body.get("actions")
+    if actions_value in (None, ""):
+        actions_value = None
+    try:
+        timeout = int(body.get("timeout") or 20)
+    except (TypeError, ValueError):
+        timeout = 20
+    result = vd.replay_visual_capture(
+        before, after, cfg=cfg, root=root,
+        viewport=body.get("viewport"),
+        selector=body.get("selector"),
+        actions=actions_value,
+        wait=body.get("wait"),
+        out_png=out_path, timeout=timeout,
+        allowed_hosts=(body.get("allowed_hosts")
+                       if isinstance(body.get("allowed_hosts"), (list, tuple))
+                       else None),
+        headless=_visual_flag(body.get("headless")))
+    if not result.get("ok"):
+        msg = str(result.get("error") or "visual replay failed")
+        if result.get("denied"):
+            return 403, {"ok": False, "denied": True, "detail": msg,
+                         "error": msg}
+        return 400, {"ok": False, "detail": msg, "error": msg}
+    out = dict(result)
+    out["ok"] = True
+    return 200, out
+
+
+@post("/api/visual/outbound/preview")
+def _visual_outbound_preview(q, body):
+    """Return a redacted outbound payload preview + one-use consent token."""
+    from pedacito import visual_debug as vd
+    body = body or {}
+    capture = _visual_body_first(body, "capture", "artifact", "before")
+    if capture is None and body.get("capture_id"):
+        capture = _visual_lookup_capture(body.get("capture_id"))
+    if capture is None:
+        return 400, {"ok": False,
+                     "detail": "capture material is required.",
+                     "error": "capture material is required."}
+    root = _project_root()
+    cfg, _state_root = _visual_debug_context()
+    result = vd.preview_visual_outbound(
+        capture, root=root, cfg=cfg, target=body.get("target"))
+    if not result.get("ok"):
+        return 400, {"ok": False,
+                     "detail": str(result.get("error") or "preview failed"),
+                     "error": str(result.get("error") or "preview failed")}
+    preview = result.get("preview") or {}
+    out = dict(result)
+    out.setdefault("ok", True)
+    # Convenience aliases for callers that read the token at top level.
+    for key in ("token", "payload", "payload_sha256", "expires_at",
+                "dispatch_mode", "hosted_endpoint"):
+        if key in preview:
+            out.setdefault(key, preview[key])
+    return 200, out
+
+
+@post("/api/visual/outbound/dispatch")
+def _visual_outbound_dispatch(q, body):
+    """Dispatch a previewed payload only with explicit one-use consent."""
+    from pedacito import visual_debug as vd
+    body = body or {}
+    token = body.get("token")
+    consent = body.get("consent", False)
+    root = _project_root()
+    cfg, _state_root = _visual_debug_context()
+    result = vd.dispatch_visual_outbound(
+        token, consent=consent, payload=body.get("payload"),
+        payload_sha256=body.get("payload_sha256"),
+        root=root, cfg=cfg)
+    if not result.get("ok"):
+        msg = str(result.get("error") or "outbound dispatch refused")
+        out = dict(result)
+        out.setdefault("error", msg)
+        out["detail"] = msg
+        out["dispatched"] = False
+        out.setdefault("calls", 0)
+        if "consent" in msg:
+            return 403, out
+        return 400, out
+    return 200, result
+
+
 _PREVIEW_INSPECT_MAX_BYTES = 512 * 1024
 _PREVIEW_INSPECT_MAX_FILES = 100
 _PREVIEW_STORAGE_RE = re.compile(

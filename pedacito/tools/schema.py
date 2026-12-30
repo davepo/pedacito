@@ -318,8 +318,13 @@ STEP_SCHEMA = {
                                 "to explore."},
         "profile": {"type": "string",
                     "description": "For task: optional exact profile name "
-                                   "from PROFILES. Empty uses default.",
+                                   "from PROFILES (or <profile>-high/"
+                                   "-medium/-low alias). Empty uses default.",
                     "maxLength": 120},
+        "model": {"type": "string",
+                  "description": "For task: optional model ID or profile "
+                                 "reference alias for `profile`.",
+                  "maxLength": 160},
         "evidence_scope": {
             "type": "array",
             "items": {"type": "string", "maxLength": 200},
@@ -336,6 +341,7 @@ STEP_SCHEMA = {
                     "content": {"type": "string", "maxLength": 4000},
                     "brief": {"type": "string", "maxLength": 4000},
                     "profile": {"type": "string", "maxLength": 120},
+                    "model": {"type": "string", "maxLength": 160},
                     "evidence_scope": {
                         "type": "array",
                         "items": {"type": "string", "maxLength": 200},
@@ -981,7 +987,8 @@ def build_gather_json_schema(allowed_actions: list[str],
         # legacy single-string `content` calls remain 100% valid while
         # tiny/small/default schemas stay byte-identical (Gate 4).
         ordered = ordered[:ordered.index("reasoning")] \
-            + ["role", "profile", "evidence_scope", "tasks", "session_id"] \
+            + ["role", "profile", "model", "evidence_scope", "tasks",
+               "session_id"] \
             + ordered[ordered.index("reasoning"):]
     if step_reasoning_first:
         ordered = ["reasoning"] + [k for k in ordered if k != "reasoning"]
@@ -1333,10 +1340,14 @@ def approved_delegation_roster(cfg) -> list[dict]:
         profile_obj = getattr(worker, "profile", None)
         profile = str(getattr(profile_obj, "profile_name", "") or
                       (profile_obj if isinstance(profile_obj, str) else "") or "")
+        effort = str(getattr(profile_obj, "thinking_effort", "") or "").strip()
+        profile_ref = (f"{profile}:{effort}"
+                       if profile and effort else profile)
         out.append({
             "role": str(getattr(worker, "role", "explore") or "explore"),
             "content": brief,
-            "profile": profile,
+            "profile": profile_ref,
+            "model": str(getattr(profile_obj, "model_id", "") or ""),
             "evidence_scope": tuple(getattr(worker, "evidence_scope", ()) or ()),
         })
     return out
@@ -1444,7 +1455,15 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                     "profile": {
                         "type": "string",
                         "description": (
-                            "Optional exact target profile name." + profile_note
+                            "Optional exact target profile name (or "
+                            "<profile>-high/-medium/-low alias)." + profile_note
+                        ),
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": (
+                            "Optional model ID or profile reference alias "
+                            "for `profile` (e.g. provider/model)."
                         ),
                     },
                     "evidence_scope": {
@@ -1462,6 +1481,7 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                                 "content": {"type": "string"},
                                 "brief": {"type": "string"},
                                 "profile": {"type": "string"},
+                                "model": {"type": "string"},
                                 "evidence_scope": {
                                     "type": "array",
                                     "items": {"type": "string"},
@@ -1505,10 +1525,11 @@ def normalize_task_step_args(step: dict) -> dict:
     """
     if not isinstance(step, dict):
         raise ValueError("task step must be a dict")
-    role = str(step.get("role") or "explore").strip().lower()
+    role = str(step.get("role") or step.get("agent") or "explore").strip().lower()
     if role not in TASK_ROLES:
         raise ValueError(f"invalid task role {role!r}; expected one of {TASK_ROLES}")
-    top_profile = str(step.get("profile") or "").strip()
+    top_profile = str(step.get("profile") or "").strip() or str(
+        step.get("model") or "").strip()
     raw_scope = step.get("evidence_scope")
     if isinstance(raw_scope, str):
         scope = tuple(s.strip() for s in raw_scope.split(",") if s.strip())
@@ -1540,7 +1561,9 @@ def normalize_task_step_args(step: dict) -> dict:
                 raise ValueError(
                     "each entry in `tasks` must be an object or non-empty string"
                 )
-            item_role = str(item.get("role") or role or "explore").strip().lower()
+            item_role = str(
+                item.get("role") or item.get("agent") or role or "explore"
+            ).strip().lower()
             if item_role not in TASK_ROLES:
                 raise ValueError(
                     f"invalid task role {item_role!r}; expected one of {TASK_ROLES}"
@@ -1556,7 +1579,8 @@ def normalize_task_step_args(step: dict) -> dict:
                 )
             else:
                 item_scope = scope if single_item else ()
-            item_profile = str(item.get("profile") or "").strip()
+            item_profile = str(item.get("profile") or "").strip() or str(
+                item.get("model") or "").strip()
             if not item_profile and item_role == role:
                 item_profile = top_profile
             norm_tasks.append({
@@ -1570,6 +1594,7 @@ def normalize_task_step_args(step: dict) -> dict:
         "content": _extract_task_content(step),
         "role": role,
         "profile": top_profile,
+        "model": str(step.get("model") or "").strip(),
         "evidence_scope": scope,
         "tasks": tuple(norm_tasks),
         "session_id": str(step.get("session_id") or "").strip(),
@@ -1751,7 +1776,9 @@ _PLAIN_FIELD_ALIASES = {
     "url": "url",
     "code": "code",
     "role": "role",
+    "agent": "role",
     "profile": "profile",
+    "model": "model",
     "evidence_scope": "evidence_scope",
     "session_id": "session_id",
 }

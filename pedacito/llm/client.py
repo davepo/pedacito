@@ -1873,6 +1873,22 @@ class LLMClient(
         except Exception:
             pass
 
+    def _notify_synthetic_redaction(self, count: int, findings) -> None:
+        """Explicit notice for auto-redacted synthetic test-canary fixtures."""
+        message = (f"Auto-redacted {count} synthetic test-canary token(s) "
+                   "before sending to external provider; real credentials "
+                   "still require confirmation/blocking")
+        print(f"[security] {message}", file=sys.stderr)
+        root = self._outbound_root()
+        try:
+            from .. import events as events_mod
+            events_mod.get(root, self.cfg).emit(
+                "security_redacted", count=count, message=message,
+                mode="synthetic_canary",
+                findings=[f.to_dict() for f in findings])
+        except Exception:
+            pass
+
     def _apply_outbound_guard(self, payload: dict) -> dict:
         """Scan/redact or confirm a request bound for an external provider.
 
@@ -1897,15 +1913,66 @@ class LLMClient(
         if not isinstance(messages, list) or not messages:
             return payload
         root = self._outbound_root()
-        findings = security_mod.scan_messages_for_secrets(messages, root)
+        raw_findings = list(
+            security_mod.scan_messages_for_secrets(messages, root))
         reasoning_findings: list = []
         for text in _reasoning_payload_texts(messages):
             reasoning_findings.extend(
                 security_mod.scan_text_for_secrets(text, "<reasoning>"))
         reasoning_findings = security_mod.unacknowledged_findings(
             reasoning_findings, root)
-        findings = list(findings) + list(reasoning_findings)
+
+        # WP-9903: synthetic test/redaction canary fixtures (explicit markers
+        # or placeholder padding in a test fixture context) are auto-redacted
+        # with a clear notice instead of aborting an Auto/Build fixture task.
+        # Real provider-looking secrets without synthetic markers still take
+        # the full confirmation/blocking path below.
+        payload_text_parts: list[str] = []
+        for _msg in messages:
+            if not isinstance(_msg, dict):
+                continue
+            _txt = security_mod._content_text(_msg.get("content"))
+            if _txt:
+                payload_text_parts.append(_txt)
+            for _tc in (_msg.get("tool_calls") or ()):
+                _fn = _tc.get("function") if isinstance(_tc, dict) else None
+                if isinstance(_fn, dict) and isinstance(
+                        _fn.get("arguments"), str):
+                    payload_text_parts.append(_fn["arguments"])
+        all_payload_text = "\n".join(payload_text_parts)
+        test_context = bool(
+            security_mod._TEST_LIKE_CONTEXT_RE.search(all_payload_text)
+            or security_mod._TEST_LIKE_CONTEXT_RE.search(str(root or "")))
+
+        def _is_synthetic(finding) -> bool:
+            try:
+                return bool(security_mod.is_synthetic_canary_finding(
+                    finding, all_payload_text,
+                    test_context=test_context))
+            except Exception:
+                return False
+
+        synthetic_msg = [f for f in raw_findings if _is_synthetic(f)]
+        real_msg = [f for f in raw_findings if f not in synthetic_msg]
+        synthetic_reason = [f for f in reasoning_findings if _is_synthetic(f)]
+        real_reason = [f for f in reasoning_findings if f not in synthetic_reason]
+        if synthetic_msg or synthetic_reason:
+            if synthetic_msg:
+                messages, syn_count, _syn_found = security_mod.redact_messages(
+                    messages, root, only_findings=synthetic_msg)
+            else:
+                syn_count = 0
+            if synthetic_reason:
+                messages = _strip_reasoning_payload(messages)
+                syn_count += len(synthetic_reason)
+            if syn_count:
+                self._notify_synthetic_redaction(
+                    syn_count, list(synthetic_msg) + list(synthetic_reason))
+        findings = list(real_msg) + list(real_reason)
+        reasoning_findings = list(real_reason)
         if not findings:
+            if synthetic_msg or synthetic_reason:
+                return {**payload, "messages": messages}
             return payload
         if mode == "redact" or getattr(
                 self.cfg, "_outbound_redact_secrets", False):
@@ -1923,6 +1990,8 @@ class LLMClient(
             # Persist the fingerprints so the same key is not raised again.
             if root:
                 security_mod.acknowledge_findings(root, findings)
+            if synthetic_msg or synthetic_reason:
+                payload = {**payload, "messages": messages}
             return payload
         if security_mod.permission_broker_active():
             host = _host_name(self.cfg) or "external provider"

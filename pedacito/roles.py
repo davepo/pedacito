@@ -278,6 +278,7 @@ def derive_config(cfg, profile: str, *, _policy_res=None,
     requested_profile = str(profile or "").strip()
     body = (cfg.profiles or {}).get(profile)
     inline_thinking = ""
+    alias_effort = ""
     if body is None:
         from . import thinking as thinking_mod
         clean_profile, maybe_level = thinking_mod.parse_inline_thinking(profile)
@@ -285,6 +286,14 @@ def derive_config(cfg, profile: str, *, _policy_res=None,
             profile = clean_profile
             body = cfg.profiles[profile]
             inline_thinking = maybe_level
+    if body is None:
+        from .config.profile_alias import split_profile_effort_alias
+        clean_profile, maybe_level = split_profile_effort_alias(
+            profile, cfg.profiles or {})
+        if maybe_level and clean_profile in (cfg.profiles or {}):
+            profile = clean_profile
+            body = cfg.profiles[profile]
+            alias_effort = maybe_level
     if body is None:
         return None
     # WP-9702: image-generation profiles never pass through the text
@@ -335,6 +344,12 @@ def derive_config(cfg, profile: str, *, _policy_res=None,
         new.thinking_level = config_mod._coerce("thinking_level", inline_thinking)
         new.disable_thinking = (new.thinking_level == "off")
         new.sources["thinking_level"] = f"role profile '{profile}:{inline_thinking}'"
+    if alias_effort:
+        from .config.profile_alias import apply_profile_effort_alias
+        apply_profile_effort_alias(
+            new, alias_effort,
+            source=(f"role profile alias "
+                    f"'{requested_profile}' -> '{profile}'"))
     new.active_profile = profile
     new.active_tier = tier or cfg.active_tier
     # WP-9701: preserve an explicit user profile marker only when this

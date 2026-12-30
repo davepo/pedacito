@@ -6402,5 +6402,64 @@
       }
     ],
     "common": false
+  },
+  {
+    "name": "visual",
+    "usage": "pedacito visual capture URL [SELECTOR] [--selector CSS] [--viewport WxH] [--actions SPEC] [--out PNG] [--save FILE] [--json] | pedacito visual replay [CAPTURE_JSON] [--viewport WxH] [--out PNG] [--json]",
+    "summary": "On-demand visual debugging under the existing PolicyEngine and browser_eval_hosts gates. capture records a selected DOM element's selector, outerHTML excerpt, computed styles, bounding box, viewport geometry, post-paint PNG screenshot, console/network failures and deterministic replay steps, union-redacted before storing or exporting. replay re-captures a saved capture and compares viewport geometry, overflow/clipping, console/network errors and before/after screenshots. Loopback is allowed by default; external origins and redirects are refused. The same flow is available as TUI /visual and the GUI Command Palette / Project menu.",
+    "keywords": [
+      "visual debug",
+      "visual debugging",
+      "element capture",
+      "element inspector",
+      "screenshot",
+      "viewport",
+      "responsive",
+      "overflow",
+      "replay",
+      "console errors",
+      "network errors",
+      "redacted preview"
+    ],
+    "examples": [
+      "pedacito visual capture http://127.0.0.1:8000/ --selector \"#hero\" --viewport 320x640 --out before.png --save cap.json",
+      "pedacito visual capture http://127.0.0.1:8000/ --viewport 1280x800 --json",
+      "pedacito visual replay cap.json --out after.png --json"
+    ],
+    "flags": [
+      {
+        "flag": "capture URL [SELECTOR]",
+        "help": "capture one selected DOM element plus metadata and PNG"
+      },
+      {
+        "flag": "replay [CAPTURE_JSON]",
+        "help": "re-capture and compare before/after visual evidence"
+      },
+      {
+        "flag": "--selector CSS",
+        "help": "CSS selector to inspect (default: body)"
+      },
+      {
+        "flag": "--viewport WxH",
+        "help": "real browser viewport, e.g. 320x640 or 1280x800"
+      },
+      {
+        "flag": "--actions SPEC",
+        "help": "browser actions to run before capturing"
+      },
+      {
+        "flag": "--out PNG",
+        "help": "write the post-paint screenshot to this path"
+      },
+      {
+        "flag": "--save FILE",
+        "help": "save the redacted capture JSON for replay"
+      },
+      {
+        "flag": "--json",
+        "help": "print the capture or replay result as JSON"
+      }
+    ],
+    "common": false
   }
 ]
