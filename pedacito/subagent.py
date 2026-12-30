@@ -904,6 +904,43 @@ def _child_context(
                 setattr(cfg, flag, False)
             except Exception:
                 pass
+        try:
+            cfg._subagent_inherited_workspace_write = False
+        except Exception:
+            pass
+    else:
+        # A write-capable `general` worker inherits ONLY the parent's safe
+        # in-workspace write grant (never out-of-worktree/protected/destructive
+        # capabilities), intersected with the narrowed policy.
+        inherited_write = False
+        try:
+            from . import security as _security
+            granted = _security.has_workspace_write_grant(
+                parent_cfg_for_actions,
+                root=getattr(parent_ctx, "root", None),
+                session=parent_ctx,
+            )
+            pol_mode = str(getattr(narrowed, "mode", "") or "").lower()
+            pol_sandbox = str(getattr(narrowed, "sandbox_mode", "") or "").lower()
+            if (granted
+                    and pol_mode not in ("plan", "read_only", "readonly")
+                    and pol_sandbox != "read-only"
+                    and not bool(getattr(cfg, "safe_mode", False))):
+                inherited_write = True
+        except Exception:
+            inherited_write = False
+        try:
+            cfg.allow_write = bool(inherited_write)
+            cfg._subagent_inherited_workspace_write = bool(inherited_write)
+            base_policy = getattr(narrowed, "_base", narrowed)
+            for engine in (narrowed, base_policy):
+                try:
+                    setattr(engine, "_subagent_inherited_workspace_write",
+                            bool(inherited_write))
+                except Exception:
+                    pass
+        except Exception:
+            pass
     return child
 
 
@@ -2846,9 +2883,23 @@ class SubagentScheduler:
         child.root = staging.path
         child.worktree = staging.handle
         child.worktree_branch = staging.branch
+        try:
+            if getattr(child, "cfg", None) is not None:
+                child.cfg._root = str(staging.path)
+        except Exception:
+            pass
         narrowed = _narrow_policy_for_root(self.parent_ctx, spec, staging.path)
         if spec.evidence_scope:
             narrowed = _ScopedPolicyEngine(narrowed, spec.evidence_scope)
+        inherited_write = bool(getattr(
+            getattr(child, "cfg", None),
+            "_subagent_inherited_workspace_write", False))
+        for engine in (narrowed, getattr(narrowed, "_base", narrowed)):
+            try:
+                setattr(engine, "_subagent_inherited_workspace_write",
+                        inherited_write)
+            except Exception:
+                pass
         child.policy = narrowed
         try:
             child.cfg.policy = narrowed

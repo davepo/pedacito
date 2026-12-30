@@ -396,12 +396,33 @@ class _JobBudgetScope:
         except Exception:
             return {}
 
+    def _refused_entries(self) -> list[dict]:
+        try:
+            receipt = self._receipt()
+        except Exception:
+            return []
+        return [e for e in (receipt.get("entries") or [])
+                if isinstance(e, dict) and e.get("status") == "refused"]
+
     def refused_attempts(self) -> int:
         try:
             return int((self._receipt().get("totals") or {}).get(
                 "refused_attempts") or 0)
         except (TypeError, ValueError):
             return 0
+
+    def own_refused_attempts(self) -> int:
+        """Refused attempts attributed to this (parent/coordinator) run only.
+
+        A child subagent's refused attempt is surfaced on the child's task
+        result; it must never retag the parent run's final stop reason/error.
+        """
+        entries = self._refused_entries()
+        if not entries:
+            return 0
+        own = [e for e in entries
+               if not str(e.get("child_id") or "").strip()]
+        return len(own)
 
     def refusal_detail(self, result=None) -> str:
         texts: list[str] = []
@@ -422,9 +443,8 @@ class _JobBudgetScope:
             return text.strip()[:800]
         if self.preflight_error:
             return self.preflight_error
-        receipt = self._receipt()
-        refused = [e for e in (receipt.get("entries") or [])
-                   if isinstance(e, dict) and e.get("status") == "refused"]
+        refused = [e for e in self._refused_entries()
+                   if not str(e.get("child_id") or "").strip()]
         if refused:
             entry = refused[-1]
             reason = str(entry.get("reason") or "")
@@ -480,7 +500,7 @@ class _JobBudgetScope:
                     texts.append(str(value))
         if any(_is_budget_refusal_text(t) for t in texts):
             text_refused = True
-        if text_refused or self.refused_attempts() > 0:
+        if text_refused or self.own_refused_attempts() > 0:
             self._refused = True
             return self.refusal_detail(result)
         return ""
@@ -1828,16 +1848,21 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 else:
                     err = detail
                 job.terminal_status = "failed"
-                budget_stop = _budget_abort_stop_reason(
-                    err, getattr(job, "stop_reason", ""),
-                    getattr(job, "last_task_stop_reason", ""),
-                    getattr(job, "last_task_error", ""))
+                err_stop = _budget_abort_stop_reason(err)
+                budget_stop = err_stop
+                if not budget_stop and isinstance(e, BudgetExceeded):
+                    budget_stop = _budget_abort_stop_reason(
+                        err, getattr(job, "stop_reason", ""),
+                        getattr(job, "last_task_stop_reason", ""),
+                        getattr(job, "last_task_error", ""))
                 is_budget_abort = isinstance(e, BudgetExceeded) or bool(
-                    budget_stop)
+                    err_stop)
                 if _owns_state(target_state, job):
                     if is_budget_abort:
                         stop = budget_stop or "budget_stop"
-                        if not job.stop_reason or job.stop_reason == "failed":
+                        if (not job.stop_reason or job.stop_reason == "failed"
+                                or not _budget_abort_stop_reason(
+                                    job.stop_reason)):
                             job.stop_reason = stop
                         try:
                             feed_obj = getattr(job, "_feed", None)
@@ -1861,6 +1886,20 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                             logger.debug(
                                 "Could not finalize aborted assistant turn: %s",
                                 exc)
+                    if not is_budget_abort:
+                        stale_stop = str(getattr(job, "stop_reason", "") or "")
+                        if stale_stop and (
+                                _budget_abort_stop_reason(stale_stop)
+                                or stale_stop.lower() in (
+                                    "unknown_storage", "unknown_pricing",
+                                    "unknown_tool_cost", "unbounded_reasoning",
+                                    "unbounded_output", "cap_exceeded",
+                                    "daily_cap_exceeded",
+                                    "max_reservation_exceeded", "poisoned",
+                                    "budget_stop")):
+                            job.stop_reason = (
+                                str(getattr(job, "last_task_stop_reason", "")
+                                    or "") or "error")
                     target_state.add_message(
                         "error", err,
                         **_predispatch_error_fields(e, err),
@@ -2698,6 +2737,34 @@ def _budget_abort_stop_reason(*texts) -> str:
     return ""
 
 
+def _parent_task_budget_outcome(job, result, scope) -> tuple[str, bool, bool, str]:
+    """Resolve parent run budget attribution, never letting a child stop mask it.
+
+    Returns ``(tr_stop, is_budget_abort, parent_non_budget, detail)``. When the
+    parent task itself finished with a concrete non-budget stop/error (e.g. an
+    outbound secret prompt), a child subagent's earlier refused ledger attempt
+    is not allowed to retag the parent's final outcome as a budget stop.
+    """
+    last_stop = str(getattr(job, "last_task_stop_reason", "") or "")
+    last_err = str(getattr(job, "last_task_error", "") or "")
+    tr_term = str(getattr(result, "terminal_error", "") or "")
+    tr_stop_reason = str(getattr(result, "stop_reason", "") or "")
+    tr_budget = str(getattr(result, "budget_reason", "") or "")
+    parent_own_stop = last_stop or tr_stop_reason or tr_term or last_err
+    tr_stop = _budget_abort_stop_reason(
+        tr_budget, last_stop, tr_term, last_err, tr_stop_reason)
+    budget_hit = bool(getattr(result, "budget_hit", False))
+    parent_non_budget = bool(parent_own_stop and not tr_stop
+                             and not budget_hit)
+    if not tr_stop and not parent_non_budget:
+        tr_stop = _budget_abort_stop_reason(getattr(job, "stop_reason", ""))
+    is_budget_abort = bool(budget_hit or tr_stop)
+    detail = ""
+    if not parent_non_budget and scope is not None:
+        detail = scope.check_refusal(result)
+    return tr_stop, is_budget_abort, parent_non_budget, detail
+
+
 def _finalize_aborted_assistant(target_state, job, *, text: str = "",
                                stop_reason: str = "", feed=None,
                                stats: dict | None = None,
@@ -3214,7 +3281,16 @@ class _Feed:
                           f"{f.get('tool_calls', 0)} tool calls)")
         elif kind == "budget_stop":
             reason = str(f.get("reason_code") or f.get("reason") or "").strip()
-            if self.job is not None and not self.job.stop_reason:
+            is_child_event = bool(
+                f.get("_child_session") or f.get("child_id")
+                or f.get("parent_session_id")
+                or (f.get("site") == "subagent"))
+            sid = str(f.get("session_id") or "").strip()
+            run_id = str(getattr(self.job, "run_id", "") or "").strip()
+            if sid and run_id and sid != run_id:
+                is_child_event = True
+            if (self.job is not None and not is_child_event
+                    and not self.job.stop_reason):
                 try:
                     self.job.stop_reason = reason or "budget_stop"
                 except (AttributeError, TypeError, ValueError):
@@ -3440,7 +3516,13 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     bus_listener = None
     if bus is not None and hasattr(bus, "add_listener"):
         def _on_bus_event(env) -> None:
-            feed.event(env.kind, env.payload)
+            payload = env.payload
+            run_id = str(getattr(job, "run_id", "") or "")
+            if (env.kind == "budget_stop" and run_id
+                    and str(env.session_id) != run_id):
+                payload = dict(payload or {})
+                payload["_child_session"] = True
+            feed.event(env.kind, payload)
 
         bus_listener = _on_bus_event
         bus.add_listener(bus_listener)
@@ -6025,12 +6107,16 @@ def run_task(job: Job, opts: dict) -> None:
             if (getattr(tr, "ok", None) is False
                     and not job.cancelled and not job.terminal_status):
                 job.terminal_status = "failed"
-                if not job.stop_reason:
-                    job.stop_reason = (
-                        str(getattr(job, "last_task_stop_reason", "") or "")
-                        or str(getattr(tr, "terminal_error", "") or "")
-                        or str(getattr(tr, "budget_reason", "") or "")
-                        or "task failed")
+                own_reason = (
+                    str(getattr(job, "last_task_stop_reason", "") or "")
+                    or str(getattr(tr, "terminal_error", "") or "")
+                    or str(getattr(tr, "budget_reason", "") or "")
+                    or "task failed")
+                if (not job.stop_reason or job.stop_reason == "failed"
+                        or (not _budget_abort_stop_reason(own_reason)
+                            and not _budget_abort_stop_reason(
+                                job.stop_reason))):
+                    job.stop_reason = own_reason
             # Check Stop right after the commit window (R1 cooperative Stop):
             # an atomic batch already in flight finishes safely (never
             # interrupted mid-transaction), but the outcome must be reported
@@ -6047,20 +6133,16 @@ def run_task(job: Job, opts: dict) -> None:
                         tr, reviewing=reviewing),
                     reviewing=reviewing)
                 return
-            tr_stop = _budget_abort_stop_reason(
-                getattr(tr, "budget_reason", ""),
-                getattr(job, "last_task_stop_reason", ""),
-                getattr(tr, "terminal_error", ""),
-                getattr(job, "stop_reason", ""))
-            is_budget_abort = bool(getattr(tr, "budget_hit", False)
-                                   or tr_stop)
-            detail = budget.check_refusal(tr)
+            tr_stop, is_budget_abort, parent_non_budget, detail = (
+                _parent_task_budget_outcome(job, tr, budget))
             if detail:
                 stop = tr_stop or _budget_abort_stop_reason(
                     detail, getattr(job, "last_task_error", "")) \
                     or "budget_stop"
                 job.terminal_status = job.terminal_status or "failed"
-                job.stop_reason = job.stop_reason or stop
+                if (not job.stop_reason or job.stop_reason == "failed"
+                        or not _budget_abort_stop_reason(job.stop_reason)):
+                    job.stop_reason = stop
                 _post_task_result(
                     tr, client, reviewing, opts, job=job,
                     stop_reason=stop, feed=feed, aborted=True)
@@ -7183,12 +7265,18 @@ def run_auto(job: Job, opts: dict) -> None:
     auto_stop_reason = ""
     if code != 0:
         job.terminal_status = "failed"
+        auto_own_reason = (
+            str(getattr(job, "last_task_stop_reason", "") or "")
+            or str(getattr(job, "last_task_error", "") or ""))
         auto_stop_reason = _budget_abort_stop_reason(
             getattr(job, "stop_reason", ""),
             getattr(job, "last_task_stop_reason", ""),
             getattr(job, "last_task_error", ""))
         if auto_stop_reason:
             job.stop_reason = auto_stop_reason
+        elif auto_own_reason and not _budget_abort_stop_reason(
+                getattr(job, "stop_reason", "")):
+            job.stop_reason = auto_own_reason
         elif not job.stop_reason:
             job.stop_reason = (
                 str(getattr(job, "last_task_stop_reason", "") or "")

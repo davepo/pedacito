@@ -2900,6 +2900,33 @@ def _estimate_canonical_payload_tokens(
     }
 
 
+def _is_dashscope_qwen_route(rates, cfg, model: str = "",
+                             endpoint: str = "") -> bool:
+    """True when this call routes to Alibaba DashScope / Qwen."""
+    provider_texts = [
+        str(getattr(rates, "provider", "") or ""),
+        str(getattr(cfg, "provider", "") or ""),
+    ]
+    joined = " ".join(provider_texts).lower()
+    if any(tok in joined for tok in ("qwen", "dashscope", "alibaba")):
+        return True
+    urls = [
+        str(getattr(rates, "endpoint", "") or ""),
+        str(endpoint or ""),
+        str(getattr(cfg, "base_url", "") or ""),
+    ]
+    for url in urls:
+        try:
+            from urllib.parse import urlparse
+            host = str(urlparse(url).hostname or "").lower()
+        except Exception:
+            host = str(url or "").lower()
+        if "dashscope" in host or host == "aliyuncs.com" \
+                or host.endswith(".aliyuncs.com"):
+            return True
+    return False
+
+
 def quote_attempt(
     cfg,
     *,
@@ -2995,8 +3022,24 @@ def quote_attempt(
     storage_needed = bool(est.get("storage_requested") or est.get("has_cache_markers"))
     ttl_hours = Decimal(str(est.get("cache_ttl_hours") or 0))
     ttl_unknown = bool(est.get("cache_ttl_unknown"))
+    # DashScope/Qwen explicit prompt caching bills per-token cache writes
+    # (`price_cache_write_per_mtok`) and carries $0/hour storage (unlike
+    # Gemini's per-hour storage). With a configured cache-write price, cache
+    # markers have known zero storage exposure and no TTL storage bound needed.
+    dashscope_zero_storage = bool(
+        est.get("has_cache_markers")
+        and not est.get("storage_requested")
+        and rates.cache_write_per_mtok is not None
+        and rates.storage_source != "invalid_storage_price"
+        and _is_dashscope_qwen_route(rates, cfg, model=model,
+                                     endpoint=endpoint)
+    )
     if rates.storage_source == "invalid_storage_price":
         storage_unknown = True
+    elif dashscope_zero_storage:
+        storage_unknown = False
+        storage_bound = Decimal("0")
+        storage_bound_usd = 0.0
     elif rates.cache_storage_per_mtok_hour is not None:
         srate = to_decimal(rates.cache_storage_per_mtok_hour) or Decimal("0")
         if storage_needed and (ttl_unknown or ttl_hours <= 0):
@@ -3011,7 +3054,10 @@ def quote_attempt(
         # unless an explicit storage price (including explicit 0) is configured.
         storage_unknown = True
 
-    unknown_components = list(est["unknown_components"])
+    unknown_components = [
+        u for u in est["unknown_components"]
+        if not (dashscope_zero_storage and str(u).startswith("storage:"))
+    ]
     if storage_unknown:
         unknown_components.append("storage:unknown")
     if payload_has_model and not isinstance(payload_model, str):

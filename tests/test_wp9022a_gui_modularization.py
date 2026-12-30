@@ -210,7 +210,7 @@ def test_modularized_gui_renders_themes_settings_dialogs_and_workspace_tabs(gui,
             # buttons); Show Advanced Settings reveals the full legacy bar.
             page.click("#settingsShowAdvanced")
             stab_count = page.locator(".modal.settings-modal .stabs button").count()
-            assert stab_count == 9, stab_count
+            assert stab_count == 10, stab_count
             for idx in range(stab_count):
                 page.locator(".modal.settings-modal .stabs button").nth(idx).click()
                 page.wait_for_timeout(80)

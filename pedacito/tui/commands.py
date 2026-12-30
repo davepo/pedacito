@@ -75,12 +75,20 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   # host-side loopback admin surface, beside the CLI `pdc
                   # remote` commands; distinct from the /control session
                   # remoting concept).
-                  "/remote"):
+                  "/remote",
+                  # WP-91002A: the offline extensions manager (list / install
+                  # / enable / disable / rollback / remove / test). Extensions
+                  # stay invisible on the default screen (Invariant 7); this
+                  # only adds the slash command to the composer popup.
+                  "/extensions"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
                              ("/ho", "/how "),
-                             ("/ag", "/agents ")):
+                             ("/ag", "/agents "),
+                             # WP-91002A: /ext is unambiguous (/expand is
+                             # "/exp", /exit is "/exi").
+                             ("/ext", "/extensions ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 
@@ -587,6 +595,12 @@ Pedacito TUI commands
   /security review [--consent]
                             redacted hosted-review preview; without --consent
                             nothing is sent (0 network calls)
+  /extensions [list]        installed extensions: name, version and state
+  /extensions install PATH|NAME [--trust]
+                            install from a local path or bundled name
+  /extensions enable|disable|rollback|remove NAME
+                            lifecycle actions (remove unwinds registrations)
+  /extensions test PATH     offline extension test harness (no network)
   /autopsy [RUN_ID]         offline typed-event diagnosis (0 model calls)
   /debug-report [json|recheck]  redacted local bug report
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
@@ -886,6 +900,13 @@ Comandos de Pedacito TUI
   /security review [--consent]
                             vista previa redactada de revisión alojada; sin
                             --consent nada se envía (0 llamadas de red)
+  /extensions [list]        extensiones instaladas: nombre, versión y estado
+  /extensions install RUTA|NOMBRE [--trust]
+                            instalar desde una ruta local o nombre incluido
+  /extensions enable|disable|rollback|remove NOMBRE
+                            acciones de ciclo de vida (remove deshace los
+                            registros de forma determinista)
+  /extensions test RUTA     banco de pruebas offline de extensiones (sin red)
   /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
   /debug-report [json|recheck]  informe local redactado de errores
   /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
@@ -5510,6 +5531,161 @@ class CommandsMixin:
         except (TypeError, ValueError, OverflowError, OSError):
             return _untrusted_text(str(value))
 
+    def _extensions_command(self, arg: str) -> None:
+        """WP-91002A: /extensions — the offline extensions manager.
+
+        Everything is local (zero network): list / install / enable / disable
+        / rollback / remove / test against the ``pedacito.extensions``
+        capability layer, imported lazily and defensively so a missing or
+        broken module degrades to a clear message instead of crashing the
+        session. Nothing here paints on the default screen (Invariant 7):
+        output only ever appears in response to an explicit command."""
+        parts = str(arg or "").split()
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1:]
+        tt = self._tt
+
+        def _fail(err: str) -> None:
+            self._append(tt("tui.extensions.failed",
+                            "failed: {err}", err=err), "error")
+
+        # Defensive import: extensions are an optional capability layer.
+        try:
+            from .. import extensions as ext_mod
+        except Exception as exc:
+            self._append(tt("tui.extensions.unavailable",
+                            "Extensions module unavailable: {err}",
+                            err=f"{type(exc).__name__}: {exc}"), "error")
+            return
+
+        def _manager():
+            # `/extensions` manages the per-user store; never treat the open
+            # project root as the user extension store.
+            try:
+                return ext_mod.ExtensionManager(
+                    None, scope="user", cfg=getattr(self, "cfg", None))
+            except TypeError:
+                # Older contract: ExtensionManager(root=None, *, scope="user").
+                return ext_mod.ExtensionManager(
+                    root=None, scope="user", cfg=getattr(self, "cfg", None))
+
+        def _rows(mgr):
+            installed = mgr.list_installed()
+            rows = []
+            for item in (installed if isinstance(installed, (list, tuple))
+                         else []):
+                if isinstance(item, dict):
+                    rows.append(dict(item))
+                else:
+                    rows.append({
+                        "name": str(getattr(item, "name", "") or ""),
+                        "version": str(getattr(item, "version", "") or ""),
+                        "enabled": bool(getattr(item, "enabled", False)),
+                    })
+            return rows
+
+        try:
+            if sub in ("", "list", "status", "ls"):
+                mgr = _manager()
+                rows = _rows(mgr)
+                if not rows:
+                    self._append(tt(
+                        "tui.extensions.none",
+                        "No extensions installed yet. Try: /extensions install <path-or-name>"),
+                        "system")
+                    return
+                lines = [tt("tui.extensions.title",
+                            "Installed extensions ({n}):",
+                            n=str(len(rows)))]
+                for row in rows:
+                    status = str(row.get("status") or "")
+                    enabled = row.get("enabled") is not False \
+                        and status not in ("disabled", "crashed")
+                    if status in ("disabled", "crashed", "mounted"):
+                        # Real manager states win over the generic label so a
+                        # crashed extension never reads as plain "enabled".
+                        state = status
+                    else:
+                        state = tt("tui.extensions.state_enabled", "enabled") \
+                            if enabled else tt("tui.extensions.state_disabled",
+                                               "disabled")
+                    version = str(row.get("version") or "")
+                    label = str(row.get("name") or "?") + (
+                        " v" + version if version else "")
+                    lines.append(tt(
+                        "tui.extensions.row",
+                        "  {name} \u2014 {state}",
+                        name=label, state=state))
+                self._append("\n".join(lines), "system")
+                return
+            if sub == "install":
+                source = rest[0] if rest else ""
+                if not source:
+                    self._append(tt(
+                        "tui.extensions.install_need_source",
+                        "Usage: /extensions install <path-or-name> [--trust]"),
+                        "system")
+                    return
+                trust = any(p.lower() in ("--trust", "-t") for p in rest[1:])
+                mgr = _manager()
+                mgr.install(source, trust=trust)
+                self._append(tt("tui.extensions.installed",
+                                "Installed {name}.", name=source), "system")
+                return
+            if sub in ("enable", "disable", "rollback", "remove"):
+                name = rest[0] if rest else ""
+                if not name:
+                    self._append(tt(
+                        "tui.extensions.name_required",
+                        "Usage: /extensions {sub} <name>", sub=sub), "system")
+                    return
+                mgr = _manager()
+                result = getattr(mgr, sub)(name)
+                # A crashing extension must never read as plain "enabled":
+                # surface the real manager state (Invariant: honest status).
+                if sub == "enable" and isinstance(result, dict) and \
+                        str(result.get("state") or "") == "crashed":
+                    _fail(str(result.get("error") or "")
+                          or "extension crashed while loading")
+                    return
+                key = {"enable": "tui.extensions.enabled",
+                       "disable": "tui.extensions.disabled",
+                       "rollback": "tui.extensions.rolled_back",
+                       "remove": "tui.extensions.removed"}[sub]
+                default = {"enable": "Extension {name} enabled.",
+                           "disable": "Extension {name} disabled.",
+                           "rollback": "Extension {name} rolled back.",
+                           "remove": "Extension {name} removed."}[sub]
+                self._append(tt(key, default, name=name), "system")
+                return
+            if sub == "test":
+                path = rest[0] if rest else ""
+                if not path:
+                    self._append(tt(
+                        "tui.extensions.test_need_path",
+                        "Usage: /extensions test <path>"), "system")
+                    return
+                result = ext_mod.test_extension(path)
+                ok = bool(result) and (
+                    not isinstance(result, dict) or result.get("ok") is not False)
+                detail = ""
+                if isinstance(result, dict):
+                    detail = str(result.get("detail") or "")
+                if ok:
+                    self._append(tt("tui.extensions.test_ok",
+                                    "Extension test passed: {path}",
+                                    path=path), "system")
+                else:
+                    _fail(detail or tt("tui.extensions.test_failed",
+                                       "Extension test failed: {path}",
+                                       path=path))
+                return
+            self._append(tt("tui.extensions.unknown_sub",
+                            "Unknown /extensions subcommand: {sub}", sub=sub),
+                          "system")
+        except Exception as exc:
+            _fail(f"{type(exc).__name__}: {exc}")
+
     def _remote_command(self, arg: str) -> None:
         from .. import remote_connect
         parts = str(arg or "").split()
@@ -6090,7 +6266,10 @@ class CommandsMixin:
                 or (cmd == "campaign" and sub in ("restore", "run"))
                 or (cmd == "worktree" and sub in ("merge", "cherry-pick"))
                 or (cmd == "agents" and sub in ("retry", "followup"))
-                or (cmd == "issue" and sub in ("start", "approve"))):
+                or (cmd == "issue" and sub in ("start", "approve"))
+                # WP-91002A: extension install/remove mutate the workspace
+                # files, so they wait for an idle session like /undo does.
+                or (cmd == "extensions" and sub in ("install", "remove"))):
             if self._reject_busy(f"/{cmd}"):
                 return
         if cmd == "control":
@@ -6122,6 +6301,9 @@ class CommandsMixin:
             return
         if cmd == "remote":
             self._remote_command(arg)
+            return
+        if cmd == "extensions":
+            self._extensions_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 

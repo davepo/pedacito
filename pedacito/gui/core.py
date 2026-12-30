@@ -4817,6 +4817,21 @@ class State:
         with self.lock:
             self.run_allow.clear()
 
+    def has_workspace_write_grant(self, root=None) -> bool:
+        """True when this session holds an in-workspace write grant."""
+        del root
+        sentinel = (security.CAT_MODE_ESCALATION,
+                    security.WORKSPACE_WRITE_SENTINEL)
+        with self.lock:
+            grants = list(self.run_allow) + list(self.session_allow)
+        for cat, key in grants:
+            if (cat, key) == sentinel:
+                return True
+            if cat == security.CAT_MODE_ESCALATION and str(key).startswith(
+                    "mode_escalation:allow_write"):
+                return True
+        return False
+
     def _grant_live_allow_write(self) -> None:
         """Set allow_write=True on live/current-session config in memory only."""
         with self.lock:
@@ -7292,6 +7307,8 @@ _gui_permission_hook.revalidate_policy_grants = (
     lambda cfg=None, root=None: STATE.revalidate_policy_grants(
         cfg=cfg, root=root)
 )
+_gui_permission_hook.has_workspace_write_grant = (
+    lambda root=None: STATE.has_workspace_write_grant(root=root))
 
 
 def install_permission_broker() -> None:

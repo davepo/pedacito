@@ -70,6 +70,7 @@ COMMAND_HANDLERS = {
     "memory": ("cmd_tools", "_cmd_memory"),
     "trust": ("cmd_tools", "_cmd_trust"),
     "pkg": ("cmd_tools", "_cmd_pkg"),
+    "extensions": ("cmd_extensions", "_cmd_extensions"),
     "create-skill": ("cmd_tools", "_cmd_create_skill"),
     "tests": ("cmd_tools", "_cmd_tests"),
     "webcheck": ("cmd_tools", "_cmd_webcheck"),
@@ -157,7 +158,7 @@ GUARDED_EARLY_COMMANDS = ("workflow", "workspace", "diagnose", "diag")
 # The historical `light` table: handler(args), ConfigError -> exit 2.
 # `workflow` also appears here but is caught by the guarded early branch.
 LIGHT_COMMANDS = frozenset({
-    "prune", "reset", "memory", "trust", "pkg", "create-skill", "tests",
+    "prune", "reset", "memory", "trust", "pkg", "extensions", "create-skill", "tests",
     "webcheck", "domcheck", "visual", "skills", "evidence", "recipes", "rules",
     "plan", "autopsy", "debug-report",
     "tools", "prompt", "codemod", "workflow", "redteam", "artifacts",

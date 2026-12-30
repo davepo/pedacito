@@ -394,7 +394,7 @@ def test_mobile_landscape_reachability_and_settings_overflow(gui):
             page.click("#settingsShowAdvanced")
             tabs = page.locator(".modal.settings-modal .stabs button")
             count = tabs.count()
-            assert count == 9, count
+            assert count == 10, count
             for idx in range(count):
                 tabs.nth(idx).click()
                 page.wait_for_timeout(120)

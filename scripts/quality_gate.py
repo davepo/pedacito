@@ -335,8 +335,13 @@ def check_dead_code(
     if not pkg_dir.is_dir():
         raise FileNotFoundError(f"Package directory not found: {pkg_dir.as_posix()}")
 
+    # Bundled starter_extensions/ are dynamically loaded example payloads
+    # (not part of the importable core graph), so they are not dead code.
     py_files = sorted(
-        p for p in pkg_dir.rglob("*.py") if "__pycache__" not in p.parts
+        p for p in pkg_dir.rglob("*.py")
+        if "__pycache__" not in p.parts
+        and "starter_extensions"
+        not in p.relative_to(pkg_dir).parts
     )
     mod_to_rel: dict[str, str] = {}
     rel_to_mod: dict[str, str] = {}

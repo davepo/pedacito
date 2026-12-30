@@ -1,0 +1,15 @@
+schema_version = 1
+name = "word-count-tool"
+version = "1.0.0"
+kind = "tool"
+description = "Dependency-free word, character and line counting tool starter."
+capabilities = []
+min_pedacito_version = "0.9.9"
+runtime = "python"
+api_version = 1
+source = "bundled:word-count-tool"
+permissions = []
+service_dependencies = []
+
+[entry_points]
+main = "main.py"

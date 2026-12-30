@@ -825,7 +825,7 @@ def test_settings_js_layering_contract():
     assert "opts.tab || 'essential'" in text
     assert "ADV_TAB_IDS" in text
     for tab in ("discovery", "profiles", "all", "autotune", "credentials",
-                "mcp", "updates"):
+                "mcp", "extensions", "updates"):
         assert f"{tab}: 1" in text, tab
     # CAS registry covers the preset endpoint.
     assert "'/api/settings/preset': 1" in text
@@ -835,13 +835,14 @@ def test_settings_js_layering_contract():
     assert "settingsEssentialTab" in text
     # All legacy data-stab tabs are still rendered (nothing removed).
     for stab in ("essential", "discovery", "profiles", "all", "autotune",
-                 "credentials", "mcp", "updates", "raw"):
+                 "credentials", "mcp", "extensions", "updates", "raw"):
         assert f"['{stab}', t('settings.tab." in text or \
             f"['{stab}'," in text, stab
     for tab_key in ("settings.tab.discovery", "settings.tab.profiles",
                     "settings.tab.all", "settings.tab.autotune",
                     "settings.tab.credentials", "settings.tab.mcp",
-                    "settings.tab.updates", "settings.tab.raw",
+                    "settings.tab.extensions", "settings.tab.updates",
+                    "settings.tab.raw",
                     "settings.tab.essential"):
         assert tab_key in text, tab_key
     # Toggling never clears pending edits (round-trip preserves unsaved work).
@@ -967,17 +968,18 @@ def test_playwright_default_essential_layering_and_toggle(gui, browser):
         assert _stab_ids(page) == ["essential", "raw"]
         # Advanced tabs are NOT in the tab bar while off.
         for hidden in ("discovery", "profiles", "all", "autotune",
-                       "credentials", "mcp", "updates"):
+                       "credentials", "mcp", "extensions", "updates"):
             assert page.locator(
                 f".modal.settings-modal .stabs [data-stab='{hidden}']").count() == 0
         # Toggle on: 9 tabs incl. every advanced tab + Raw.
         toggle.click()
         page.wait_for_function(
-            "() => document.querySelectorAll('.modal.settings-modal .stabs button').length === 9",
+            "() => document.querySelectorAll('.modal.settings-modal .stabs button').length === 10",
             timeout=10000)
         ids = _stab_ids(page)
         assert ids == ["essential", "discovery", "profiles", "all",
-                       "autotune", "credentials", "mcp", "updates", "raw"]
+                       "autotune", "credentials", "mcp", "extensions",
+                       "updates", "raw"]
         # Toggle off again returns to the 2-button Essential view.
         page.locator("#settingsShowAdvanced").click()
         page.wait_for_function(
@@ -1021,7 +1023,7 @@ def test_playwright_toggle_preserves_unsaved_edit(gui, browser):
                                timeout=10000)
         page.locator("#settingsShowAdvanced").click()
         page.wait_for_function(
-            "() => document.querySelectorAll('.modal.settings-modal .stabs button').length === 9",
+            "() => document.querySelectorAll('.modal.settings-modal .stabs button').length === 10",
             timeout=10000)
         # The All settings tab is restored with the pending value intact.
         page.wait_for_function(

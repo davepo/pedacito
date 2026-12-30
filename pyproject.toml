@@ -164,7 +164,8 @@ include-package-data = false
 # The browser GUI's page, stylesheet and scripts are served from the package.
 [tool.setuptools.package-data]
 "pedacito.gui" = ["static/*", "static/views/*", "static/styles/*", "static/icons/*"]
-"pedacito" = ["locales/*.json", "starter_packs/**/*", "data/how/*.json",
+"pedacito" = ["locales/*.json", "starter_packs/**/*",
+              "starter_extensions/**/*", "data/how/*.json",
               "data/personas/*.json", "data/arch_library.json",
               "data/routing_benchmark_en_es.json",
               "data/model_catalog.v2.json"]

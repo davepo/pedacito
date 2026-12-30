@@ -1358,6 +1358,17 @@ class LLMClient(
         """A typed event for autopsy: codes and scalars only, never a server
         body or prompt text. Never raises."""
         try:
+            from .. import billing as billing_mod
+            cid, role = billing_mod.current_child_attribution(self.cfg)
+            if cid:
+                fields.setdefault("child_id", cid)
+            if role:
+                fields.setdefault("role", role)
+            if cid or role in ("explore", "general", "verifier"):
+                fields.setdefault("site", "subagent")
+        except Exception:
+            pass
+        try:
             from .. import events as events_mod
             events_mod.get(self._outbound_root(), self.cfg).emit(kind, **fields)
         except Exception:

@@ -15,6 +15,7 @@ import {
   catalogSection,
 } from './views/settings_providers.js';
 import { MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp } from './views/settings_mcp.js';
+import { resetExtensions, loadExtensions, extensionsTab } from './views/settings_extensions.js';
 import { policyPanel, resetPolicy } from './views/settings_policy.js';
 import { benchmarkEvidenceForProfile, benchmarkEvidenceInfo, benchmarkEvidenceChip, benchmarkEvidenceLine } from './views/settings_bench_cost.js';
 import {
@@ -40,7 +41,10 @@ import {
     'max_output_tokens', 'context_tokens'];
   // WP-9900 Slice 2B: advanced tabs hidden behind the Show Advanced toggle.
   var ADV_TAB_IDS = { discovery: 1, profiles: 1, all: 1, autotune: 1,
-    credentials: 1, mcp: 1, updates: 1 };
+    credentials: 1, mcp: 1, updates: 1,
+    // WP-91002 Part A: the extensions manager lives under Advanced only, so
+    // the default fresh-install screen carries zero extension clutter (Inv. 7).
+    extensions: 1 };
   var DEFAULT_LANGS = ['en', 'es', 'fr', 'de', 'pt-br', 'ja', 'zh'];
   function profileThinkingSpec() {
     if (!X || X.tab !== 'profiles' || !X.profile) return null;
@@ -691,6 +695,7 @@ import {
      ['autotune', t('settings.tab.autotune', null, 'Auto-Tune')],
      ['credentials', t('settings.tab.credentials', null, 'API Keys')],
      ['mcp', t('settings.tab.mcp', null, 'MCP Servers')],
+     ['extensions', t('settings.tab.extensions', null, 'Extensions')],
      ['updates', t('settings.tab.updates', null, 'Updates')],
      ['raw', t('settings.tab.raw', null, 'Raw file / reset')]].forEach(function (tb) {
       if (ADV_TAB_IDS[tb[0]] && !X.showAdvanced) return;
@@ -751,6 +756,7 @@ import {
     else if (X.tab === 'autotune') content = autotuneTab();
     else if (X.tab === 'credentials') content = renderCredentialsTab(render);
     else if (X.tab === 'mcp') content = mcpTab();
+    else if (X.tab === 'extensions') content = extensionsTab(render);
     else if (X.tab === 'updates') content = updatesTab();
     else content = rawTab();
     body.appendChild(X.tab !== 'essential' && X.tab !== 'raw'

@@ -57,6 +57,7 @@ _ROUTE_ORDER = {
         '/api/mcp/servers',
         '/api/mcp/recipes',
         '/api/settings/credentials',
+        '/api/extensions',
         '/api/memory',
         '/api/skills',
         '/api/evidence/recipes',
@@ -130,6 +131,12 @@ _ROUTE_ORDER = {
         '/api/settings/credentials',
         '/api/settings/credentials/delete',
         '/api/settings/credentials/test',
+        '/api/extensions/install',
+        '/api/extensions/enable',
+        '/api/extensions/disable',
+        '/api/extensions/rollback',
+        '/api/extensions/remove',
+        '/api/extensions/test',
         '/api/peek',
         '/api/project',
         '/api/project/reset',
@@ -255,10 +262,11 @@ def post(path):
 
 from . import sessions, jobs, files, git, preview, review, settings, projects
 from . import servers, misc, campaign
+from . import extensions
 
 _ROUTE_MODULES = (
     sessions, jobs, files, git, preview, review, settings, projects, servers,
-    misc, campaign,
+    misc, campaign, extensions,
 )
 
 

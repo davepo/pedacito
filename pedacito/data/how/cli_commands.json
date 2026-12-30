@@ -1,5 +1,63 @@
 [
   {
+    "name": "extensions",
+    "usage": "pedacito extensions list|discover|install|upgrade|enable|disable|rollback|remove|test|export ...",
+    "summary": "Offline extensions lifecycle: versioned capability manifests (runtime, version, api_version, source, permissions, service_dependencies), install from a local path or bundled starter name, upgrade with rollback snapshots, enable/disable/unload with deterministic effect unwind (0 residual tools/hooks/listeners/timers), reproducible extensions.lock.json, sanitized workflow export and the offline extension test harness (`pdc extensions test PATH`). Bundled dependency-free starters: hello-command, word-count-tool, status-panel. Extensions stay invisible on the default fresh-install coding screen until installed/enabled; manage them in Settings -> Advanced -> Extensions or the TUI /extensions command.",
+    "keywords": [
+      "extensions",
+      "extension",
+      "plugin",
+      "capability manifest",
+      "install extension",
+      "enable extension",
+      "disable extension",
+      "rollback extension",
+      "extensions.lock.json",
+      "extension test harness",
+      "starter extension",
+      "status panel"
+    ],
+    "examples": [
+      "pdc extensions test pedacito/starter_extensions/word-count-tool",
+      "pdc extensions install hello-command --scope project",
+      "pdc extensions enable hello-command --scope project",
+      "pdc extensions list --scope project --json",
+      "pdc extensions disable hello-command --scope project",
+      "pdc extensions rollback hello-command --scope project",
+      "pdc extensions remove hello-command --scope project",
+      "pdc extensions export hello-command --out workflow.json"
+    ],
+    "flags": [
+      {
+        "flag": "--scope user|project",
+        "help": "select the per-user store (default) or the project's .pedacito/extensions store"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "explicit store or project root for offline tooling"
+      },
+      {
+        "flag": "--trust",
+        "help": "pin the reviewed extension manifest after install"
+      },
+      {
+        "flag": "--out FILE",
+        "help": "export: write the sanitized workflow JSON to FILE"
+      },
+      {
+        "flag": "--json",
+        "help": "print machine-readable JSON"
+      }
+    ],
+    "notes": [
+      "Discovery and install are inert: manifests are validated without executing extension code or downloading tools.",
+      "Incompatible api_version or min_pedacito_version is rejected with a clear error before anything is installed.",
+      "Extensions run outside immutable PolicyEngine and surrogate_proxy boundaries; crashing or malformed extensions cannot block startup or broaden permissions.",
+      "The GUI/TUI/default coding screen stay free of extension UI until an extension is installed and enabled (Invariant 7)."
+    ],
+    "common": false
+  },
+  {
     "name": "pkg",
     "usage": "pdc pkg install|uninstall|list|audit|reload|search|registry|eval ...",
     "summary": "Install and audit local/Git packages or bundled starter packs, inspect the package lockfile, or refresh the inert package inventory. list and reload inspect BOTH the user store and the current project's .pedacito/packages/ unless --scope narrows them; each row carries its scope. search and registry manage static registry.json indexes (local, git+ or https); install <name> tries starter packs, then registries, then a path or Git source. Registry packages must match their listed sha256 and pass the capability audit. eval (also `pdc package eval`) measures a package's prompt cost and trigger behaviour: offline by default, or --live against the model for selected --tasks.",

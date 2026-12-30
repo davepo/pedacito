@@ -1128,7 +1128,12 @@ class PolicyEngine:
             decision = _stricter(decision, managed)
         if self.parent_policy is not None:
             parent = self.parent_policy.evaluate(request)
-            decision = _stricter(parent, decision)
+            if not (
+                parent.matched_rule == "taint:quarantined"
+                and parent.decision in ("ask", "deny")
+                and self._inherited_workspace_write_allowed(request)
+            ):
+                decision = _stricter(parent, decision)
         self._emit(request, decision)
         return decision
 
@@ -1814,6 +1819,33 @@ class PolicyEngine:
         except Exception:
             pass
 
+    def _inherited_workspace_write_allowed(self, req: PolicyRequest) -> bool:
+        """True when a child general worker inherits the parent's safe
+        in-workspace write grant for this exact write target.
+
+        This never broadens out-of-worktree, protected-config, sensitive or
+        destructive capabilities: only ``write`` inside the child's own
+        root/worktree, validated by the shared broker workspace-scope guard.
+        """
+        if str(getattr(req, "capability", "") or "") != "write":
+            return False
+        cfg = self.cfg
+        if not bool(getattr(self, "_subagent_inherited_workspace_write", False)
+                   or getattr(cfg, "_subagent_inherited_workspace_write", False)):
+            return False
+        root = getattr(self, "root", None) or getattr(cfg, "_root", None)
+        if not root:
+            return False
+        try:
+            from . import security
+            return bool(security.workspace_write_scope_allowed(
+                raw_key="allow_write", setting_key="allow_write",
+                detail=str(req.target or ""),
+                target_path=str(req.target or ""),
+                project_root=str(root)))
+        except Exception:
+            return False
+
     def _apply_approval_policy(self, req: PolicyRequest,
                                d: PolicyDecision) -> PolicyDecision:
         # The taint gate runs FIRST, before any early return on `allow`: in
@@ -1824,6 +1856,10 @@ class PolicyEngine:
         if d.decision == "deny":
             return d
         taint_need, taint_reason = self._taint_gate(req)
+        if taint_need and self._inherited_workspace_write_allowed(req):
+            # A write-capable general subagent inside its own worktree inherits
+            # the parent session's already-granted in-workspace write scope.
+            taint_need = False
         if taint_need:
             if self.approval_policy == "never" or req.is_background:
                 self._emit_taint(req, taint_reason)

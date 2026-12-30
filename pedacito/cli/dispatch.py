@@ -352,6 +352,7 @@ def _load_runtime():
         import_module(".cmd_inbox", __package__),
         import_module(".cmd_import", __package__),
         import_module(".cmd_rules", __package__),
+        import_module(".cmd_extensions", __package__),
     ]
     namespace = {}
     for module in modules:

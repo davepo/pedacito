@@ -132,6 +132,7 @@ __all__ = [
     "permission_broker_active",
     "permission_denial_for",
     "permission_handler",
+    "has_workspace_write_grant",
     "post_origin_allowed",
     "record_permission_denial",
     "protected_host_target",
@@ -2692,6 +2693,79 @@ def permission_broker_active() -> bool:
     if sess is not None and sess.permission_broker is not None:
         return True
     return _hook is not None
+
+
+def has_workspace_write_grant(cfg=None, *, root=None, session=None) -> bool:
+    """True when `cfg`/`session` already carries an in-workspace write grant.
+
+    A parent session that granted workspace writes (``allow_write = true`` or
+    a scoped workspace-write broker grant) may hand that same *in-workspace*
+    permission to a write-capable ``general`` subagent inside its isolated
+    worktree. This helper only detects the parent grant; callers still apply
+    strict subagent intersection and protected-path guards.
+    """
+    if cfg is not None:
+        if bool(getattr(cfg, "safe_mode", False)):
+            return False
+        if bool(getattr(cfg, "allow_write", False)):
+            return True
+        try:
+            from .config.schema import capability_explicitly_disabled
+            if capability_explicitly_disabled(cfg, "allow_write"):
+                return False
+        except Exception:
+            pass
+    sess = session or session_ctx.current_session()
+    candidates: list[Any] = []
+    if sess is not None:
+        broker = getattr(sess, "permission_broker", None)
+        if broker is not None:
+            candidates.append(broker)
+    hook = permission_handler()
+    if hook is not None and hook not in candidates:
+        candidates.append(hook)
+    sentinel = (CAT_MODE_ESCALATION, WORKSPACE_WRITE_SENTINEL)
+    for broker in candidates:
+        fn = getattr(broker, "has_workspace_write_grant", None)
+        if callable(fn):
+            try:
+                if fn(root=root):
+                    return True
+            except TypeError:
+                try:
+                    if fn():
+                        return True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        owners = [broker]
+        owner = getattr(broker, "__self__", None)
+        if owner is not None and owner is not broker:
+            owners.append(owner)
+        for obj in owners:
+            for attr in ("_run_grants", "_session_grants",
+                         "run_allow", "session_allow"):
+                try:
+                    grants = getattr(obj, attr, None)
+                    if grants and sentinel in grants:
+                        return True
+                except Exception:
+                    pass
+            for attr in ("_run_allows", "_session_allows"):
+                try:
+                    grants = getattr(obj, attr, None)
+                    if not grants:
+                        continue
+                    for item in grants:
+                        text = str(item or "").strip().lower()
+                        if text.startswith("mode_escalation:allow_write"):
+                            return True
+                        if text in ("allow_write", "workspace_write:*"):
+                            return True
+                except Exception:
+                    pass
+    return False
 
 
 def is_external_write_unattended(cfg=None) -> bool:

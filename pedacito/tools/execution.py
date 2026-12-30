@@ -2839,6 +2839,7 @@ def _build_child_cfg(
     *,
     root: Path | None,
     parent_cfg,
+    inherited_workspace_write: bool = False,
 ):
     from .. import session_ctx
     from ..loop.types import detach_task_context
@@ -2907,16 +2908,54 @@ def _build_child_cfg(
             setattr(child, flag, False)
         child.permission_mode = "plan"
         child._subagent_readonly = True
+        try:
+            child._subagent_inherited_workspace_write = False
+        except Exception:
+            pass
     else:
         # `general`: strictly intersect with current parent_cfg & narrowed_policy
-        # (never restore old/revoked grants).
+        # (never restore old/revoked grants). A write-capable general worker
+        # inherits the parent session's safe in-workspace write grant (whether
+        # from `allow_write` or a scoped workspace-write broker grant).
         parent_write = bool(getattr(parent_cfg, "allow_write", False))
+        if not parent_write:
+            try:
+                from .. import security as _security
+                parent_write = bool(_security.has_workspace_write_grant(
+                    parent_cfg, root=root,
+                    session=session_ctx.current_session(),
+                ))
+            except Exception:
+                parent_write = False
+        if inherited_workspace_write:
+            parent_write = True
         parent_shell = bool(getattr(parent_cfg, "allow_shell", False))
         pol_mode = str(getattr(narrowed_policy, "mode", "") or "").lower()
         pol_sandbox = str(getattr(narrowed_policy, "sandbox_mode", "") or "").lower()
-        if pol_mode in ("plan", "read_only", "readonly") or pol_sandbox == "read-only":
+        if (pol_mode in ("plan", "read_only", "readonly")
+                or pol_sandbox == "read-only"
+                or bool(getattr(parent_cfg, "safe_mode", False))
+                or bool(getattr(child, "safe_mode", False))):
             parent_write = False
+        try:
+            from ..config.schema import capability_explicitly_disabled
+            if capability_explicitly_disabled(parent_cfg, "allow_write") \
+                    or capability_explicitly_disabled(child, "allow_write"):
+                parent_write = False
+        except Exception:
+            pass
         child.allow_write = parent_write
+        try:
+            child._subagent_inherited_workspace_write = bool(parent_write)
+            for engine in (narrowed_policy,
+                           getattr(narrowed_policy, "_base", narrowed_policy)):
+                try:
+                    setattr(engine, "_subagent_inherited_workspace_write",
+                            bool(parent_write))
+                except Exception:
+                    pass
+        except Exception:
+            pass
         child.allow_shell = parent_shell
         for flag in ("allow_browser", "allow_screenshots", "allow_mcp",
                      "enable_mcp", "allow_fetch", "enable_web"):
@@ -3322,6 +3361,7 @@ def _run_prepared_child(
     worktree_branch: str = "",
     emit_lifecycle: bool = True,
     child_event_id: str = "",
+    inherited_workspace_write: bool = False,
 ) -> dict:
     """Execute one pre-validated child item using interleaved or two_phase."""
     import uuid as _uuid
@@ -3424,6 +3464,7 @@ def _run_prepared_child(
         history_text,
         root=child_root,
         parent_cfg=parent_cfg,
+        inherited_workspace_write=inherited_workspace_write,
     )
     try:
         child_cfg._action_role = str(role or "subagent")
@@ -3954,6 +3995,9 @@ def make_subagent_runner(
                 parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
                 emit_lifecycle=False,
                 child_event_id=str(getattr(spec, "child_id", "") or ""),
+                inherited_workspace_write=bool(
+                    getattr(getattr(child_ctx, "cfg", None),
+                            "_subagent_inherited_workspace_write", False)),
             )
             if outcomes_meta is not None:
                 with queue_lock:
@@ -4317,6 +4361,11 @@ def tool_task_dispatch(
             ),
             parent_session_id=parent_sid,
             emit_lifecycle=True,
+            inherited_workspace_write=bool(
+                getattr(cfg, "_subagent_inherited_workspace_write", False)
+                or getattr(cfg, "allow_write", False)
+                or security.has_workspace_write_grant(
+                    cfg, root=root_path, session=cur_sess)),
         )
     finally:
         if _eco_fan is not None:

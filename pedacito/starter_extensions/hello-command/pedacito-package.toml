@@ -1,0 +1,18 @@
+schema_version = 1
+name = "hello-command"
+version = "1.0.0"
+kind = "command"
+description = "Minimal dependency-free declarative command starter for Pedacito extensions."
+capabilities = ["prompts"]
+min_pedacito_version = "0.9.9"
+runtime = "declarative"
+api_version = 1
+source = "bundled:hello-command"
+permissions = ["prompts"]
+service_dependencies = []
+
+[entry_points]
+command = "commands/hello.md"
+
+[assets]
+commands = ["commands"]

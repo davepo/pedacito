@@ -14,6 +14,15 @@ The manifest is the *declaration* a human reviews before any of it may run::
     [entry_points]
     main = "acme_lint/plugin.py"
 
+WP-91002 adds explicit capability-contract fields (all optional so existing
+schema-v1 manifests keep loading unchanged)::
+
+    runtime = "python"            # python | declarative (derived if omitted)
+    api_version = 1
+    source = "bundled:acme-lint"
+    permissions = ["read_workspace"]
+    service_dependencies = []
+
 Only the stdlib is used (``tomllib`` + ``hashlib``). Trust is a pinned SHA-256
 of the raw manifest bytes in the per-user state folder
 (``trusted_packages.json``): changing even one byte after ``trust_manifest``
@@ -39,7 +48,7 @@ MANIFEST_FILENAME = "pedacito-package.toml"
 MANIFEST_SCHEMA_VERSION = 1
 PACKAGE_KINDS = (
     "extension", "skill", "command", "model-pack", "theme", "hook",
-    "codemod", "bundle",
+    "codemod", "bundle", "tool", "panel",
 )
 DECLARED_CAPABILITIES = (
     "read_workspace",
@@ -55,7 +64,10 @@ DECLARED_CAPABILITIES = (
 )
 ASSET_KINDS = (
     "skills", "commands", "hooks", "themes", "codemods", "model_packs",
+    "panels",
 )
+RUNTIMES = ("python", "declarative")
+SUPPORTED_API_VERSION = 1
 
 TRUST_FILENAME = "trusted_packages.json"
 
@@ -80,6 +92,15 @@ class PackageManifest:
     min_pedacito_version: str = "0.4.0"
     sha256: str = ""
     entry_points_sha256: str = ""
+    # WP-91002 explicit capability-contract fields (backward-compatible
+    # defaults: runtime is derived when loading, permissions default to
+    # capabilities, api_version defaults to 1, source/service_dependencies
+    # default to empty).
+    runtime: str = "declarative"
+    api_version: int = 1
+    source: str = ""
+    permissions: tuple[str, ...] = ()
+    service_dependencies: tuple[str, ...] = ()
 
 
 def _manifest_path(path: Path | str) -> Path:
@@ -121,6 +142,37 @@ def _invalid_entry_point(value: str) -> str:
     if any(part == ".." for part in parts):
         return "entry point may not traverse outside the package (..)"
     return ""
+
+
+_VERSION_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)(?:[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev|post|rev|r)[-_.]?(\d*))?(?:\+[0-9A-Za-z.-]+)?\s*$", re.IGNORECASE)
+_STAGE_RANK = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2,
+               "c": 3, "rc": 3, "pre": 3, "preview": 3,
+               "post": 5, "rev": 5, "r": 5}
+
+
+def _version_key(text: str):
+    if not isinstance(text, str):
+        return None
+    match = _VERSION_RE.match(text)
+    if match is None:
+        return None
+    release = tuple(int(part) for part in match.group(1).split("."))
+    stage = (match.group(2) or "").lower()
+    rank = _STAGE_RANK.get(stage, 4)
+    num = int(match.group(3)) if match.group(3) else 0
+    return release, rank, num
+
+
+def version_meets_minimum(current: str, minimum: str) -> bool:
+    """True when ``current`` is a parseable version >= ``minimum``."""
+    cur = _version_key(current)
+    req = _version_key(minimum)
+    if cur is None or req is None:
+        return False
+    width = max(len(cur[0]), len(req[0]))
+    cur_rel = cur[0] + (0,) * (width - len(cur[0]))
+    req_rel = req[0] + (0,) * (width - len(req[0]))
+    return (cur_rel, cur[1], cur[2]) >= (req_rel, req[1], req[2])
 
 
 def validate_manifest(data: dict[str, Any]) -> list[str]:
@@ -220,6 +272,76 @@ def validate_manifest(data: dict[str, Any]) -> list[str]:
     minimum = data.get("min_pedacito_version", "0.4.0")
     if minimum is not None and not isinstance(minimum, str):
         errors.append("min_pedacito_version must be a string")
+    elif isinstance(minimum, str) and minimum.strip():
+        min_key = _version_key(minimum)
+        if min_key is None:
+            errors.append(
+                f"min_pedacito_version {minimum!r} is not a valid version")
+        else:
+            try:
+                from . import __version__ as current_version
+            except Exception:
+                current_version = "0.0.0"
+            if not version_meets_minimum(str(current_version), minimum):
+                errors.append(
+                    f"incompatible min_pedacito_version {minimum!r}; "
+                    f"requires pedacito >= {minimum} "
+                    f"(current {current_version})")
+
+    runtime = data.get("runtime")
+    if runtime is not None:
+        if not isinstance(runtime, str) or not runtime.strip():
+            errors.append("runtime must be a non-empty string")
+        elif runtime.strip() not in RUNTIMES:
+            errors.append(
+                f"unknown runtime {runtime!r}; expected one of "
+                f"{list(RUNTIMES)}")
+
+    api_version = data.get("api_version", SUPPORTED_API_VERSION)
+    if isinstance(api_version, bool) or not isinstance(api_version, int):
+        errors.append("api_version must be the integer 1")
+    elif api_version != SUPPORTED_API_VERSION:
+        errors.append(
+            f"incompatible api_version {api_version}; supported: "
+            f"{SUPPORTED_API_VERSION}")
+
+    source = data.get("source", "")
+    if source is not None and not isinstance(source, str):
+        errors.append("source must be a string")
+
+    if "permissions" in data and data.get("permissions") is not None:
+        permissions = data.get("permissions")
+        if not isinstance(permissions, (list, tuple)):
+            errors.append("permissions must be an array of strings")
+        else:
+            seen_perms: set[str] = set()
+            for perm in permissions:
+                if not isinstance(perm, str):
+                    errors.append(f"permission {perm!r} must be a string")
+                    continue
+                if perm not in DECLARED_CAPABILITIES:
+                    errors.append(
+                        f"unknown permission {perm!r}; expected one of "
+                        f"{list(DECLARED_CAPABILITIES)}")
+                elif perm in seen_perms:
+                    errors.append(f"permission {perm!r} is declared twice")
+                seen_perms.add(perm)
+
+    deps = data.get("service_dependencies", [])
+    if deps is not None:
+        if not isinstance(deps, (list, tuple)):
+            errors.append("service_dependencies must be an array of strings")
+        else:
+            seen_deps: set[str] = set()
+            for dep in deps:
+                if not isinstance(dep, str) or not dep.strip():
+                    errors.append(
+                        "service_dependencies entries must be non-empty strings")
+                    continue
+                if dep in seen_deps:
+                    errors.append(
+                        f"service dependency {dep!r} is declared twice")
+                seen_deps.add(dep)
     return errors
 
 
@@ -323,6 +445,16 @@ def load_manifest(path: Path | str) -> PackageManifest:
     }
     all_digest_paths = dict(entry_points)
     all_digest_paths.update(_asset_entry_points(assets))
+    raw_runtime = data.get("runtime")
+    runtime = (str(raw_runtime).strip() if isinstance(raw_runtime, str)
+               and raw_runtime.strip()
+               else ("python" if entry_points else "declarative"))
+    raw_permissions = data.get("permissions")
+    permissions = (tuple(str(perm) for perm in raw_permissions)
+                   if isinstance(raw_permissions, (list, tuple))
+                   else tuple(str(cap) for cap in capabilities))
+    raw_deps = data.get("service_dependencies") or []
+    service_dependencies = tuple(str(dep) for dep in raw_deps)
     return PackageManifest(
         schema_version=int(data["schema_version"]),
         name=str(data["name"]).strip(),
@@ -337,6 +469,11 @@ def load_manifest(path: Path | str) -> PackageManifest:
         sha256=hashlib.sha256(raw).hexdigest(),
         entry_points_sha256=_entry_points_digest(
             manifest_path.parent, all_digest_paths),
+        runtime=runtime,
+        api_version=int(data.get("api_version", SUPPORTED_API_VERSION)),
+        source=str(data.get("source") or ""),
+        permissions=permissions,
+        service_dependencies=service_dependencies,
     )
 
 
@@ -438,6 +575,9 @@ def untrust_manifest(path: Path | str) -> bool:
 __all__ = [
     "DECLARED_CAPABILITIES",
     "ASSET_KINDS",
+    "RUNTIMES",
+    "SUPPORTED_API_VERSION",
+    "version_meets_minimum",
     "MANIFEST_FILENAME",
     "MANIFEST_SCHEMA_VERSION",
     "PACKAGE_KINDS",

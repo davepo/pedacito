@@ -1,0 +1,19 @@
+# WP-91002 Part A starter example: status/panel extension.
+# Dependency-free, offline, no secrets, no network. Loaded only when a user
+# explicitly installs it (Extensions are invisible on the default screen,
+# Invariant 7).
+schema_version = 1
+name = "status-panel"
+version = "0.1.0"
+kind = "extension"
+description = "Starter status/panel extension: registers a deterministic offline status provider through the ExtensionContext."
+runtime = "python"
+api_version = 1
+source = "bundled:status-panel"
+capabilities = []
+permissions = []
+service_dependencies = []
+min_pedacito_version = "0.4.0"
+
+[entry_points]
+main = "main.py"
