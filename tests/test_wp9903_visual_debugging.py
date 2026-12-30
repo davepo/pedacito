@@ -111,6 +111,15 @@ def test_browser_worker_gets_real_viewport_not_hardcoded(monkeypatch):
     from pedacito import browser as browser_mod
     captured = {}
 
+    # Hermetic: CI "test-fast" shards ship without the browser extras, so
+    # pin the backend decision and inject a fake `playwright` module WITH a
+    # real __file__: `_run_playwright` then takes the subprocess-worker path
+    # through the monkeypatched `proc.run` (no Playwright install needed).
+    fake_playwright = types.ModuleType("playwright")
+    fake_playwright.__file__ = "/fake/playwright/__init__.py"
+    monkeypatch.setattr(browser_mod, "available", lambda: True)
+    monkeypatch.setitem(sys.modules, "playwright", fake_playwright)
+
     def fake_run(cmd, **kwargs):
         captured["cmd"] = list(cmd)
         info = {"url": "http://127.0.0.1:9/page", "title": "t",
@@ -1175,9 +1184,11 @@ def test_tool_run_strips_safe_env_prefix_and_injects_git_defaults(
         "PYTHONIOENCODING=cp1252 python -m pytest -q", box="sandbox")
     assert captured["argv"] == ["python", "-m", "pytest", "-q"]
     assert captured["env"].get("PYTHONIOENCODING") == "cp1252"
-    # Linux sandboxed commands get the git env defaults.
-    assert captured["env"].get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert captured["env"].get("GIT_CONFIG_GLOBAL") == "/dev/null"
+    # Linux sandboxed commands get the git env defaults; other platforms do
+    # not inject them (production gates on sys.platform.startswith("linux")).
+    if sys.platform.startswith("linux"):
+        assert captured["env"].get("GIT_CONFIG_NOSYSTEM") == "1"
+        assert captured["env"].get("GIT_CONFIG_GLOBAL") == "/dev/null"
     # An explicit safe prefix wins over the sandbox default.
     captured2 = _run_tool_run(
         monkeypatch, tmp_path,
@@ -1185,7 +1196,8 @@ def test_tool_run_strips_safe_env_prefix_and_injects_git_defaults(
         box="sandbox")
     assert captured2["argv"] == ["git", "status", "--porcelain"]
     assert captured2["env"].get("GIT_CONFIG_GLOBAL") == "/custom/gitconfig"
-    assert captured2["env"].get("GIT_CONFIG_NOSYSTEM") == "1"
+    if sys.platform.startswith("linux"):
+        assert captured2["env"].get("GIT_CONFIG_NOSYSTEM") == "1"
 
 
 # ===========================================================================

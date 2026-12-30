@@ -537,6 +537,14 @@ def test_wrap_protect_config_argv_bwrap_readonly_binds(monkeypatch, tmp_path):
     assert argv[sep + 1:] == [sys.executable, "-m", "pedacito", "gui"]
 
 
+def _q(value) -> str:
+    """Mirror the production Scheme-string escaping used by
+    ``isolation._seatbelt_protect_config_profile`` (``\\`` -> ``\\\\`` and
+    ``"`` -> ``\\"``), so Windows path expectations match on every platform.
+    """
+    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+
 def test_seatbelt_protect_config_profile_denies_only_protected_writes(tmp_path):
     protected_dir = tmp_path / "config"
     protected_dir.mkdir()
@@ -551,14 +559,14 @@ def test_seatbelt_protect_config_profile_denies_only_protected_writes(tmp_path):
     assert "(allow default)" in profile          # reads + network stay open
     assert "(deny file-write*)" in profile        # default-deny writes
     # An existing protected dir is denied as a subpath; a file as a literal.
-    assert f'(subpath "{protected_dir}")' in profile
-    assert f'(literal "{protected_file}")' in profile
+    assert f'(subpath "{_q(protected_dir)}")' in profile
+    assert f'(literal "{_q(protected_file)}")' in profile
     for root in roots:
-        assert f'(subpath "{root}")' in profile
+        assert f'(subpath "{_q(root)}")' in profile
     # A nonexistent protected path still gets a literal deny (fail closed).
     profile2 = isolation._seatbelt_protect_config_profile(
         roots, [tmp_path / "missing.toml"])
-    assert f'(literal "{tmp_path / "missing.toml"}")' in profile2
+    assert f'(literal "{_q(tmp_path / "missing.toml")}")' in profile2
 
 
 def test_process_group_spawn_kwargs_posix_and_nt(monkeypatch):

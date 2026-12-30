@@ -850,6 +850,12 @@ def _fmt_mode(mode: int) -> str:
 
 def _check_permissions(home: Path | None, findings: list[dict],
                        checks: list[dict]) -> None:
+    if os.name == "nt":
+        checks.append(_check(
+            "credential_permissions", "skipped",
+            f"{ELEVATION_SKIPPED} — POSIX permission-bit checks are not "
+            "available on Windows; review NTFS ACLs with administrator tools"))
+        return
     try:
         base = Path(home).expanduser() if home is not None else Path.home()
     except Exception:
@@ -1252,7 +1258,7 @@ def _check_ssh(sshd_config, home: Path | None, findings: list[dict],
     except Exception:
         base = Path.home()
     client_cfg = base / ".ssh" / "config"
-    if _is_file(client_cfg):
+    if os.name != "nt" and _is_file(client_cfg):
         mode = _mode(client_cfg)
         if mode is not None and mode & 0o077:
             findings.append(_finding(

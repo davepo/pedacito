@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import sys
 import types
@@ -474,6 +475,8 @@ def test_empty_listener_list_produces_no_listener_findings(tmp_path):
 
 # ------------------------------------------- weak credential permission fixtures
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="POSIX mode bits are not represented on Windows")
 def test_weak_credential_and_ssh_permissions_are_flagged(tmp_path):
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
@@ -502,6 +505,8 @@ def test_weak_credential_and_ssh_permissions_are_flagged(tmp_path):
     assert "pedacito_config_permissions" not in by_id
 
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="POSIX mode bits are not represented on Windows")
 def test_world_writable_secret_file_is_flagged(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
@@ -542,11 +547,20 @@ def test_clean_hardened_control_has_no_warning_findings(tmp_path):
         "sshd_pubkey_authentication", "suspicious_persistence",
     }
     assert not [f for f in report["findings"] if f["id"] in forbidden]
-    checks = {c["name"]: c["status"] for c in report["checks"]}
-    for name in ("listening_ports", "credential_permissions",
-                 "firewall_status", "ssh_hardening", "persistence",
-                 "package_advisories"):
-        assert checks.get(name) == "ok", (name, checks)
+    checks = {c["name"]: c for c in report["checks"]}
+    for name in ("listening_ports", "firewall_status", "ssh_hardening",
+                 "persistence", "package_advisories"):
+        assert checks.get(name, {}).get("status") == "ok", (name, checks)
+    # Windows has no POSIX mode bits: the credential-permission check is
+    # skipped honestly there (ELEVATION_SKIPPED detail, no findings);
+    # POSIX keeps it a plain "ok".
+    cred = checks.get("credential_permissions")
+    assert cred is not None, checks
+    if os.name == "nt":
+        assert cred["status"] == "skipped"
+        assert security_mode.ELEVATION_SKIPPED in cred["detail"]
+    else:
+        assert cred["status"] == "ok"
 
 
 # ------------------------------- literal (non-callable) dict probe regression --

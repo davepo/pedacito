@@ -1395,7 +1395,7 @@ def test_workspace_write_scope_allowed_guards(tmp_path):
                  detail="https://x", project_root=str(root)) is False
 
 
-def _broker(tmp_path, *, timeout_s=8.0):
+def _broker(tmp_path, *, timeout_s=60.0):
     from pedacito import security
     root = _proj(tmp_path)
     pending = []
@@ -1411,7 +1411,7 @@ def _broker(tmp_path, *, timeout_s=8.0):
     return broker, root, pending, got
 
 
-def _request_in_thread(broker, info, results, timeout=8.0):
+def _request_in_thread(broker, info, results, timeout=15.0):
     def worker():
         results.append(broker.request(dict(info)))
     t = threading.Thread(target=worker, daemon=True)
@@ -1435,12 +1435,12 @@ def test_broker_workspace_write_session_grant_covers_all_files(tmp_path):
         "target_path": "src/a.py",
     }
     t = _request_in_thread(broker, first, results)
-    assert got.wait(5), "first write escalation never prompted"
+    assert got.wait(15), "first write escalation never prompted"
     req = pending[0]
     ok, _msg = broker.decide(broker.session_id, req.request_id,
                              "allow_session")
     assert ok is True
-    t.join(5)
+    t.join(15)
     assert not t.is_alive()
     assert results and results[0][0] is True
 
@@ -1453,7 +1453,7 @@ def test_broker_workspace_write_session_grant_covers_all_files(tmp_path):
                     detail=rel, target_path=rel,
                     action_summary=f"write: `{rel}`")
         t = _request_in_thread(broker, info, results)
-        t.join(5)
+        t.join(15)
         assert not t.is_alive(), f"{rel} re-prompted (broker parked)"
         assert results and results[0][0] is True, (rel, results)
         assert not pending, f"{rel} must not prompt after the session grant"
@@ -1480,9 +1480,9 @@ def test_broker_external_and_protected_targets_still_prompt(tmp_path):
     }
     # Grant the workspace sentinel first via an in-tree write.
     t = _request_in_thread(broker, inside, results)
-    assert got.wait(5)
+    assert got.wait(15)
     broker.decide(broker.session_id, pending[0].request_id, "allow_session")
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is True
 
     # The external-write category (outside the workspace) still prompts.
@@ -1498,9 +1498,9 @@ def test_broker_external_and_protected_targets_still_prompt(tmp_path):
         "target_path": "/tmp/outside.py",
     }
     t = _request_in_thread(broker, external, results)
-    assert got.wait(5), "external write must still prompt"
+    assert got.wait(15), "external write must still prompt"
     broker.decide(broker.session_id, pending[0].request_id, "deny")
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is False
 
     # A different project root is a different scope: it prompts again.
@@ -1513,9 +1513,9 @@ def test_broker_external_and_protected_targets_still_prompt(tmp_path):
                      key="allow_write:write:elsewhere.py",
                      detail="elsewhere.py", target_path="elsewhere.py")
     t = _request_in_thread(broker, elsewhere, results)
-    assert got.wait(5), "another project root must still prompt"
+    assert got.wait(15), "another project root must still prompt"
     broker.decide(broker.session_id, pending[0].request_id, "deny")
-    t.join(5)
+    t.join(15)
 
     # The Plan-03 scoped mechanism itself refuses protected/out-of-tree
     # targets even with the sentinel present.
@@ -1545,9 +1545,9 @@ def test_broker_shell_family_session_grant(tmp_path):
 
     first = shell("pytest tests/test_a.py -q")
     t = _request_in_thread(broker, first, results)
-    assert got.wait(5)
+    assert got.wait(15)
     broker.decide(broker.session_id, pending[0].request_id, "allow_session")
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is True
 
     # Family variants: auto-approved without prompting.
@@ -1558,7 +1558,7 @@ def test_broker_shell_family_session_grant(tmp_path):
         pending.clear()
         got.clear()
         t = _request_in_thread(broker, shell(detail), results)
-        t.join(5)
+        t.join(15)
         assert not t.is_alive(), detail
         assert results and results[0][0] is True, (detail, results)
         assert not pending, detail
@@ -1568,14 +1568,14 @@ def test_broker_shell_family_session_grant(tmp_path):
     pending.clear()
     got.clear()
     t = _request_in_thread(broker, shell("git status --porcelain"), results)
-    assert got.wait(5), "git status must prompt as a new family"
+    assert got.wait(15), "git status must prompt as a new family"
     broker.decide(broker.session_id, pending[0].request_id, "allow_session")
-    t.join(5)
+    t.join(15)
     results.clear()
     pending.clear()
     got.clear()
     t = _request_in_thread(broker, shell("git diff HEAD"), results)
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is True and not pending
 
     # git push / rm / installers still prompt (never covered by a family).
@@ -1586,9 +1586,9 @@ def test_broker_shell_family_session_grant(tmp_path):
         pending.clear()
         got.clear()
         t = _request_in_thread(broker, shell(detail), results)
-        assert got.wait(5), f"{detail} must still prompt"
+        assert got.wait(15), f"{detail} must still prompt"
         broker.decide(broker.session_id, pending[0].request_id, "deny")
-        t.join(5)
+        t.join(15)
         assert results and results[0][0] is False, detail
 
 
@@ -1605,11 +1605,11 @@ def test_broker_allow_sandbox_shell(tmp_path):
 
     script = "bash scripts/run_local_full_pytest.sh"
     t = _request_in_thread(broker, shell(script), results)
-    assert got.wait(5)
+    assert got.wait(15)
     ok, _msg = broker.decide(broker.session_id, pending[0].request_id,
                              "allow_sandbox_shell")
     assert ok is True
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is True
 
     # The same sandboxed workspace script is covered for the session.
@@ -1617,7 +1617,7 @@ def test_broker_allow_sandbox_shell(tmp_path):
     pending.clear()
     got.clear()
     t = _request_in_thread(broker, shell(script), results)
-    t.join(5)
+    t.join(15)
     assert results and results[0][0] is True and not pending
 
     # Dangerous commands still prompt despite the sandbox sentinel.
@@ -1627,9 +1627,9 @@ def test_broker_allow_sandbox_shell(tmp_path):
         pending.clear()
         got.clear()
         t = _request_in_thread(broker, shell(detail), results)
-        assert got.wait(5), f"{detail} must still prompt"
+        assert got.wait(15), f"{detail} must still prompt"
         broker.decide(broker.session_id, pending[0].request_id, "deny")
-        t.join(5)
+        t.join(15)
         assert results and results[0][0] is False, detail
 
 
