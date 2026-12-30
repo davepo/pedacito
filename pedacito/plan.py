@@ -907,12 +907,13 @@ def _mentions_in(root: Path, title: str, *, cfg=None
             blocked_host, _reason = security.is_host_denylisted(clean)
             sensitive = security.is_sensitive_path(clean) or blocked_host
             # User-config / home-relative / OS-runtime path mentioned in prose
-            # is a reference, not a repository edit target. Sensitive paths
-            # (e.g. ~/.ssh/config) and explicit write-intent containment
-            # violations still block.
+            # (e.g. "Check ~/.ssh permissions") is a reference, not a
+            # repository edit target, even when the path is sensitive. Only a
+            # direct write/edit/create intent targeting the path (e.g.
+            # "Update ~/.ssh/config") still blocks.
             direct_intent = _direct_target_intent(title, start, end)
             if (_is_non_repo_path_reference(clean, title, start)
-                    and not sensitive and not direct_intent):
+                    and not direct_intent):
                 # An unrelated edit verb earlier in the clause can make
                 # `_edit_marker` true; the path itself is still only prose.
                 escapes.append(_issue(

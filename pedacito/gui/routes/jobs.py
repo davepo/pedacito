@@ -1336,6 +1336,11 @@ def _plan_save(q, body):
         root = STATE.root
         cfg = STATE.cfg
         path = STATE.plan_path
+        if path is not None and not Path(path).exists():
+            # WP-9905A: a stale pointer (a planner revision archived/removed
+            # after the run) must never make Save 404 or write to a ghost;
+            # fall back to the project's configured plan file.
+            path = None
         if path is None and root is not None and cfg is not None:
             path = root / getattr(cfg, "auto_plan_file", "PLAN.md")
     if root is None or cfg is None or path is None:
@@ -1430,6 +1435,12 @@ def _plan_clear(q, body):
         busy = STATE.job is not None and STATE.job.active
         if root is not None and STATE.cfg is not None:
             path = STATE.plan_path or (root / STATE.cfg.auto_plan_file)
+            # WP-9905A: Clear Plan used to archive/unlink a stale pointer
+            # (archived planner revision) and leave the active PLAN.md in
+            # place, so the pane never refreshed to "no plan". Only trust the
+            # pointer while its file is still on disk.
+            if not Path(path).exists():
+                path = root / STATE.cfg.auto_plan_file
         else:
             path = None
     if root is None:

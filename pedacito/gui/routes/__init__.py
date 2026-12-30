@@ -110,6 +110,7 @@ _ROUTE_ORDER = {
         '/api/plan/toggle-mode',
         '/api/debug-report',
         '/api/security/scan',
+        '/api/security/mode-scan',
         '/api/security/ack',
         '/api/security/gitignore',
         '/api/how',

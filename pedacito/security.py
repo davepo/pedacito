@@ -61,7 +61,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 from . import fileio, proc, safety, session_ctx
 
@@ -86,6 +86,7 @@ __all__ = [
     "EXTERNAL_MOVE_DENIED_MESSAGE",
     "EXTERNAL_READ_DENIED_MESSAGE",
     "EXTERNAL_WRITE_DENIED_MESSAGE",
+    "INGRESS_REDACTED",
     "LOCAL_SERVICE_DENIED_MESSAGE",
     "MCP_DENIED_MESSAGE",
     "NEVER_AUTO_APPROVE_CATEGORIES",
@@ -110,6 +111,7 @@ __all__ = [
     "detect_local_service_target",
     "ensure_gitignore_entries",
     "external_write_always_allow_refusal",
+    "filter_ingress_sensitive_tokens",
     "format_finding",
     "install_permission_hook",
     "is_external_always_allow_blocked",
@@ -134,6 +136,7 @@ __all__ = [
     "record_permission_denial",
     "protected_host_target",
     "protected_host_write_refusal",
+    "redact_ingress_tokens",
     "redact_messages",
     "redact_secrets_in_text",
     "request_permission",
@@ -167,6 +170,11 @@ __all__ = [
 # `safety.redact` then `redact_secrets_in_text` (see safety.py). Re-exported
 # here so `security.scrub` is the one import a caller needs.
 scrub = safety.scrub
+
+# Automatic ingress sensitive-token filter (WP-9905A): OTP/2FA codes in an
+# auth-code context and password-reset/magic-login URLs are replaced with this
+# marker before external observations reach model context.
+INGRESS_REDACTED = "[REDACTED:INGRESS_AUTH_TOKEN]"
 
 
 class SecurityError(Exception):
@@ -5696,6 +5704,171 @@ def redact_messages(messages, root=None, *, only_findings=None):
                     found.extend(findings)
         out.append(copy)
     return out, total, found
+
+
+# --- automatic ingress sensitive-token filter (WP-9905A) ------------------
+
+_INGRESS_URL_RX = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_INGRESS_URL_TRAILING = ".,;:!?)]}>"
+_INGRESS_CODE_RX = re.compile(
+    r"(?<![A-Za-z0-9_])(?<!\d[-/])"
+    r"(?:\d{4,8}|\d{2,4}[ -]\d{2,4})"
+    r"(?![A-Za-z0-9_])(?![-/]?\d)"
+)
+_INGRESS_AUTH_CONTEXT_RX = re.compile(
+    r"(?iu)\b(?:"
+    r"verification|verify|verified|one[-\s]?time(?:\s+code|\s+passcode)?|"
+    r"otp|2fa|mfa|two[-\s]?factor|security\s+code|"
+    r"auth(?:entication)?\s+code|confirmation\s+code|login\s+code|"
+    r"sign[-\s]?in\s+code|your\s+code\s+is|passcode|access\s+code|"
+    r"recovery\s+code|sms\s+code|"
+    r"c[oó]digo\s+de\s+verificaci[oó]n|c[oó]digo\s+de\s+seguridad|"
+    r"c[oó]digo\s+temporal|c[oó]digo\s+de\s+confirmaci[oó]n|"
+    r"c[oó]digo\s+de\s+acceso"
+    r")\b"
+)
+_INGRESS_SECRET_PARAM_RX = re.compile(
+    r"(?:token|otp|code|key|sig|signature|secret|magic|auth|reset|hash)",
+    re.IGNORECASE,
+)
+_INGRESS_NON_AUTH_NEAR_RX = re.compile(
+    r"(?iu)\b(?:port|ports|order|price|version|date|year|amount|total|cost|"
+    r"qty|quantity|count|limit|size|bytes|chars|tokens|milliseconds|ms|"
+    r"seconds|user_id|uid|gid|pid)\b[^\d]{0,12}$"
+)
+
+
+def _ingress_url_is_sensitive(url: str) -> bool:
+    """True when `url` looks like a password-reset or magic-login link."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    query = parsed.query or ""
+    try:
+        pairs = parse_qsl(query, keep_blank_values=True)
+    except Exception:
+        pairs = []
+    param_names = [str(name or "").lower() for name, _ in pairs]
+
+    host_path = host + path
+    pw_kw = re.search(
+        r"(reset|password|passwd|recover|forgot)",
+        host_path + "?" + query.lower(),
+        re.IGNORECASE,
+    )
+    if pw_kw:
+        reset_path = bool(re.search(
+            r"(reset|recover|forgot)", path, re.IGNORECASE))
+        token_param = any(
+            _INGRESS_SECRET_PARAM_RX.search(name) for name in param_names)
+        if reset_path or token_param:
+            return True
+
+    magic_kw = re.search(
+        r"(magic|login|signin|sign-in|auth|verify|verification)",
+        host_path,
+        re.IGNORECASE,
+    )
+    secret_param = any(
+        _INGRESS_SECRET_PARAM_RX.search(name) for name in param_names)
+    if magic_kw and secret_param:
+        return True
+    if re.search(r"(^|/)magic(?:$|/|[-_.])", path):
+        return True
+    if "/auth/verify" in path:
+        return True
+    return False
+
+
+def _redact_ingress_urls(text: str) -> str:
+    def _replace(match):
+        candidate = match.group(0)
+        core = candidate
+        suffix = ""
+        while core and core[-1] in _INGRESS_URL_TRAILING:
+            suffix = core[-1] + suffix
+            core = core[:-1]
+        if not core or not _ingress_url_is_sensitive(core):
+            return candidate
+        return INGRESS_REDACTED + suffix
+
+    return _INGRESS_URL_RX.sub(_replace, text)
+
+
+def _ingress_code_is_auth_context(text: str, start: int, end: int,
+                                  code: str) -> bool:
+    digits = re.sub(r"\D", "", code)
+    if not (4 <= len(digits) <= 8):
+        return False
+    # Do not touch values that are clearly part of a date or a trailing
+    # identifier/number run even if a nearby word happens to look auth-like.
+    before_char = text[start - 1] if start > 0 else ""
+    after_char = text[end] if end < len(text) else ""
+    if before_char.isdigit() or after_char.isdigit():
+        return False
+    left_raw = text[max(0, start - 80):start]
+    right_raw = text[end:min(len(text), end + 80)]
+    # Keep context nearby in the same sentence/clause: an auth phrase in a
+    # previous sentence must not redact an unrelated port/price/version later.
+    left_window = re.split(r"[\n.!?]", left_raw)[-1]
+    right_window = re.split(r"[\n.!?]", right_raw)[0]
+    if _INGRESS_AUTH_CONTEXT_RX.search(left_window + "\ufffd" + right_window):
+        pass
+    else:
+        return False
+    # Explicit non-auth numeric contexts win over a nearby auth word.
+    if _INGRESS_NON_AUTH_NEAR_RX.search(left_window[-40:]):
+        return False
+    # Protect ordinary code constants assigned to a non-auth identifier, e.g.
+    # `x = 123456` or `MAX_VALUE = 654321`.
+    stripped_left = left_window.rstrip()
+    if stripped_left.endswith(("=", ":=")):
+        token = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*$",
+                          left_window)
+        name = token.group(1) if token else ""
+        if not re.search(
+                r"(?i)(otp|code|pin|token|passcode|2fa|mfa|verif|auth)",
+                name):
+            return False
+    return True
+
+
+def filter_ingress_sensitive_tokens(text: str) -> str:
+    """Strip OTP/2FA codes and password-reset/magic-login links from text.
+
+    Always-on, idempotent, and deliberately conservative: OTP-like digit runs
+    are redacted only when nearby prose names an auth/verification code
+    context (English or Spanish) and are not ordinary code constants or
+    dates; sensitive URLs are replaced whole while trailing punctuation is
+    preserved. Non-string inputs pass through unchanged.
+    """
+    if not isinstance(text, str):
+        return text
+    if not text:
+        return text
+    filtered = _redact_ingress_urls(text)
+    out: list[str] = []
+    pos = 0
+    for match in _INGRESS_CODE_RX.finditer(filtered):
+        start, end = match.span()
+        code = match.group(0)
+        if not _ingress_code_is_auth_context(filtered, start, end, code):
+            continue
+        out.append(filtered[pos:start])
+        out.append(INGRESS_REDACTED)
+        pos = end
+    if not out:
+        return filtered
+    out.append(filtered[pos:])
+    return "".join(out)
+
+
+redact_ingress_tokens = filter_ingress_sensitive_tokens
 
 
 # --- .gitignore hygiene -------------------------------------------------

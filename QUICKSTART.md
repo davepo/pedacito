@@ -1304,6 +1304,15 @@ pdc audit . --severity high    # adds the security-review DAG
 
 Pick the findings you want fixed by id with `--fix`. Each fix lands in an isolated git worktree, and your branch is never edited. Review the worktree diff, then merge it yourself.
 
+### Run a local security posture scan
+
+```bash
+pdc security scan --local                                # unprivileged checks of this machine, offline
+pdc security scan --cidr 192.168.1.0/24 --confirm-scope  # private/Tailscale scope, explicitly confirmed
+```
+
+Defensive-only: exposed listeners, credential permissions, firewall/SSH posture, startup persistence and offline package advisories. The scan is read-only and offline by default (zero external network calls); only loopback, RFC1918 private networks and confirmed Tailscale targets are in scope — public targets are refused, and non-loopback targets need `--confirm-scope`. Checks that need elevation are reported as skipped; Pedacito never escalates. The same scan lives in the GUI (Project ▾ → Security Mode) and the TUI (`/security scan`).
+
 ### Dictate locally (optional)
 
 ```bash
@@ -1407,6 +1416,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | Command | What it does |
 |---|---|
 | `pedacito audit [PROJECT] [--offline]` | Security review: a deterministic pre-scan (`--offline`, zero model calls), then the security-review DAG; `--fix ID` applies one selected fix in an isolated worktree |
+| `pedacito security scan [--local] [--cidr CIDR\|--targets TARGET] [--confirm-scope] [--offline] [--json]` | Defensive-only local security posture scan: exposed listeners, credential permissions, firewall/SSH posture, persistence and offline advisories; private/Tailscale scope needs `--confirm-scope`, public targets are refused, offline by default |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Creator Mode: write a validated skill or command (hooks and codemods stay untrusted until `pedacito trust`), audited before reload |
 | `pedacito package eval NAME_OR_PATH [--live]` | Alias of `pedacito pkg eval`: benchmark a package's prompt cost and triggers |
 | `pedacito init [PROJECT] [--dry-run] [--yes] [--force]` | One-command repo onboarding: detect test runner/linter, write `.pedacitoignore` & `AGENTS.md`, register artifacts in `.git/info/exclude` |

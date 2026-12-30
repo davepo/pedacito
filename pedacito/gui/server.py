@@ -403,14 +403,25 @@ def _plan_message(key: str, **values) -> str:
 def plan_payload() -> dict:
     with STATE.lock:
         path, root = STATE.plan_path, STATE.root
-    if path is None and root is not None and STATE.cfg is not None:
-        cand = root / STATE.cfg.auto_plan_file
-        path = cand if cand.exists() else None
+    cfg = STATE.cfg
+    fallback = ((root / cfg.auto_plan_file)
+                if (root is not None and cfg is not None
+                    and str(getattr(cfg, "auto_plan_file", "") or ""))
+                else None)
+    # WP-9905A: `STATE.plan_path` can still point at a planner revision file
+    # that was archived or removed after a run (self-hosting launch bug). A
+    # stale pointer must never hide the project's active plan file or make
+    # Save/Clear operate on a ghost, so fall back to the configured plan file
+    # whenever the pointer is missing on disk.
+    if path is not None and not Path(path).exists():
+        path = fallback if (fallback is not None and fallback.exists()) else path
+    elif path is None and fallback is not None and fallback.exists():
+        path = fallback
     if path is None:
         return {"path": "", "exists": False, "text": "", "tasks": [],
                 "mtime": 0, "version": ""}
-    resolved = Path(path).resolve()
     try:
+        resolved = Path(path).resolve()
         st = resolved.stat()
         key = (str(resolved), st.st_mtime_ns, st.st_size)
         with _plan_cache_lock:
@@ -424,8 +435,26 @@ def plan_payload() -> dict:
         # editor actually loaded (matches `routes/jobs._plan_content_token`).
         version = hashlib.sha256(resolved.read_bytes()).hexdigest()
     except OSError:
-        return {"path": str(path), "exists": False, "text": "", "tasks": [],
-                "mtime": 0, "version": ""}
+        if (fallback is not None and fallback.exists()
+                and Path(fallback) != Path(path)):
+            path = fallback
+            try:
+                resolved = Path(path).resolve()
+                st = resolved.stat()
+                key = (str(resolved), st.st_mtime_ns, st.st_size)
+                with _plan_cache_lock:
+                    hit = _plan_cache.get(key)
+                if hit is not None:
+                    return dict(hit)
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+                mtime = st.st_mtime_ns
+                version = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            except OSError:
+                return {"path": str(path), "exists": False, "text": "",
+                        "tasks": [], "mtime": 0, "version": ""}
+        else:
+            return {"path": str(path), "exists": False, "text": "", "tasks": [],
+                    "mtime": 0, "version": ""}
     shown = str(path)
     if root is not None:
         try:

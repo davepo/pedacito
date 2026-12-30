@@ -15,7 +15,7 @@ import { ReviewPane, branchFromCheckpoint, codeLine, cpTime, decide, editBox, fe
 import { AGENT_ACTIVE, HardwareBadge, PopoutAgents, _gb, _gbShort, _memCompact, _memText, agentsDialog, procsDialog, serversDialog } from './views/agents.js';
 import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
-import { SecurityBanner } from './views/security.js';
+import { SecurityBanner, openSecurityModeModal } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
 import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
@@ -927,6 +927,7 @@ RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
         terminal_status: e.terminal_status || '',
         error: e.error || '',
       };
+      sendInFlight = pendingSubmit = null; S.ui.preflightBusy = S.ui.steeringBusy = false; S.ui.modeConfirm = null; // WP-9905A: a settled job (plan_check_failed abort) releases the composer
       // WP-9902: the run ended — mark any cached live payload final so the
       // strip can never keep advertising a stale "running" state.
       if (S.liveTelemetry && typeof S.liveTelemetry === 'object') {
@@ -937,7 +938,6 @@ RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
     refreshState();
   });
 };
-
 function _saveScopeState(id) {
   if (!id) return;
   const sk = threadScopeKey(id);
@@ -947,7 +947,6 @@ function _saveScopeState(id) {
   RT.scopedAttachments[sk] = (S.attachments || []).filter((a) => a && !a._pending).map((a) => ({ ...a }));
   RT.scopedPinned[sk] = (S.pinned || []).map((p) => ({ ...p }));
 }
-
 function _hydrateScopeState(id, overrideDraft) {
   const sk = threadScopeKey(id);
   S.opts = loadScopedOpts(id);
@@ -2847,6 +2846,7 @@ function TopBar() {
             <button role="menuitem" id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
             <button role="menuitem" id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
                     disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
+            <button role="menuitem" id="securityModeBtn" title=${PDC.t('gui.securityMode.menu_title', null, 'on-demand defensive scan of this machine and the private targets you confirm; offline by default, nothing is sent')} disabled=${!s.root} onClick=${() => openSecurityModeModal()}>\uD83D\uDEE1 ${PDC.t('gui.securityMode.menu', null, 'Security Mode\u2026')}</button>
           <//>
           <button id="settingsBtn" title=${PDC.t('gui.settings_title', null, 'profiles and settings')} onClick=${() => callSettings()}>\u2699 ${PDC.t('gui.settings', null, 'Settings')}</button>
           <button id="themeBtn" title=${PDC.t('gui.theme_title', null, 'theme manager and custom color editor')}

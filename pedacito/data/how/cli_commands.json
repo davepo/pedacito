@@ -223,6 +223,77 @@
     "common": false
   },
   {
+    "name": "security",
+    "usage": "pdc security scan [--local] [--cidr CIDR|--targets TARGET ...] [--confirm-scope] [--offline] [--json]",
+    "summary": "Defensive-only local security posture scan: exposed listeners and open local services, credential/SSH permission hygiene, firewall posture, startup persistence and offline local package advisories. Read-only, unprivileged and offline by default (zero external network calls); only loopback, RFC1918 private networks and confirmed Tailscale targets are in scope, public addresses and hostnames are refused, and non-loopback targets need --confirm-scope. The same scan is available on demand from the GUI (Security Mode) and the TUI (/security scan).",
+    "keywords": [
+      "security",
+      "security mode",
+      "security scan",
+      "local security",
+      "defensive scan",
+      "cyber hygiene",
+      "exposed listeners",
+      "open ports",
+      "credential permissions",
+      "ssh permissions",
+      "firewall",
+      "persistence",
+      "tailscale",
+      "rfc1918",
+      "offline scan",
+      "pdc security"
+    ],
+    "examples": [
+      "pdc security scan --local",
+      "pdc security scan --local --json",
+      "pdc security scan --cidr 192.168.1.0/24 --confirm-scope",
+      "pdc security scan --targets 100.64.0.1 192.168.1.0/24 --confirm-scope --offline"
+    ],
+    "flags": [
+      {
+        "flag": "scan",
+        "help": "run the defensive local security posture scan"
+      },
+      {
+        "flag": "--local",
+        "help": "run the unprivileged local host scan; supplied targets are still scope-validated"
+      },
+      {
+        "flag": "--cidr CIDR",
+        "help": "private/Tailscale CIDR target; repeatable and comma-separated (requires --confirm-scope)"
+      },
+      {
+        "flag": "--targets TARGET",
+        "help": "target IP/CIDR/localhost/*.ts.net hostname; repeatable and comma-separated (requires --confirm-scope for non-loopback targets)"
+      },
+      {
+        "flag": "TARGET ...",
+        "help": "optional positional targets (IP, CIDR, localhost, *.ts.net)"
+      },
+      {
+        "flag": "--confirm-scope",
+        "help": "explicitly confirm scanning confirmed private/Tailscale non-loopback targets"
+      },
+      {
+        "flag": "--offline",
+        "help": "offline-safe mode: zero external network calls (default true)"
+      },
+      {
+        "flag": "--json",
+        "help": "print the structured scan report as JSON"
+      }
+    ],
+    "notes": [
+      "Scope gate: only loopback, RFC1918 private networks, IPv6 ULA fc00::/7 and confirmed Tailscale (100.64.0.0/10 / *.ts.net) targets are allowed; public addresses and hostnames are refused even with --confirm-scope",
+      "The scan never escalates: checks that need elevation are reported honestly as `skipped — requires elevation`",
+      "Offline by default: the advisory summary comes from local Python/OS metadata only, no external advisory database is queried",
+      "Across Pedacito, ingested OTP/2FA codes and password-reset/magic-login URLs are redacted automatically before they can reach model context",
+      "The same scan is available on demand in the GUI (Project ▾ menu / Command Palette → Security Mode) and the TUI (/security scan)"
+    ],
+    "common": false
+  },
+  {
     "name": "index",
     "usage": "pedacito index PROJECT [--no-summaries | --resummarise] | pedacito index scope [list|add|remove|init-defaults] [PATTERN ...] [--depth N] [--json]",
     "summary": "Build or refresh the project index (map + summaries) that ask, explain and auto use. `index scope` lists the folder tree with per-folder file counts, ignored reasons and token-weight estimates, edits .pedacitoignore rules (add/remove) or writes the sane default exclusions (init-defaults); listing and editing the scope never calls a model.",

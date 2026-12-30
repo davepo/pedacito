@@ -5,6 +5,7 @@ import copy
 import difflib
 import hashlib
 import inspect
+import ipaddress
 import json
 import math
 import os
@@ -564,6 +565,11 @@ Pedacito TUI commands
   /security                 scan and show unacknowledged secrets / .env files
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
+  /security scan [--local] [--targets T --cidr C] [--confirm-scope]
+                            [--offline] [--json]
+                            defensive Security Mode scan of loopback / RFC1918
+                            / Tailscale targets only; non-loopback targets
+                            need an explicit --confirm-scope
   /autopsy [RUN_ID]         offline typed-event diagnosis (0 model calls)
   /debug-report [json|recheck]  redacted local bug report
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
@@ -841,6 +847,10 @@ Comandos de Pedacito TUI
                             (enmascarados) y los permisos de ejecución nunca
                             se importan; apply pide confirmación antes
   /security [ack|gitignore] escanear secretos o archivos .env expuestos
+  /security scan [--targets T --cidr C] [--confirm-scope] [--json]
+                            escaneo defensivo solo local (bucle/RFC1918/
+                            Tailscale); objetivos no-loopback exigen
+                            --confirm-scope
   /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
   /debug-report [json|recheck]  informe local redactado de errores
   /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
@@ -1934,8 +1944,12 @@ class CommandsMixin:
         return status
 
     def _security(self, arg: str) -> None:
-        """`/security`, `/security ack`, `/security gitignore`."""
-        sub = (arg or "").strip().lower().split(" ", 1)[0]
+        """`/security`, `/security ack`, `/security gitignore`, `/security scan`."""
+        raw = (arg or "").strip()
+        sub = raw.split(" ", 1)[0].lower() if raw else ""
+        if sub in ("scan", "mode-scan"):
+            self._security_scan(raw[len(sub):].strip())
+            return
         status = security.security_status(
             self.root, self.cfg, use_cache=False)
         if sub in ("ack", "acknowledge", "ignore"):
@@ -1979,6 +1993,135 @@ class CommandsMixin:
         self._append(
             "[security] /security ack acknowledges secret findings; "
             "/security gitignore adds .env patterns.", "system")
+
+    # --- Security Mode local posture scan (Slice 5B) ------------------------
+    @staticmethod
+    def _scan_scope_class(token: str) -> str:
+        """Classify a scan target: 'loopback', 'private' or 'other'.
+
+        Permitted scope is loopback (127.0.0.0/8, ::1), the private LAN ranges
+        (RFC1918, IPv6 ULA) and the Tailscale CGNAT range (100.64.0.0/10).
+        Anything else — including public IPs and unresolvable names — is
+        'other' and refused before any scan starts."""
+        tok = str(token or "").strip().strip("[]").lower().split("%", 1)[0]
+        if not tok:
+            return "other"
+        if tok == "localhost":
+            return "loopback"
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            return "other"  # hostnames: never guessed, backend re-validates
+        if net.is_loopback:
+            return "loopback"
+        if net.version == 4 and net.overlaps(ipaddress.ip_network("100.64.0.0/10")):
+            return "private"
+        if net.is_private:
+            return "private"
+        return "other"
+
+    def _security_scan(self, rest: str) -> None:
+        """`/security scan [--local] [--targets T --cidr C] [--confirm-scope]
+        [--offline] [--json]`: the on-demand Security Mode posture scan.
+
+        Loopback targets run without ceremony; RFC1918/Tailscale targets
+        require an explicit `--confirm-scope`; public or unrecognized scope is
+        refused outright (the same rule the GUI modal enforces)."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security scan: {exc}"), "error")
+            return
+        targets: list[str] = []
+        confirm_scope = False
+        as_json = False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("--targets", "--cidr"):
+                if i + 1 >= len(tokens):
+                    self._append(i18n.t("tui.security.usage", lang=self.lang), "error")
+                    return
+                targets.extend(t for t in re.split(r"[,\s;]+", tokens[i + 1]) if t)
+                i += 2
+                continue
+            if tok.startswith("--targets=") or tok.startswith("--cidr="):
+                targets.extend(t for t in re.split(r"[,\s;]+", tok.split("=", 1)[1]) if t)
+                i += 1
+                continue
+            if tok in ("--confirm-scope", "--confirm_scope"):
+                confirm_scope = True
+                i += 1
+                continue
+            if tok in ("--local", "--offline"):
+                # `local` is always on in the TUI and the scan path is always
+                # offline (the backend route hard-codes offline=True here).
+                i += 1
+                continue
+            if tok == "--json":
+                as_json = True
+                i += 1
+                continue
+            if tok.startswith("--"):
+                self._append(i18n.t("tui.security.usage", lang=self.lang), "error")
+                return
+            targets.extend(t for t in re.split(r"[,\s;]+", tok) if t)
+            i += 1
+
+        refused = [t for t in targets if self._scan_scope_class(t) == "other"]
+        private = [t for t in targets if self._scan_scope_class(t) == "private"]
+        if refused:
+            shown = ", ".join(refused[:5]) + ("…" if len(refused) > 5 else "")
+            self._append(
+                i18n.t("tui.security.scope_refused", lang=self.lang, target=shown),
+                "error")
+            return
+        if private and not confirm_scope:
+            self._append(
+                i18n.t("tui.security.scope_required", lang=self.lang), "error")
+            return
+
+        try:
+            from .. import security_mode as sm
+        except Exception as exc:  # module is optional in older builds
+            self._append(
+                "[security] Security Mode module unavailable in this build ("
+                + str(exc) + ").", "error")
+            return
+        try:
+            report = sm.run_local_security_scan(
+                targets=targets, confirm_scope=confirm_scope, offline=True,
+                root=self.root, cfg=getattr(self, "cfg", None))
+        except Exception as exc:
+            self._append(safety.redact(f"[security] scan failed: {exc}"), "error")
+            return
+
+        if as_json:
+            text = json.dumps(report, indent=2, sort_keys=True, default=str)
+            if len(text) > 20000:
+                text = text[:20000] + "\n... (truncated)"
+            self._append(text, "receipt")
+            return
+
+        try:
+            rendered = sm.render_text_report(report)
+        except Exception:
+            rendered = []
+        if isinstance(rendered, str):
+            rendered = rendered.splitlines()
+        lines = [str(x) for x in (rendered or [])]
+        self._append(i18n.t("tui.security.help", lang=self.lang), "system")
+        self._append(i18n.t("tui.security.offline", lang=self.lang), "system")
+        if not lines:
+            self._append(i18n.t("tui.security.no_findings", lang=self.lang), "system")
+            return
+        block = "\n".join(
+            line if line.startswith("[security]") else "[security] " + line
+            for line in lines[:60])
+        if len(lines) > 60:
+            block += "\n[security] ... and " + str(len(lines) - 60) + " more"
+        self._append(i18n.t("tui.security.summary", lang=self.lang) + "\n" + block,
+                     "system")
 
     # --- intelligence / speed / cost benchmark (WP-9803) --------------------
     def _bench_intel_module(self):

@@ -462,6 +462,64 @@ def _security_gitignore(q, body):
         **security.security_status(root, cfg, use_cache=False),
     }
 
+@post("/api/security/mode-scan")
+def _security_mode_scan(q, body):
+    """Defensive-only local Security Mode scan (on demand; zero network).
+
+    Body: ``{local: bool, targets: list[str]|str, cidr: list[str]|str,
+    confirm_scope: bool, offline: bool}``. Scope refusals return 403 with
+    ``{ok: False, refused: True, detail: error}``; successful scans return the
+    full report under ``report``.
+    """
+    from pedacito import security_mode
+
+    body = body if isinstance(body, dict) else {}
+    # Validate supplied targets regardless of `local`: a public target must be
+    # refused even when a local scan is also requested. `local` alone (with no
+    # targets) naturally runs a pure local scan below.
+    raw_targets: list[str] = []
+    for key in ("targets", "cidr", "cidrs"):
+        value = body.get(key)
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            if isinstance(item, str):
+                raw_targets.extend(
+                    part.strip() for part in item.split(",")
+                    if part.strip())
+            elif item is not None:
+                raw_targets.append(str(item))
+    deduped: list[str] = []
+    for target in raw_targets:
+        if target not in deduped:
+            deduped.append(target)
+    confirm_scope = bool(body.get("confirm_scope", False))
+    raw_offline = body.get("offline", True)
+    if isinstance(raw_offline, str):
+        offline = raw_offline.strip().lower() not in (
+            "0", "false", "no", "off")
+    else:
+        offline = bool(raw_offline)
+    report = security_mode.run_local_security_scan(
+        targets=deduped or None,
+        confirm_scope=confirm_scope,
+        offline=offline,
+    )
+    if report.get("refused"):
+        return 403, {
+            "ok": False,
+            "refused": True,
+            "detail": report.get("error") or "scope refused",
+            "error": report.get("error") or "scope refused",
+        }
+    if not report.get("ok"):
+        return 400, {
+            "ok": False,
+            "refused": bool(report.get("refused", False)),
+            "detail": report.get("error") or "security scan failed",
+        }
+    return 200, {"ok": True, "report": report}
+
+
 @get("/api/mcp/tools")
 def _mcp_tools(q, body=None):
     """The named-MCP-server tool inventory for the GUI: every listed tool

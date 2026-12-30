@@ -2975,6 +2975,67 @@ def _cmd_remote(args) -> int:
         return 2
 
 
+def _cmd_security(args) -> int:
+    """`pedacito security scan`: defensive-only local cyber-defense checks."""
+    import json
+
+    from .. import security_mode
+
+    action = str(getattr(args, "security_action", "") or "scan").strip()
+    if action != "scan":
+        print(f"unknown security action: {action}", file=sys.stderr)
+        return 2
+    raw_targets: list[str] = []
+    for attr in ("targets", "targets_opt", "cidr"):
+        values = getattr(args, attr, None) or []
+        if isinstance(values, str):
+            values = [values]
+        for value in values:
+            if isinstance(value, str):
+                raw_targets.extend(
+                    part.strip() for part in value.split(",") if part.strip())
+            elif value is not None:
+                raw_targets.append(str(value))
+    deduped: list[str] = []
+    for target in raw_targets:
+        if target not in deduped:
+            deduped.append(target)
+    # Supplied targets are always validated/refused even when --local is also
+    # passed; --local alone (with no targets) stays a pure local scan.
+    targets = deduped
+    confirm_scope = bool(getattr(args, "confirm_scope", False))
+    offline = bool(getattr(args, "offline", True))
+    json_out = bool(getattr(args, "json", False))
+
+    if targets:
+        try:
+            security_mode.validate_scope(
+                targets, confirm_scope=confirm_scope)
+        except security_mode.SecurityScopeError as exc:
+            if json_out:
+                report = security_mode.run_local_security_scan(
+                    targets=targets, confirm_scope=confirm_scope,
+                    offline=offline)
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print(f"Refused: {exc}")
+            return 2
+
+    report = security_mode.run_local_security_scan(
+        targets=targets or None,
+        confirm_scope=confirm_scope,
+        offline=offline,
+        root=getattr(args, "root", None),
+    )
+    if json_out:
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    else:
+        if not report.get("ok") and report.get("error"):
+            print(f"ERROR: {report.get('error')}", file=sys.stderr)
+        print(security_mode.render_text_report(report))
+    return 0 if report.get("ok") else 2
+
+
 def _cmd_procs(args) -> int:
     """`pedacito procs`: list, show logs from, or stop background servers."""
     from .. import processes
@@ -2998,6 +3059,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_cmd_project', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_remote', '_cmd_procs']
+__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_cmd_project', '_cmd_security', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_remote', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

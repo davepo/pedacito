@@ -1290,6 +1290,15 @@ pdc audit . --severity high    # añade el DAG de revisión de seguridad
 
 Elige por identificador los hallazgos que quieres corregir con `--fix`. Cada corrección cae en un worktree de git aislado, y tu rama nunca se edita. Revisa el diff del worktree y fusiónalo tú mismo.
 
+### Ejecutar un escaneo de postura de seguridad local
+
+```bash
+pdc security scan --local                                # comprobaciones sin privilegios de esta máquina, sin conexión
+pdc security scan --cidr 192.168.1.0/24 --confirm-scope  # alcance privado/Tailscale, confirmado explícitamente
+```
+
+Solo defensivo: listeners expuestos, permisos de credenciales, postura de firewall/SSH, persistencia de inicio y avisos de paquetes offline. El escaneo es de solo lectura y por defecto sin conexión (cero llamadas de red externas); solo loopback, redes privadas RFC1918 y objetivos Tailscale confirmados están dentro del alcance — los objetivos públicos se rechazan, y los objetivos que no sean loopback requieren `--confirm-scope`. Las comprobaciones que requieren elevación se reportan como omitidas; Pedacito nunca se eleva. El mismo escaneo está en el GUI (Proyecto ▾ → Modo de seguridad) y en la TUI (`/security scan`).
+
 ### Dictar localmente (opcional)
 
 ```bash
@@ -1393,6 +1402,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | Comando | Qué hace |
 |---|---|
 | `pedacito audit [PROJECT] [--offline]` | Revisión de seguridad: un escaneo previo determinista (`--offline`, sin llamadas al modelo) y luego el DAG de revisión; `--fix ID` aplica un hallazgo seleccionado en un worktree aislado |
+| `pedacito security scan [--local] [--cidr CIDR\|--targets TARGET] [--confirm-scope] [--offline] [--json]` | Escaneo defensivo solo local de postura de seguridad: listeners expuestos, permisos de credenciales, postura de firewall/SSH, persistencia y avisos offline; el alcance privado/Tailscale requiere `--confirm-scope`, los objetivos públicos se rechazan y por defecto es sin conexión |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--prompt TEXT]` | Modo creador: escribe una skill o un comando validado (los hooks y los codemods siguen sin confianza hasta `pedacito trust`), auditado antes de recargarse |
 | `pedacito package eval NAME_OR_PATH [--live]` | Alias de `pedacito pkg eval`: evalúa el costo en prompt y los disparadores de un paquete |
 | `pedacito init [PROJECT] [--dry-run] [--yes] [--force]` | Incorporación del repo en un comando: detecta pruebas/linter, escribe `.pedacitoignore` y `AGENTS.md`, registra artefactos en `.git/info/exclude` |

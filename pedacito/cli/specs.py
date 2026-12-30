@@ -177,11 +177,11 @@ COMMAND_GROUPS = (
     ("Advanced & Power Tools", (
         "commit", "pr", "issue", "review", "fix-ci", "diagnose", "files",
         "cost", "usage", "artifacts", "tools", "prompt", "rpc", "acp", "workspace",
-        "bundle", "create-skill", "pkg", "audit", "import", "webcheck",
-        "domcheck", "skills", "evidence", "recipes", "rules", "rename",
-        "codemod", "image", "update", "deps", "dataset", "train", "distill",
-        "debug-report", "supervision", "compare", "attempt-compare",
-        "visual")),
+        "bundle", "create-skill", "pkg", "audit", "security", "import",
+        "webcheck", "domcheck", "skills", "evidence", "recipes", "rules",
+        "rename", "codemod", "image", "update", "deps", "dataset", "train",
+        "distill", "debug-report", "supervision", "compare",
+        "attempt-compare", "visual")),
 )
 
 
@@ -2073,6 +2073,54 @@ COMMAND_SPECS = [
             ]},
         ], dest="action", required=True),
     ]},
+    {"name": "security",
+     "help": ot_("cli.cmd.security.help",
+                 "defensive-only local security posture scan (unprivileged, "
+                 "offline-safe, explicit scope confirmation)"),
+     "description": "Defensive-only local cyber-defense checks: listening "
+                    "ports and exposed local services, credential permission "
+                    "hygiene, firewall/SSH hardening posture, startup/cron/"
+                    "systemd persistence, and offline local package advisory "
+                    "summary. Non-loopback targets require explicit "
+                    "confirmation; public/non-private targets are refused.",
+     "args": [
+        arg(("--lang",), choices=LANGS, default=SUPPRESS,
+            help=t_("cli.opt.lang")),
+        sub([
+            {"name": "scan",
+             "help": ot_("cli.security.scan.help",
+                         "run the defensive local security scan"),
+             "args": [
+                 arg(("--local",), action="store_true",
+                     help="run the unprivileged local host scan"),
+                 arg(("--cidr",), action="append", default=[],
+                     metavar="CIDR",
+                     help="private/Tailscale CIDR target; repeatable and "
+                          "comma-separated (requires --confirm-scope)"),
+                 arg(("--targets",), dest="targets_opt", action="append",
+                     default=[], metavar="TARGET",
+                     help="target IP/CIDR/localhost/*.ts.net hostname; "
+                          "repeatable and comma-separated (requires "
+                          "--confirm-scope for non-loopback targets)"),
+                 arg(("targets",), nargs="*", default=[], metavar="TARGET",
+                     help="optional positional targets (IP, CIDR, localhost, "
+                          "*.ts.net)"),
+                 arg(("--confirm-scope",), dest="confirm_scope",
+                     action="store_true",
+                     help="explicitly confirm scanning confirmed private/"
+                          "Tailscale non-loopback targets"),
+                 arg(("--offline",), dest="offline", action="store_true",
+                     default=True,
+                     help="offline-safe mode: zero external network calls "
+                          "(default true)"),
+                 arg(("--json",), action="store_true",
+                     help="print the structured scan report as JSON"),
+                 arg(("--root",), default=None, help="project root"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+        ], dest="security_action", required=True, metavar="{scan}"),
+     ]},
     {"name": "audit",
      "help": "security-review DAG: scan a repository and fix selected findings",
      "args": [

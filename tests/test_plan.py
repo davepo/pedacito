@@ -66,3 +66,61 @@ def test_contained_path_is_still_a_target(tmp_path):
     issues, impact = plan.check_plan(tmp_path, plan_path, None)
     assert not [i for i in issues if i.code == "path_escape"], issues
     assert "src/app.js" in impact.files
+
+
+def test_prose_mention_of_ssh_home_path_downgrades_to_warning(tmp_path):
+    plan_path = _write_plan(tmp_path, [
+        "Check ~/.ssh permissions and document any findings in NOTES.md",
+    ])
+
+    issues, _impact = plan.check_plan(tmp_path, plan_path, None)
+
+    warnings = [i for i in issues
+                if i.code == "path_escape" and i.severity == plan.WARNING]
+    assert warnings, issues
+    assert "non-repository/runtime" in warnings[0].message
+    assert not [i for i in issues
+                if i.code == "path_escape" and i.severity == plan.ERROR]
+    assert plan.check_plan_exit_code(issues) == 0
+
+
+def test_prose_mention_of_config_home_path_is_non_blocking(tmp_path):
+    plan_path = _write_plan(tmp_path, [
+        "Inspect ~/.config/pedacito and note how settings are loaded",
+    ])
+
+    issues, _impact = plan.check_plan(tmp_path, plan_path, None)
+
+    warnings = [i for i in issues
+                if i.code == "path_escape" and i.severity == plan.WARNING]
+    assert warnings, issues
+    assert not [i for i in issues
+                if i.code == "path_escape" and i.severity == plan.ERROR]
+    assert plan.check_plan_exit_code(issues) == 0
+
+
+def test_prose_mention_of_other_home_runtime_paths_is_non_blocking(tmp_path):
+    for mention in ("~/.ssh/config", "~/.aws/credentials",
+                    "~/.local/share/pedacito/state.json"):
+        mentions, escapes = plan._mentions_in(
+            tmp_path, f"Check {mention} while reviewing the setup")
+        assert not mentions
+        assert escapes and all(i.code == "path_escape"
+                               and i.severity == plan.WARNING
+                               for i in escapes), (mention, escapes)
+
+
+def test_explicit_write_intent_to_sensitive_home_path_still_errors(tmp_path):
+    plan_path = _write_plan(tmp_path, ["Update ~/.ssh/config"])
+    issues, _impact = plan.check_plan(tmp_path, plan_path, None)
+    assert any(i.code == "path_escape" and i.severity == plan.ERROR
+               for i in issues), issues
+    assert plan.check_plan_exit_code(issues) == 1
+
+
+def test_parent_traversal_to_etc_passwd_is_still_an_error(tmp_path):
+    plan_path = _write_plan(tmp_path, ["Update ../../etc/passwd"])
+    issues, _impact = plan.check_plan(tmp_path, plan_path, None)
+    assert any(i.code == "path_escape" and i.severity == plan.ERROR
+               for i in issues), issues
+    assert plan.check_plan_exit_code(issues) == 1

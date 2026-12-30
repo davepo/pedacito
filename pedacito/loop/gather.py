@@ -1042,6 +1042,11 @@ def cap_observation(agent, action: str, obs: str) -> str:
     - `grep`: group-cap at max 5 hits per file first, then fall back to
       the global cap if still over budget.
     - Everything else: cut on a line boundary with a narrowing hint."""
+    if isinstance(obs, str) and obs:
+        try:
+            obs = security.filter_ingress_sensitive_tokens(obs)
+        except Exception:
+            pass
     if action in ("read", "context", "done", "todo") \
             or obs.startswith("ERROR"):
         return obs

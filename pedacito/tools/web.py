@@ -371,6 +371,7 @@ def fetch_url(cfg, url: str) -> str:
     if parse_title:
         head += f"\nTitle: {parse_title}"
     out = f"{head}\n\n{page_text}{note}"
+    out = security.filter_ingress_sensitive_tokens(out)
     try:
         from .. import taint
         taint.mark_from_text("fetch", final, out)
@@ -448,6 +449,7 @@ def web_search(cfg, query: str) -> str:
             line += f"\n   {r.snippet}"
         lines.append(line)
     out = "\n".join(lines)
+    out = security.filter_ingress_sensitive_tokens(out)
     try:
         from .. import taint
         taint.mark_from_text("web_search", q, out)

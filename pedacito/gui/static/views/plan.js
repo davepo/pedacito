@@ -12,6 +12,11 @@ let planBaseVersion = '';
 let planBaseText = '';
 let planConflict = null;
 let planSaving = false;
+// WP-9905A: the draft text is tracked on input, not read back from the DOM at
+// save time. A view switch / popout can drop the textarea while
+// `S.ui.planEditing` stays true; saving then must keep the user's edits (and
+// never write an empty plan over the file on disk).
+let planDraft = '';
 
 
 function computeSha256Hex(text) {
@@ -110,6 +115,7 @@ function enterPlanEdit() {
   const p = S.plan || {};
   planConflict = null;
   planBaseText = p.text || '';
+  planDraft = planBaseText;
   planBaseVersion = p.version || '';
   if (!planBaseVersion && p.exists && planBaseText) {
     const snapText = planBaseText;
@@ -126,6 +132,7 @@ function enterPlanEdit() {
 
 function cancelPlanEdit() {
   planConflict = null;
+  planDraft = '';
   S.ui.planEditing = false;
   emit();
 }
@@ -137,6 +144,10 @@ function reloadPlanFromConflict() {
   const diskVersion = planConflict.currentVersion || '';
   planBaseText = diskText;
   planBaseVersion = diskVersion;
+  // WP-9905A: the tracked draft must follow the disk version too — the
+  // ref/useEffect re-sync uses `planDraft`, so a stale user draft would
+  // otherwise overwrite the reloaded disk text in the editor.
+  planDraft = diskText;
   if (S.plan) {
     S.plan.text = diskText;
     if (diskVersion) S.plan.version = diskVersion;
@@ -150,7 +161,14 @@ function reloadPlanFromConflict() {
 
 async function savePlan(opts) {
   if (planSaving) return;
-  const text = planEdit.current ? planEdit.current.value : '';
+  const text = planEdit.current ? planEdit.current.value : planDraft;
+  if (planEdit.current == null && !planDraft && planBaseText) {
+    // The editor element is gone (view switch / popout) and no draft was
+    // ever typed: saving would wipe the plan on disk. Keep the pane in
+    // edit mode and tell the user instead of destroying the file.
+    PDC.toast(PDC.t('gui.plan.save_error', null, 'could not save'), true);
+    return;
+  }
   const forceOverwrite = !!(opts && opts.forceOverwrite);
   let expectedVersion = (forceOverwrite && planConflict && planConflict.currentVersion)
     ? planConflict.currentVersion
@@ -170,6 +188,7 @@ async function savePlan(opts) {
     if (j && j.ok) {
       planDiff = j.diff || '';
       planConflict = null;
+      planDraft = '';
       planBaseVersion = j.version || '';
       planBaseText = text;
       if (j.plan) applyPlanPayload(j.plan);
@@ -229,9 +248,10 @@ function togglePlanMode() {
 
 function clearPlan() {
   PDC.api('/api/plan/clear', {}).then((j) => {
-    if (j.ok) {
+    if (j && j.ok) {
       planDiff = '';
       planConflict = null;
+      planDraft = '';
       planBaseVersion = '';
       planBaseText = '';
       S.plan = { path: '', exists: false, text: '', tasks: [], mtime: 0 };
@@ -241,8 +261,13 @@ function clearPlan() {
       emit();
       loadPlan();
     } else {
-      PDC.toast(j.detail || PDC.t('gui.plan.clear_error', null, 'Could not clear the plan.'), true);
+      PDC.toast((j && j.detail) || PDC.t('gui.plan.clear_error', null, 'Could not clear the plan.'), true);
     }
+  }, () => {
+    // WP-9905A: a transport failure (server restart, protect-config child
+    // handoff) used to swallow the rejection silently — the button seemed
+    // dead. Surface it and leave the pane usable.
+    PDC.toast(PDC.t('gui.plan.clear_error', null, 'Could not clear the plan.'), true);
   });
 }
 
@@ -723,7 +748,7 @@ function PlanPane() {
   const icons = { todo: '\u25CB', done: '\u2713', failed: '\u2717', skipped: '\u2013', unverified: '?' };
   useEffect(() => {
     if (S.ui.planEditing && planEdit.current) {
-      planEdit.current.value = p.text || '';
+      planEdit.current.value = planDraft || p.text || '';
     }
   }, [S.ui.planEditing]);
   const [expanded, setExpanded] = useState(false);
@@ -751,7 +776,7 @@ function PlanPane() {
           ${S.ui.planEditing ? html`<button class="small primary" id="planSaveBtn" disabled=${planSaving} onClick=${() => savePlan()}>${planSaving ? PDC.t('gui.diff.saving', null, es ? 'Guardando\u2026' : 'Saving\u2026') : PDC.t('common.save', null, 'Save')}</button>` : null}
           <button class="small primary" disabled=${running || !openN} title=${PDC.t('gui.plan.run_title', null, 'run this plan now')}
                   onClick=${() => PDC.runPlan()}>${PDC.t('gui.run', null, 'Run')}</button>
-          <button class="small" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
+          <button class="small" id="planClearBtn" disabled=${running} title=${PDC.t('gui.plan.clear_title', null, 'Archive and remove the active plan')}
                   onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
         ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
@@ -818,7 +843,13 @@ function PlanPane() {
             </div>` : null}
         </div>` : null}
       <textarea id="planEdit" spellcheck="false" hidden=${!S.ui.planEditing}
-                ref=${(el) => { planEdit.current = el; }}></textarea>
+                oninput=${(e) => { planDraft = e.target.value; }}
+                ref=${(el) => {
+                  planEdit.current = el;
+                  if (el && S.ui.planEditing && el.value !== (planDraft || p.text || '')) {
+                    el.value = planDraft || p.text || '';
+                  }
+                }}></textarea>
     </section>`;
 }
 

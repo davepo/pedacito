@@ -57,7 +57,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from . import proc, safety, security
+from . import fileio, proc, safety, security
 
 _REAL_URLOPEN = urllib.request.urlopen
 
@@ -302,7 +302,7 @@ def _register_child_record(pid: int, name: str) -> str:
         path = directory / f"{int(pid)}-{uuid.uuid4().hex}.json"
         tmp = directory / (path.name + ".tmp")
         tmp.write_text(json.dumps(rec), encoding="utf-8")
-        os.replace(tmp, path)
+        fileio._os_replace(tmp, path)
         return str(path)
     except Exception:
         return ""
@@ -976,7 +976,8 @@ def prompt(cfg, target: str, args: dict | None = None) -> str:
         text = _content_text(msg.get("content"))
         if text:
             bits.append(f"[{role}] {text}")
-    return _cap(cfg, "\n".join(bits).strip() or "(prompt returned no text)")
+    out = _cap(cfg, "\n".join(bits).strip() or "(prompt returned no text)")
+    return security.filter_ingress_sensitive_tokens(out)
 
 
 def resource(cfg, target: str, args: dict | None = None) -> str:
@@ -1010,8 +1011,9 @@ def resource(cfg, target: str, args: dict | None = None) -> str:
             n = len(str(item.get("blob") or ""))
             bits.append(f"[binary resource: {item.get('mimeType') or 'unknown'}"
                         f", base64 length {n}]")
-    return _cap(cfg, "\n".join(b for b in bits if b).strip()
-                or "(resource returned no text)")
+    out = _cap(cfg, "\n".join(b for b in bits if b).strip()
+               or "(resource returned no text)")
+    return security.filter_ingress_sensitive_tokens(out)
 
 
 def render(cfg, limit: int = 2500) -> str:
@@ -1654,11 +1656,13 @@ def _format_tool_result(result: dict, cfg, source: str,
         text = text[:limit_chars] + limit_note_fmt.format(
             limit=limit_chars, excess=len(text) - limit_chars)
     if result.get("isError"):
-        return safety.frame(
+        out = safety.frame(
             source,
             "ERROR: MCP tool reported failure:\n" + (text or "(no detail)"),
             cfg, force=True)
-    return text or "(MCP tool returned no text content)"
+    else:
+        out = text or "(MCP tool returned no text content)"
+    return security.filter_ingress_sensitive_tokens(out)
 
 
 def _open_named_session(name: str, spec: dict, timeout: int, cfg: Any = None):

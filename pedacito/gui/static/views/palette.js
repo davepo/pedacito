@@ -2,13 +2,14 @@
 // Pure Preact/HTM vnodes, pure DOM/vnodes only, zero CDN, zero build.
 
 import { html, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, PDC, S, buildIndex, callSettings, emit, job, loadFiles, loadSnapshot, newGuiSession, newThread, refreshState, setHighContrast, setThinkingLevel, switchProfile, writeDraft } from '../app.js';
+import { $, PDC, S, buildIndex, callSettings, emit, job, loadFiles, loadPlan, loadSnapshot, newGuiSession, newThread, refreshState, setHighContrast, setThinkingLevel, switchProfile, writeDraft } from '../app.js';
 import { openBenchmarks } from './benchmarks.js';
 import { openFileViewer } from './file_viewer.js';
 import { openIndexScopeModal } from './index_scope.js';
 import { openCheckpointsDialog, openGitDialog } from './review.js';
 import { openRunnerDrawer } from './runner_drawer.js';
 import { openVisualDebugModal } from './visual_debug.js';
+import { openSecurityModeModal } from './security.js';
 import { openImportDialog, openRecipesDialog, openSensorsDialog } from './dialogs.js';
 import { mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './mobile.js';
 
@@ -74,11 +75,21 @@ function clearPlanAction() {
     if (j && j.ok) {
       S.plan = { path: '', exists: false, text: '', tasks: [], mtime: 0 };
       if (S.status) S.status.plan_issues = [];
+      if (S.ui) S.ui.planEditing = false;
       PDC.toast(PDC.t('gui.plan.cleared', null, 'Plan cleared.'));
       emit();
+      loadPlan();
     } else {
-      PDC.toast((j && j.detail) || 'Could not clear plan.', true);
+      PDC.toast((j && j.detail) || PDC.t('gui.plan.clear_error', null,
+        'Could not clear plan.'), true);
     }
+  }, () => {
+    // WP-9905A: a transport failure (server restart, protect-config child
+    // handoff) must toast and leave the pane state untouched — never a dead
+    // click with stale plan state.
+    PDC.toast(PDC.t('gui.plan.clear_error', null, 'Could not clear the plan.'),
+      true);
+    emit();
   });
 }
 
@@ -153,6 +164,9 @@ function CommandPalette() {
       // WP-9903: strictly on-demand visual debugging entry (Invariant 7: the
       // default coding screen renders zero visual-debug controls).
       { id: 'act-visual-debug', group: grpAction, label: PDC.t('gui.palette.visual_debug', null, 'Visual Debugging (Element Capture & Replay)'), hint: PDC.t('gui.palette.visual_debug_hint', null, 'Capture element, redacted preview, before/after replay'), disabled: !s.root, run: () => openVisualDebugModal() },
+      // Slice 5B: strictly on-demand Security Mode scan (Invariant 7: no
+      // default-screen widgets; opened only from here or the More menu).
+      { id: 'act-security-mode', group: grpAction, label: PDC.t('gui.securityMode.palette', null, 'Security Mode (Local Defense Scan)'), hint: PDC.t('gui.securityMode.palette_hint', null, 'Local, offline, defensive-only scan; needs explicit scope confirmation'), disabled: !s.root, run: () => openSecurityModeModal() },
       { id: 'act-git', group: grpAction, label: PDC.t('gui.palette.git', null, 'Git: Commit & PR Draft'), hint: 'Stage, secret-scan, commit', disabled: !s.root, run: openGitDialog },
       { id: 'act-bench', group: grpAction, label: PDC.t('gui.palette.benchmarks', null, 'Benchmarks'), hint: 'Run diagnostics', run: openBenchmarks },
       { id: 'act-new-tab', group: grpAction, label: PDC.t('gui.palette.new_tab', null, 'New Session Tab'), hint: 'Open isolated GUI tab', run: newGuiSession },
@@ -349,4 +363,4 @@ function CommandPalette() {
     </div>`;
 }
 
-export { CommandPalette, openPalette, closePalette, fuzzyScore, openVisualDebugModal };
+export { CommandPalette, openPalette, closePalette, fuzzyScore, openVisualDebugModal, openSecurityModeModal };

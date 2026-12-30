@@ -4327,13 +4327,29 @@ def tool_task_dispatch(
     return _format_single_outcome(res, parent_agent=parent)
 
 
+_INGRESS_FILTER_SKIP_ACTIONS = frozenset(set(MUTATING_ACTIONS) | {
+    "codemod", "rename", "rename_symbol", "generate_image", "remember",
+    "todo", "done",
+})
+
+
 def dispatch(index, cfg, step: dict, client=None, agent=None,
              parent=None) -> str:
-    """Route one parsed agent step and apply hosted scratchpad offloading."""
+    """Route one parsed agent step and apply hosted scratchpad offloading.
+
+    Every read-only tool/web observation is passed through the automatic
+    ingress sensitive-token filter before it can enter model context. Write /
+    edit success JSON is left untouched so mutation semantics stay exact."""
     action = (_as_text(step.get("action")).strip()
               if isinstance(step, dict) else "")
     result = _dispatch_impl(index, cfg, step, client=client, agent=agent,
                             parent=parent)
+    if (isinstance(result, str)
+            and action not in _INGRESS_FILTER_SKIP_ACTIONS):
+        try:
+            result = security.filter_ingress_sensitive_tokens(result)
+        except Exception:
+            pass
     return _spill_hosted_observation(cfg, action, result)
 
 
