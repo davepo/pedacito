@@ -2976,64 +2976,303 @@ def _cmd_remote(args) -> int:
 
 
 def _cmd_security(args) -> int:
-    """`pedacito security scan`: defensive-only local cyber-defense checks."""
+    """`pedacito security scan|diff|export|remediate`: defensive security."""
+    import ipaddress
     import json
 
-    from .. import security_mode
+    from .. import security_lan, security_mode
 
     action = str(getattr(args, "security_action", "") or "scan").strip()
-    if action != "scan":
-        print(f"unknown security action: {action}", file=sys.stderr)
-        return 2
-    raw_targets: list[str] = []
-    for attr in ("targets", "targets_opt", "cidr"):
-        values = getattr(args, attr, None) or []
-        if isinstance(values, str):
-            values = [values]
-        for value in values:
-            if isinstance(value, str):
-                raw_targets.extend(
-                    part.strip() for part in value.split(",") if part.strip())
-            elif value is not None:
-                raw_targets.append(str(value))
-    deduped: list[str] = []
-    for target in raw_targets:
-        if target not in deduped:
-            deduped.append(target)
-    # Supplied targets are always validated/refused even when --local is also
-    # passed; --local alone (with no targets) stays a pure local scan.
-    targets = deduped
-    confirm_scope = bool(getattr(args, "confirm_scope", False))
-    offline = bool(getattr(args, "offline", True))
     json_out = bool(getattr(args, "json", False))
 
-    if targets:
-        try:
-            security_mode.validate_scope(
-                targets, confirm_scope=confirm_scope)
-        except security_mode.SecurityScopeError as exc:
-            if json_out:
-                report = security_mode.run_local_security_scan(
-                    targets=targets, confirm_scope=confirm_scope,
-                    offline=offline)
-                print(json.dumps(report, ensure_ascii=False, indent=2))
-            else:
-                print(f"Refused: {exc}")
-            return 2
+    def _emit_json(payload) -> None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
-    report = security_mode.run_local_security_scan(
-        targets=targets or None,
-        confirm_scope=confirm_scope,
-        offline=offline,
-        root=getattr(args, "root", None),
-    )
-    if json_out:
-        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
-    else:
-        if not report.get("ok") and report.get("error"):
-            print(f"ERROR: {report.get('error')}", file=sys.stderr)
-        print(security_mode.render_text_report(report))
-    return 0 if report.get("ok") else 2
+    def _collect_targets() -> list[str]:
+        raw_targets: list[str] = []
+        for attr in ("targets", "targets_opt", "cidr"):
+            values = getattr(args, attr, None) or []
+            if isinstance(values, str):
+                values = [values]
+            for value in values:
+                if isinstance(value, str):
+                    raw_targets.extend(
+                        part.strip() for part in value.split(",")
+                        if part.strip())
+                elif value is not None:
+                    raw_targets.append(str(value))
+        deduped: list[str] = []
+        for target in raw_targets:
+            if target not in deduped:
+                deduped.append(target)
+        return deduped
+
+    def _is_loopback_target(target: str) -> bool:
+        low = str(target or "").strip().lower().rstrip(".")
+        if low == "localhost":
+            return True
+        if "/" in low:
+            try:
+                net = ipaddress.ip_network(low, strict=False)
+                loop4 = ipaddress.ip_network("127.0.0.0/8")
+                loop6 = ipaddress.ip_network("::1/128")
+                if net.version == 4:
+                    return net.subnet_of(loop4)
+                return net.subnet_of(loop6)
+            except ValueError:
+                return False
+        try:
+            ip = ipaddress.ip_address(low.strip("[]"))
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if mapped is not None:
+                return mapped.is_loopback
+            return ip.is_loopback
+        except ValueError:
+            return False
+
+    def _load_json_report(path: str):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            return None, f"could not read report {path!r}: {exc}"
+        if not isinstance(data, dict):
+            return None, f"report {path!r} must be a JSON object"
+        return data, ""
+
+    def _load_report(*, allow_latest: bool = True):
+        input_path = getattr(args, "input", None)
+        if input_path:
+            data, err = _load_json_report(str(input_path))
+            if err:
+                return None, err
+            return data, ""
+        baseline_path = getattr(args, "baseline", None)
+        if baseline_path:
+            data = security_lan.load_baseline(baseline_path)
+            if data is None:
+                return None, f"baseline not found or invalid: {baseline_path}"
+            return data, ""
+        if allow_latest:
+            latest = security_lan.latest_report()
+            if isinstance(latest, dict):
+                return latest, ""
+        data = security_lan.load_baseline()
+        if data is not None:
+            return data, ""
+        return None, "no scan report available; run `pdc security scan` first"
+
+    if action == "scan":
+        targets = _collect_targets()
+        confirm_scope = bool(getattr(args, "confirm_scope", False))
+        offline = bool(getattr(args, "offline", False))
+        local_flag = bool(getattr(args, "local", False))
+        lan_flag = bool(getattr(args, "lan", False))
+        save_flag = bool(getattr(args, "save_baseline", False))
+        baseline_path = getattr(args, "baseline", None)
+        all_loopback = bool(targets) and all(
+            _is_loopback_target(t) for t in targets)
+        use_lan = bool(targets) and not local_flag and (
+            lan_flag or save_flag or baseline_path is not None or all_loopback)
+
+        if use_lan:
+            report = security_lan.scan_lan(
+                targets, confirm_scope=confirm_scope, offline=offline)
+            saved_path = ""
+            if (report.get("ok") and not report.get("refused")
+                    and (save_flag or baseline_path is not None)):
+                try:
+                    saved_path = security_lan.save_baseline(
+                        report, baseline_path)
+                    report["baseline_path"] = saved_path
+                    report["baseline_saved"] = True
+                except OSError as exc:
+                    if json_out:
+                        _emit_json(report)
+                    else:
+                        print(f"ERROR: could not save baseline: {exc}",
+                              file=sys.stderr)
+                    return 1
+            if json_out:
+                _emit_json(report)
+            else:
+                if not report.get("ok") and report.get("error"):
+                    print(f"ERROR: {report.get('error')}", file=sys.stderr)
+                print(security_lan.render_lan_text_report(report))
+                if saved_path:
+                    print(f"Baseline saved: {saved_path}")
+            if report.get("refused"):
+                return 2
+            return 0 if report.get("ok") else 1
+
+        # Preserve the existing local host scan path (zero network).
+        if targets:
+            try:
+                security_mode.validate_scope(
+                    targets, confirm_scope=confirm_scope)
+            except security_mode.SecurityScopeError as exc:
+                if json_out:
+                    report = security_mode.run_local_security_scan(
+                        targets=targets, confirm_scope=confirm_scope,
+                        offline=offline)
+                    _emit_json(report)
+                else:
+                    print(f"Refused: {exc}")
+                return 2
+        report = security_mode.run_local_security_scan(
+            targets=targets or None,
+            confirm_scope=confirm_scope,
+            offline=offline,
+            root=getattr(args, "root", None),
+        )
+        if json_out:
+            _emit_json(report)
+        else:
+            if not report.get("ok") and report.get("error"):
+                print(f"ERROR: {report.get('error')}", file=sys.stderr)
+            print(security_mode.render_text_report(report))
+        if report.get("refused"):
+            return 2
+        return 0 if report.get("ok") else 1
+
+    if action == "diff":
+        baseline_path = getattr(args, "baseline", None)
+        old = security_lan.load_baseline(baseline_path)
+        if baseline_path and old is None:
+            if json_out:
+                _emit_json({
+                    "ok": False,
+                    "error": f"baseline not found or invalid: {baseline_path}",
+                })
+            else:
+                print(f"ERROR: baseline not found or invalid: {baseline_path}",
+                      file=sys.stderr)
+            return 1
+        input_path = getattr(args, "input", None)
+        targets = _collect_targets()
+        new_report = None
+        if input_path:
+            new_report, err = _load_json_report(str(input_path))
+            if err:
+                if json_out:
+                    _emit_json({"ok": False, "error": err})
+                else:
+                    print(f"ERROR: {err}", file=sys.stderr)
+                return 1
+        else:
+            new_report = security_lan.latest_report()
+            if new_report is None and targets:
+                new_report = security_lan.scan_lan(
+                    targets,
+                    confirm_scope=bool(getattr(args, "confirm_scope", False)),
+                    offline=bool(getattr(args, "offline", False)))
+            elif new_report is None and isinstance(old, dict):
+                scope = old.get("scope") or []
+                if isinstance(scope, list) and scope:
+                    new_report = security_lan.scan_lan(
+                        scope,
+                        confirm_scope=bool(
+                            getattr(args, "confirm_scope", False)),
+                        offline=bool(getattr(args, "offline", False)))
+        if new_report is None:
+            err = "no new scan report available for diff; run scan first"
+            if json_out:
+                _emit_json({"ok": False, "error": err})
+            else:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        diff = security_lan.compute_diff(old or {}, new_report)
+        if json_out:
+            _emit_json(diff)
+        else:
+            print(security_lan.render_baseline_diff_text(diff))
+        return 0
+
+    if action == "export":
+        consent = bool(getattr(args, "consent", False))
+        report, err = _load_report(allow_latest=consent)
+        if report is None:
+            if not consent:
+                result = security_lan.export_report(
+                    {}, redacted=True, consent=False)
+            else:
+                if json_out:
+                    _emit_json({"ok": False, "refused": False,
+                                "written": False, "error": err})
+                else:
+                    print(f"ERROR: {err}", file=sys.stderr)
+                return 1
+        else:
+            result = security_lan.export_report(
+                report,
+                redacted=True,
+                consent=consent,
+                out_path=getattr(args, "out", None),
+                format=str(getattr(args, "format", "json") or "json"),
+            )
+        if json_out:
+            _emit_json(result)
+        else:
+            if result.get("refused") or not result.get("ok"):
+                print(f"Refused: {result.get('error') or 'export refused'}",
+                      file=sys.stderr)
+            elif result.get("written"):
+                print(f"Wrote redacted export: {result.get('path')}")
+            else:
+                print(result.get("content", ""))
+        if result.get("refused"):
+            return 2
+        return 0 if result.get("ok") else 1
+
+    if action == "remediate":
+        report, err = _load_report()
+        if report is None:
+            if json_out:
+                _emit_json({"ok": False, "refused": False,
+                            "error": err, "actions": []})
+            else:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        plan = security_lan.build_remediation_plan(report)
+        consent = bool(getattr(args, "consent", False))
+        action_ids = getattr(args, "action_ids", None) or None
+        if consent:
+            result = security_lan.apply_remediation(
+                plan, consent=True, executor=None, action_ids=action_ids)
+            out = {
+                **result,
+                "actions": plan,
+                "preview_only": True,
+                "applied": [],
+                "mutated": False,
+            }
+        else:
+            out = {
+                "ok": True,
+                "refused": False,
+                "preview_only": True,
+                "applied": [],
+                "mutated": False,
+                "actions": plan,
+                "network_calls": 0,
+            }
+        if json_out:
+            _emit_json(out)
+        else:
+            print("Remediation preview (no changes applied):")
+            if not plan:
+                print("  no actions")
+            for item in plan:
+                print(
+                    f"  [{item.get('severity')}] {item.get('title')} "
+                    f"(id={item.get('id')})")
+                print(
+                    f"    {item.get('command_preview')} — requires explicit "
+                    "consent; not applied")
+        return 0
+
+    print(f"unknown security action: {action}", file=sys.stderr)
+    return 2
 
 
 def _cmd_procs(args) -> int:

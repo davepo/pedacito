@@ -569,12 +569,42 @@ def _extract_profile_prices(cfg: Any, body: Mapping[str, Any], *,
     return pin, pout, pcached, pcw
 
 
+def _collapse_effort_to_levels(norm_effort: str,
+                               levels: Sequence[str]) -> str:
+    """Map an effort alias onto the levels a toggle-only profile supports.
+
+    A profile whose supported levels are exactly ``("off", "on")`` (e.g.
+    DeepSeek Flash, Qwen toggles) has no numeric effort dial: any active
+    level (low/medium/high/xhigh/minimal) collapses to ``"on"`` and off-like
+    spellings collapse to ``"off"``. Profiles with a larger level set keep
+    exact validation unchanged.
+    """
+    levels_t = tuple(str(level) for level in levels or ())
+    if not norm_effort:
+        return norm_effort
+    if norm_effort in levels_t:
+        return norm_effort
+    if set(levels_t) != {"off", "on"}:
+        return norm_effort
+    canonical = thinking_mod.normalize_level(norm_effort) or norm_effort
+    if canonical in ("off", "none", "false", "0", "disabled", "disable", "no"):
+        return "off"
+    if canonical in ("on", "low", "medium", "high", "xhigh", "minimal",
+                     "true", "1", "enabled", "enable", "yes"):
+        return "on"
+    return norm_effort
+
+
+def _norm_thinking_effort(effort: str) -> str:
+    return _EFFORT_ALIASES.get(str(effort or "").strip().lower(),
+                               thinking_mod.normalize_level(effort))
+
+
 def _check_thinking_effort(cfg: Any, body: Mapping[str, Any],
                            model_id: str, base_url: str, provider: str,
                            effort: str) -> tuple[bool, str]:
     """Validate whether ``effort`` is supported by this profile's thinking spec."""
-    norm_effort = _EFFORT_ALIASES.get(str(effort or "").strip().lower(),
-                                      thinking_mod.normalize_level(effort))
+    norm_effort = _norm_thinking_effort(effort)
     if not norm_effort or norm_effort == "default":
         return True, ""
     # Explicit profile-level override if configured
@@ -586,7 +616,8 @@ def _check_thinking_effort(cfg: Any, body: Mapping[str, Any],
                 f"profile '{model_id}' does not support thinking effort "
                 f"'{norm_effort}' (supported levels: none)"
             )
-        if norm_effort not in levels:
+        mapped = _collapse_effort_to_levels(norm_effort, levels)
+        if mapped not in levels:
             return False, (
                 f"profile '{model_id}' does not support thinking effort "
                 f"'{norm_effort}' (supported levels: {', '.join(levels)})"
@@ -600,12 +631,39 @@ def _check_thinking_effort(cfg: Any, body: Mapping[str, Any],
             f"profile '{model_id}' does not support thinking effort "
             f"'{norm_effort}' (model has no thinking surface)"
         )
-    if norm_effort not in spec.levels:
+    mapped = _collapse_effort_to_levels(norm_effort, spec.levels)
+    if mapped not in spec.levels:
         return False, (
             f"profile '{model_id}' does not support thinking effort "
             f"'{norm_effort}' (supported levels: {', '.join(spec.levels)})"
         )
     return True, ""
+
+
+def _resolve_thinking_effort(cfg: Any, body: Mapping[str, Any],
+                             model_id: str, base_url: str, provider: str,
+                             effort: str) -> tuple[bool, str, str]:
+    """Validate and map ``effort`` against this profile's thinking spec.
+
+    Returns ``(ok, error, effective_effort)``. For toggle-only profiles the
+    effective effort is the canonical collapsed level (``on``/``off``).
+    """
+    norm_effort = _norm_thinking_effort(effort)
+    ok, err = _check_thinking_effort(
+        cfg, body, model_id, base_url, provider, effort)
+    if not ok:
+        return False, err, norm_effort
+    if not norm_effort or norm_effort == "default":
+        return True, "", norm_effort
+    explicit_levels = body.get("supported_thinking_levels")
+    if explicit_levels is not None:
+        levels = thinking_mod.coerce_thinking_levels(explicit_levels)
+    else:
+        spec = thinking_mod.resolve_thinking_spec(
+            model_id, base_url=base_url, provider=provider, cfg=cfg,
+        )
+        levels = spec.levels
+    return True, "", _collapse_effort_to_levels(norm_effort, levels)
 
 
 def is_independent_verification(parent: ProfileResolution,
@@ -1220,10 +1278,19 @@ def resolve_profile_ref(
             ),
         ))
 
-    # Thinking effort validation
-    thinking_ok, thinking_err = _check_thinking_effort(
+    # Thinking effort validation (toggle-only profiles collapse active
+    # levels onto "on"/"off" so `:high` aliases never hard-fail there).
+    thinking_ok, thinking_err, eff_effective = _resolve_thinking_effort(
         cfg, body, model_id, base_url, provider, eff,
     )
+    # Persist the collapsed level when the profile explicitly declares its
+    # levels or is a hosted toggle profile (e.g. deepseek-flash high -> on);
+    # local family-derived aliases keep their requested spelling for
+    # backwards compatibility while still validating via the collapsed level.
+    if (thinking_ok and eff_effective
+            and (body.get("supported_thinking_levels") is not None
+                 or is_hosted)):
+        eff = eff_effective
     if not thinking_ok and not (alias_effort_used and not thinking_effort):
         issues.append(ValidationIssue(
             code="unsupported_thinking_effort",

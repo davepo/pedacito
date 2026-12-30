@@ -1985,6 +1985,12 @@ class State:
         # stable accepted/pending_boundary/applied/rejected/superseded result.
         self.control: Any = None
         self.retry_request = None
+        # Explicit-resume gate: initializing or reopening a GUI state only
+        # reports metadata about an interrupted/finished run; it never
+        # auto-restarts a job or replays a prompt. A user Resume click (or an
+        # explicit call to jobs.resume_pending_run) is required to dispatch.
+        self.resume_requires_explicit_action = True
+        self.resumable_run: dict | None = None
         self._qid = 0
         self._answers: dict[int, dict] = {}
         self.question_mid = 0
@@ -3560,6 +3566,8 @@ class State:
             self._clear_stall_locked()
             self.last_job_error, self.last_job_done = "", False
             self.last_job_terminal_status = ""
+            # A new job supersedes any prior resumable-run notice.
+            self.resumable_run = None
             self.updated_at = time.time()
             # "Allow for Run" grants are scoped to one run; a leftover modal
             # from a cancelled job must never block the next one.
@@ -3593,6 +3601,51 @@ class State:
         self.bus.publish("job", job=job.id, state="start", kind=kind,
                          title=title)
         return job
+
+    def _update_resumable_run_locked(self, job: Job) -> None:
+        """Record explicit-only resume metadata for an interrupted run.
+
+        Caller holds ``self.lock``. Never spawns or replays anything; only
+        publishes descriptive state the UI can render behind a Resume button.
+        """
+        term = str(getattr(job, "terminal_status", "") or "")
+        if term in ("", "success", "waiting_review"):
+            self.resumable_run = None
+            return
+        rr = getattr(self, "retry_request", None)
+        if not (isinstance(rr, tuple) and len(rr) == 2
+                and isinstance(rr[1], dict)):
+            # Without a stored accepted request there is nothing safe to
+            # resume; do not advertise a phantom Resume action.
+            self.resumable_run = None
+            return
+        _ctx, body = rr
+        meta = {
+            "available": True,
+            "requires_explicit_action": True,
+            "kind": str(getattr(job, "kind", "") or ""),
+            "title": str(getattr(job, "title", "") or ""),
+            "terminal_status": term,
+            "reason": str(getattr(job, "stop_reason", "") or term),
+            "mode": str(body.get("mode") or getattr(job, "kind", "") or ""),
+        }
+        self.resumable_run = meta
+
+    def resumable_run_state(self) -> dict:
+        """Public resumable-run descriptor; never triggers resume itself."""
+        with self.lock:
+            meta = dict(self.resumable_run) if isinstance(
+                self.resumable_run, dict) else {}
+        out = {
+            "available": bool(meta.get("available")),
+            "requires_explicit_action": True,
+            "kind": str(meta.get("kind") or ""),
+            "title": str(meta.get("title") or ""),
+            "terminal_status": str(meta.get("terminal_status") or ""),
+            "reason": str(meta.get("reason") or ""),
+            "mode": str(meta.get("mode") or ""),
+        }
+        return out
 
     def _clear_stall_locked(self) -> bool:
         """Drop any visible stall note and clear in-place stall rows.
@@ -3666,6 +3719,7 @@ class State:
             if job.kind in RUN_KINDS:
                 self.phase = "waiting_review" if pending else "done"
                 self.run_allow.clear()
+                self._update_resumable_run_locked(job)
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
             if pending:
@@ -3752,6 +3806,7 @@ class State:
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
+                self._update_resumable_run_locked(job)
             # Atomically pop this job's workspace lock token so THIS HTTP thread
             # releases the worker's lock right now (Job B can start immediately)
             # and the late-unwinding worker can never release it again -- nor
@@ -6506,6 +6561,10 @@ class State:
                 # notification read these on every /api/state poll (full + lite).
                 "terminal_status": self.last_job_terminal_status,
                 "last_job_done": self.last_job_done,
+                # Explicit-resume gate: opening/reopening the GUI only shows
+                # this descriptor; it never auto-restarts a run.
+                "resume_requires_explicit_action": True,
+                "resumable_run": self.resumable_run_state(),
                 # WP-9208-B2: strict vs advisory budget mode + last receipt.
                 "budget_mode": status_budget_mode,
                 "budget_cap_usd": (

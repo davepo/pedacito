@@ -1142,6 +1142,37 @@ def _stop(q, body):
     with gui_core.use_session_scope(sid):
         return 200, {"ok": jobs.stop_job(force=force)}
 
+
+@post("/api/run/resume")
+def _run_resume(q, body):
+    """Explicit user Resume click for an interrupted run.
+
+    Reopening the GUI never calls this route automatically. The request must
+    carry ``explicit: true`` (set only by the Resume button) and there must be
+    a stored accepted request for the current session/context.
+    """
+    body = body if isinstance(body, dict) else {}
+    if body.get("explicit") is not True:
+        return 400, {
+            "ok": False,
+            "resumed": False,
+            "requires_explicit_action": True,
+            "detail": "explicit user Resume action required",
+        }
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    with gui_core.use_session_scope(sid):
+        job = jobs.resume_pending_run(STATE, explicit=True)
+        if job is None:
+            return 409, {
+                "ok": False,
+                "resumed": False,
+                "requires_explicit_action": True,
+                "detail": "no interrupted run is resumable for this session",
+            }
+        return 202, {"ok": True, "resumed": True, "job": job.id}
+
 @post("/api/steer")
 def _steer(q, body):
     text = str(body.get("text", "")).strip()

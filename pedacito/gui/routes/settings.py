@@ -520,6 +520,346 @@ def _security_mode_scan(q, body):
     return 200, {"ok": True, "report": report}
 
 
+def _security_lan_bool(value, *, default: bool = False) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _security_lan_targets(body: dict) -> list[str]:
+    raw_targets: list[str] = []
+    for key in ("targets", "cidr", "cidrs"):
+        value = body.get(key)
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            if isinstance(item, str):
+                raw_targets.extend(
+                    part.strip() for part in item.split(",") if part.strip())
+            elif item is not None:
+                raw_targets.append(str(item))
+    deduped: list[str] = []
+    for target in raw_targets:
+        if target not in deduped:
+            deduped.append(target)
+    return deduped
+
+
+def _security_lan_resolve_report(body: dict | None):
+    """Return a LAN report from the body, the latest scan, or saved baseline."""
+    from pedacito import security_lan
+
+    if isinstance(body, dict):
+        candidate = body.get("report")
+        if isinstance(candidate, dict):
+            return candidate
+    latest = security_lan.latest_report()
+    if isinstance(latest, dict):
+        return latest
+    saved = security_lan.load_baseline()
+    return saved if isinstance(saved, dict) else None
+
+
+@post("/api/security/lan-scan")
+def _security_lan_scan(q, body):
+    """Authorized LAN scan; scope refusal returns 403 with ok=False."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    targets = _security_lan_targets(body)
+    confirm_scope = _security_lan_bool(body.get("confirm_scope", False))
+    offline = _security_lan_bool(body.get("offline", True), default=True)
+    save_baseline = _security_lan_bool(body.get("save_baseline", False))
+    try:
+        timeout = float(body.get("timeout", 1.0))
+    except (TypeError, ValueError):
+        timeout = 1.0
+    raw_ports = body.get("ports")
+    ports = raw_ports if isinstance(raw_ports, (list, tuple)) else None
+    report = security_lan.scan_lan(
+        targets,
+        confirm_scope=confirm_scope,
+        offline=offline,
+        timeout=timeout,
+        ports=ports,
+    )
+    if report.get("refused"):
+        detail = report.get("error") or "scope refused"
+        return 403, {
+            "ok": False,
+            "refused": True,
+            "detail": detail,
+            "error": detail,
+        }
+    if not report.get("ok"):
+        return 400, {
+            "ok": False,
+            "refused": bool(report.get("refused", False)),
+            "detail": report.get("error") or "LAN security scan failed",
+        }
+    payload = {"ok": True, "report": report}
+    if save_baseline:
+        baseline_arg = body.get("baseline_path")
+        if not isinstance(baseline_arg, str) or not baseline_arg.strip():
+            baseline_arg = body.get("baseline")
+        baseline_path = (
+            baseline_arg.strip()
+            if isinstance(baseline_arg, str) and baseline_arg.strip()
+            else None
+        )
+        try:
+            saved_path = security_lan.save_baseline(report, baseline_path)
+        except Exception as exc:
+            detail = f"could not save baseline: {type(exc).__name__}: {exc}"
+            return 500, {
+                "ok": False,
+                "refused": False,
+                "saved_baseline": False,
+                "detail": detail,
+                "error": detail,
+                "report": report,
+            }
+        payload.update({
+            "saved_baseline": True,
+            "baseline_path": saved_path,
+        })
+    return 200, payload
+
+
+@post("/api/security/lan-diff")
+def _security_lan_diff(q, body):
+    """Diff the latest/body LAN scan against a saved or supplied baseline."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    baseline_arg = body.get("baseline")
+    if isinstance(baseline_arg, dict):
+        old = baseline_arg
+    elif isinstance(baseline_arg, str) and baseline_arg.strip():
+        old = security_lan.load_baseline(baseline_arg.strip())
+        if old is None:
+            return 400, {
+                "ok": False,
+                "refused": False,
+                "detail": f"baseline not found or invalid: {baseline_arg}",
+                "diff": {},
+            }
+    else:
+        old = security_lan.load_baseline()
+    new_report = body.get("report")
+    if not isinstance(new_report, dict):
+        new_report = security_lan.latest_report()
+    if not isinstance(new_report, dict):
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "detail": "no scan report available for diff; run a LAN scan first",
+            "diff": {},
+        }
+    diff = security_lan.diff_baselines(old or {}, new_report)
+    return 200, {"ok": True, "diff": diff, **diff}
+
+
+@post("/api/security/remediation-preview")
+def _security_remediation_preview(q, body):
+    """Preview safe remediation actions; never applies anything."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    report = _security_lan_resolve_report(body)
+    if report is None:
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "actions": [],
+            "detail": "no scan report available for remediation preview",
+        }
+    actions = security_lan.build_remediation_plan(report)
+    return 200, {"ok": True, "actions": actions}
+
+
+@post("/api/security/remediate")
+def _security_remediate(q, body):
+    """Consent-gated remediation; refuses without consent and never auto-applies."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    consent = _security_lan_bool(body.get("consent", False))
+    action_ids = body.get("action_ids")
+    raw_actions = body.get("actions")
+    report = _security_lan_resolve_report(body)
+    if isinstance(raw_actions, list):
+        actions = [item for item in raw_actions if isinstance(item, dict)]
+    elif isinstance(report, dict):
+        actions = security_lan.build_remediation_plan(report)
+    else:
+        actions = []
+    if not consent:
+        detail = "explicit consent=True is required before remediation"
+        return 403, {
+            "ok": False,
+            "refused": True,
+            "applied": [],
+            "mutated": False,
+            "detail": detail,
+            "actions": actions,
+        }
+    result = security_lan.apply_remediation(
+        actions, consent=True, executor=None, action_ids=action_ids)
+    if result.get("refused"):
+        return 403, {
+            **result,
+            "detail": "explicit consent=True is required before remediation",
+            "actions": actions,
+        }
+    result = {**result, "actions": actions}
+    raw_results = result.get("results")
+    if isinstance(raw_results, list):
+        result["results"] = [
+            {**entry, "applied": bool(entry.get("ok"))}
+            if isinstance(entry, dict) else entry
+            for entry in raw_results
+        ]
+    elif result.get("preview_only"):
+        preview_items = result.get("preview")
+        if not isinstance(preview_items, list):
+            preview_items = actions
+        result["results"] = [
+            {
+                "id": str(item.get("id") or ""),
+                "applied": False,
+                "preview_only": True,
+            }
+            for item in preview_items
+            if isinstance(item, dict)
+        ]
+    result["applied_ids"] = list(result.get("applied") or [])
+    return 200, result
+
+
+@post("/api/security/export-preview")
+def _security_export_preview(q, body):
+    """Always redacted export preview."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    report = _security_lan_resolve_report(body)
+    if report is None:
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "preview": {},
+            "redacted": True,
+            "detail": "no scan report available for export preview",
+        }
+    preview = security_lan.prepare_hosted_review_preview(
+        report, extra_secrets=body.get("extra_secrets"))
+    return 200, {"ok": True, "preview": preview, "redacted": True}
+
+
+@post("/api/security/export")
+def _security_export(q, body):
+    """Consent-gated redacted export; refuses without consent, writes nothing."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    consent = _security_lan_bool(body.get("consent", False))
+    report = _security_lan_resolve_report(body)
+    if report is None and consent:
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "written": False,
+            "error": "no scan report available for export",
+            "network_calls": 0,
+        }
+    redacted = _security_lan_bool(body.get("redacted", True), default=True)
+    result = security_lan.export_report(
+        report if isinstance(report, dict) else {},
+        redacted=redacted,
+        allow_raw=_security_lan_bool(body.get("allow_raw", False)),
+        consent=consent,
+        out_path=body.get("out_path") or body.get("out"),
+        format=str(body.get("format") or "json"),
+    )
+    status = 403 if result.get("refused") else (200 if result.get("ok") else 400)
+    return status, result
+
+
+@post("/api/security/hosted-review-preview")
+def _security_hosted_review_preview(q, body):
+    """Redacted hosted-review payload preview (no outbound call)."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    report = _security_lan_resolve_report(body)
+    if report is None:
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "preview": {},
+            "payload": {},
+            "redacted": True,
+            "detail": "no scan report available for hosted review preview",
+        }
+    preview = security_lan.prepare_hosted_review_preview(
+        report, extra_secrets=body.get("extra_secrets"))
+    return 200, {
+        "ok": True,
+        "preview": preview,
+        "payload": preview,
+        "redacted": True,
+        "network_calls": 0,
+    }
+
+
+@post("/api/security/hosted-review")
+def _security_hosted_review(q, body):
+    """Hosted review endpoint: 0 outbound on decline; no sender by default."""
+    from pedacito import security_lan
+
+    body = body if isinstance(body, dict) else {}
+    consent = _security_lan_bool(body.get("consent", False))
+    report = _security_lan_resolve_report(body)
+    preview = security_lan.prepare_hosted_review_preview(
+        report if isinstance(report, dict) else {},
+        extra_secrets=body.get("extra_secrets"),
+    )
+    if not consent:
+        result = security_lan.request_hosted_review({}, consent=False)
+        return 403, {
+            **result,
+            "detail": ("explicit consent=True is required before any hosted "
+                       "review send"),
+            "preview": preview,
+            "redacted": True,
+        }
+    if not isinstance(report, dict):
+        return 400, {
+            "ok": False,
+            "refused": False,
+            "sent": False,
+            "network_calls": 0,
+            "preview": preview,
+            "redacted": True,
+            "error": "no scan report available for hosted review",
+        }
+    result = security_lan.request_hosted_review(
+        report,
+        consent=True,
+        sender=None,
+        extra_secrets=body.get("extra_secrets"),
+    )
+    result = {
+        **result,
+        "preview": result.get("preview", preview),
+        "payload": result.get("preview", preview),
+        "redacted": True,
+    }
+    return 200, result
+
+
 @get("/api/mcp/tools")
 def _mcp_tools(q, body=None):
     """The named-MCP-server tool inventory for the GUI: every listed tool

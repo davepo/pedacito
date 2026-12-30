@@ -1883,6 +1883,33 @@ function ShellAlerts({ dm, isNarrow }) {
                 onClick=${() => { S.ui.dismissedError = errLine; emit(); }}>${PDC.t('gui.alerts.dismiss_error', null, 'Dismiss')}</button>
       </div>`);
   }
+  const rr = s.resumable_run;
+  if (!s.job && rr && rr.available && rr.requires_explicit_action) {
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="resumeRunBanner" role="status">
+        <b>${PDC.t('gui.alerts.resume_available', null, 'Previous run was interrupted')}</b>
+        <span class="grow shell-alert-msg">${String(rr.title || rr.reason || '')}</span>
+        <button type="button" class="small primary" disabled=${!!S.ui.resumeBusy}
+                onClick=${() => {
+                  if (S.ui.resumeBusy) return;
+                  S.ui.resumeBusy = true;
+                  emit();
+                  PDC.api('/api/run/resume', { explicit: true }).then((j) => {
+                    S.ui.resumeBusy = false;
+                    if (!j || j.ok === false) {
+                      PDC.toast((j && (j.detail || j.error)) || 'Resume refused.', true);
+                      emit();
+                      return;
+                    }
+                    refreshState();
+                  }, () => {
+                    S.ui.resumeBusy = false;
+                    PDC.toast('Resume failed \u2014 the GUI server did not answer.', true);
+                    emit();
+                  });
+                }}>${PDC.t('gui.alerts.resume', null, 'Resume')}</button>
+      </div>`);
+  }
   const costWarn = String(s.cost_warning || s.budget_warning || '');
   const budgetStopped = !s.job && (s.terminal_status === 'budget' || s.terminal_status === 'budget_exceeded');
   const tele = s.telemetry || {};

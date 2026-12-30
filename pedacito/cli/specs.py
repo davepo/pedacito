@@ -2081,8 +2081,9 @@ COMMAND_SPECS = [
                     "ports and exposed local services, credential permission "
                     "hygiene, firewall/SSH hardening posture, startup/cron/"
                     "systemd persistence, and offline local package advisory "
-                    "summary. Non-loopback targets require explicit "
-                    "confirmation; public/non-private targets are refused.",
+                    "summary. Authorized LAN checks, baseline diffing and "
+                    "redacted export require explicit scope confirmation and "
+                    "consent; public/non-private targets are refused.",
      "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS,
             help=t_("cli.opt.lang")),
@@ -2093,6 +2094,9 @@ COMMAND_SPECS = [
              "args": [
                  arg(("--local",), action="store_true",
                      help="run the unprivileged local host scan"),
+                 arg(("--lan",), action="store_true",
+                     help="force the authorized LAN/TLS scan for supplied "
+                          "private/Tailscale targets"),
                  arg(("--cidr",), action="append", default=[],
                      metavar="CIDR",
                      help="private/Tailscale CIDR target; repeatable and "
@@ -2110,16 +2114,89 @@ COMMAND_SPECS = [
                      help="explicitly confirm scanning confirmed private/"
                           "Tailscale non-loopback targets"),
                  arg(("--offline",), dest="offline", action="store_true",
-                     default=True,
-                     help="offline-safe mode: zero external network calls "
-                          "(default true)"),
+                     default=False,
+                     help="offline-safe mode: zero external network calls"),
                  arg(("--json",), action="store_true",
                      help="print the structured scan report as JSON"),
+                 arg(("--save-baseline",), dest="save_baseline",
+                     action="store_true",
+                     help="save the authorized LAN scan report as a 0o600 "
+                          "baseline"),
+                 arg(("--baseline",), default=None, metavar="PATH",
+                     help="baseline JSON path (default: "
+                          "~/.config/pedacito/security-lan-baseline.json)"),
                  arg(("--root",), default=None, help="project root"),
                  arg(("--lang",), choices=LANGS, default=SUPPRESS,
                      help=t_("cli.opt.lang")),
              ]},
-        ], dest="security_action", required=True, metavar="{scan}"),
+            {"name": "diff",
+             "help": ot_("cli.security.diff.help",
+                         "diff the latest LAN scan against a saved baseline"),
+             "args": [
+                 arg(("--baseline",), default=None, metavar="PATH",
+                     help="baseline JSON path (default: "
+                          "~/.config/pedacito/security-lan-baseline.json)"),
+                 arg(("--input",), default=None, metavar="PATH",
+                     help="new scan report JSON path (default: latest scan "
+                          "in this process or rescan of the baseline scope)"),
+                 arg(("--targets",), dest="targets_opt", action="append",
+                     default=[], metavar="TARGET",
+                     help="optional private/Tailscale targets to rescan"),
+                 arg(("targets",), nargs="*", default=[], metavar="TARGET",
+                     help="optional positional targets to rescan"),
+                 arg(("--confirm-scope",), dest="confirm_scope",
+                     action="store_true",
+                     help="explicitly confirm non-loopback target scope"),
+                 arg(("--offline",), dest="offline", action="store_true",
+                     default=False,
+                     help="offline-safe diff (rescan skips network calls)"),
+                 arg(("--json",), action="store_true",
+                     help="print the structured baseline diff as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+            {"name": "export",
+             "help": ot_("cli.security.export.help",
+                         "export a redacted LAN report (requires --consent)"),
+             "args": [
+                 arg(("--baseline",), default=None, metavar="PATH",
+                     help="baseline/report JSON path to export"),
+                 arg(("--input",), default=None, metavar="PATH",
+                     help="scan report JSON path to export"),
+                 arg(("--out",), default=None, metavar="PATH",
+                     help="write the redacted export to this 0o600 file"),
+                 arg(("--format",), choices=("json", "text"), default="json",
+                     help="export format (default json)"),
+                 arg(("--consent",), action="store_true",
+                     help="explicit consent to create the redacted export"),
+                 arg(("--json",), action="store_true",
+                     help="print the export result envelope as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+            {"name": "remediate",
+             "help": ot_("cli.security.remediation.help",
+                         "preview safe remediation actions (never auto-applies)"),
+             "args": [
+                 arg(("--preview",), action="store_true",
+                     help="preview remediation actions only (default)"),
+                 arg(("--consent",), action="store_true",
+                     help="acknowledge consent for explicitly selected actions "
+                          "(no executor is run by this CLI)"),
+                 arg(("--action-ids",), dest="action_ids", action="append",
+                     default=[], metavar="ID",
+                     help="explicit remediation action id to select; repeatable"),
+                 arg(("--baseline",), default=None, metavar="PATH",
+                     help="baseline/report JSON path to remediate from"),
+                 arg(("--input",), default=None, metavar="PATH",
+                     help="scan report JSON path to remediate from"),
+                 arg(("--json",), action="store_true",
+                     help="print the remediation plan/result as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+        ], dest="security_action", required=True,
+           metavar="{scan,diff,export,remediate}"),
      ]},
     {"name": "audit",
      "help": "security-review DAG: scan a repository and fix selected findings",

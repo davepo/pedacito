@@ -30,16 +30,33 @@ from typing import Any
 __all__ = [
     "ELEVATION_SKIPPED",
     "SEVERITIES",
+    "SEVERITY_LABELS",
     "SecurityScopeError",
     "render_text_report",
     "run_local_security_scan",
     "run_scan",
     "run_security_scan",
+    "severity_label",
     "validate_scope",
 ]
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
+SEVERITY_LABELS = {
+    "critical": "Critical",
+    "high": "High",
+    "medium": "Medium",
+    "low": "Low",
+    "info": "Info",
+}
 ELEVATION_SKIPPED = "skipped — requires elevation"
+
+
+def severity_label(severity: str) -> str:
+    """Return the canonical display label for a severity value."""
+    sev = str(severity or "info").strip().lower()
+    if sev not in SEVERITY_LABELS:
+        sev = "info"
+    return SEVERITY_LABELS[sev]
 
 _LOOPBACK_V4 = ipaddress.ip_network("127.0.0.0/8")
 _LOOPBACK_V6 = ipaddress.ip_network("::1/128")
@@ -222,6 +239,9 @@ def _finding(
     detail: str,
     remediation: str = "",
     status: str = "warning",
+    risk_explanation: str | None = None,
+    evidence: str | None = None,
+    **extra: Any,
 ) -> dict[str, Any]:
     sev = str(severity or "info").strip().lower()
     if sev not in SEVERITIES:
@@ -229,7 +249,7 @@ def _finding(
     st = str(status or "warning").strip().lower()
     if st not in ("ok", "warning", "skipped", "error"):
         st = "warning"
-    return {
+    finding: dict[str, Any] = {
         "id": str(finding_id or category or "finding"),
         "severity": sev,
         "category": str(category or "general"),
@@ -238,6 +258,14 @@ def _finding(
         "remediation": str(remediation or ""),
         "status": st,
     }
+    if risk_explanation is not None:
+        finding["risk_explanation"] = str(risk_explanation)
+    if evidence is not None:
+        finding["evidence"] = evidence
+    for key, value in extra.items():
+        if key not in finding:
+            finding[key] = value
+    return finding
 
 
 def _check(name: str, status: str, detail: str) -> dict[str, str]:

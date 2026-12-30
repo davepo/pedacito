@@ -210,14 +210,25 @@ function ExternalRoots() {
     </details>`;
 }
 
-// ---- On-demand Security Mode scan modal (Slice 5B) -------------------------
+// ---- On-demand Security Mode scan modal (Slice 5B + 6B) --------------------
 // Strictly on-demand (Invariant 7: zero default-screen widgets). The modal is
-// defensive-only: a local posture scan of loopback / RFC1918 / Tailscale
-// targets, offline by default, and it refuses to run until the user has
-// explicitly confirmed the scope with a checkbox in the confirmation section.
-// The report is rendered as plain text nodes (HTM escapes every `${}`), so no
-// report field can inject HTML.
+// defensive-only: a local posture scan (POST /api/security/mode-scan) plus an
+// authorized LAN scan (POST /api/security/lan-scan) of loopback / RFC1918 /
+// Tailscale targets, offline by default. Both scans refuse to run until the
+// user has explicitly confirmed the scope with a checkbox. Baseline diff,
+// remediation, export and hosted review are strictly preview-then-consent:
+// every action is an explicit HTTP call, and the server refuses anything sent
+// without `consent: true`. The report is rendered as plain text nodes (HTM
+// escapes every `${}`), so no report field can inject HTML.
 const SECURITY_SCAN_API = '/api/security/mode-scan';
+const SECURITY_LAN_API = '/api/security/lan-scan';
+const SECURITY_LAN_DIFF_API = '/api/security/lan-diff';
+const SECURITY_REMEDIATION_PREVIEW_API = '/api/security/remediation-preview';
+const SECURITY_REMEDIATE_API = '/api/security/remediate';
+const SECURITY_EXPORT_PREVIEW_API = '/api/security/export-preview';
+const SECURITY_EXPORT_API = '/api/security/export';
+const SECURITY_REVIEW_PREVIEW_API = '/api/security/hosted-review-preview';
+const SECURITY_REVIEW_API = '/api/security/hosted-review';
 
 function splitScanTargets(raw) {
   return String(raw || '').split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
@@ -244,18 +255,67 @@ function scanSummaryText(report) {
   return '';
 }
 
-function scanFindingRow(f, i) {
+// Severity ranking for the report: Critical > High > Medium > Low > Info.
+const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+
+function severityKey(sev) {
+  const s = String(sev || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(SEVERITY_ORDER, s) ? s : 'info';
+}
+
+function sortFindings(list) {
+  return (list || []).slice().sort((a, b) => (
+    SEVERITY_ORDER[severityKey(a && a.severity)] - SEVERITY_ORDER[severityKey(b && b.severity)]
+  ));
+}
+
+// Plain-language risk explanation: prefer the backend-provided
+// `risk_explanation`, then the current-locale field, then the other locale.
+function riskText(item) {
+  const f = item || {};
+  if (f.risk_explanation) return String(f.risk_explanation);
+  return String((PDC.lang === 'es' ? f.risk_es : f.risk_en)
+    || f.risk_en || f.risk_es || '');
+}
+
+// Exact observed evidence/detail, joined as plain text (never HTML).
+function evidenceText(item) {
+  const f = item || {};
+  const parts = [];
+  if (f.evidence && String(f.evidence) !== String(f.detail || '')) {
+    parts.push(String(f.evidence));
+  }
+  if (f.detail) parts.push(String(f.detail));
+  return parts.join('\n');
+}
+
+function previewText(preview) {
+  if (preview == null) return '';
+  if (typeof preview === 'string') return preview;
+  try { return JSON.stringify(preview, null, 2); } catch (_) { return String(preview); }
+}
+
+function scanFindingRow(f, i, t) {
   const item = f || {};
+  const sev = severityKey(item.severity);
+  const ev = evidenceText(item);
+  const risk = riskText(item);
   return html`
     <li key=${'smf:' + i} class="security-row sm-finding">
       <div class="sm-finding-head">
+        <span class="sm-sev sm-sev-${sev}">${sev}</span>
         <b>${String(item.title || item.category || 'Finding')}</b>
-        <span class="mask">[${String(item.severity || '?')}${item.category ? ' \u00B7 ' + String(item.category) : ''}]</span>
+        ${item.category ? html`<span class="mask">[${String(item.category)}]</span>` : null}
         <span class="muted small-text">${scanStatusLabel(item.status)}</span>
       </div>
-      ${item.detail ? html`<div>${String(item.detail)}</div>` : null}
-      ${item.remediation ? html`<div class="tip">${String(item.remediation)}</div>` : null}
+      ${ev ? html`<div class="sm-evidence"><span class="muted small-text">${t('evidence', 'Evidence')}:</span> ${ev}</div>` : null}
+      ${risk ? html`<div class="sm-risk"><span class="muted small-text">${t('risk', 'Risk')}:</span> ${risk}</div>` : null}
+      ${item.remediation ? html`<div class="tip"><span class="muted small-text">${t('remediation', 'Remediation')}:</span> ${String(item.remediation)}</div>` : null}
     </li>`;
+}
+
+function diffListRow(value, i) {
+  return html`<li key=${'d:' + i} class="security-row sm-diff-row"><code>${String(value)}</code></li>`;
 }
 
 function SecurityModeView() {
@@ -264,21 +324,66 @@ function SecurityModeView() {
   const [offline, setOffline] = useState(true);
   const [confirmScope, setConfirmScope] = useState(false);
   const [targets, setTargets] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState('');
   const [report, setReport] = useState(null);
   const [err, setErr] = useState('');
+  const [saveBaseline, setSaveBaseline] = useState(false);
+  const [diff, setDiff] = useState(null);
+  // Remediation / export / hosted review: preview first, consent second.
+  const [remPlan, setRemPlan] = useState(null);
+  const [remConsent, setRemConsent] = useState(false);
+  const [expPreview, setExpPreview] = useState(null);
+  const [expConsent, setExpConsent] = useState(false);
+  const [revPreview, setRevPreview] = useState(null);
+  const [revConsent, setRevConsent] = useState(false);
+  const [revDeclined, setRevDeclined] = useState(false);
 
   const targetList = splitScanTargets(targets);
-  const findings = (report && report.findings) || [];
+  const findings = sortFindings((report && report.findings) || []);
   const summaryText = scanSummaryText(report);
 
+  // One shared caller: PDC.api resolves (it does not reject) on HTTP 4xx/5xx
+  // JSON such as {ok:false, detail}, so every handler must check j.ok
+  // explicitly or a refused action looks like a dead click.
+  const call = (api, body, onOk) => {
+    if (busy) return;
+    PDC.api(api, body).then((j) => {
+      setBusy('');
+      if (!j || j.ok === false) {
+        const msg = (j && (j.detail || j.error)) || 'The request was refused.';
+        setErr(msg);
+        PDC.toast(msg, true);
+        return;
+      }
+      setErr('');
+      onOk(j);
+    }, () => {
+      setBusy('');
+      setErr('The GUI server did not answer.');
+      PDC.toast('The GUI server did not answer.', true);
+    });
+  };
+
+  // Scope confirmation is mandatory for BOTH scans: the guard here mirrors the
+  // backend refusals, so an unconfirmed scope never reaches the server.
+  const scopeGuard = () => {
+    if (!confirmScope) {
+      PDC.toast(t('error_scope', 'Refusing to scan: check the explicit scope confirmation first.'), true);
+      return false;
+    }
+    setErr('');
+    return true;
+  };
+
+  // Local scan (Slice 5B behavior preserved: mode-scan, inline handler so the
+  // scope gate provably precedes the API call).
   const run = () => {
     if (busy) return;
     if (!confirmScope) {
       PDC.toast(t('error_scope', 'Refusing to scan: check the explicit scope confirmation first.'), true);
       return;
     }
-    setBusy(true);
+    setBusy('scan');
     setErr('');
     PDC.api(SECURITY_SCAN_API, {
       local: !!local,
@@ -286,7 +391,7 @@ function SecurityModeView() {
       confirm_scope: true,
       offline: !!offline,
     }).then((j) => {
-      setBusy(false);
+      setBusy('');
       if (!j || j.ok === false) {
         const msg = (j && (j.detail || j.error)) || 'The scan could not run.';
         setErr(msg);
@@ -295,11 +400,147 @@ function SecurityModeView() {
       }
       setReport((j && j.report) || {});
     }, () => {
-      setBusy(false);
+      setBusy('');
       setErr('The GUI server did not answer.');
       PDC.toast('The GUI server did not answer.', true);
     });
   };
+
+  // Authorized LAN scan (local scan above keeps using mode-scan).
+  const runLan = (withBaseline) => {
+    if (busy || !scopeGuard()) return;
+    setBusy('lan');
+    call(SECURITY_LAN_API, {
+      targets: targetList,
+      confirm_scope: true,
+      offline: !!offline,
+      save_baseline: !!(withBaseline || saveBaseline),
+    }, (j) => {
+      setReport((j && j.report) || {});
+      if (withBaseline) {
+        PDC.toast(t('baseline_save', 'Save baseline') + ' \u2713');
+        setSaveBaseline(false);
+      }
+    });
+  };
+
+  const showDiff = () => {
+    if (busy) return;
+    setBusy('diff');
+    call(SECURITY_LAN_DIFF_API, {}, (j) => setDiff((j && j.diff) || {}));
+  };
+
+  const previewRemediation = () => {
+    if (busy) return;
+    setBusy('rem-preview');
+    call(SECURITY_REMEDIATION_PREVIEW_API, {}, (j) => {
+      setRemPlan((j && j.actions) || []);
+      setRemConsent(false);
+    });
+  };
+
+  const applyRemediation = () => {
+    if (busy) return;
+    if (!remConsent) {
+      PDC.toast(t('consent_required', 'Tick the consent box first \u2014 nothing changes without it.'), true);
+      return;
+    }
+    setBusy('rem-apply');
+    call(SECURITY_REMEDIATE_API, {
+      consent: true,
+      action_ids: (remPlan || []).map((a) => a && a.id).filter(Boolean),
+    }, (j) => {
+      const applied = j && Array.isArray(j.results)
+        ? j.results.filter((r) => r && r.applied).length
+        : (remPlan || []).length;
+      setRemPlan(null);
+      setRemConsent(false);
+      PDC.toast(applied
+        ? t('remediation_apply', 'Apply') + ': ' + applied
+        : t('applied_none', 'Nothing was applied.'));
+    });
+  };
+
+  const previewExport = () => {
+    if (busy) return;
+    setBusy('exp-preview');
+    call(SECURITY_EXPORT_PREVIEW_API, {}, (j) => {
+      setExpPreview(j && j.preview != null ? j.preview : '');
+      setExpConsent(false);
+    });
+  };
+
+  const runExport = () => {
+    if (busy) return;
+    if (!expConsent) {
+      PDC.toast(t('consent_required', 'Tick the consent box first \u2014 nothing changes without it.'), true);
+      return;
+    }
+    setBusy('export');
+    call(SECURITY_EXPORT_API, { consent: true, redacted: true, format: 'json' }, (j) => {
+      const where = (j && (j.path || j.written)) || '';
+      PDC.toast(t('export_run', 'Export') + (where ? ': ' + String(where) : ' \u2713'));
+      setExpConsent(false);
+    });
+  };
+
+  const previewReview = () => {
+    if (busy) return;
+    setBusy('rev-preview');
+    call(SECURITY_REVIEW_PREVIEW_API, {}, (j) => {
+      setRevPreview(j && j.preview != null ? j.preview : '');
+      setRevConsent(false);
+      setRevDeclined(false);
+    });
+  };
+
+  const declineReview = () => {
+    setRevDeclined(true);
+    setRevConsent(false);
+    setRevPreview(null);
+  };
+
+  const runReview = () => {
+    if (busy) return;
+    if (!revConsent) {
+      setRevDeclined(true);
+      PDC.toast(t('consent_required', 'Tick the consent box first \u2014 nothing changes without it.'), true);
+      return;
+    }
+    setBusy('review');
+    call(SECURITY_REVIEW_API, { consent: true }, (j) => {
+      setRevDeclined(false);
+      const calls = j && j.network_calls != null ? String(j.network_calls) : '';
+      PDC.toast(t('hosted_review', 'Hosted review') + (calls ? ' \u00B7 ' + calls : ' \u2713'));
+      setRevConsent(false);
+    });
+  };
+
+  const diffSection = diff ? html`
+    <ul class="security-list sm-diff-list">
+      ${(diff.new_hosts || []).length ? html`
+        <li class="security-row"><b>${t('diff_new_hosts', 'New hosts')}</b>
+          <ul class="security-list">${diff.new_hosts.map(diffListRow)}</ul></li>` : null}
+      ${((diff.newly_opened_ports || []).length || (diff.new_ports || []).length) ? html`
+        <li class="security-row"><b>${t('diff_new_ports', 'Newly opened ports')}</b>
+          <ul class="security-list">${(diff.newly_opened_ports || diff.new_ports || []).map(diffListRow)}</ul></li>` : null}
+      ${(diff.changed_certs || []).length ? html`
+        <li class="security-row"><b>${t('diff_changed_certs', 'Changed certificates')}</b>
+          <ul class="security-list">${diff.changed_certs.map(diffListRow)}</ul></li>` : null}
+      ${(diff.resolved_findings || []).length ? html`
+        <li class="security-row"><b>${t('diff_resolved', 'Resolved findings')}</b>
+          <ul class="security-list">${diff.resolved_findings.map(diffListRow)}</ul></li>` : null}
+      ${(diff.new_findings || []).length ? html`
+        <li class="security-row"><b>${t('findings', 'Findings')}</b>
+          <ul class="security-list">${diff.new_findings.map((f, i) => scanFindingRow(f, i, t))}</ul></li>` : null}
+      <li class="security-row muted small-text">
+        ${t('summary', 'Summary')}: ${diff.unchanged != null ? String(diff.unchanged) : '0'}
+      </li>
+      ${!((diff.new_hosts || []).length || (diff.newly_opened_ports || []).length
+        || (diff.new_ports || []).length || (diff.changed_certs || []).length
+        || (diff.resolved_findings || []).length || (diff.new_findings || []).length)
+        ? html`<li class="security-row">${t('diff_none', 'No changes since the saved baseline.')}</li>` : null}
+    </ul>` : null;
 
   return html`
     <div class="security-scan-body">
@@ -330,9 +571,22 @@ function SecurityModeView() {
       </label>
       <div class="row sm-actions">
         <button class="primary" disabled=${!confirmScope || busy} onClick=${run}>
-          ${busy ? t('scanning', 'Scanning\u2026') : t('scan', 'Run scan')}
+          ${busy === 'scan' ? t('scanning', 'Scanning\u2026') : t('scan', 'Run scan')}
         </button>
-        ${busy ? html`<button class="ghost" onClick=${() => setBusy(false)}>${t('cancel', 'Cancel')}</button>` : null}
+        ${busy ? html`<button class="ghost" onClick=${() => setBusy('')}>${t('cancel', 'Cancel')}</button>` : null}
+      </div>
+      <div class="note-box sm-section sm-lan">
+        <b>${t('lan_title', 'Authorized LAN scan')}</b>
+        <label class="sm-check">
+          <input type="checkbox" checked=${saveBaseline} onInput=${(e) => setSaveBaseline(!!e.target.checked)} />
+          <span>${t('baseline_save', 'Save baseline')}</span>
+          <span class="muted small-text">${t('baseline_title', 'Baseline diff')}</span>
+        </label>
+        <div class="row sm-actions">
+          <button disabled=${!confirmScope || !!busy} onClick=${() => runLan(false)}>
+            ${busy === 'lan' ? t('scanning', 'Scanning\u2026') : t('lan_scan', 'LAN scan')}
+          </button>
+        </div>
       </div>
       ${err ? html`<div class="note-box err" role="alert">${err}</div>` : null}
       ${report ? html`
@@ -342,12 +596,99 @@ function SecurityModeView() {
         </div>
         <div class="security-head">
           <b>${t('findings', 'Findings')}</b>
+          <span class="muted small-text">${t('severity', 'Severity')}: Critical \u2192 Info</span>
           <span class="muted small-text grow">${findings.length}</span>
         </div>
         ${findings.length ? html`
-          <ul class="security-list sm-list">${findings.map(scanFindingRow)}</ul>`
-          : html`<div class="tip">${t('none', 'No findings \u2014 the scanned surface looks clean.')}</div>`}`
+          <ul class="security-list sm-list">${findings.map((f, i) => scanFindingRow(f, i, t))}</ul>`
+          : html`<div class="tip">${t('none', 'No findings \u2014 the scanned surface looks clean.')}</div>`}
+        <details class="sm-section">
+          <summary>${t('baseline_title', 'Baseline diff')}</summary>
+          <div class="row sm-actions">
+            <button class="small" disabled=${!confirmScope || !!busy} onClick=${() => runLan(true)}>
+              ${t('baseline_save', 'Save baseline')}
+            </button>
+            <button class="small" disabled=${!!busy} onClick=${showDiff}>
+              ${busy === 'diff' ? t('scanning', 'Scanning\u2026') : t('baseline_diff', 'Show diff')}
+            </button>
+          </div>
+          ${diffSection}
+        </details>`
         : null}
+      <details class="sm-section">
+        <summary>${t('remediate', 'Remediation')}</summary>
+        <div class="tip">${t('no_auto_remediation', 'No automatic remediation \u2014 nothing is changed without your explicit consent.')}</div>
+        <div class="row sm-actions">
+          <button class="small" disabled=${!!busy} onClick=${previewRemediation}>
+            ${busy === 'rem-preview' ? t('scanning', 'Scanning\u2026') : t('remediation_preview', 'Remediation plan')}
+          </button>
+          ${remPlan && remPlan.length ? html`
+            <button class="small" disabled=${!!busy} onClick=${applyRemediation}>
+              ${busy === 'rem-apply' ? t('remediating', 'Remediating\u2026') : t('remediation_apply', 'Apply')}
+            </button>` : null}
+        </div>
+        ${remPlan && remPlan.length ? html`
+          <ul class="security-list sm-list">
+            ${remPlan.map((a, i) => html`
+              <li key=${'rem:' + (a && a.id || i)} class="security-row sm-finding">
+                <div class="sm-finding-head">
+                  <span class="sm-sev sm-sev-${severityKey(a && a.severity)}">${severityKey(a && a.severity)}</span>
+                  <b>${String((a && a.title) || (a && a.id) || 'Action')}</b>
+                  ${a && a.applied ? html`<span class="muted small-text">${scanStatusLabel('ok')}</span>` : null}
+                </div>
+                ${a && a.description ? html`<div>${String(a.description)}</div>` : null}
+                ${a && a.manual_steps ? html`<div class="sm-evidence"><span class="muted small-text">${t('remediation', 'Remediation')}:</span> ${String(a.manual_steps)}</div>` : null}
+                ${a && a.command_preview ? html`<div class="sm-evidence"><code>${String(a.command_preview)}</code></div>` : null}
+              </li>`)}
+          </ul>
+          <label class="sm-check sm-consent">
+            <input type="checkbox" checked=${remConsent} onInput=${(e) => setRemConsent(!!e.target.checked)} />
+            <span>${t('remediation_consent', 'I consent to applying the selected remediation steps.')}</span>
+          </label>` : null}
+        <div class="muted small-text">${t('remediation_note', 'The plan is a preview only; applying requires the consent checkbox above.')}</div>
+      </details>
+      <details class="sm-section">
+        <summary>${t('export_title', 'Redacted export')}</summary>
+        <div class="row sm-actions">
+          <button class="small" disabled=${!!busy} onClick=${previewExport}>
+            ${busy === 'exp-preview' ? t('scanning', 'Scanning\u2026') : t('export_preview', 'Preview export')}
+          </button>
+          ${expPreview != null ? html`
+            <button class="small" disabled=${!!busy} onClick=${runExport}>
+              ${busy === 'export' ? t('scanning', 'Scanning\u2026') : t('export_run', 'Export')}
+            </button>` : null}
+        </div>
+        ${expPreview != null ? html`
+          <div class="sm-redacted">${t('export_redacted', 'Preview is redacted.')}</div>
+          <pre class="sm-preview">${previewText(expPreview)}</pre>
+          <label class="sm-check sm-consent">
+            <input type="checkbox" checked=${expConsent} onInput=${(e) => setExpConsent(!!e.target.checked)} />
+            <span>${t('export_consent', 'I consent to writing the redacted export file.')}</span>
+          </label>` : null}
+      </details>
+      <details class="sm-section">
+        <summary>${t('hosted_review', 'Hosted review')}</summary>
+        <div class="tip">${t('export_redacted', 'Preview is redacted.')}</div>
+        <div class="row sm-actions">
+          <button class="small" disabled=${!!busy} onClick=${previewReview}>
+            ${busy === 'rev-preview' ? t('scanning', 'Scanning\u2026') : t('hosted_review_preview', 'Preview review payload')}
+          </button>
+          ${revPreview != null ? html`
+            <button class="small" disabled=${!!busy} onClick=${runReview}>${t('hosted_review', 'Hosted review')}</button>` : null}
+          <button class="small ghost" disabled=${!!busy} onClick=${declineReview}>
+            ${t('hosted_review_decline', 'Decline')}
+          </button>
+        </div>
+        ${revPreview != null ? html`
+          <div class="sm-redacted">${t('export_redacted', 'Preview is redacted.')}</div>
+          <pre class="sm-preview">${previewText(revPreview)}</pre>
+          <label class="sm-check sm-consent">
+            <input type="checkbox" checked=${revConsent} onInput=${(e) => setRevConsent(!!e.target.checked)} />
+            <span>${t('hosted_review_consent', 'I consent to sending the redacted review for analysis.')}</span>
+          </label>` : null}
+        ${revDeclined ? html`
+          <div class="tip">${t('hosted_review_declined', 'Declined: nothing was sent \u2014 0 network calls made.')}</div>` : null}
+      </details>
     </div>`;
 }
 

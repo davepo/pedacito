@@ -1546,3 +1546,30 @@ body[data-mobile-ui="1"] .conn-banner { display: none !important; }
 .security-scan .security-row .mask { font-family: var(--mono); color: var(--muted); }
 .security-scan .sm-finding-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .security-scan .sm-finding-head .muted { flex: 1; text-align: right; }
+
+/* Slice 6B: severity-ranked LAN report, baseline diff & consent flows. */
+.security-scan .sm-section { display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.security-scan .sm-section > summary { cursor: pointer; font-weight: 700; }
+.security-scan .sm-sev { flex: none; border: 1px solid var(--border); border-radius: 999px;
+  padding: 1px 8px; font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .4px; }
+.security-scan .sm-sev-critical { color: var(--danger); border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.security-scan .sm-sev-high { color: #f0883e; border-color: #f0883e;
+  background: color-mix(in srgb, #f0883e 12%, transparent); }
+.security-scan .sm-sev-medium { color: var(--warning); border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent); }
+.security-scan .sm-sev-low { color: var(--accent, #58a6ff); border-color: var(--accent, #58a6ff); }
+.security-scan .sm-sev-info { color: var(--muted); border-color: var(--border); }
+.security-scan .sm-evidence, .security-scan .sm-risk { font-size: 12.5px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.security-scan .sm-evidence code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.security-scan .sm-consent { font-size: 12.5px; }
+.security-scan .sm-consent input { margin-top: 2px; flex: none; }
+.security-scan .sm-preview { margin: 0; max-height: 240px; overflow: auto;
+  font-family: var(--mono); font-size: 12px; padding: 8px;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
+.security-scan .sm-redacted { font-size: 11.5px; color: var(--muted); }
+.security-scan .sm-diff-list .security-row > ul { margin: 4px 0 0 0; padding-left: 18px; }
+.security-scan .sm-diff-list .sm-diff-row { flex-direction: row; }

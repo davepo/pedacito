@@ -233,7 +233,8 @@
         "pedacito/model_catalog.py::configure_test_pinned_key": "test_helper / WP-9806B test-only pinned-key injection fixture (tests/test_wp9806b_signed_catalog.py)",
         "pedacito/model_catalog.py::configure_test_pinned_ed25519_key": "test_helper / WP-9806B test-only Ed25519 pinned-key fixture (tests/test_wp9806b_signed_catalog.py)",
         "pedacito/model_catalog.py::clear_test_pinned_keys": "test_helper / WP-9806B test-only pinned-key teardown (tests/test_wp9806b_signed_catalog.py)",
-        "pedacito/model_catalog.py::sign_catalog_bundle_hmac": "test_helper / WP-9806B HMAC detached-key test fixture signer (tests/test_wp9806b_signed_catalog.py)"
+        "pedacito/model_catalog.py::sign_catalog_bundle_hmac": "test_helper / WP-9806B HMAC detached-key test fixture signer (tests/test_wp9806b_signed_catalog.py)",
+        "pedacito/security_lan.py::clear_latest_report": "test_helper / WP-9905B reset in-process latest LAN scan between tests (tests/test_wp9905b_security_mode_lan_baselines.py)"
       }
     }
   }

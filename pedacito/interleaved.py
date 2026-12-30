@@ -3163,8 +3163,15 @@ def _malformed_json_tool_call_error(text: str) -> str:
 
 def _assistant_message(turn: ModelTurn, calls: list[ToolCall], mode: str) -> dict:
     if mode == "native":
+        # DeepSeek (and other thinking-mode OpenAI-compatible APIs) reject an
+        # assistant tool-call turn whose ``reasoning_content`` is missing with
+        # HTTP 400 "reasoning_content ... must be passed back". Keep the
+        # provider's real reasoning when present and always carry the field
+        # (empty string for synthetic/injected tool calls) on replay.
+        reasoning = str(getattr(turn, "reasoning", "") or "")
         return {"role": "assistant",
                 "content": (turn.content or None) if not turn.from_text else None,
+                "reasoning_content": reasoning,
                 "tool_calls": [{"id": c.id, "type": "function",
                                 "function": {"name": c.name,
                                              "arguments": json.dumps(
@@ -4077,7 +4084,11 @@ class _Loop:
                   chars=len(outcome.text), preview=outcome.text[:1000],
                   novel=True, gate_errors=len(outcome.gate_errors),
                   obs_code=autopsy_mod.classify_observation(outcome.text))
-        self._append({"turn": ModelTurn(), "calls": [call],
+        # Synthetic harness-injected tool call: mark it with a concise
+        # reasoning_content note so thinking-mode providers accept the replay.
+        synthetic_turn = ModelTurn(
+            reasoning="Synthetic harness tool call (approved delegation roster).")
+        self._append({"turn": synthetic_turn, "calls": [call],
                       "results": [outcome.text], "content": ""})
 
     def _protocol_reminder_allowed(self, kind: str = "schema") -> bool:

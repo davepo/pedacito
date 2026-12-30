@@ -207,12 +207,42 @@ def _reasoning_items(message: dict) -> list[dict]:
     return out
 
 
+def ensure_openai_reasoning_content(
+    messages: list[dict],
+    *,
+    default: str = "",
+) -> list[dict]:
+    """Defensively ensure OpenAI-format assistant tool-call messages carry a
+    ``reasoning_content`` string.
+
+    DeepSeek's thinking mode (and compatible reasoning endpoints) reject a
+    replayed assistant message with ``tool_calls`` when the field is missing.
+    Only messages that lack the field (or have it set to None) are copied and
+    patched; existing values, message order and non-assistant entries stay
+    untouched, and the caller's list is never mutated.
+    """
+    out: list[dict] = []
+    for message in messages or []:
+        if (isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and message.get("tool_calls")
+                and ("reasoning_content" not in message
+                     or message.get("reasoning_content") is None)):
+            copy_msg = dict(message)
+            copy_msg["reasoning_content"] = str(default or "")
+            out.append(copy_msg)
+            continue
+        out.append(message)
+    return out
+
+
 def translate_messages(
     messages: list[dict],
     *,
     encrypted_reasoning_items: list[dict] | None = None,
 ) -> tuple[str, list[dict]]:
     """Translate OpenAI Chat Completions messages into ``(instructions, input_items)``."""
+    messages = ensure_openai_reasoning_content(messages)
     system_texts: list[str] = []
     input_items: list[dict] = []
 

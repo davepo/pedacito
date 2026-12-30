@@ -1991,6 +1991,44 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     return job
 
 
+def resume_pending_run(target_state=None, *, explicit: bool = True):
+    """Explicit user Resume action for the last interrupted run.
+
+    Startup/reopen paths MUST NOT call this: the GUI only reports
+    ``resumable_run`` state and requires an explicit click/flag. When called
+    explicitly it replays the stored accepted request through the normal
+    ``/api/run`` dispatch (same routing, gates, echo and idempotency handling)
+    iff the context fingerprint still matches. Returns the spawned Job or None.
+    """
+    if not explicit:
+        return None
+    state = target_state or (
+        STATE._resolve() if hasattr(STATE, "_resolve") else STATE)
+    with state.lock:
+        if state.job is not None and state.job.active:
+            return None
+        rr = getattr(state, "retry_request", None)
+    if not (isinstance(rr, tuple) and len(rr) == 2):
+        return None
+    context, request = rr
+    if not isinstance(request, dict):
+        return None
+    if context != queue_context_fingerprint(state):
+        return None
+    payload = dict(request)
+    payload.pop("idempotency_key", None)
+    try:
+        from .routes import jobs as route_jobs
+        code, reply = route_jobs._run_impl({}, payload)
+        if code != 202:
+            return None
+        with state.lock:
+            state.resumable_run = None
+            return state.job
+    except Exception:
+        return None
+
+
 def _split_queued_attachments(raw_attachments: list) -> tuple[list[dict], list[dict]]:
     """Separate queued text attachments from image attachments and validate all
     images. Raises ``ValueError``/``OSError`` on an invalid image so dispatch can

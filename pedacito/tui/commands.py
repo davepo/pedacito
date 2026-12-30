@@ -562,7 +562,8 @@ Pedacito TUI commands
                             dry-run preview; refused secrets (masked) and
                             execution grants are never imported; apply asks
                             first and prints the rollback id
-  /security                 scan and show unacknowledged secrets / .env files
+  /security [ack|gitignore|scan|lan|diff|export|remediate|review]
+                            scan secrets, diff baselines, preview remediation
   /security ack             acknowledge every current secret finding
   /security gitignore       add .env patterns to .gitignore
   /security scan [--local] [--targets T --cidr C] [--confirm-scope]
@@ -570,6 +571,22 @@ Pedacito TUI commands
                             defensive Security Mode scan of loopback / RFC1918
                             / Tailscale targets only; non-loopback targets
                             need an explicit --confirm-scope
+  /security lan [--targets T] [--confirm-scope] [--offline|--no-offline]
+                            [--json]
+                            authorized LAN scan; public or unconfirmed scope
+                            is refused outright
+  /security diff [--baseline PATH] [--json]
+                            diff the current surface against the saved
+                            baseline (new hosts / ports, changed certs)
+  /security export [--out PATH] [--consent] [--redacted]
+                            redacted export; preview-only without --consent
+                            (nothing written or sent)
+  /security remediate [--preview] [--consent]
+                            show the remediation plan; nothing is applied
+                            without an explicit --consent
+  /security review [--consent]
+                            redacted hosted-review preview; without --consent
+                            nothing is sent (0 network calls)
   /autopsy [RUN_ID]         offline typed-event diagnosis (0 model calls)
   /debug-report [json|recheck]  redacted local bug report
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
@@ -846,11 +863,29 @@ Comandos de Pedacito TUI
                             previa obligatoria; los secretos rechazados
                             (enmascarados) y los permisos de ejecución nunca
                             se importan; apply pide confirmación antes
-  /security [ack|gitignore] escanear secretos o archivos .env expuestos
+  /security [ack|gitignore|scan|lan|diff|export|remediate|review]
+                            escanear secretos, diferencias de línea base,
+                            vista previa de remediación
   /security scan [--targets T --cidr C] [--confirm-scope] [--json]
                             escaneo defensivo solo local (bucle/RFC1918/
                             Tailscale); objetivos no-loopback exigen
                             --confirm-scope
+  /security lan [--targets T] [--confirm-scope] [--offline|--no-offline]
+                            [--json]
+                            escaneo LAN autorizado; el alcance público o sin
+                            confirmación se rechaza sin excepciones
+  /security diff [--baseline RUTA] [--json]
+                            diferencia el estado actual contra la línea base
+                            guardada (hosts/puertos nuevos, certificados)
+  /security export [--out RUTA] [--consent] [--redacted]
+                            exportación redactada; sin --consent es solo
+                            vista previa (nada se escribe ni envía)
+  /security remediate [--preview] [--consent]
+                            muestra el plan de remediación; nada se aplica
+                            sin un --consent explícito
+  /security review [--consent]
+                            vista previa redactada de revisión alojada; sin
+                            --consent nada se envía (0 llamadas de red)
   /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
   /debug-report [json|recheck]  informe local redactado de errores
   /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
@@ -1944,11 +1979,28 @@ class CommandsMixin:
         return status
 
     def _security(self, arg: str) -> None:
-        """`/security`, `/security ack`, `/security gitignore`, `/security scan`."""
+        """`/security`, `/security ack`, `/security gitignore`, `/security scan`,
+        `/security lan`, `/security diff`, `/security export`,
+        `/security remediate`, `/security review`."""
         raw = (arg or "").strip()
         sub = raw.split(" ", 1)[0].lower() if raw else ""
         if sub in ("scan", "mode-scan"):
             self._security_scan(raw[len(sub):].strip())
+            return
+        if sub == "lan":
+            self._security_lan(raw[len(sub):].strip())
+            return
+        if sub == "diff":
+            self._security_diff(raw[len(sub):].strip())
+            return
+        if sub == "export":
+            self._security_export(raw[len(sub):].strip())
+            return
+        if sub == "remediate":
+            self._security_remediate(raw[len(sub):].strip())
+            return
+        if sub == "review":
+            self._security_review(raw[len(sub):].strip())
             return
         status = security.security_status(
             self.root, self.cfg, use_cache=False)
@@ -2122,6 +2174,728 @@ class CommandsMixin:
             block += "\n[security] ... and " + str(len(lines) - 60) + " more"
         self._append(i18n.t("tui.security.summary", lang=self.lang) + "\n" + block,
                      "system")
+
+    # --- LAN baselines & safe remediation (WP-9905B, additive) --------------
+    def _security_msg(self, key: str, fallback: str) -> str:
+        """`i18n.t` with a safe fallback: the backend returns the bare key when
+        a locale is missing it, which would leak the key id to the user."""
+        text = i18n.t(key, lang=self.lang)
+        return text if text and text != key else fallback
+
+    @staticmethod
+    def _security_lan_module():
+        """`pedacito.security_lan`, or None when this build lacks it.
+
+        Imported lazily inside the handler to avoid import cycles and to keep
+        the frozen `security_mode.py` zero-network path untouched."""
+        try:
+            from .. import security_lan
+        except Exception:  # optional module in older builds
+            return None
+        return security_lan
+
+    @staticmethod
+    def _lan_report_lines(report) -> list[str]:
+        """Severity-ranked plain-text render of a LAN report (Critical first),
+        showing the exact observed evidence, a plain-language risk explanation
+        and the remediation steps for every finding."""
+        if not isinstance(report, dict):
+            return [str(report)]
+        rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+        def sev_key(item):
+            return rank.get(str((item or {}).get("severity", "")).lower(), 9)
+
+        lines: list[str] = []
+        for f in sorted(report.get("findings") or [], key=sev_key):
+            item = f or {}
+            sev = str(item.get("severity") or "?").upper()
+            title = str(item.get("title") or item.get("category") or "finding")
+            head = f"[security] {sev}: {title}"
+            if item.get("category") and str(item["category"]) != title:
+                head += f" ({item['category']})"
+            if item.get("status"):
+                head += f" [{item['status']}]"
+            lines.append(head)
+            for key in ("detail", "evidence"):
+                val = str(item.get(key) or "").strip()
+                if val:
+                    lines.append(f"[security]   {key}: {val}")
+            risk = (item.get("risk_explanation") or item.get("risk_en")
+                    or item.get("risk_es") or "")
+            if risk:
+                lines.append(f"[security]   risk: {risk}")
+            if item.get("remediation"):
+                lines.append(f"[security]   remediation: {item['remediation']}")
+        return lines
+
+    def _security_lan(self, rest: str) -> None:
+        """`/security lan [--targets T] [--confirm-scope] [--offline]
+        [--no-offline] [--json]`: authorized LAN discovery via
+        `security_lan`.
+
+        The same scope rule as the GUI modal: public or unrecognized targets
+        are refused outright, and RFC1918/Tailscale targets require an
+        explicit `--confirm-scope` (hard refusal, no confirmation prompt)."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security lan: {exc}"), "error")
+            return
+        usage = self._security_msg(
+            "tui.security.lan_help",
+            "/security lan [--targets T] [--confirm-scope] [--offline] "
+            "[--json]")
+        targets: list[str] = []
+        confirm_scope = False
+        offline = True
+        as_json = False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("--targets", "--cidr", "-T"):
+                if i + 1 >= len(tokens):
+                    self._append(usage, "error")
+                    return
+                targets.extend(t for t in re.split(r"[,\s;]+", tokens[i + 1]) if t)
+                i += 2
+                continue
+            if tok.startswith("--targets=") or tok.startswith("--cidr="):
+                targets.extend(t for t in re.split(r"[,\s;]+", tok.split("=", 1)[1]) if t)
+                i += 1
+                continue
+            if tok in ("--confirm-scope", "--confirm_scope"):
+                confirm_scope = True
+                i += 1
+                continue
+            if tok == "--offline":
+                offline = True
+                i += 1
+                continue
+            if tok in ("--no-offline", "--online"):
+                # Unchecking "offline" is the whole point of an authorized LAN
+                # scan: the backend still refuses anything outside the scope.
+                offline = False
+                i += 1
+                continue
+            if tok == "--json":
+                as_json = True
+                i += 1
+                continue
+            if tok.startswith("--"):
+                self._append(usage, "error")
+                return
+            targets.extend(t for t in re.split(r"[,\s;]+", tok) if t)
+            i += 1
+
+        refused = [t for t in targets if self._scan_scope_class(t) == "other"]
+        private = [t for t in targets if self._scan_scope_class(t) == "private"]
+        if refused:
+            shown = ", ".join(refused[:5]) + ("…" if len(refused) > 5 else "")
+            self._append(
+                i18n.t("tui.security.scope_refused", lang=self.lang, target=shown),
+                "error")
+            return
+        if private and not confirm_scope:
+            self._append(
+                i18n.t("tui.security.scope_required", lang=self.lang), "error")
+            return
+
+        lan = self._security_lan_module()
+        run = getattr(lan, "scan_lan", None) if lan else None
+        if not callable(run):
+            # Older builds may expose a different entry point name.
+            run = getattr(lan, "run_lan_scan", None) if lan else None
+        if not callable(run):
+            self._append(
+                "[security] LAN scan module unavailable in this build.",
+                "error")
+            return
+        try:
+            report = run(
+                targets=targets, confirm_scope=confirm_scope,
+                offline=offline)
+        except TypeError:
+            # Older builds may require root/cfg; retry with those added.
+            try:
+                report = run(
+                    targets=targets, confirm_scope=confirm_scope,
+                    offline=offline, root=self.root,
+                    cfg=getattr(self, "cfg", None))
+            except Exception as exc:
+                self._append(
+                    safety.redact(f"[security] LAN scan failed: {exc}"),
+                    "error")
+                return
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] LAN scan failed: {exc}"), "error")
+            return
+
+        if isinstance(report, dict) and report.get("refused"):
+            self._append(safety.redact(
+                "[security] REFUSED: "
+                + str(report.get("error") or "scope not authorized")), "error")
+            return
+
+        if as_json:
+            text = json.dumps(report, indent=2, sort_keys=True, default=str)
+            if len(text) > 20000:
+                text = text[:20000] + "\n... (truncated)"
+            self._append(text, "receipt")
+            return
+
+        self._append(usage, "system")
+        self._append(
+            self._security_msg(
+                "tui.security.offline",
+                "Offline by default; only confirmed targets are contacted."),
+            "system")
+        summary = report.get("summary") if isinstance(report, dict) else None
+        hosts = report.get("hosts") if isinstance(report, dict) else None
+        calls = report.get("network_calls") if isinstance(report, dict) else None
+        self._append(
+            "[security] offline=" + str(offline)
+            + " hosts=" + str(len(hosts or []))
+            + " network_calls=" + str(calls if calls is not None else 0),
+            "system")
+        if isinstance(summary, dict):
+            shown = ", ".join(f"{k}: {v}" for k, v in summary.items())
+        elif summary:
+            shown = str(summary)
+        else:
+            shown = ""
+        if shown:
+            self._append("[security] Summary: " + shown, "system")
+        lines = self._lan_report_lines(report)
+        if not lines:
+            self._append(
+                i18n.t("tui.security.no_findings", lang=self.lang), "system")
+            return
+        block = "\n".join(lines[:60])
+        if len(lines) > 60:
+            block += "\n[security] ... and " + str(len(lines) - 60) + " more"
+        self._append(i18n.t("tui.security.summary", lang=self.lang)
+                     + "\n" + block, "system")
+
+    def _security_diff(self, rest: str) -> None:
+        """`/security diff [--baseline PATH] [--json]`: diff the current
+        surface against the saved `0o600` baseline (read-only)."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security diff: {exc}"), "error")
+            return
+        usage = self._security_msg(
+            "tui.security.diff_help",
+            "/security diff [--baseline PATH] [--json]")
+        baseline = ""
+        as_json = False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("--baseline", "-b"):
+                if i + 1 >= len(tokens):
+                    self._append(usage, "error")
+                    return
+                baseline = tokens[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--baseline="):
+                baseline = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok == "--json":
+                as_json = True
+                i += 1
+                continue
+            if tok.startswith("--"):
+                self._append(usage, "error")
+                return
+            baseline = tok
+            i += 1
+
+        lan = self._security_lan_module()
+        load_fn = getattr(lan, "load_baseline", None) if lan else None
+        diff_fn = getattr(lan, "diff_baselines", None) if lan else None
+        latest_fn = getattr(lan, "latest_report", None) if lan else None
+        if not (callable(load_fn) and callable(diff_fn)):
+            self._append(
+                "[security] LAN baseline module unavailable in this build.",
+                "error")
+            return
+        try:
+            old = load_fn(baseline or None)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] baseline diff failed: {exc}"),
+                "error")
+            return
+        if not isinstance(old, dict):
+            # No baseline saved yet: report it plainly instead of crashing.
+            self._append(
+                self._security_msg(
+                    "tui.security.diff_none",
+                    "No baseline saved yet — run /security lan and save a "
+                    "baseline before diffing."),
+                "system")
+            return
+        new = latest_fn() if callable(latest_fn) else None
+        if not isinstance(new, dict):
+            self._append(
+                self._security_msg(
+                    "tui.security.diff_none",
+                    "No scan report available — run /security lan first."),
+                "system")
+            return
+        try:
+            diff = diff_fn(old, new)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] baseline diff failed: {exc}"),
+                "error")
+            return
+        result = {"diff": diff}
+
+        if as_json:
+            text = json.dumps(result, indent=2, sort_keys=True, default=str)
+            if len(text) > 20000:
+                text = text[:20000] + "\n... (truncated)"
+            self._append(text, "receipt")
+            return
+
+        diff = result.get("diff") if isinstance(result, dict) else None
+        self._append(usage, "system")
+        if not isinstance(diff, dict):
+            self._append(
+                self._security_msg(
+                    "tui.security.diff_none",
+                    "No changes since the saved baseline."), "system")
+            return
+        sections = [
+            ("diff_new_hosts", "New hosts",
+             diff.get("new_hosts")),
+            ("diff_new_ports", "Newly opened ports",
+             diff.get("newly_opened_ports") or diff.get("new_ports")),
+            ("diff_changed_certs", "Changed certificates",
+             diff.get("changed_certs")),
+            ("findings", "New findings", diff.get("new_findings")),
+            ("diff_resolved", "Resolved findings",
+             diff.get("resolved_findings")),
+        ]
+        lines: list[str] = []
+        for key, label, items in sections:
+            if not items:
+                continue
+            lines.append(f"[security] {self._security_msg('tui.security.' + key, label)}:")
+            for entry in items[:40]:
+                shown = entry if isinstance(entry, str) else json.dumps(
+                    entry, sort_keys=True, default=str)
+                lines.append("[security]   " + safety.redact(shown))
+            if len(items) > 40:
+                lines.append("[security]   ... and "
+                             + str(len(items) - 40) + " more")
+        if diff.get("unchanged") is not None:
+            lines.append("[security] unchanged: " + str(diff["unchanged"]))
+        if not lines:
+            self._append(
+                self._security_msg(
+                    "tui.security.diff_none",
+                    "No changes since the saved baseline."), "system")
+            return
+        self._append("\n".join(lines), "system")
+
+    def _security_export(self, rest: str) -> None:
+        """`/security export [--out PATH] [--consent] [--redacted]`.
+
+        Redacted by default. Without `--consent` this is strictly preview
+        mode: nothing is written and nothing leaves the machine. With
+        `--consent` only a local file write happens — the TUI itself makes no
+        outbound call for an export."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security export: {exc}"), "error")
+            return
+        usage = self._security_msg(
+            "tui.security.export_help",
+            "/security export [--out PATH] [--consent] [--redacted]")
+        out_path = ""
+        consent = False
+        redacted = True
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("--out", "-o"):
+                if i + 1 >= len(tokens):
+                    self._append(usage, "error")
+                    return
+                out_path = tokens[i + 1]
+                i += 2
+                continue
+            if tok.startswith("--out="):
+                out_path = tok.split("=", 1)[1]
+                i += 1
+                continue
+            if tok == "--consent":
+                consent = True
+                i += 1
+                continue
+            if tok == "--redacted":
+                redacted = True
+                i += 1
+                continue
+            if tok in ("--no-redacted", "--full"):
+                redacted = False
+                i += 1
+                continue
+            if tok.startswith("--"):
+                self._append(usage, "error")
+                return
+            out_path = tok
+            i += 1
+
+        lan = self._security_lan_module()
+        if lan is None or not callable(getattr(lan, "redact_report_for_export",
+                                              None)):
+            self._append(
+                "[security] Export module unavailable in this build.",
+                "error")
+            return
+        if not redacted:
+            # Unredacted exports are never allowed: shareable output is
+            # always redacted, with or without --consent.
+            self._append(
+                "[security] REFUSED: unredacted export is not allowed — "
+                "hostnames/IPs/secrets are always redacted before an "
+                "export leaves (or is written from) this machine.",
+                "error")
+            return
+        report = None
+        latest_fn = getattr(lan, "latest_report", None)
+        if callable(latest_fn):
+            report = latest_fn()
+        if not isinstance(report, dict) and callable(
+                getattr(lan, "load_baseline", None)):
+            try:
+                report = lan.load_baseline()
+            except Exception:
+                report = None
+        if not isinstance(report, dict):
+            self._append(
+                "[security] No scan report available to export; run "
+                "/security lan first.", "error")
+            return
+        try:
+            preview = lan.redact_report_for_export(report)
+            text = json.dumps(preview, indent=2, sort_keys=True, default=str)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] export preview failed: {exc}"),
+                "error")
+            return
+
+        if not consent:
+            # Refused: show the redacted preview only; zero writes, zero
+            # outbound calls.
+            self._append(
+                self._security_msg(
+                    "tui.security.export_refused",
+                    "Export refused: pass --consent to write the file. "
+                    "Preview only — nothing was written or sent."), "system")
+            if text:
+                self._append(safety.redact(text[:4000]), "receipt")
+            return
+
+        export_fn = getattr(lan, "export_report", None)
+        if not callable(export_fn):
+            self._append(
+                "[security] Export write is unavailable in this build; "
+                "nothing was written.", "system")
+            return
+        target = (Path(out_path.strip()) if out_path.strip()
+                  else Path(self.root) / "security-export.json")
+        if not target.is_absolute():
+            try:
+                target = security.resolve_safe_path(self.root, str(target))
+            except (security.SecurityError, OSError, ValueError) as exc:
+                self._append(safety.redact(f"[security] export refused: {exc}"),
+                             "error")
+                return
+        try:
+            result = export_fn(report, redacted=True, consent=True,
+                               out_path=str(target), format="json")
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] export failed: {exc}"), "error")
+            return
+        if isinstance(result, dict) and result.get("refused"):
+            self._append(safety.redact(
+                "[security] REFUSED: "
+                + str(result.get("error") or "export refused")), "error")
+            return
+        written = bool(result.get("written", True)) if isinstance(
+            result, dict) else True
+        written_path = str(result.get("path") or target) if isinstance(
+            result, dict) else str(target)
+        if written:
+            self._append(self._security_msg(
+                "tui.security.export_done",
+                "Export written (redacted): ") + written_path, "system")
+        else:
+            self._append(
+                "[security] Export refused: nothing was written.", "error")
+
+    def _security_remediate(self, rest: str) -> None:
+        """`/security remediate [--preview] [--consent]`.
+
+        Preview is the default and the only automatic behavior: the plan is
+        shown, nothing is executed. Actions are applied only with an explicit
+        `--consent`, and the backend independently refuses when consent is
+        absent (never auto-applies)."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security remediate: {exc}"), "error")
+            return
+        usage = self._security_msg(
+            "tui.security.remediation_help",
+            "/security remediate [--preview] [--consent]")
+        consent = False
+        for tok in tokens:
+            if tok == "--consent":
+                consent = True
+            elif tok == "--preview":
+                continue
+            else:
+                self._append(usage, "error")
+                return
+
+        lan = self._security_lan_module()
+        plan_fn = getattr(lan, "build_remediation_plan", None) if lan else None
+        if not callable(plan_fn):
+            self._append(
+                "[security] Remediation module unavailable in this build.",
+                "error")
+            return
+        report = None
+        latest_fn = getattr(lan, "latest_report", None)
+        if callable(latest_fn):
+            report = latest_fn()
+        if not isinstance(report, dict) and callable(
+                getattr(lan, "load_baseline", None)):
+            try:
+                report = lan.load_baseline()
+            except Exception:
+                report = None
+        if not isinstance(report, dict):
+            self._append(
+                "[security] No scan report available to remediate; run "
+                "/security lan first.", "error")
+            return
+        try:
+            plan = plan_fn(report)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] remediation plan failed: {exc}"),
+                "error")
+            return
+        actions = plan if isinstance(plan, list) else (
+            plan.get("actions") if isinstance(plan, dict) else None) or []
+        if isinstance(plan, dict) and plan.get("ok") is False:
+            self._append(safety.redact(
+                "[security] REFUSED: "
+                + str(plan.get("error") or plan.get("detail")
+                      or "consent required")), "error")
+            return
+        if not actions and not consent:
+            self._append(
+                self._security_msg(
+                    "tui.security.applied_none",
+                    "No remediation actions available."), "system")
+            return
+
+        self._append(usage, "system")
+        self._append(
+            self._security_msg(
+                "tui.security.remediation_note",
+                "No automatic remediation — nothing is changed without your "
+                "explicit consent."), "system")
+        lines: list[str] = []
+        for action in actions[:40]:
+            item = action or {}
+            sev = str(item.get("severity") or "?").upper()
+            lines.append(
+                f"[security] {sev}: {item.get('title') or item.get('id') or '?'}")
+            for key in ("description", "manual_steps", "command_preview"):
+                val = str(item.get(key) or "").strip()
+                if val:
+                    lines.append(f"[security]   {key}: {val}")
+            if item.get("requires_consent"):
+                lines.append("[security]   requires consent: yes")
+            if item.get("applied"):
+                lines.append("[security]   applied: yes")
+        if len(actions) > 40:
+            lines.append("[security] ... and " + str(len(actions) - 40)
+                         + " more")
+        if not lines:
+            self._append(
+                self._security_msg(
+                    "tui.security.applied_none",
+                    "No remediation actions available."), "system")
+            return
+        self._append("\n".join(lines), "system")
+
+        if not consent:
+            self._append(
+                self._security_msg(
+                    "tui.security.consent_required",
+                    "Nothing was applied: pass --consent to apply the "
+                    "reviewed actions."), "system")
+            return
+        apply_fn = getattr(lan, "apply_remediation", None)
+        if not callable(apply_fn):
+            self._append(
+                "[security] Remediation apply is unavailable in this build; "
+                "nothing was changed.", "system")
+            return
+        action_ids = [a.get("id") for a in actions
+                      if isinstance(a, dict) and a.get("id")]
+        try:
+            result = apply_fn(actions, consent=True, action_ids=action_ids)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] remediation failed: {exc}"),
+                "error")
+            return
+        applied = []
+        if isinstance(result, dict):
+            applied = (result.get("applied") or result.get("results") or [])
+        elif isinstance(result, list):
+            applied = result
+        if isinstance(applied, dict):
+            applied = [applied]
+        count = sum(1 for r in applied
+                    if isinstance(r, dict) and r.get("applied"))
+        if isinstance(result, dict) and result.get("ok") is False:
+            self._append(safety.redact(
+                "[security] REFUSED: "
+                + str(result.get("error") or result.get("detail")
+                      or "consent required")), "error")
+            return
+        mutated = bool(result.get("mutated")) if isinstance(result, dict) \
+            else bool(count)
+        if mutated:
+            self._append(
+                f"[security] Applied {count} of {len(action_ids)} action(s); "
+                "everything else stays untouched.", "system")
+        else:
+            # Preview-only by design: no executor is configured in the TUI,
+            # so consented runs never mutate anything automatically.
+            self._append(
+                "[security] Applied 0 action(s) — no automatic remediation "
+                "is performed; follow the manual steps above.", "system")
+
+    def _security_review(self, rest: str) -> None:
+        """`/security review [--consent]`: redacted hosted-review preview.
+
+        Without `--consent` (or on decline) this is strictly preview mode:
+        zero outbound calls, nothing is sent. With `--consent` the request is
+        made by `security_lan` and the response is reported honestly."""
+        try:
+            tokens = shlex.split(str(rest or ""))
+        except ValueError as exc:
+            self._append(safety.redact(f"security review: {exc}"), "error")
+            return
+        usage = self._security_msg(
+            "tui.security.review_help", "/security review [--consent]")
+        consent = False
+        as_json = False
+        for tok in tokens:
+            if tok == "--consent":
+                consent = True
+            elif tok == "--json":
+                as_json = True
+            else:
+                self._append(usage, "error")
+                return
+
+        lan = self._security_lan_module()
+        preview_fn = getattr(lan, "prepare_hosted_review_preview", None) \
+            if lan else None
+        if not callable(preview_fn):
+            self._append(
+                "[security] Hosted review module unavailable in this build.",
+                "error")
+            return
+        report = None
+        latest_fn = getattr(lan, "latest_report", None)
+        if callable(latest_fn):
+            report = latest_fn()
+        if not isinstance(report, dict):
+            self._append(
+                "[security] No scan report available for hosted review; run "
+                "/security lan first.", "error")
+            return
+        try:
+            preview = preview_fn(report)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] review preview failed: {exc}"),
+                "error")
+            return
+        text = json.dumps(preview, indent=2, sort_keys=True, default=str) \
+            if isinstance(preview, dict) else str(preview or "")
+
+        self._append(usage, "system")
+        self._append(
+            self._security_msg(
+                "tui.security.export_redacted",
+                "Preview is redacted; nothing is sent without explicit "
+                "consent."), "system")
+        if as_json and isinstance(preview, dict):
+            self._append(json.dumps(preview, indent=2, sort_keys=True,
+                                    default=str)[:8000], "receipt")
+        elif text:
+            self._append(safety.redact(text[:4000]), "receipt")
+
+        if not consent:
+            # Declined (or consent never given): zero outbound calls.
+            self._append(
+                self._security_msg(
+                    "tui.security.hosted_review_declined",
+                    "Declined: nothing was sent (0 network calls)."),
+                "system")
+            return
+        review_fn = getattr(lan, "request_hosted_review", None)
+        if not callable(review_fn):
+            self._append(
+                "[security] Hosted review send is unavailable in this build; "
+                "nothing was sent.", "system")
+            return
+        try:
+            result = review_fn(report, consent=True)
+        except Exception as exc:
+            self._append(
+                safety.redact(f"[security] hosted review failed: {exc}"),
+                "error")
+            return
+        sent = bool(result.get("sent", False)) if isinstance(result, dict) \
+            else False
+        calls = result.get("network_calls", "?") if isinstance(result, dict) \
+            else "?"
+        if sent:
+            self._append(
+                f"[security] Hosted review: sent={sent} "
+                f"network_calls={calls}", "system")
+            return
+        # Honest refusal or failure (e.g. no hosted sender configured):
+        # report exactly what happened, nothing is glossed over.
+        error = str(result.get("error") or "hosted review was not sent") \
+            if isinstance(result, dict) else "hosted review was not sent"
+        self._append(safety.redact(
+            f"[security] Hosted review not sent "
+            f"(network_calls={calls}): {error}"), "system")
 
     # --- intelligence / speed / cost benchmark (WP-9803) --------------------
     def _bench_intel_module(self):

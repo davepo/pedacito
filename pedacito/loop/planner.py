@@ -893,6 +893,99 @@ _PROFILE_TOKEN_STOP = frozenset({
     "agents", "local", "hosted", "cloud", "remote", "high", "medium", "low",
     "flash", "pro", "mini", "max", "base", "default", "instance", "server",
 })
+# Prose that names a profile as a reserve/escalation/fallback option must not
+# turn that profile into an automatic Turn-0 worker roster entry.
+_RESERVE_PROFILE_CONTEXT_RE = re.compile(
+    r"\b(?:reserve|escalat\w*|fallback|hard[- ]bug|only\s+after|if\s+needed|"
+    r"stop[- ]and[- ]report|alt(?:ernate)?\s*[:=]|alt\s*:)\b",
+    re.IGNORECASE,
+)
+# A prose fallback mention only counts as an explicit worker assignment when
+# it appears in a slice/worker/task/stage clause bound with on/using/with
+# (e.g. "slice A on glm-5_3-flash-high", "worker on deepseek-flash").
+_ASSIGNMENT_CUE_RE = re.compile(
+    r"\b(?:slice|worker|task|stage|run)\b[^.\n]{0,160}?\b(?:on|using|with)\b",
+    re.IGNORECASE,
+)
+
+
+def _profile_variants(name: str, body) -> list[str]:
+    variants: list[str] = [str(name or "").strip()]
+    if isinstance(body, dict):
+        variants.extend(str(body.get(k) or "") for k in
+                        ("model", "display_name"))
+        aliases = body.get("aliases")
+        if isinstance(aliases, (list, tuple, set)):
+            variants.extend(str(a) for a in aliases)
+        elif isinstance(aliases, str):
+            variants.append(aliases)
+    variants.extend(f"{name}-{lvl}" for lvl in ("high", "medium", "low"))
+    return [v.strip() for v in variants if v and len(v.strip()) >= 3]
+
+
+def _profile_linked_lines(text: str, ref: str, cfg) -> list[str]:
+    """Lines of ``text`` that mention ``ref`` (by name/alias/model)."""
+    profiles = getattr(cfg, "profiles", None) or {}
+    low_text = str(text or "").lower()
+    variants = [str(ref or "").strip()]
+    for name, body in profiles.items():
+        if str(name).strip().lower() == str(ref).strip().lower():
+            variants = _profile_variants(str(name), body)
+            break
+    # Include the base profile name when ``ref`` is an effort alias.
+    for name, body in profiles.items():
+        if any(str(name).lower() == v.lower() for v in variants):
+            variants.extend(_profile_variants(str(name), body))
+    lines = str(text or "").splitlines() or [str(text or "")]
+    hits: list[str] = []
+    for line in lines:
+        low = line.lower()
+        for variant in variants:
+            v = variant.lower().strip()
+            if not v:
+                continue
+            if re.search(rf"(?<![\w.-]){re.escape(v)}(?![\w.-])", low):
+                hits.append(line)
+                break
+    if not hits and ref and ref.lower() in low_text:
+        hits = [ln for ln in lines if ref.lower() in ln.lower()]
+    return hits
+
+
+def _is_reserve_profile_ref(text: str, ref: str, cfg) -> bool:
+    """True when ``ref`` is named in reserve/escalation/fallback prose or is
+    mapped to an escalation/fallback role in config."""
+    roles = getattr(cfg, "roles", None)
+    if isinstance(roles, dict):
+        reserved_roles = {str(roles.get(role) or "").strip().lower()
+                          for role in ("escalate", "fallback", "repair")}
+        reserved_roles.discard("")
+        if str(ref or "").strip().lower() in reserved_roles:
+            return True
+        profiles = getattr(cfg, "profiles", None) or {}
+        if isinstance(profiles, dict):
+            for name, body in profiles.items():
+                if str(name).strip().lower() == str(ref).strip().lower():
+                    if isinstance(body, dict):
+                        tags = body.get("labels") or body.get("tags") or ()
+                        if isinstance(tags, str):
+                            tags = [tags]
+                        if any("reserve" in str(t).lower()
+                               or "escalat" in str(t).lower() for t in tags):
+                            return True
+                    break
+    for line in _profile_linked_lines(text, ref, cfg):
+        if _RESERVE_PROFILE_CONTEXT_RE.search(line):
+            return True
+    return False
+
+
+def _ref_explicitly_assigned_in_prose(text: str, ref: str, cfg) -> bool:
+    """True when ``ref`` appears in an explicit slice/worker assignment clause."""
+    for line in _profile_linked_lines(text, ref, cfg):
+        if _ASSIGNMENT_CUE_RE.search(line):
+            return True
+    return False
 
 
 def _mentioned_profile_refs(text: str, cfg) -> list[str]:
@@ -1019,6 +1112,16 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
     plan = _build(worker_requests) if worker_requests else None
     if plan is None:
         mentioned = mentioned_probe or _mentioned_profile_refs(text, cfg)
+        # Prose mentions alone are NOT a roster: reserve/escalation models
+        # (e.g. ergo-1_0 / qwen4-max) and unassigned profiles mentioned in a
+        # model-policy list must never become automatic Turn-0 tasks. Only
+        # profiles explicitly assigned to a slice/worker clause are eligible;
+        # otherwise the coordinator calls task(...) explicitly for each slice.
+        mentioned = [
+            ref for ref in mentioned
+            if not _is_reserve_profile_ref(text, ref, cfg)
+            and _ref_explicitly_assigned_in_prose(text, ref, cfg)
+        ]
         if not mentioned:
             return None
         read_only = bool(re.search(
