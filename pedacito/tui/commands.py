@@ -80,7 +80,11 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   # / enable / disable / rollback / remove / test). Extensions
                   # stay invisible on the default screen (Invariant 7); this
                   # only adds the slash command to the composer popup.
-                  "/extensions"):
+                  "/extensions",
+                  # WP-91002B: sanitized Pedacito-format trajectory export
+                  # (opt-in, explicit subcommand only — nothing on the default
+                  # screen, nothing exported without /trajectories export).
+                  "/trajectories"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -88,7 +92,10 @@ for _prefix, _completion in (("/as", "/ask "),
                              ("/ag", "/agents "),
                              # WP-91002A: /ext is unambiguous (/expand is
                              # "/exp", /exit is "/exi").
-                             ("/ext", "/extensions ")):
+                             ("/ext", "/extensions "),
+                             # WP-91002B: /traj is unambiguous (/tree is
+                             # "/tre", /tools is "/too").
+                             ("/traj", "/trajectories ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 
@@ -434,6 +441,11 @@ Pedacito TUI commands
   /profiles                 list all configured profiles
   /profile show|run|reset   hardware snapshot + last probe + active auto-tune;
                             run forces a probe, reset drops cached measurements
+  /profile lora_adapter [ID|none]
+                            show, attach or clear the LoRA adapter on the
+                            active profile (auto-discovered server adapters
+                            and local .gguf files; swapping invalidates
+                            calibration)
   /model ID                 switch to a model id directly
   /models                   list the active model and configured profiles
   /models catalog [status|check|preview|apply|pin REV|import FILE|rollback]
@@ -619,6 +631,9 @@ Pedacito TUI commands
   /export [html|md|json] [FILE]
                             export the last session log, secrets masked
                             (default file: session-<name>.<ext> in the project)
+  /trajectories export [PATH]
+                            export sanitized Pedacito-format JSONL trajectories
+                            (redacted; secrets and private paths never leak)
   /tools [TASK]             show which tools the model is offered for a task,
                             the reason each is on or off, and its permission
   /undo                     restore the state before the last run (or the
@@ -784,6 +799,10 @@ Comandos de Pedacito TUI
   /profile [NOMBRE]         listar perfiles o cambiar a NOMBRE
   /profiles                 listar todos los perfiles configurados
   /profile show|run|reset   hardware + última sonda + auto-ajuste activo
+  /profile lora_adapter [ID|none]
+                            muestra, asigna o quita el adaptador LoRA del
+                            perfil activo (adaptadores de servidor y archivos
+                            .gguf locales; cambiarlo invalida la calibración)
   /model ID                 cambiar directamente a un id de modelo
   /models                   listar el modelo activo y los perfiles configurados
   /models catalog [status|check|preview|apply|pin REV|import ARCHIVO|rollback]
@@ -927,6 +946,10 @@ Comandos de Pedacito TUI
   /export [html|md|json] [FILE]
                             exporta el último registro de sesión, con secretos
                             enmascarados (archivo por defecto: session-<nombre>.<ext>)
+  /trajectories export [RUTA]
+                            exporta trayectorias JSONL en formato Pedacito
+                            sanitizadas (redactadas; secretos y rutas privadas
+                            nunca se filtran)
   /tools [TAREA]            muestra qué herramientas se ofrecen al modelo para una tarea,
                             el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
@@ -5686,6 +5709,268 @@ class CommandsMixin:
         except Exception as exc:
             _fail(f"{type(exc).__name__}: {exc}")
 
+    def _profile_lora_command(self, arg: str) -> None:
+        """WP-91002B: `/profile lora_adapter [ID|none]` — show, attach or
+        clear the LoRA adapter attached to the active profile.
+
+        Discovery is a lazy, defensive import of
+        ``discovery.discover_lora_adapters`` (the backend slice may land in
+        parallel): when the helper is missing or raises, the command degrades
+        to showing the configured value only. Persistence goes through
+        ``gui.settings_api.apply_changes`` — the same comment-preserving TOML
+        edit the GUI profile editor uses, so raw custom values survive."""
+        tt = self._tt
+        tokens = str(arg or "").split()
+        value_tokens = tokens[1:]
+        cfg = self.cfg
+        active = str(getattr(cfg, "active_profile", "") or "")
+        bodies = getattr(cfg, "profiles", None) or {}
+        body = bodies.get(active) if isinstance(bodies, dict) else None
+        body = body if isinstance(body, dict) else {}
+        current = str(body.get("lora_adapter", "") or "")
+
+        def _row_fields(row):
+            if isinstance(row, dict):
+                rid = str(row.get("id") or row.get("name") or "")
+                return (rid, str(row.get("source") or ""),
+                        str(row.get("path") or ""),
+                        str(row.get("name") or ""))
+            rid = str(getattr(row, "id", "") or getattr(row, "name", "") or "")
+            return (rid, str(getattr(row, "source", "") or ""),
+                    str(getattr(row, "path", "") or ""),
+                    str(getattr(row, "name", "") or ""))
+
+        # Best-effort discovery: zero calls when the backend helper is absent.
+        # Prefer the per-profile view (same one the GUI settings payload uses),
+        # then the plain config-level discovery.
+        rows: list = []
+        discovery_note = ""
+        try:
+            from .. import discovery as discovery_mod
+            discover = getattr(discovery_mod, "discover_lora_adapters", None)
+            for_profile = getattr(
+                discovery_mod, "discover_lora_adapters_for_profile", None)
+        except Exception:
+            discover = None
+            for_profile = None
+        attempts = []
+        if callable(for_profile):
+            attempts.append(lambda: for_profile(cfg, active))
+        if callable(discover):
+            attempts.append(lambda: discover(cfg, profile=active))
+            attempts.append(lambda: discover(cfg))
+        for attempt in attempts:
+            try:
+                found = attempt()
+            except Exception:
+                continue
+            if isinstance(found, (list, tuple)):
+                rows = [r for r in found if r is not None]
+                break
+        if not attempts:
+            discovery_note = tt(
+                "tui.lora.discovery_unavailable",
+                "Discovery unavailable \u2014 showing the configured value only.")
+
+        if not value_tokens:
+            label = current if current else tt("tui.lora.none",
+                                               "(none \u2014 base model)")
+            lines = [tt("tui.lora.title",
+                        "LoRA adapter for profile {profile}: {value}",
+                        profile=active or "?", value=label)]
+            if discovery_note:
+                lines.append(discovery_note)
+            elif not rows:
+                lines.append(tt("tui.lora.none_found",
+                                "No compatible LoRA adapters discovered."))
+            else:
+                lines.append(tt("tui.lora.discovered",
+                                "Discovered adapters:"))
+                for row in rows:
+                    rid, source, rpath, _rname = _row_fields(row)
+                    shown = rid + (("  " + rpath) if rpath and rpath != rid
+                                   else "")
+                    lines.append(tt("tui.lora.row", "  [{source}] {name}",
+                                    source=source or "server", name=shown))
+            lines.append(tt("tui.lora.usage",
+                            "Usage: /profile lora_adapter <id-or-name>|none"))
+            self._append("\n".join(lines), "system")
+            return
+
+        raw = " ".join(value_tokens).strip()
+        if raw.lower() in ("none", "clear", "off"):
+            new_value = ""
+        else:
+            # Resolve against the discovered rows first (id, name, path or
+            # file basename); anything else is kept verbatim as the raw
+            # config value.
+            new_value = raw
+            for row in rows:
+                rid, _source, rpath, rname = _row_fields(row)
+                base = rpath.replace("\\", "/").rpartition("/")[2] if rpath else ""
+                if raw in (rid, rpath, rname, base) or raw.lower() in (
+                        rid.lower(), rname.lower(), base.lower()):
+                    new_value = rid or rpath or raw
+                    break
+
+        persist_note = ""
+        try:
+            import tomllib
+
+            from ..gui import settings_api
+            saved_file = ""
+            last_err: Exception | None = None
+            # Persist into whichever config file actually defines the profile,
+            # so a project-config profile is never silently duplicated into
+            # the user config (and vice versa).
+            for which in ("user", "project"):
+                try:
+                    path = settings_api.config_path(which)
+                except Exception:
+                    continue  # no open project, etc. — just skip this file
+                if not path.exists():
+                    continue
+                try:
+                    with open(path, "rb") as fh:
+                        data = tomllib.load(fh)
+                    if active not in (data.get("profiles") or {}):
+                        continue
+                    revision = settings_api._file_revision(path)
+                    if new_value:
+                        settings_api.apply_changes(
+                            which, active, {"lora_adapter": new_value}, [],
+                            expected_revision=revision)
+                    else:
+                        settings_api.apply_changes(
+                            which, active, {}, ["lora_adapter"],
+                            expected_revision=revision)
+                    saved_file = which
+                    break
+                except Exception as exc:
+                    last_err = exc
+            if saved_file:
+                persist_note = tt("tui.lora.saved",
+                                  " (saved to the {file} config)",
+                                  file=saved_file)
+            else:
+                raise last_err or RuntimeError(
+                    "no config file defines this profile")
+        except Exception as exc:
+            persist_note = tt("tui.lora.save_failed",
+                              " (in memory only \u2014 could not save to the "
+                              "config: {err})",
+                              err=f"{type(exc).__name__}: {exc}")
+        # Live cfg mirror: new tasks/derives pick the adapter up immediately.
+        if isinstance(bodies, dict) and isinstance(bodies.get(active), dict):
+            if new_value:
+                bodies[active]["lora_adapter"] = new_value
+            else:
+                bodies[active].pop("lora_adapter", None)
+        self._dirty = True
+        cal_note = tt("tui.lora.calibration",
+                      " Attaching, removing or swapping a LoRA adapter "
+                      "invalidates this profile's calibration \u2014 "
+                      "recalibrate before trusting card values.")
+        if new_value:
+            self._append(tt("tui.lora.set",
+                            "LoRA adapter for {profile} set to {value}.{note}",
+                            profile=active or "?", value=new_value,
+                            note=persist_note + cal_note), "system")
+        else:
+            self._append(tt("tui.lora.cleared",
+                            "LoRA adapter removed from {profile} "
+                            "(base model).{note}",
+                            profile=active or "?",
+                            note=persist_note + cal_note), "system")
+
+    def _trajectories_command(self, arg: str) -> None:
+        """WP-91002B: `/trajectories export [PATH]` — sanitized
+        Pedacito-format JSONL trajectory export.
+
+        The backend helper (``trajectories.export_jsonl``) is imported lazily
+        and called defensively: a missing/broken module, an unknown signature
+        or a failure degrades to a clear message, never a crashed session.
+        Redaction happens in the backend; nothing is uploaded."""
+        tt = self._tt
+        parts = str(arg or "").split()
+        sub = parts[0].lower() if parts else ""
+        if sub not in ("export", "exportar"):
+            self._append(tt(
+                "tui.trajectories.usage",
+                "Usage: /trajectories export [PATH] \u2014 writes sanitized "
+                "Pedacito-format JSONL trajectories (redacted; secrets and "
+                "private host paths never leak)."), "system")
+            return
+        out_path = parts[1] if len(parts) > 1 else ""
+        try:
+            from .. import trajectories as traj_mod
+            export_jsonl = getattr(traj_mod, "export_jsonl", None)
+        except Exception as exc:
+            self._append(tt("tui.trajectories.unavailable",
+                            "Trajectory export unavailable: {err}",
+                            err=f"{type(exc).__name__}: {exc}"), "error")
+            return
+        if not callable(export_jsonl):
+            self._append(tt("tui.trajectories.unavailable",
+                            "Trajectory export unavailable: {err}",
+                            err="trajectories.export_jsonl is missing"),
+                          "error")
+            return
+        root = getattr(self, "root", None)
+        target = out_path or None
+        result = None
+        last_err: Exception | None = None
+        # The backend slice may still be settling on a signature; try the
+        # plausible call shapes once each and keep the first success.
+        for call in (
+                lambda: export_jsonl(root, target),
+                lambda: export_jsonl(target),
+                lambda: export_jsonl(out_path=target),
+                lambda: export_jsonl(),
+        ):
+            try:
+                result = call()
+                break
+            except TypeError as exc:
+                last_err = exc
+                continue
+            except Exception as exc:
+                self._append(tt("tui.trajectories.failed",
+                                "Trajectory export failed: {err}",
+                                err=f"{type(exc).__name__}: {exc}"), "error")
+                return
+        if result is None and last_err is not None:
+            self._append(tt("tui.trajectories.unavailable",
+                            "Trajectory export unavailable: {err}",
+                            err=f"{type(last_err).__name__}: {last_err}"),
+                          "error")
+            return
+        if isinstance(result, dict):
+            count = result.get("count", result.get("steps", ""))
+            path = str(result.get("path", "") or target or "?")
+            redacted = result.get("redacted", "")
+            skipped = result.get("skipped", "")
+            self._append(tt(
+                "tui.trajectories.done",
+                "Exported {count} trajectory step(s) to {path} "
+                "(redacted fields: {redacted}, skipped: {skipped}).",
+                count=str(count), path=path, redacted=str(redacted),
+                skipped=str(skipped)), "system")
+            return
+        if result is None:
+            self._append(tt("tui.trajectories.done",
+                            "Exported {count} trajectory step(s) to {path} "
+                            "(redacted fields: {redacted}, skipped: "
+                            "{skipped}).",
+                            count="?", path=str(target or "?"),
+                            redacted="?", skipped="?"), "system")
+            return
+        self._append(tt("tui.trajectories.done",
+                        "Exported {count} trajectory step(s) to {path} "
+                        "(redacted fields: {redacted}, skipped: {skipped}).",
+                        count="?", path=str(result), redacted="?",
+                        skipped="?"), "system")
+
     def _remote_command(self, arg: str) -> None:
         from .. import remote_connect
         parts = str(arg or "").split()
@@ -6269,7 +6554,10 @@ class CommandsMixin:
                 or (cmd == "issue" and sub in ("start", "approve"))
                 # WP-91002A: extension install/remove mutate the workspace
                 # files, so they wait for an idle session like /undo does.
-                or (cmd == "extensions" and sub in ("install", "remove"))):
+                or (cmd == "extensions" and sub in ("install", "remove"))
+                # WP-91002B: a trajectory export writes a file; keep it off
+                # a busy session's transcript window like the other writers.
+                or (cmd == "trajectories" and sub == "export")):
             if self._reject_busy(f"/{cmd}"):
                 return
         if cmd == "control":
@@ -6304,6 +6592,9 @@ class CommandsMixin:
             return
         if cmd == "extensions":
             self._extensions_command(arg)
+            return
+        if cmd == "trajectories":
+            self._trajectories_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 
@@ -6443,6 +6734,13 @@ class CommandsMixin:
             if cmd == "profile" and arg.strip().lower() in (
                     "show", "run", "reset"):
                 self._profiler_command(arg)
+                return
+            # WP-91002B: /profile lora_adapter <id-or-name>|none — show, set
+            # or clear the LoRA adapter attached to the active profile.
+            first_tok = arg.split(None, 1)[0].lower().replace("-", "_") \
+                if arg.strip() else ""
+            if cmd == "profile" and first_tok == "lora_adapter":
+                self._profile_lora_command(arg)
                 return
             self._profiles(arg)
             return

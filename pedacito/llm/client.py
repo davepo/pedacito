@@ -1932,6 +1932,20 @@ class LLMClient(
                 security_mod.scan_text_for_secrets(text, "<reasoning>"))
         reasoning_findings = security_mod.unacknowledged_findings(
             reasoning_findings, root)
+        # Explicit per-request acknowledgements from a secret-confirmation
+        # broker decision (transient on this run config, never a global flag).
+        _ack_fps = {
+            str(fp) for fp in (
+                getattr(self.cfg, "_outbound_acknowledge_fingerprints", ())
+                or ())
+            if str(fp or "").strip()
+        }
+        if _ack_fps:
+            raw_findings = [f for f in raw_findings
+                            if getattr(f, "fingerprint", "") not in _ack_fps]
+            reasoning_findings = [f for f in reasoning_findings
+                                  if getattr(f, "fingerprint", "")
+                                  not in _ack_fps]
 
         # WP-9903: synthetic test/redaction canary fixtures (explicit markers
         # or placeholder padding in a test fixture context) are auto-redacted
@@ -2003,6 +2017,16 @@ class LLMClient(
                 security_mod.acknowledge_findings(root, findings)
             if synthetic_msg or synthetic_reason:
                 payload = {**payload, "messages": messages}
+            return payload
+        if security_mod.outbound_auto_redact_active(self.cfg):
+            messages, count, _redacted = security_mod.redact_messages(
+                messages, root)
+            if reasoning_findings:
+                messages = _strip_reasoning_payload(messages)
+                count += len(reasoning_findings)
+            payload = {**payload, "messages": messages}
+            if count:
+                self._notify_redaction(count, findings, "auto_redact_session")
             return payload
         if security_mod.permission_broker_active():
             host = _host_name(self.cfg) or "external provider"
@@ -2908,6 +2932,22 @@ class LLMClient(
                 else:
                     active_load_waited += sleep_mono
                     delay = min(delay * 1.6, 10.0)
+                continue
+            except SecretConfirmationRequired as e:
+                # Plan 08 self-hosting fix: a pre-send secret confirmation is
+                # not a dead-end. Ask the interactive broker / session policy
+                # (redact, acknowledge this request, auto-redact session, or
+                # cancel) and retry the same request only when redacted or
+                # explicitly acknowledged. Raw secrets never leave otherwise.
+                _secret_action = security_mod.handle_outbound_secret_confirmation(
+                    e, self.cfg, root=self._outbound_root())
+                if _secret_action == security_mod.SECRET_DECISION_CANCEL:
+                    raise CancelledError(
+                        "Cancelled: outbound secrets were not approved for "
+                        "sending.") from e
+                if headroom_v2:
+                    self.reconcile_reservation(
+                        reason="secret_confirmation", unbilled=True)
                 continue
             except LLMError as e:
                 non_replayable = (

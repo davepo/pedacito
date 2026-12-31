@@ -1204,6 +1204,14 @@ def _parse_env(name: str, raw: str):
         return tuple(x.strip() for x in raw.split(",") if x.strip())
     if name == "specialties":
         return _coerce(name, raw.split(","))
+    if name == "lora_adapter_dirs":
+        parts: list[str] = []
+        for chunk in raw.split(","):
+            for item in chunk.split(os.pathsep):
+                item = item.strip()
+                if item:
+                    parts.append(item)
+        return tuple(parts)
     if name in _TUPLE_FIELDS:
         return tuple(x.strip() for x in raw.split(",") if x.strip())
     if name in ("k_cache_quant", "v_cache_quant"):

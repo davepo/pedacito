@@ -23,6 +23,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -1272,19 +1273,139 @@ def _profile_resolution(parent_ctx: session_ctx.SessionContext,
     )
 
 
-def _assign_child_ids(specs: list[SubagentSpec]) -> list[SubagentSpec]:
-    """Assign a stable, unique ``child_id`` (1-based index default)."""
+# Run-scoped monotonic child_id allocator (Plan 08 self-hosting fix).
+#
+# A single run_id can host several scheduler waves and retries.  Reusing
+# "1" in every new SubagentScheduler reset the ids on each wave and produced
+# duplicate subagent_start/subagent_finished events and collapsed per-child
+# billing buckets.  Allocation is thread-safe and keyed by the active run_id.
+# With no run_id (unit/direct scheduler use) the historical per-scheduler
+# 1-based allocation is preserved byte-for-byte.
+_RUN_CHILD_ID_LOCK = threading.RLock()
+_RUN_CHILD_IDS: OrderedDict[str, set[str]] = OrderedDict()
+_RUN_CHILD_NEXT: dict[str, int] = {}
+_RUN_CHILD_ID_MAX_RUNS = 512
+
+
+def _run_child_touch_locked(run_id: str) -> set[str]:
+    used = _RUN_CHILD_IDS.get(run_id)
+    if used is None:
+        used = set()
+        _RUN_CHILD_IDS[run_id] = used
+    _RUN_CHILD_IDS.move_to_end(run_id)
+    while len(_RUN_CHILD_IDS) > _RUN_CHILD_ID_MAX_RUNS:
+        old_run, _ = _RUN_CHILD_IDS.popitem(last=False)
+        _RUN_CHILD_NEXT.pop(old_run, None)
+    return used
+
+
+def reset_run_child_ids(run_id: str | None = None) -> None:
+    """Reset run-scoped child_id allocation (tests / explicit run restart)."""
+    with _RUN_CHILD_ID_LOCK:
+        if run_id is None:
+            _RUN_CHILD_IDS.clear()
+            _RUN_CHILD_NEXT.clear()
+            return
+        key = str(run_id)
+        _RUN_CHILD_IDS.pop(key, None)
+        _RUN_CHILD_NEXT.pop(key, None)
+
+
+def _resolve_scheduler_run_id(parent_ctx: Any, run_id: str = "") -> str:
+    """Best-effort active run_id for the scheduler's parent context."""
+    rid = str(run_id or "").strip()
+    if rid:
+        return rid
+    cfg = getattr(parent_ctx, "cfg", None)
+    job = getattr(cfg, "_gui_job_run", None) if cfg is not None else None
+    if job is not None:
+        rid = str(getattr(job, "run_id", "") or "").strip()
+    if not rid and cfg is not None:
+        rid = str(getattr(cfg, "_run_id", "") or "").strip()
+    if not rid:
+        bus = getattr(parent_ctx, "event_bus", None)
+        rid = str(getattr(bus, "session_id", "") or "").strip()
+    return rid
+
+
+def _claim_run_child_id_locked(run_id: str, preferred: str = "") -> str:
+    used = _run_child_touch_locked(run_id)
+    pref = str(preferred or "").strip()
+    if pref:
+        if pref not in used:
+            used.add(pref)
+            if pref.isdigit():
+                _RUN_CHILD_NEXT[run_id] = max(
+                    int(_RUN_CHILD_NEXT.get(run_id, 1) or 1),
+                    int(pref) + 1,
+                )
+            return pref
+        j = 2
+        while f"{pref}-{j}" in used:
+            j += 1
+        cid = f"{pref}-{j}"
+        used.add(cid)
+        return cid
+    n = max(1, int(_RUN_CHILD_NEXT.get(run_id, 1) or 1))
+    while str(n) in used:
+        n += 1
+    cid = str(n)
+    used.add(cid)
+    _RUN_CHILD_NEXT[run_id] = n + 1
+    return cid
+
+
+def allocate_run_child_id(run_id: str, preferred: str = "") -> str:
+    """Allocate a fresh unique child_id for ``run_id`` (or local fallback)."""
+    rid = str(run_id or "").strip()
+    if not rid:
+        return str(preferred or "")
+    with _RUN_CHILD_ID_LOCK:
+        return _claim_run_child_id_locked(rid, preferred)
+
+
+def _assign_child_ids(specs: list[SubagentSpec],
+                      run_id: str | None = None) -> list[SubagentSpec]:
+    """Assign a stable, unique ``child_id``.
+
+    With an active ``run_id`` ids are monotonic for the whole run across
+    waves, schedulers and retries; explicit user ids are claimed when free
+    and collision-suffixed otherwise (with dependency references remapped).
+    Without a run_id, preserve the legacy per-scheduler 1-based allocation.
+    """
+    if run_id is None:
+        try:
+            rid = _resolve_scheduler_run_id(session_ctx.current_session(), "")
+        except Exception:
+            rid = ""
+    else:
+        rid = str(run_id or "").strip()
     out: list[SubagentSpec] = []
-    seen: set[str] = set()
-    for i, spec in enumerate(specs, start=1):
-        cid = str(getattr(spec, "child_id", "") or "").strip() or str(i)
-        if cid in seen:
-            j = 2
-            while f"{cid}-{j}" in seen:
-                j += 1
-            cid = f"{cid}-{j}"
-        seen.add(cid)
-        out.append(replace(spec, child_id=cid))
+    if not rid:
+        seen: set[str] = set()
+        for i, spec in enumerate(specs, start=1):
+            cid = str(getattr(spec, "child_id", "") or "").strip() or str(i)
+            if cid in seen:
+                j = 2
+                while f"{cid}-{j}" in seen:
+                    j += 1
+                cid = f"{cid}-{j}"
+            seen.add(cid)
+            out.append(replace(spec, child_id=cid))
+        return out
+
+    with _RUN_CHILD_ID_LOCK:
+        id_map: dict[str, str] = {}
+        assigned: list[tuple[SubagentSpec, str]] = []
+        for spec in specs:
+            orig = str(getattr(spec, "child_id", "") or "").strip()
+            cid = _claim_run_child_id_locked(rid, orig)
+            if orig and orig not in id_map:
+                id_map[orig] = cid
+            assigned.append((spec, cid))
+        for spec, cid in assigned:
+            deps = tuple(id_map.get(str(d), str(d)) for d in spec.depends_on)
+            out.append(replace(spec, child_id=cid, depends_on=deps))
     return out
 
 
@@ -1530,7 +1651,9 @@ class SubagentScheduler:
         worker_max_tokens: int | None = None,
     ) -> None:
         self.parent_ctx = parent_ctx
-        self.specs = _assign_child_ids(list(specs or []))
+        self.run_id = _resolve_scheduler_run_id(parent_ctx, run_id)
+        self._retry_aliases: dict[str, str] = {}
+        self.specs = _assign_child_ids(list(specs or []), run_id=self.run_id)
         cfg = getattr(parent_ctx, "cfg", None)
         if cfg is not None and self.specs:
             # R4-NEW-09: approved-plan roster labels are placeholders, not
@@ -1585,7 +1708,6 @@ class SubagentScheduler:
             except Exception:
                 self.profile_roster = ""
         self.keep_going = bool(keep_going)
-        self.run_id = str(run_id or "")
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None \
             else None
         self.client_factory = client_factory
@@ -2557,24 +2679,72 @@ class SubagentScheduler:
                      if self._outcomes.get(d) is not None)
 
     # ---------------------------------------------------------- cancellation
+    def _resolve_child_id_locked(self, child_id: str) -> str:
+        """Follow retry aliases to the current child id (caller holds lock)."""
+        cid = str(child_id or "")
+        seen: set[str] = set()
+        while cid in self._retry_aliases and cid not in seen:
+            seen.add(cid)
+            cid = self._retry_aliases[cid]
+        return cid
+
     def cancel_child(self, child_id: str) -> None:
         """Cancel one worker (W083): its siblings keep their results, and the
         cancelled child's usage is still accounted. A late result from the
         cancelled attempt can never satisfy a gate (W084)."""
         with self._lock:
-            self._cancelled_children.add(child_id)
-            self._attempts[child_id] = self._attempts.get(child_id, 1) + 1
-            ev = self._cancel_events.setdefault(child_id, threading.Event())
+            cid = self._resolve_child_id_locked(str(child_id or ""))
+            self._cancelled_children.add(cid)
+            self._attempts[cid] = self._attempts.get(cid, 1) + 1
+            ev = self._cancel_events.setdefault(cid, threading.Event())
         ev.set()
         self.record_cancellation("child_cancel")
 
     def retry_child(self, child_id: str) -> int:
         """Reassign a child: bump its attempt id so a late earlier attempt is
-        stale, cancel the current attempt, and return the new attempt id (W084)."""
+        stale, cancel the current attempt, and return the new attempt id (W084).
+
+        Inside a real ``run_id`` the retry also claims a fresh monotonic
+        ``child_id`` so the new ``subagent_start``/``subagent_finished`` pair
+        can never collide with the earlier attempt in the same run.  Dependency
+        edges are remapped to the new id so graph semantics are preserved."""
         with self._lock:
-            self._attempts[child_id] = self._attempts.get(child_id, 1) + 1
-            ev = self._cancel_events.setdefault(child_id, threading.Event())
-            attempt = self._attempts[child_id]
+            cid = self._resolve_child_id_locked(str(child_id or ""))
+            old_attempt = self._attempts.get(cid, 1)
+            attempt = old_attempt + 1
+            ev = self._cancel_events.setdefault(cid, threading.Event())
+            if not self.run_id:
+                self._attempts[cid] = attempt
+                ev.set()
+                return attempt
+            with _RUN_CHILD_ID_LOCK:
+                new_cid = _claim_run_child_id_locked(self.run_id, "")
+            if not new_cid or new_cid == cid:
+                new_cid = f"{cid or 'child'}-r{attempt}"
+            old_spec = self._by_id.get(cid)
+            if old_spec is not None:
+                new_specs = []
+                for spec in self.specs:
+                    deps = tuple(new_cid if str(d) == cid else str(d)
+                                 for d in spec.depends_on)
+                    if spec.child_id == cid:
+                        new_specs.append(replace(spec, child_id=new_cid,
+                                                 depends_on=deps))
+                    else:
+                        new_specs.append(replace(spec, depends_on=deps))
+                self.specs = new_specs
+                self._by_id = {sp.child_id: sp for sp in self.specs}
+                self._deps = {sp.child_id: sp.depends_on for sp in self.specs}
+                if cid in self._targets:
+                    self._targets[new_cid] = self._targets.pop(cid)
+                self._outcomes.pop(cid, None)
+                self._resumed = [new_cid if str(r) == cid else r
+                                 for r in self._resumed]
+                self._retry_aliases[cid] = new_cid
+            self._cancel_events.pop(cid, None)
+            self._attempts[cid] = attempt
+            self._attempts[new_cid] = attempt
+            self._cancel_events[new_cid] = threading.Event()
         ev.set()
         return attempt
 
@@ -2712,11 +2882,14 @@ class SubagentScheduler:
         if verified != bool(getattr(outcome, "verified", False)):
             outcome = replace(outcome, verified=verified)
         with self._lock:
-            current = self._attempts.get(child_id, 0)
+            cid = self._resolve_child_id_locked(str(child_id or ""))
+            current = self._attempts.get(cid, 0)
             if attempt and current and attempt < current:
                 return   # a late earlier attempt can never overwrite progress
-            self._outcomes[child_id] = outcome
-            key = (str(child_id), int(attempt))
+            if str(getattr(outcome, "child_id", "") or "") != cid:
+                outcome = replace(outcome, child_id=cid)
+            self._outcomes[cid] = outcome
+            key = (str(cid), int(attempt))
             if key not in self._counted_outcomes:
                 self._counted_outcomes.add(key)
                 self._tasks_total += 1
@@ -2791,6 +2964,7 @@ class SubagentScheduler:
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
                     child_id=spec.child_id, role=spec.role,
+                    attempt_id=int(getattr(outcome, "attempt_id", 0) or 0),
                     profile=target.get("profile") or "",
                     model=target.get("model") or "",
                     is_hosted=bool(target.get("is_hosted")),

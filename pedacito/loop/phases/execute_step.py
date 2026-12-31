@@ -29,7 +29,8 @@ from ... import security as security_mod
 from ... import todo as todo_mod
 from ... import fileio, trajectories, workspace
 from ...edits import Result, parse_edits
-from ...llm import BudgetExceeded, CancelledError, LLMError, RunCancelledError
+from ...llm import (BudgetExceeded, CancelledError, LLMError,
+                    RunCancelledError, SecretConfirmationRequired)
 
 from ..planner import (
     _REMEDIATION_TITLE,
@@ -1269,7 +1270,8 @@ def _run_task_impl(root: Path, cfg, client, agent, idx, task: str, *,
     if not is_repair:
         try:
             from ..planner import maybe_attach_delegation_plan
-            maybe_attach_delegation_plan(task, cfg)
+            maybe_attach_delegation_plan(
+                task, cfg, auto=bool(getattr(cfg, "_auto_delegation", False)))
         except Exception:
             pass
     # Refresh the per-task child-launch / model-call deadline at every task
@@ -1692,10 +1694,24 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     ladder, so retries never multiply critic turns), attaches
     ``tr.critic_result`` and flags gaps without starting a retry loop.
     """
-    tr = _run_task_impl(
-        root, cfg, client, agent, idx, task, apply=apply, review=review,
-        answer_system=answer_system, is_repair=is_repair, pinned=pinned,
-        images=images)
+    tr = None
+    for _secret_try in range(2):
+        try:
+            tr = _run_task_impl(
+                root, cfg, client, agent, idx, task, apply=apply, review=review,
+                answer_system=answer_system, is_repair=is_repair, pinned=pinned,
+                images=images)
+            break
+        except SecretConfirmationRequired as _sec_exc:
+            _action = security_mod.resolve_outbound_secret_confirmation(
+                _sec_exc.findings, getattr(_sec_exc, "host", ""), cfg,
+                root=root)
+            if _action == security_mod.SECRET_DECISION_CANCEL:
+                raise CancelledError(
+                    "Cancelled: outbound secrets were not approved for "
+                    "sending.") from _sec_exc
+            if _secret_try:
+                raise
     if bool(getattr(cfg, "critic_pass", False)):
         try:
             from .finalize import maybe_run_critic

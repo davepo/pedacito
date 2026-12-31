@@ -31,6 +31,7 @@ from ..diagnostics import (
     thinking_suffix_for,
 )
 from ..errors import LLMError, RunCancelledError
+from ...lora import apply_lora_adapter_payload
 from .base import request_scope
 from .http import _classify_error
 from ..routing import _is_local_server, _native_transport, cost_route, requests
@@ -426,6 +427,13 @@ class _OpenAICompatMixin:
                     and not is_local:
                 payload["prompt_cache_key"] = cache_hint["prompt_cache_key"]
         self._apply_acceleration(payload)
+        # Optional local LoRA adapter: only compatible local endpoints get
+        # this OpenAI-compatible extension field; hosted APIs and native
+        # Responses/Anthropic/Gemini transports never see it.
+        try:
+            apply_lora_adapter_payload(self.cfg, payload)
+        except Exception:
+            pass
 
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
         # Explicit prompt-cache markers go on AFTER the estimate and after the

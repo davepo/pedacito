@@ -22,6 +22,8 @@ const PERM_LABELS = {
   external_delete: 'External Delete',
   local_service: 'Local Service Access',
   mode_escalation: 'Mode Escalation',
+  // WP-91002B: outbound secret confirmation (Plan 08 self-hosting fix).
+  secret_confirmation: 'Outbound Secrets',
 };
 const PERM_TIMEOUT_S = 120;
 const PERM_DIFF_CLIP = 30;
@@ -711,13 +713,21 @@ function showPermissionModal(pp, s) {
   const blocked = isExtWrite && pp.always_allow_blocked;
   const isMode = cat === 'mode_escalation';
   const isLocalSvc = cat === 'local_service';
+  // WP-91002B: outbound secret confirmation gets its own narrow gate --
+  // Redact & send / Acknowledge & send as-is / session-scoped Auto-redact /
+  // Cancel. Never the generic Allow tiers, and never a blanket allow (the
+  // backend refuses to persist one for this category).
+  const isSecretConfirm = !!pp.secret_confirmation
+    || cat === 'secret_confirmation';
   const special = cat === 'external_read' ? 'external_read'
     : cat === 'mode_escalation' ? 'mode_escalation'
     : isExtWrite ? 'external_write'
     : isLocalSvc ? 'local_service' : null;
   const label = special
     ? PDC.t('gui.perm.' + special, null, PERM_LABELS[special])
-    : (PERM_LABELS[cat] || cat);
+    : isSecretConfirm
+      ? PERM_LABELS.secret_confirmation
+      : (PERM_LABELS[cat] || cat);
 
   const children = [
     h('div', { class: 'perm-badge pb-' + cat, text: label }),
@@ -794,6 +804,26 @@ function showPermissionModal(pp, s) {
       : PDC.t('gui.perm.local_service_hint_cli', null,
           'Scoped to this local service CLI inside the OS sandbox; no broad network access is granted.');
     children.push(h('p', { class: 'perm-risk', text: svcHint }));
+  } else if (isSecretConfirm) {
+    // WP-91002B: masked findings only -- the broker payload never carries raw
+    // secret values (the backend sets raw_secret_values=false).
+    children.push(h('p', { class: 'perm-risk', text:
+      PDC.t('gui.perm.secret.desc', null,
+        'Secrets were detected in the outbound prompt. The findings below are '
+        + 'masked \u2014 raw values are never shown.') }));
+    children.push(h('pre', { class: 'perm-detail',
+      text: pp.detail || '(no findings shown)' }));
+    children.push(h('p', { class: 'perm-risk small-text', text:
+      PDC.t('gui.perm.secret.auto_redact_hint', null,
+        'Auto-redact applies only to this session/run and is never persisted '
+        + 'as a global allow; it only ever redacts \u2014 raw secrets leave '
+        + 'only with an explicit acknowledgement.') }));
+    if (remoteGrant) {
+      children.push(h('p', { class: 'perm-blocked-note', text:
+        'A paired device cannot approve sending outbound secrets. Cancel here, '
+        + 'or decide on the host machine \u2014 this request fails closed '
+        + 'otherwise.' }));
+    }
   } else {
     children.push(h('pre', { class: 'perm-detail', text: pp.detail || '(no target shown)' }));
     children.push(special
@@ -832,7 +862,8 @@ function showPermissionModal(pp, s) {
   // Live countdown + queue count ("1 of N pending") + shortcut legend.
   const totalPending = Math.max(1, Number(s.pending_permission_count) || 1);
   const canProjectAllow = !isExtWrite && !isLocalSvc && !isMode && !!(pp.suggested_pattern && pp.project_root);
-  const shortcutHint = remoteGrant ? 'Shortcuts: Y = Allow Once \u00B7 N / Esc = Deny'
+  const shortcutHint = isSecretConfirm ? 'Shortcuts: Esc = Cancel'
+    : remoteGrant ? 'Shortcuts: Y = Allow Once \u00B7 N / Esc = Deny'
     : blocked ? 'N / Esc = Deny' : canProjectAllow
     ? 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 P = Project \u00B7 N / Esc = Deny'
     : 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 N / Esc = Deny';
@@ -850,7 +881,54 @@ function showPermissionModal(pp, s) {
     extra || {});
 
   let buttons;
-  if (remoteGrant) {
+  if (isSecretConfirm) {
+    // WP-91002B: outbound secret confirmation. Local decisions map to the
+    // canonical backend actions (redact / acknowledge / auto_redact / cancel);
+    // a paired device grant can never approve a raw send (the companion
+    // server only accepts allow_once/deny, and allow_once would map to an
+    // unacknowledged raw send), so remote/PWA fails closed to Cancel only.
+    if (remoteGrant) {
+      buttons = [
+        btn(PDC.t('gui.perm.secret.cancel', null, 'Cancel'), 'deny',
+          { danger: true, title: 'Shortcut: Esc' }),
+      ];
+    } else {
+      const secretNotices = {
+        redact: ['gui.perm.secret.redacted_notice',
+                 'Outbound secrets redacted before sending.'],
+        acknowledge: ['gui.perm.secret.ack_notice',
+                      'Outbound secrets acknowledged for this request.'],
+        auto_redact: ['gui.perm.secret.auto_redact_notice',
+                      'Auto-redacting outbound secrets for this session/run.'],
+        cancel: ['gui.perm.secret.cancelled_notice',
+                 'Cancelled \u2014 nothing was sent.'],
+      };
+      const secretBtn = (decision, labelKey, fallback, extra) => {
+        const b = btn(PDC.t(labelKey, null, fallback), decision, extra);
+        const inner = b.onclick;
+        b.onclick = () => {
+          try {
+            const pair = secretNotices[decision];
+            if (pair && typeof PDC.toast === 'function') {
+              PDC.toast(PDC.t(pair[0], null, pair[1]));
+            }
+          } catch (e) {}
+          return inner ? inner() : undefined;
+        };
+        return b;
+      };
+      buttons = [
+        secretBtn('redact', 'gui.perm.secret.redact', 'Redact & send',
+          { primary: true }),
+        secretBtn('acknowledge', 'gui.perm.secret.acknowledge',
+          'Acknowledge & send as-is'),
+        secretBtn('auto_redact', 'gui.perm.secret.auto_redact',
+          'Auto-redact outbound secrets & continue'),
+        secretBtn('cancel', 'gui.perm.secret.cancel', 'Cancel',
+          { danger: true, title: 'Shortcut: Esc' }),
+      ];
+    }
+  } else if (remoteGrant) {
     // WP-91001B: device grants answer allow_once or deny -- nothing else.
     buttons = [
       btn(PDC.t('gui.perm.allow_once', null, 'Allow Once'), 'allow_once',
@@ -912,6 +990,17 @@ function showPermissionModal(pp, s) {
     const t = (target && target.tagName) || '';
     if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || (target && target.isContentEditable)) return;
     const k = (e.key || '').toLowerCase();
+    // WP-91002B: secret confirmation never auto-approves -- Y/S/P are inert
+    // here by design and only Esc/N cancel (fail closed).
+    if (isSecretConfirm) {
+      if (k === 'escape' || k === 'n') {
+        e.preventDefault(); e.stopPropagation();
+        choose(remoteGrant ? 'deny' : 'cancel');
+      } else if (k === 'y' || k === 's' || k === 'p') {
+        e.preventDefault(); e.stopPropagation();
+      }
+      return;
+    }
     // On a device grant only Y (allow once) and N/Esc (deny) exist: the
     // session/project buttons are never rendered, so their shortcuts are
     // inert too.
@@ -922,7 +1011,10 @@ function showPermissionModal(pp, s) {
   };
   document.addEventListener('keydown', permKeydown, true);
 
-  const title = blocked ? 'Write blocked' : isExtWrite ? 'Approve file write?'
+  const title = blocked ? 'Write blocked'
+    : isSecretConfirm
+      ? PDC.t('gui.perm.secret.title', null, 'Outbound secrets detected')
+    : isExtWrite ? 'Approve file write?'
     : isMode ? (pp.setting_key ? 'Enable capability?' : 'Switch mode?') : 'Permission requested';
   permModal = PDC.modal(title, body, buttons,
     { narrow: !(isExtWrite && pp.diff_preview), locked: true,

@@ -345,6 +345,40 @@ def _cmd_tree(args) -> int:
     return 0
 
 
+def _cmd_trajectories(args) -> int:
+    """`pedacito trajectories export`: redacted Pedacito-format JSONL."""
+    from .. import trajectories
+    action = str(getattr(args, "trajectories_action", "") or "export")
+    if action != "export":
+        print(f"trajectories: unknown action {action!r}", file=sys.stderr)
+        return 2
+    root = _root(args)
+    if not root.is_dir():
+        print(f"trajectories: no such project directory: {root}",
+              file=sys.stderr)
+        return 2
+    fmt = str(getattr(args, "format", "jsonl") or "jsonl")
+    out = getattr(args, "out", None)
+    stdout_mode = str(out or "").strip() == "-"
+    try:
+        res = trajectories.export_jsonl(
+            root, out_path=out, fmt=fmt, include_content=stdout_mode)
+    except Exception as exc:
+        print(f"trajectories export: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        summary = {k: v for k, v in res.items() if k != "content"}
+        print(json.dumps(summary, indent=1, ensure_ascii=False))
+    elif stdout_mode:
+        sys.stdout.write(str(res.get("content") or ""))
+    else:
+        print(f"exported {res.get('count', 0)} trajectory record(s) -> "
+              f"{res.get('path') or '(none)'} "
+              f"({res.get('redacted', 0)} redacted, "
+              f"{res.get('skipped', 0)} skipped)", file=sys.stderr)
+    return 0
+
+
 def _cmd_export(args) -> int:
     """`pedacito export`: one session log, redacted, as md, json or html.
 

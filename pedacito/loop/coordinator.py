@@ -23,7 +23,8 @@ from .. import index as index_mod
 from .. import ratchet as ratchet_mod
 from .. import safety
 from .. import workspace
-from ..llm import CancelledError, CircuitOpenError, LLMError
+from ..llm import (CancelledError, CircuitOpenError, LLMError,
+                    SecretConfirmationRequired)
 
 from .planner import (
     _REMEDIATION_TITLE,
@@ -319,6 +320,11 @@ class RunCoordinator:
         saved_task_sec = cfg.__dict__.get("max_task_seconds", _MISSING)
         saved_task_tok = cfg.__dict__.get("max_task_completion_tokens", _MISSING)
         saved_task_calls = cfg.__dict__.get("max_total_model_calls", _MISSING)
+        saved_auto_delegation = cfg.__dict__.get("_auto_delegation", _MISSING)
+        try:
+            cfg._auto_delegation = bool(apply)
+        except Exception:
+            pass
 
         if getattr(cfg, "safe_mode", False):
             from .. import config as config_mod
@@ -399,6 +405,13 @@ class RunCoordinator:
                     cfg._pinned_refs = saved_pinned
                 except Exception:
                     pass
+            if saved_auto_delegation is _MISSING:
+                cfg.__dict__.pop("_auto_delegation", None)
+            else:
+                try:
+                    cfg._auto_delegation = saved_auto_delegation
+                except Exception:
+                    pass
             for _cap_name, _cap_val in (
                 ("max_task_seconds", saved_task_sec),
                 ("max_task_completion_tokens", saved_task_tok),
@@ -475,7 +488,8 @@ class RunCoordinator:
             if not _deleg_prompt:
                 _deleg_prompt = read_plan_goal(plan_path)
             if _deleg_prompt:
-                maybe_attach_delegation_plan(_deleg_prompt, cfg)
+                maybe_attach_delegation_plan(
+                    _deleg_prompt, cfg, auto=bool(apply))
         except Exception:
             pass
         # Attach the run's explicit TaskRunContext (ARCH-23) before any model
@@ -1252,9 +1266,27 @@ class RunCoordinator:
                         root, cfg, agent, idx,
                         task_for_agent, answer_system=answer_system)
                 else:
-                    tr = _svc.run_task(root, cfg, task_client, agent, idx,
-                                  task_for_agent, apply=apply, review=False,
-                                  answer_system=answer_system)
+                    tr = None
+                    for _sec_try in range(2):
+                        try:
+                            tr = _svc.run_task(
+                                root, cfg, task_client, agent, idx,
+                                task_for_agent, apply=apply, review=False,
+                                answer_system=answer_system)
+                            break
+                        except SecretConfirmationRequired as _sec_exc:
+                            from .. import security as _sec_mod
+                            _sec_action = (
+                                _sec_mod.resolve_outbound_secret_confirmation(
+                                    _sec_exc.findings,
+                                    getattr(_sec_exc, "host", ""),
+                                    cfg, root=root))
+                            if _sec_action == _sec_mod.SECRET_DECISION_CANCEL:
+                                raise CancelledError(
+                                    "Cancelled: outbound secrets were not "
+                                    "approved for sending.") from _sec_exc
+                            if _sec_try:
+                                raise
                 tr_att = getattr(tr, "_attempt_id", None)
                 if tr_att is not None:
                     try:
@@ -1268,6 +1300,20 @@ class RunCoordinator:
                     _record_and_apply_remaining_budget(task, task_client, tr)
             except CancelledError:
                 raise
+            except SecretConfirmationRequired as e:
+                from .. import security as _sec_mod
+                _sec_action = _sec_mod.resolve_outbound_secret_confirmation(
+                    e.findings, getattr(e, "host", ""), cfg, root=root)
+                if _sec_action == _sec_mod.SECRET_DECISION_CANCEL:
+                    raise CancelledError(
+                        "Cancelled: outbound secrets were not approved for "
+                        "sending.") from e
+                print("  outbound secrets handled; retrying task "
+                      f"({_sec_action})", file=sys.stderr)
+                workspace.log_event(
+                    root, f"outbound secret confirmation handled: {_sec_action}",
+                    "WARN")
+                continue
             except LLMError as e:
                 print(f"  task failed: {e}", file=sys.stderr)
                 workspace.log_event(root, f"task failed: {e}", "ERROR")

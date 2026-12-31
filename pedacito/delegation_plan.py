@@ -1400,6 +1400,41 @@ _READ_ONLY_DELEGATE_RE = re.compile(
     r"\b(?:research|explore|investigate|inspect|investigar|explorar)\b",
     re.I,
 )
+_IMPLEMENTATION_DELEGATE_RE = re.compile(
+    r"\b(?:implement\w*|refactor\w*|edit\w*|fix\w*|code|coding|create|"
+    r"add|update|write|build|modify|patch|change|rename|delete|remove|"
+    r"migrate|wire|integrat\w*|develop|author|implementar|editar|corregir|"
+    r"actualizar|crear|escribir|construir|modificar|refactorizar|cambios)\b",
+    re.I,
+)
+_EXPLICIT_ROLE_RE = re.compile(
+    r"(?:\brole\s*[:=]\s*|\b)(explore|general|verifier)\b"
+    r"(?:\s+(?:worker|role|subagent|stage))?",
+    re.I,
+)
+
+
+def infer_delegation_role(text: str, *, default: str = "general") -> str:
+    """Infer the subagent role for a delegation clause/goal.
+
+    Implementation verbs ALWAYS win over incidental research words (a real
+    prompt often says "inspect ... and implement ..."), so an implementation
+    slice can never be downgraded to read-only ``explore``.  Research-only
+    text stays ``explore``; ambiguous text uses ``default``.
+    """
+    body = str(text or "")
+    explicit = _EXPLICIT_ROLE_RE.search(body)
+    if explicit:
+        role = explicit.group(1).strip().lower()
+        if role == "general" or not _IMPLEMENTATION_DELEGATE_RE.search(body):
+            return role
+    if _IMPLEMENTATION_DELEGATE_RE.search(body):
+        return "general"
+    if _READ_ONLY_DELEGATE_RE.search(body) or re.search(
+            r"\b(?:read[- ]?only|audit|analy[sz]e|scan|survey|map)\b",
+            body, re.I):
+        return "explore"
+    return default if default in SUBAGENT_ROLES else "general"
 _CPU_ONLY_RE = re.compile(
     r"\b(?:cpu[- ]only|only\s+(?:on\s+)?cpu|solo\s+cpu|sin\s+gpu|no\s+gpu)\b",
     re.I,
@@ -1436,10 +1471,9 @@ def parse_delegation_prompt(prompt: str) -> ParsedDelegationPrompt:
     parent_ref = m_orch.group("parent").strip() if m_orch else ""
 
     worker_requests: list[dict[str, Any]] = []
-    default_role = "explore" if (
-        _READ_ONLY_DELEGATE_RE.search(text)
-        and not re.search(r"\b(?:refactor|edit|implement|fix|code|cambios|refactorizar)\b", text, re.I)
-    ) else "general"
+    # Implementation verbs always win over incidental "inspect/research"
+    # words; research-only delegation remains read-only explore.
+    default_role = infer_delegation_role(text, default="general")
 
     for m_del in _DELEGATE_RE.finditer(text):
         for raw_item in _split_worker_list(m_del.group("workers")):
@@ -1450,12 +1484,17 @@ def parse_delegation_prompt(prompt: str) -> ParsedDelegationPrompt:
             if m_eff:
                 eff = _EFFORT_ALIASES.get(m_eff.group("effort").lower(), m_eff.group("effort").lower())
                 ref_clean = (raw_item[:m_eff.start()] + raw_item[m_eff.end():]).strip()
+            item_role = infer_delegation_role(
+                ref_clean, default=default_role)
+            if default_role == "general" and item_role == "explore" \
+                    and not _READ_ONLY_DELEGATE_RE.search(ref_clean):
+                item_role = default_role
             worker_requests.append({
                 "ref": ref_clean,
-                "role": default_role,
+                "role": item_role,
                 "thinking_effort": eff,
                 "separate_instance": separate,
-                "brief": f"Delegated {default_role} stage for {ref_clean}",
+                "brief": f"Delegated {item_role} stage for {ref_clean}",
             })
 
     for m_rev in _REVIEW_RE.finditer(text):
@@ -3128,7 +3167,14 @@ def build_delegation_plan(
 
     for idx, spec_in in enumerate(raw_workers, start=1):
         w_id = str(spec_in.get("worker_id") or f"w{idx}")
-        role = str(spec_in.get("role") or "explore").strip().lower()
+        raw_role = str(spec_in.get("role") or "").strip().lower()
+        if not raw_role:
+            # Implementation workers default to write-capable general; only
+            # clearly read-only briefs/prompts default to explore.
+            raw_role = infer_delegation_role(
+                f"{spec_in.get('brief') or spec_in.get('content') or ''} "
+                f"{prompt}", default="general")
+        role = raw_role
         if role not in SUBAGENT_ROLES:
             issues.append(ValidationIssue(
                 code="invalid_role",

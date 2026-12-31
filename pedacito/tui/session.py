@@ -1443,8 +1443,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 if t.role not in ("user", "assistant"):
                     continue
                 body = _untrusted_text(t.content)
-                if len(body) > 12000:
-                    body = body[:12000] + "\n[truncated in the transcript view]"
+                # WP-91002B: same bounded-view cap as `_append` (render.py);
+                # 16000 keeps replayed turns consistent with live appends.
+                if len(body) > 16000:
+                    body = body[:16000] + "\n[truncated in the transcript view]"
                 self.transcript.append((t.role, body))
             width = self._transcript_width()
             self._scroll_seen_width = width

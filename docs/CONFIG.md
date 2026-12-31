@@ -768,6 +768,22 @@ Choose a profile with `default_profile =`, `PEDACITO_PROFILE`, `--profile`, or
 `/profile` in `chat` (increasing precedence). A profile can override any
 setting, not just the model.
 
+A profile can also attach an optional local LoRA adapter: the `lora_adapter`
+key (default `""`, i.e. none) accepts a server-advertised adapter id or a
+local `.gguf` adapter file. Pedacito auto-discovers compatible options from
+local llama.cpp / llama-server, Lemonade and vLLM endpoints (GET-only probes
+of the configured endpoints; nothing is ever downloaded) plus the local
+`.gguf` files in `lora_adapter_dirs` (a TOML list, overridable with
+`PEDACITO_LORA_ADAPTER_DIRS`; `~` expands, missing directories are skipped,
+the scan is bounded). The adapter is passed through only to compatible local
+endpoints — hosted APIs and the native Responses/Anthropic/Gemini transports
+never receive it — and it is part of the model-card fingerprint, so attaching,
+removing or swapping an adapter invalidates that profile's calibration until
+you recalibrate. The GUI profile editor (advanced settings), `pdc profile
+--lora-adapter NAME` / `--clear-lora-adapter` and the TUI `/profile
+lora_adapter ...` all edit the same key, and the raw TOML value is always
+preserved.
+
 `tier = "tiny" | "small" | "medium" | "large" | "local-moe" | "hosted"` fills in all token
 budgets (`max_tokens_*`, `flat_map_token_budget`, `max_gathered_chars`, ...)
 from a preset; `tiny` suits ≤4B models with a ~4k window. When unset, the tier

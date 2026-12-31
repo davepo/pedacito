@@ -76,6 +76,7 @@ __all__ = [
     "CAT_MCP_TOOL",
     "CAT_MODE_ESCALATION",
     "CAT_PACKAGE_INSTALL",
+    "CAT_SECRET_CONFIRMATION",
     "CAT_SENSITIVE_FILE",
     "CAT_SHELL",
     "CAT_TEST_EXECUTION",
@@ -141,6 +142,16 @@ __all__ = [
     "redact_messages",
     "redact_secrets_in_text",
     "request_permission",
+    "SECRET_DECISION_ACKNOWLEDGE",
+    "SECRET_DECISION_AUTO_REDACT",
+    "SECRET_DECISION_CANCEL",
+    "SECRET_DECISION_REDACT",
+    "SECRET_CONFIRMATION_ACTIONS",
+    "enable_outbound_auto_redact",
+    "handle_outbound_secret_confirmation",
+    "map_secret_confirmation_decision",
+    "outbound_auto_redact_active",
+    "resolve_outbound_secret_confirmation",
     "unexpected_creation_refusal",
     "resolve_checked",
     "workspace_write_scope_allowed",
@@ -695,6 +706,11 @@ CAT_LOCAL_SERVICE = "local_service"
 # category, not a shell command: labelling it "shell" misleads the human into
 # thinking a command is about to run (WP-8101).
 CAT_MODE_ESCALATION = "mode_escalation"
+# Outbound prompt contains unacknowledged secrets while targeting an external
+# provider.  Dedicated category so the broker can offer Redact & send /
+# Acknowledge & send as-is / Cancel / auto-redact-for-session instead of
+# dead-ending an Auto or GUI task on a generic permission denial.
+CAT_SECRET_CONFIRMATION = "secret_confirmation"
 
 CATEGORY_LABELS = {
     CAT_WEB: "Web Access",
@@ -711,6 +727,7 @@ CATEGORY_LABELS = {
     CAT_EXTERNAL_DELETE: "External Delete",
     CAT_LOCAL_SERVICE: "Local Service Access",
     CAT_MODE_ESCALATION: "Mode Escalation",
+    CAT_SECRET_CONFIRMATION: "Outbound Secret Confirmation",
 }
 
 # Short broker-facing hints for each category (paired with CATEGORY_LABELS in
@@ -738,6 +755,10 @@ CATEGORY_HINTS = {
         "and cannot be undone. No Always Allow or session grant exists.",
     CAT_LOCAL_SERVICE: "Reach a local admin CLI or loopback service.",
     CAT_MODE_ESCALATION: "Escalate from read-only to a mutating tool.",
+    CAT_SECRET_CONFIRMATION:
+        "Outbound prompt contains unacknowledged secrets. Redact, "
+        "acknowledge this request, enable auto-redaction for this run, or "
+        "cancel before anything leaves the machine.",
 }
 
 # Strictly one-shot broker categories: no run/session/project/always grant is
@@ -829,6 +850,7 @@ def resolve_quarantine_ask(decision, capability: str, target: str) -> str:
 NEVER_AUTO_APPROVE_CATEGORIES = frozenset({
     CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_EXTERNAL_MOVE,
     CAT_EXTERNAL_DELETE, CAT_SENSITIVE_FILE, CAT_LOCAL_SERVICE,
+    CAT_SECRET_CONFIRMATION,
 })
 
 # The exact text a gated tool returns when the human says no (or nobody is
@@ -3031,6 +3053,301 @@ def request_permission(category: str, action_summary: str, detail: str = "",
     if not allowed and not message:
         message = DENIED_MESSAGE
     return allowed, message
+
+
+# --- outbound secret-confirmation decisions (Plan 08 self-hosting fix) --------------
+
+SECRET_DECISION_REDACT = "redact"
+SECRET_DECISION_ACKNOWLEDGE = "acknowledge"
+SECRET_DECISION_CANCEL = "cancel"
+SECRET_DECISION_AUTO_REDACT = "auto_redact"
+SECRET_CONFIRMATION_ACTIONS = (
+    SECRET_DECISION_REDACT,
+    SECRET_DECISION_ACKNOWLEDGE,
+    SECRET_DECISION_CANCEL,
+    SECRET_DECISION_AUTO_REDACT,
+)
+
+_SECRET_DECISION_ALIASES: dict[str, str] = {
+    "redact": SECRET_DECISION_REDACT,
+    "redact_once": SECRET_DECISION_REDACT,
+    "redact_and_send": SECRET_DECISION_REDACT,
+    "allow_redact": SECRET_DECISION_REDACT,
+    "acknowledge": SECRET_DECISION_ACKNOWLEDGE,
+    "ack": SECRET_DECISION_ACKNOWLEDGE,
+    "acknowledge_once": SECRET_DECISION_ACKNOWLEDGE,
+    "acknowledge_and_send": SECRET_DECISION_ACKNOWLEDGE,
+    "acknowledge_send_as_is": SECRET_DECISION_ACKNOWLEDGE,
+    "send_as_is": SECRET_DECISION_ACKNOWLEDGE,
+    "allow_once": SECRET_DECISION_ACKNOWLEDGE,
+    "allow_acknowledge": SECRET_DECISION_ACKNOWLEDGE,
+    "auto_redact": SECRET_DECISION_AUTO_REDACT,
+    "auto-redact": SECRET_DECISION_AUTO_REDACT,
+    "auto_redact_session": SECRET_DECISION_AUTO_REDACT,
+    "session_auto_redact": SECRET_DECISION_AUTO_REDACT,
+    "allow_auto_redact": SECRET_DECISION_AUTO_REDACT,
+    "allow_session": SECRET_DECISION_AUTO_REDACT,
+    "allow_run": SECRET_DECISION_AUTO_REDACT,
+    "allow_always": SECRET_DECISION_AUTO_REDACT,
+    "cancel": SECRET_DECISION_CANCEL,
+    "deny": SECRET_DECISION_CANCEL,
+    "denied": SECRET_DECISION_CANCEL,
+    "stop": SECRET_DECISION_CANCEL,
+    "abort": SECRET_DECISION_CANCEL,
+}
+
+
+def map_secret_confirmation_decision(
+    decision: Any = "",
+    *,
+    allowed: bool | None = None,
+    message: Any = "",
+) -> str:
+    """Map a broker decision/message to a canonical secret action.
+
+    Canonical actions are ``redact``, ``acknowledge``, ``cancel`` and
+    ``auto_redact`` (session/run-scoped auto-redaction).  Unknown approvals
+    map conservatively to ``redact`` (never raw send); unknown denials and
+    empty answers map fail-closed to ``cancel``.
+    """
+    for raw in (decision, message):
+        token = str(raw or "").strip().lower()
+        if not token:
+            continue
+        if token in _SECRET_DECISION_ALIASES:
+            return _SECRET_DECISION_ALIASES[token]
+        # A permission broker may return a short message such as
+        # "acknowledge: approved" -- accept an unambiguous leading verb.
+        head = re.split(r"[\s:;,.]+", token, maxsplit=1)[0]
+        if head in _SECRET_DECISION_ALIASES:
+            return _SECRET_DECISION_ALIASES[head]
+    if allowed is True:
+        # A generic legacy approval did not choose a raw-send action; redact
+        # instead of ever treating an ambiguous approval as Send As-Is.
+        return SECRET_DECISION_REDACT
+    if allowed is False:
+        return SECRET_DECISION_CANCEL
+    return SECRET_DECISION_CANCEL
+
+
+def outbound_auto_redact_active(cfg: Any = None) -> bool:
+    """True when this session/run opted into auto-redacting outbound secrets."""
+    if cfg is not None and bool(getattr(cfg, "_outbound_auto_redact_session",
+                                       False)):
+        return True
+    try:
+        sess = session_ctx.current_session()
+    except Exception:
+        sess = None
+    if sess is not None and bool(getattr(sess, "outbound_secret_auto_redact",
+                                         False)):
+        return True
+    return False
+
+
+def enable_outbound_auto_redact(cfg: Any = None) -> None:
+    """Enable session/run-scoped auto-redaction (never persisted globally).
+
+    The flag lives only on the active SessionContext and the per-run config
+    clone, so a later run/tab starts safe again.  It only ever redacts; it
+    never authorizes sending raw secrets.
+    """
+    try:
+        sess = session_ctx.current_session()
+        if sess is not None:
+            with getattr(sess, "_lock", threading.RLock()):
+                sess.outbound_secret_auto_redact = True
+    except Exception:
+        pass
+    if cfg is not None:
+        try:
+            cfg._outbound_auto_redact_session = True
+            cfg._outbound_redact_secrets = True
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+
+def _secret_findings_detail(findings: Any, limit: int = 8) -> str:
+    rows = []
+    for finding in list(findings or ())[:max(1, int(limit or 8))]:
+        try:
+            rows.append("  - " + format_finding(finding))
+        except Exception:
+            rows.append("  - <masked finding>")
+    if len(list(findings or ())) > len(rows):
+        rows.append("  - ...")
+    return "\n".join(rows)
+
+
+def _request_secret_confirmation_broker(info: dict) -> tuple[bool, str] | None:
+    """Ask an interactive broker, preferring the active session broker.
+
+    Subagent child sessions install a non-interactive SessionPermissionBroker;
+    when that happens fall back to the live global GUI/TUI hook so an Auto run
+    can still surface the confirmation to the human.  Returns ``None`` when no
+    interactive broker is available (non-interactive callers auto-redact).
+    """
+    try:
+        sess = session_ctx.current_session()
+    except Exception:
+        sess = None
+    broker = getattr(sess, "permission_broker", None) if sess is not None else None
+    if broker is not None:
+        interactive = bool(getattr(broker, "_interactive", False))
+        has_responder = getattr(broker, "_responder", None) is not None
+        if interactive or has_responder:
+            try:
+                allowed, message = broker.request(info)
+                return bool(allowed), str(message or "")
+            except Exception:
+                return False, DENIED_MESSAGE
+    with _hook_lock:
+        hook = _hook
+    if hook is not None:
+        try:
+            allowed, message = hook(info)
+            return bool(allowed), str(message or "")
+        except Exception:
+            return False, DENIED_MESSAGE
+    if broker is not None:
+        # Non-interactive session broker with no global interactive hook:
+        # fail closed rather than block or send.
+        return False, DENIED_MESSAGE
+    return None
+
+
+def _apply_secret_confirmation_action(
+    action: str,
+    *,
+    cfg: Any = None,
+    findings: Any = (),
+    root: Any = None,
+) -> str:
+    canonical = map_secret_confirmation_decision(action)
+    if canonical == SECRET_DECISION_REDACT:
+        if cfg is not None:
+            try:
+                cfg._outbound_redact_secrets = True
+            except (AttributeError, TypeError, ValueError):
+                pass
+    elif canonical == SECRET_DECISION_AUTO_REDACT:
+        if cfg is not None:
+            try:
+                cfg._outbound_redact_secrets = True
+            except (AttributeError, TypeError, ValueError):
+                pass
+        enable_outbound_auto_redact(cfg)
+    elif canonical == SECRET_DECISION_ACKNOWLEDGE:
+        fps = [getattr(f, "fingerprint", "") for f in (findings or ())]
+        fps = [str(fp) for fp in fps if str(fp or "").strip()]
+        if fps:
+            try:
+                acknowledge_findings(root, fps)
+            except Exception:
+                pass
+            if cfg is not None:
+                # Transient per-config acknowledgement for the retried request
+                # even when root is None (never a persistent run-wide flag).
+                try:
+                    acked = set(getattr(cfg, "_outbound_acknowledge_fingerprints",
+                                        ()) or ())
+                    acked.update(fps)
+                    cfg._outbound_acknowledge_fingerprints = acked
+                except (AttributeError, TypeError, ValueError):
+                    pass
+    return canonical
+
+
+def resolve_outbound_secret_confirmation(
+    findings: Any,
+    host: str = "",
+    cfg: Any = None,
+    *,
+    root: Any = None,
+    decision: Any = None,
+    allowed: bool | None = None,
+    message: Any = "",
+) -> str:
+    """Resolve one outbound ``SecretConfirmationRequired`` event.
+
+    Interactive broker decisions map to ``redact`` / ``acknowledge`` /
+    ``auto_redact`` / ``cancel``.  The side effect for the chosen action is
+    applied to the session/run config (never persisted globally) and the
+    canonical action is returned.  Tests may pass ``decision=`` directly to
+    exercise the mapping without installing a broker.
+    """
+    if decision is not None or allowed is not None or message:
+        action = map_secret_confirmation_decision(
+            decision, allowed=allowed, message=message)
+        return _apply_secret_confirmation_action(
+            action, cfg=cfg, findings=findings, root=root)
+    if outbound_auto_redact_active(cfg):
+        return _apply_secret_confirmation_action(
+            SECRET_DECISION_AUTO_REDACT, cfg=cfg, findings=findings, root=root)
+    if not permission_broker_active():
+        return _apply_secret_confirmation_action(
+            SECRET_DECISION_REDACT, cfg=cfg, findings=findings, root=root)
+    resolved_root = root
+    if resolved_root is None:
+        resolved_root = getattr(cfg, "_root", None) if cfg is not None else None
+    detail = (
+        "Secrets were detected in the outbound prompt"
+        + (f" to {host}" if host else "")
+        + ".\n"
+        + _secret_findings_detail(findings)
+    )
+    key_seed = ",".join(sorted(
+        str(getattr(f, "fingerprint", "") or "")
+        for f in (findings or ())
+    )) or host or "outbound-secrets"
+    info = {
+        "category": CAT_SECRET_CONFIRMATION,
+        "action_summary": (
+            "Outbound secrets detected: Redact & send / Acknowledge & send "
+            "as-is / Auto-redact for this session / Cancel"),
+        "detail": detail,
+        "reason": str(host or "external provider"),
+        "risk_level": "high",
+        "key": key_seed,
+        "project_root": normalize_project_root(resolved_root),
+        "secret_confirmation": True,
+        "choices": list(SECRET_CONFIRMATION_ACTIONS),
+        "suggested_pattern": "",
+        "always_allow_blocked": True,
+        "always_allow_block_reason": (
+            "Secret confirmation is per-request or session-scoped "
+            "auto-redaction only; it is never persisted as a global allow."),
+        "raw_secret_values": False,
+    }
+    answer = _request_secret_confirmation_broker(info)
+    if answer is None:
+        action = SECRET_DECISION_REDACT
+    else:
+        ok, msg = answer
+        action = map_secret_confirmation_decision(
+            msg, allowed=ok, message="")
+    return _apply_secret_confirmation_action(
+        action, cfg=cfg, findings=findings, root=root)
+
+
+def handle_outbound_secret_confirmation(
+    exc: Any,
+    cfg: Any = None,
+    *,
+    root: Any = None,
+    decision: Any = None,
+) -> str:
+    """Convenience wrapper around :func:`resolve_outbound_secret_confirmation`
+    for caught ``SecretConfirmationRequired`` exceptions."""
+    findings = getattr(exc, "findings", ()) or ()
+    host = str(getattr(exc, "host", "") or getattr(exc, "provider", "") or "")
+    if not host:
+        try:
+            host = str(getattr(exc, "provider_name", "") or "")
+        except Exception:
+            host = ""
+    return resolve_outbound_secret_confirmation(
+        findings, host, cfg, root=root, decision=decision)
 
 
 # --- package-install detection --------------------------------------------------------

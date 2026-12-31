@@ -5109,6 +5109,20 @@ class State:
                    "always_allow_block_reason": always_allow_block_reason,
                    "service_ports": list(service_ports),
                    "service_cli": service_cli}
+            if category == security.CAT_SECRET_CONFIRMATION:
+                # Plan 08 self-hosting fix: dedicated outbound-secret choices.
+                # Payload carries only masked findings (never raw values).
+                req.update({
+                    "secret_confirmation": True,
+                    "choices": list(
+                        info.get("choices")
+                        or security.SECRET_CONFIRMATION_ACTIONS),
+                    "default_decision": security.SECRET_DECISION_REDACT,
+                    "always_allow_blocked": True,
+                    "always_allow_block_reason": str(
+                        info.get("always_allow_block_reason")
+                        or "Secret confirmation never persists a global allow."),
+                })
             if ext_broker:
                 # WP-9906B: two-step cautionary gate payload (exact targets,
                 # counts, sizes, reversibility and hard-denylist markers).
@@ -5188,6 +5202,17 @@ class State:
             self._refresh_pending_locked()
             if self.job is not None and self.job.active:
                 self.job.stall_reset_at = time.time()
+        if category == security.CAT_SECRET_CONFIRMATION:
+            canonical = security.map_secret_confirmation_decision(
+                decision, allowed=bool(decision) and decision not in (
+                    "deny", "cancel"))
+            self.bus.publish("status")
+            if canonical == security.SECRET_DECISION_CANCEL:
+                return False, security.SECRET_DECISION_CANCEL
+            # Never cache a run/session/global grant for raw secret sending.
+            # allow_session/allow_always map to session-scoped auto-redaction;
+            # allow_once maps to explicit acknowledge for THIS request only.
+            return True, canonical
         if decision == "allow_once":
             if ext_broker and (
                     req.get("hard_denied") or req.get("protected_host")

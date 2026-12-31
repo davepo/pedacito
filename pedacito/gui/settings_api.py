@@ -518,6 +518,38 @@ def _calibration_map(cfg, out: dict) -> dict:
     return cal
 
 
+def _lora_adapters_map(cfg, out: dict) -> dict:
+    """Per-profile locally discovered LoRA adapter options for Settings.
+
+    Best-effort and bounded: scans configured local adapter directories and
+    short-timeout GET-probes only local endpoints. Never raises and never
+    delays the settings payload beyond a small shared deadline."""
+    try:
+        from .. import discovery as discovery_mod
+        view = _merged_profile_view(cfg, out)
+        names = sorted((view.profiles or {}).keys())
+        active = str(getattr(view, "active_profile", "") or "")
+        if active and active not in names:
+            names.append(active)
+        if not names:
+            return {}
+        root = getattr(STATE, "root", None)
+        deadline = time.monotonic() + 1.5
+        result: dict = {}
+        for name in names:
+            if time.monotonic() >= deadline:
+                result[name] = []
+                continue
+            try:
+                result[name] = discovery_mod.discover_lora_adapters_for_profile(
+                    view, name, root=root, timeout=0.35, deadline=deadline)
+            except Exception:
+                result[name] = []
+        return result
+    except Exception:
+        return {}
+
+
 def hosted_profile_error(name: str) -> str:
     """The exact refusal text when `name` is a hosted provider profile,
     else "". Shared by the calibrate endpoint and the batch job so CLI and
@@ -855,6 +887,7 @@ def payload() -> dict:
     out["capability_presets"] = list(out["capability_preset"]["presets"])
     out["specialty_hints"] = _specialty_hints(cfg, out)
     out["calibration"] = _calibration_map(cfg, out)
+    out["lora_adapters"] = _lora_adapters_map(cfg, out)
     out["thinking_specs"] = _thinking_specs(cfg, out)
     prefs = read_profile_prefs()
     out["profile_prefs"] = prefs

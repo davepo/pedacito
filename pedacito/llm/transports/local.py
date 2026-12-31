@@ -3159,6 +3159,11 @@ class _LocalTransportMixin:
                         else self.cfg.temperature)
                 if fmt is not None:
                     payload["response_format"] = fmt
+                try:
+                    from ...lora import apply_lora_adapter_payload
+                    apply_lora_adapter_payload(self.cfg, payload)
+                except Exception:
+                    pass
                 r = self._post(payload)
                 try:
                     data = r.json()

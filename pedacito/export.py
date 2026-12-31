@@ -234,6 +234,23 @@ def export_session(root, session_ref: str = "last", *, fmt: str = "md",
     return body, meta
 
 
+def export_trajectories(root, out_path=None, *, fmt: str = "jsonl",
+                        include_content: bool = False) -> dict:
+    """Sanitized Pedacito-format JSONL trajectory export.
+
+    Thin forwarder to :func:`pedacito.trajectories.export_jsonl` so exporters
+    live beside the session export in this module too. Records come from
+    `.pedacito/trajectories/*.json` and every line passes the union redaction
+    (`scrub` + secret-scanner masking) and JSON validation.
+    """
+    from . import trajectories as trajectories_mod
+    return trajectories_mod.export_jsonl(
+        root, out_path=out_path, fmt=fmt, include_content=include_content)
+
+
+export_trajectory_jsonl = export_trajectories
+
+
 # ---------------------------------------------------------------------------
 # `pdc doctor --bundle`: a deterministic, redacted support archive
 # ---------------------------------------------------------------------------

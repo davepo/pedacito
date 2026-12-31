@@ -1050,8 +1050,166 @@ def _mentioned_profile_refs(text: str, cfg) -> list[str]:
     return out
 
 
-def maybe_attach_delegation_plan(spec_text: str, cfg):
-    """Attach an approved DelegationRunPlan for an explicit prompt in Auto.
+_AUTO_DELEGATION_FILE_RE = re.compile(
+    r"(?<![\w./-])(?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|jsx|ts|tsx|go|rs|java|"
+    r"kt|rb|php|cs|c|h|cpp|hpp|css|scss|html|vue|svelte|sql|sh|ps1|toml|yaml|"
+    r"yml|json|md|txt)(?![\w.-])",
+    re.IGNORECASE,
+)
+
+
+def _auto_delegation_worker_refs(text: str, cfg, mentioned: list[str]) -> list[str]:
+    """Deterministic eligible worker profile refs for Auto delegation."""
+    profiles = getattr(cfg, "profiles", None)
+    if not isinstance(profiles, dict) or not profiles:
+        return []
+    active = str(getattr(cfg, "active_profile", "") or "").strip().lower()
+    seen_lower: set[str] = set()
+    refs: list[str] = []
+
+    def _add(ref: str, *, allow_parent: bool = False) -> None:
+        name = str(ref or "").strip()
+        if not name:
+            return
+        low = name.lower()
+        if low in seen_lower:
+            return
+        if not allow_parent and active and low == active:
+            return
+        if _is_reserve_profile_ref(text, name, cfg):
+            return
+        try:
+            from .. import delegation_plan as dp
+            body = profiles.get(name)
+            if body is None:
+                res, _issues = dp.resolve_profile_ref(cfg, name)
+                body = profiles.get(str(res.profile_name)) if res is not None else None
+                if res is None:
+                    return
+                name = str(res.profile_name or name)
+                low = name.lower()
+                if low in seen_lower:
+                    return
+                if not allow_parent and active and low == active:
+                    return
+            if not isinstance(body, dict):
+                return
+            hosted = dp.profile_endpoint_is_hosted(cfg, name, body)
+            if hosted and not dp.hosted_delegation_allowed(
+                    cfg, local_only=bool(getattr(cfg, "local_only", False))):
+                return
+        except Exception:
+            return
+        seen_lower.add(low)
+        refs.append(name)
+
+    # Explicitly mentioned non-reserve profiles first (deterministic prompt
+    # order), excluding the parent/coordinator profile.
+    for ref in mentioned or ():
+        _add(ref)
+    # Then the configured worker profiles in profile-table order.
+    if not refs:
+        for name in profiles:
+            _add(str(name))
+    # A single-profile config whose only profile is the active parent still
+    # counts as "no separate worker profiles configured".
+    return refs
+
+
+def _auto_delegation_scopes(text: str, count: int) -> list[tuple[str, ...]]:
+    """Partition concrete project files named in the goal into disjoint scopes."""
+    files: list[str] = []
+    seen: set[str] = set()
+    for match in _AUTO_DELEGATION_FILE_RE.finditer(str(text or "")):
+        token = match.group(0).strip().strip(".,;:")
+        low = token.lower()
+        if not token or low in seen:
+            continue
+        # Never treat plan/state artifacts as implementation slices.
+        if token in ("PLAN.md",) or token.startswith((".pedacito/",)):
+            continue
+        seen.add(low)
+        files.append(token)
+    # Prefer explicit path-qualified files when the goal also mentions bare
+    # names (model ids like llama.cpp or ambiguous settings.js): a wrong
+    # narrow scope would block patch-back for the real project path.
+    path_like = [f for f in files if "/" in f]
+    if path_like:
+        files = path_like
+    if count <= 0:
+        return []
+    if not files:
+        return [()] * min(count, 1)
+    n = min(count, len(files))
+    groups: list[list[str]] = [[] for _ in range(n)]
+    for i, path in enumerate(files):
+        groups[i % n].append(path)
+    return [tuple(g) for g in groups if g]
+
+
+def _build_auto_delegation_plan(text: str, cfg, parsed, mentioned: list[str]):
+    """Deterministic Auto-mode delegation roster (implementation -> general)."""
+    from .. import delegation_plan as dp
+    if bool(getattr(cfg, "safe_mode", False)):
+        return None
+    perm_mode = str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower()
+    if perm_mode in ("plan", "read_only", "readonly"):
+        return None
+    role = dp.infer_delegation_role(text, default="general")
+    if role == "explore" and not re.search(
+            r"(?i)\b(?:research|explore|investigate|inspect|investigar|explorar)\b",
+            text):
+        role = "general"
+    refs = _auto_delegation_worker_refs(text, cfg, mentioned)
+    if not refs:
+        return None
+    try:
+        max_parallel = int(getattr(cfg, "subagent_max_parallel", 3) or 3)
+    except (TypeError, ValueError):
+        max_parallel = 3
+    max_parallel = max(1, min(8, max_parallel))
+    selected = refs[:max_parallel]
+    scopes = _auto_delegation_scopes(text, len(selected))
+    if not scopes:
+        scopes = [()]
+    if len(scopes) < len(selected):
+        selected = selected[:len(scopes)]
+    raw_workers = []
+    for i, ref in enumerate(selected):
+        scope = scopes[i] if i < len(scopes) else ()
+        raw_workers.append({
+            "profile": ref,
+            "role": role,
+            "evidence_scope": list(scope),
+            "brief": f"Delegated {role} stage for {ref}",
+        })
+    parent_ref = str(getattr(parsed, "parent_ref", "") or "")
+    try:
+        plan = dp.build_delegation_plan(
+            cfg, text, parent_ref=parent_ref, workers=raw_workers)
+    except Exception:
+        plan = None
+    if plan is not None and getattr(plan, "valid", False) \
+            and list(getattr(plan, "workers", ()) or ()):
+        return plan
+    # Fallback: a single write-capable general worker without a narrow scope
+    # (empty scope allows the whole project, so it never blocks patch-back).
+    if selected and role == "general":
+        try:
+            plan = dp.build_delegation_plan(
+                cfg, text, parent_ref=parent_ref,
+                workers=[{"profile": selected[0], "role": "general",
+                          "brief": f"Delegated general stage for {selected[0]}"}])
+        except Exception:
+            plan = None
+        if plan is not None and getattr(plan, "valid", False) \
+                and list(getattr(plan, "workers", ()) or ()):
+            return plan
+    return None
+
+
+def maybe_attach_delegation_plan(spec_text: str, cfg, *, auto: bool = False):
+    """Attach an approved DelegationRunPlan for an explicit or Auto prompt.
 
     Deterministic and zero-LLM: when the goal explicitly asks to delegate to
     configured subagent profiles and ``allow_subagents`` is enabled, resolve
@@ -1061,6 +1219,11 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
     real ``subagent_start`` events are emitted) instead of silently running a
     single-model serial PLAN.md loop. Returns the plan when attached, else
     None. Invalid / unauthorized prompts leave existing behavior unchanged.
+
+    With ``auto=True`` (Auto-mode execution), an implementation goal with
+    ``allow_subagents`` enabled and configured worker profiles gets a
+    deterministic write-capable ``general`` roster even without the literal
+    word "delegate"; research-only goals stay read-only ``explore``.
     """
     if cfg is None or not str(spec_text or "").strip():
         return None
@@ -1077,14 +1240,18 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
     text = str(spec_text)
     mentioned_probe = _mentioned_profile_refs(text, cfg)
     explicit_delegation = bool(_EXPLICIT_DELEGATION_RE.search(text))
+    auto_mode = bool(auto) or bool(getattr(cfg, "_auto_delegation", False))
     if not explicit_delegation:
         # Also honor an explicit multi-model / Turn-1 / parallel slice prompt
         # that names two or more configured profiles/workers without using
         # the literal word "delegate".
-        if len(mentioned_probe) < 2 or not re.search(
-                r"(?i)\b(?:parallel|workers?|models?|turn[- ]?1|spawn|"
-                r"slices?|multi[- ]profile|profiles?)\b", text):
-            return None
+        if not (auto_mode and not bool(getattr(cfg, "safe_mode", False))
+                and str(getattr(cfg, "permission_mode", "ask") or "").strip().lower()
+                not in ("plan", "read_only", "readonly")):
+            if len(mentioned_probe) < 2 or not re.search(
+                    r"(?i)\b(?:parallel|workers?|models?|turn[- ]?1|spawn|"
+                    r"slices?|multi[- ]profile|profiles?)\b", text):
+                return None
     try:
         from .. import delegation_plan as dp
     except Exception:
@@ -1110,6 +1277,9 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
         return plan
 
     plan = _build(worker_requests) if worker_requests else None
+    if plan is None and auto_mode:
+        plan = _build_auto_delegation_plan(
+            text, cfg, parsed, mentioned_probe)
     if plan is None:
         mentioned = mentioned_probe or _mentioned_profile_refs(text, cfg)
         # Prose mentions alone are NOT a roster: reserve/escalation models
@@ -1124,12 +1294,7 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
         ]
         if not mentioned:
             return None
-        read_only = bool(re.search(
-            r"\b(?:research|explore|investigate|inspect|investigar|explorar)\b",
-            text, re.I)) and not re.search(
-            r"\b(?:refactor|edit|implement|fix|code|cambios|refactorizar)\b",
-            text, re.I)
-        role = "explore" if read_only else "general"
+        role = dp.infer_delegation_role(text, default="general")
         plan = _build([
             {"profile": ref, "role": role,
              "brief": f"Delegated {role} stage for {ref}"}
@@ -1143,7 +1308,6 @@ def maybe_attach_delegation_plan(spec_text: str, cfg):
     except Exception:
         return None
     return plan
-
 
 def _delegation_plan_note(plan) -> str:
     """Compact planner-prompt note naming the approved profiles/workers."""
@@ -1416,7 +1580,8 @@ def _delegation_coordination_title(plan, body: str) -> str:
 
 
 def generate_tasks(spec_text: str, client, cfg,
-                   root: Path | None = None, with_deps: bool = False):
+                   root: Path | None = None, with_deps: bool = False,
+                   *, auto_delegation: bool = False):
     """Ask the model to break `spec_text` into an ordered task list.
 
     Re-asks once when a title arrives at exactly the schema's length cap
@@ -1436,7 +1601,8 @@ def generate_tasks(spec_text: str, client, cfg,
     body = spec_text.strip()[:budget]
     max_tokens = getattr(cfg, "max_tokens_plan", 2000)
     plan_system = PLAN_SYSTEM
-    delegation_plan = maybe_attach_delegation_plan(spec_text, cfg)
+    delegation_plan = maybe_attach_delegation_plan(
+        spec_text, cfg, auto=bool(auto_delegation))
     if delegation_plan is not None:
         delegation_note = _delegation_plan_note(delegation_plan)
         if delegation_note:

@@ -34,7 +34,7 @@ from .. import todo as todo_mod  # noqa: F401
 from .. import trajectories as trajectories
 from .. import workspace as workspace
 from ..edits import Result as Result, parse_edits as parse_edits
-from ..llm import CancelledError as CancelledError, CircuitOpenError as CircuitOpenError, LLMError as LLMError
+from ..llm import (CancelledError as CancelledError, CircuitOpenError as CircuitOpenError, LLMError as LLMError, SecretConfirmationRequired as SecretConfirmationRequired)
 
 from .types import (
     FailureDiff as FailureDiff,
@@ -338,3 +338,21 @@ from .modes import (
     normalize_loop_mode as normalize_loop_mode,
     resolve_loop_override as resolve_loop_override,
 )
+
+
+def handle_auto_secret_confirmation(cfg, exc, *, root=None) -> str:
+    """Resolve an outbound ``SecretConfirmationRequired`` in the Auto loop.
+
+    Delegates to :func:`pedacito.security.resolve_outbound_secret_confirmation`
+    so broker/session decisions share one tested implementation. Returns the
+    canonical action or raises CancelledError on cancel.
+    """
+    from .. import security as _security_mod
+    action = _security_mod.resolve_outbound_secret_confirmation(
+        getattr(exc, "findings", ()) or (),
+        str(getattr(exc, "host", "") or getattr(exc, "provider", "") or ""),
+        cfg, root=root)
+    if action == _security_mod.SECRET_DECISION_CANCEL:
+        raise CancelledError(
+            "Cancelled: outbound secrets were not approved for sending.")
+    return action

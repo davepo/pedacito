@@ -1907,7 +1907,7 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
                               file=sys.stderr)
             titles = loop.generate_tasks(
                 spec.text, roles_mod.client_for(cfg, "planner", client), cfg,
-                root=root)
+                root=root, auto_delegation=bool(args.apply))
             # Persist the FULL spec, not just the title: a later `auto` resume
             # without -t/--spec reads the goal back from the plan file
             # (read_plan_goal) so workers still see every constraint.
@@ -2004,20 +2004,8 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
     terminal_failures: list[str] = []
     try:
         with _auto_terminal_result_guard(args, cfg, root) as terminal_failures:
-            if _auto_budget_guard_active(cfg):
-                with _auto_strict_budget_guard(cfg, budget_scope):
-                    code = loop.run_loop(
-                        root, cfg, client, idx, plan_path,
-                        apply=args.apply, verify=verify, repair_rounds=repair,
-                        max_tasks=max_tasks, max_minutes=max_minutes,
-                        stop_on_fail=not args.keep_going,
-                        auto_install=auto_install, goal=spec_text,
-                        strict=bool(getattr(args, "strict", False)),
-                        verify_final=verify_final, validate_plan=False,
-                        on_task=_on_task_done if mirror is not None else None)
-            else:
-                code = loop.run_loop(
-                    root, cfg, client, idx, plan_path,
+            def _run_auto_loop_once():
+                _kw = dict(
                     apply=args.apply, verify=verify, repair_rounds=repair,
                     max_tasks=max_tasks, max_minutes=max_minutes,
                     stop_on_fail=not args.keep_going,
@@ -2025,6 +2013,26 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
                     strict=bool(getattr(args, "strict", False)),
                     verify_final=verify_final, validate_plan=False,
                     on_task=_on_task_done if mirror is not None else None)
+                if _auto_budget_guard_active(cfg):
+                    with _auto_strict_budget_guard(cfg, budget_scope):
+                        return loop.run_loop(
+                            root, cfg, client, idx, plan_path, **_kw)
+                return loop.run_loop(
+                    root, cfg, client, idx, plan_path, **_kw)
+
+            from ..llm.errors import SecretConfirmationRequired as _SecReq
+            code = None
+            for _sec_try in range(2):
+                try:
+                    code = _run_auto_loop_once()
+                    break
+                except _SecReq as _sec_exc:
+                    _sec_action = loop.handle_auto_secret_confirmation(
+                        cfg, _sec_exc, root=root)
+                    if _sec_try:
+                        raise
+                    print(f"  [outbound secret confirmation handled: "
+                          f"{_sec_action}; retrying Auto]", file=sys.stderr)
     except _AutoBudgetStop as exc:
         budget_stop = exc
         code = 1

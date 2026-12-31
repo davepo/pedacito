@@ -405,3 +405,260 @@ def _write_payload(target_dir: Path, payload: dict,
     path = target_dir / f"{stamp}_{uuid.uuid4().hex[:8]}.json"
     fileio.write_bytes(path, text.encode("utf-8"))
     return path
+
+
+# ---------------------------------------------------------------------------
+# Sanitized Pedacito-format JSONL export (`pdc trajectories export`)
+# ---------------------------------------------------------------------------
+
+EXPORT_SCHEMA = "pedacito.trajectory/1"
+EXPORT_FORMATS = ("jsonl",)
+EXPORT_DEFAULT_REL = Path(".pedacito") / "trajectories_export.jsonl"
+_MAX_EXPORT_MASK_PASSES = 4
+
+
+class TrajectoryExportError(ValueError):
+    """A refused or impossible trajectory export; safe to show to the user."""
+
+
+def _normalise_export_messages(messages) -> list[dict]:
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("trajectory has no messages")
+    out: list[dict] = []
+    for item in messages:
+        if not isinstance(item, dict):
+            raise ValueError("trajectory message is not an object")
+        role = str(item.get("role") or "").strip()
+        if not role:
+            raise ValueError("trajectory message has no role")
+        msg = _message(item)
+        msg["role"] = role
+        out.append(msg)
+    return out
+
+
+def _scrub_export_value(value, stats: dict, export_mod):
+    if isinstance(value, str):
+        return export_mod.scrub(value, stats)
+    if isinstance(value, dict):
+        return {_scrub_export_value(str(k), stats, export_mod):
+                _scrub_export_value(v, stats, export_mod)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_export_value(v, stats, export_mod) for v in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return export_mod.scrub(str(value), stats)
+
+
+def _sanitize_export_record(payload: dict, source_id: str, stats: dict,
+                            export_mod) -> dict:
+    """Build one stable Pedacito-format export record from a capture file."""
+    if not isinstance(payload, dict):
+        raise ValueError("trajectory payload is not an object")
+    messages = _normalise_export_messages(payload.get("messages"))
+    meta_in = payload.get("metadata")
+    if meta_in is None:
+        meta_in = {}
+    if not isinstance(meta_in, dict):
+        raise ValueError("trajectory metadata is not an object")
+    metadata = {
+        "task_hash": str(meta_in.get("task_hash") or ""),
+        "model_id": str(meta_in.get("model_id") or ""),
+        "provider": str(meta_in.get("provider") or ""),
+        "verify_passed": meta_in.get("verify_passed"),
+        "harness_version": str(meta_in.get("harness_version") or ""),
+        "started_at": meta_in.get("started_at") or "",
+        "elapsed_s": meta_in.get("elapsed_s"),
+        "tokens": (meta_in.get("tokens")
+                   if isinstance(meta_in.get("tokens"), dict) else {}),
+        "edit_format": str(meta_in.get("edit_format") or ""),
+    }
+    # Preserve any additional capture metadata (e.g. finished_at/completed_at)
+    # without dropping the stable required fields above.
+    for key, value in meta_in.items():
+        if key not in metadata:
+            metadata[key] = value
+    record = {
+        "schema": EXPORT_SCHEMA,
+        "id": str(meta_in.get("id") or source_id),
+        "metadata": metadata,
+        "messages": messages,
+    }
+    record = _scrub_export_value(record, stats, export_mod)
+    return record
+
+
+def _sanitize_export_line(record: dict, stats: dict, export_mod) -> str | None:
+    """Serialise one record and run the union redaction pass on the line.
+
+    Returns a valid JSON line or None when a residual finding could not be
+    masked safely. Never returns a line that still trips the secret scanner.
+    """
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+    line = export_mod.scrub(line, stats)
+    for _ in range(_MAX_EXPORT_MASK_PASSES):
+        try:
+            findings = security.scan_text_for_secrets(
+                line, "<trajectory-export>")
+        except Exception:
+            findings = []
+        if not findings:
+            break
+        changed = False
+        for finding in findings:
+            raw = getattr(finding, "secret", None) or \
+                getattr(finding, "raw_match", None)
+            if raw and raw in line:
+                masked = line.replace(raw, safety._REDACTED)
+                if masked != line:
+                    stats["masked"] = stats.get("masked", 0) + 1
+                    line = masked
+                    changed = True
+        if not changed:
+            break
+    # Re-run the full export scrubber after masking and prove both validity
+    # and zero residual findings; any failure drops the record safely.
+    line = export_mod.scrub(line, stats)
+    try:
+        if security.scan_text_for_secrets(line, "<trajectory-export>"):
+            return None
+        parsed = json.loads(line)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return line
+
+
+def _export_target(root: Path, out_path) -> tuple[Path | None, str]:
+    """Resolve and gate the export destination. `-` means stdout (None)."""
+    raw = "" if out_path is None else str(out_path).strip()
+    if raw == "-":
+        return None, ""
+    rel = raw or EXPORT_DEFAULT_REL.as_posix()
+    try:
+        target = security.resolve_safe_path(root, rel)
+    except security.SecurityError as exc:
+        raise TrajectoryExportError(str(exc)) from exc
+    try:
+        target_rel = target.relative_to(root.resolve()).as_posix()
+    except Exception:
+        target_rel = rel
+    allowed_internal = (target_rel == ".pedacito/trajectories_export.jsonl"
+                        or target_rel.startswith(".pedacito/trajectories/"))
+    if not allowed_internal:
+        reason = safety.is_protected(target_rel, None, write=True)
+        if reason:
+            raise TrajectoryExportError(reason)
+    allowed, message = security.check_sensitive_write(
+        root, target_rel, action="write")
+    if not allowed:
+        raise TrajectoryExportError(message)
+    return target, target_rel
+
+
+def export_jsonl(root, out_path=None, *, fmt: str = "jsonl",
+                 include_content: bool = False) -> dict:
+    """Export `.pedacito/trajectories/*.json` as sanitized Pedacito JSONL.
+
+    One deterministic JSON record per line with schema
+    `pedacito.trajectory/1`, stable metadata and ChatML/OpenAI-shaped
+    messages. Every exported record runs the union redaction (secrets +
+    private host paths via `export.scrub`, plus `security` findings masked
+    across the serialized line), is re-validated as JSON, and never leaks a
+    detected secret. Malformed trajectory files are skipped and counted.
+
+    `out_path=None` writes `.pedacito/trajectories_export.jsonl` inside the
+    project; `out_path="-"` writes to stdout (callers read `content`).
+    Returns a summary dict with `count`, `path`, `redacted`, `skipped`.
+    """
+    if str(fmt or "").strip().lower() not in EXPORT_FORMATS:
+        raise TrajectoryExportError(
+            f"unsupported trajectory export format {fmt!r} (use jsonl)")
+    try:
+        root_dir = Path(root).expanduser()
+        root_dir = root_dir.resolve()
+        if not root_dir.is_dir():
+            raise TrajectoryExportError(
+                f"no such project directory: {root}")
+    except TrajectoryExportError:
+        raise
+    except OSError as exc:
+        raise TrajectoryExportError(str(exc)) from exc
+
+    from . import export as export_mod
+
+    source_dir = directory(root_dir)
+    files: list[Path] = []
+    try:
+        if source_dir.is_dir():
+            for p in sorted(source_dir.glob("*.json"),
+                            key=lambda x: x.name.casefold()):
+                try:
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    if security.is_sensitive_path(p):
+                        continue
+                except Exception:
+                    continue
+                files.append(p)
+    except OSError:
+        files = []
+
+    stats: dict[str, int] = {}
+    lines: list[str] = []
+    skipped = 0
+    skipped_files: list[str] = []
+    for p in files:
+        try:
+            raw = p.read_text(encoding="utf-8-sig")
+            payload = json.loads(raw)
+        except Exception:
+            skipped += 1
+            skipped_files.append(p.name)
+            continue
+        try:
+            record = _sanitize_export_record(payload, p.stem, stats,
+                                             export_mod)
+            line = _sanitize_export_line(record, stats, export_mod)
+        except Exception:
+            line = None
+        if line is None:
+            skipped += 1
+            skipped_files.append(p.name)
+            continue
+        lines.append(line)
+
+    body = "\n".join(lines) + ("\n" if lines else "")
+    target, _rel = _export_target(root_dir, out_path)
+    if target is not None:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fileio.write_bytes(target, body.encode("utf-8"))
+        except OSError as exc:
+            raise TrajectoryExportError(
+                f"could not write {target}: {exc}") from exc
+
+    redacted_total = (int(stats.get("redacted", 0) or 0)
+                      + int(stats.get("masked", 0) or 0))
+    result = {
+        "ok": True,
+        "format": "jsonl",
+        "schema": EXPORT_SCHEMA,
+        "count": len(lines),
+        "path": str(target) if target is not None else "",
+        "redacted": redacted_total,
+        "skipped": int(skipped),
+        "skipped_files": skipped_files[:50],
+        "source_count": len(files),
+        "bytes": len(body.encode("utf-8")),
+    }
+    if include_content:
+        result["content"] = body
+    return result
+
+
+# Convenient alias for callers that prefer the verb form.
+export_trajectories = export_jsonl

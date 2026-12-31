@@ -448,6 +448,56 @@ def disable_auto_tune_opt_in(path: Path | str, profile: str = "") -> str:
     return str(path)
 
 
+@_isolation.owner_action
+def set_profile_key(path: Path | str, profile: str, key: str, value=None, *,
+                    remove: bool = False) -> str:
+    """Set or remove one non-secret key in a `[profiles.NAME]` table.
+
+    Comment-preserving (uses `set_values`), validates with the loader's own
+    rules before writing, refuses credential/secret keys, keeps a `.bak`
+    backup with restricted permissions and writes atomically. Returns the
+    config path when the file changed, else ``""`` (already at that value or
+    nothing to remove). Used by `pdc profile --lora-adapter` and similar CLI
+    profile edits; a raw TOML override the user wrote by hand stays intact.
+    """
+    prof = str(profile or "").strip()
+    name = str(key or "").strip()
+    if not prof:
+        raise ConfigError("a profile name is required to edit a profile key")
+    if not name:
+        raise ConfigError("a setting name is required")
+    if name not in config_mod._FIELDS:
+        raise ConfigError(f"unknown setting {name!r}")
+    low = name.lower()
+    if name in SECRET_KEYS or low.startswith("api_key") \
+            or "credential" in low or "secret" in low or "password" in low \
+            or "token" in low:
+        raise ConfigError(
+            f"{name!r} holds a credential or secret and cannot be written "
+            "through this helper; edit the user config directly")
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8-sig") if p.exists() else ""
+    except OSError as exc:
+        raise ConfigError(f"{p}: could not be read: {exc}") from exc
+    new = set_values(
+        text,
+        {} if remove else {name: value},
+        [name] if remove else [],
+        profile=prof,
+    )
+    if new == text:
+        return ""
+    validate_text(new, str(p))
+    try:
+        if p.exists():
+            write_config_backup(p.with_name(p.name + ".bak"), p.read_bytes())
+        fileio.write_bytes(p, new.encode("utf-8"))
+    except OSError as exc:
+        raise ConfigError(f"{p}: could not be written: {exc}") from exc
+    return str(p)
+
+
 # --- additive config upgrade ---------------------------------------------------
 #
 # A new Pedacito release can document settings an installed config.toml has

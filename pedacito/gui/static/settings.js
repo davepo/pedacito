@@ -13,6 +13,7 @@ import {
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
   catalogSection,
+  loraAdapterSection, trajectoryExportSection,
 } from './views/settings_providers.js';
 import { MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp } from './views/settings_mcp.js';
 import { resetExtensions, loadExtensions, extensionsTab } from './views/settings_extensions.js';
@@ -1299,7 +1300,8 @@ import {
       h('button', { class: 'small', text: t('settings.profile.add_hosted', null, '+ Add Hosted Provider\u2026'), onclick: function () { openHostedDialog(hcRender); },
         title: t('settings.profile.add_hosted_title', null, 'Connect a hosted API key, verify it live, and import its models as profiles') })));
     return h('div', {}, scoutSection(f), h('div', { class: 'set-layout' }, side,
-      X.profile ? profileForm(f.profiles[X.profile] || {}) : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })));
+      X.profile ? profileForm(f.profiles[X.profile] || {}) : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })),
+      trajectoryExportSection(render)); // WP-91002B: advanced-only, collapsed
   }
   function askName(title, initial, then) {
     var inp = h('input', { type: 'text', value: initial || '', class: 'grow', placeholder: 'e.g. qwen-27b' });
@@ -1448,6 +1450,9 @@ import {
       calBanner = h('div', { class: 'muted small-text', style: 'margin:0 0 8px',
         text: 'Calibrated card active' + famTag + ': ' + parts.join(' \u00b7 ') + ' \u2014 leave blank below to use these calibrated values, or type a number to override.' });
     }
+    // WP-91002B: same ctx shape the pricing section consumes, plus render
+    var loraSection = loraAdapterSection(
+      { data: X.data, profilesOf: file, pending: X.pending, setPending: setPending, render: render }, name, body);
     return h('div', {}, pricingRatesSection({ data: X.data, profilesOf: file, pending: X.pending, setPending: setPending, save: save, which: X.which }, name, body),
       h('div', { class: 'ovr-group' },
         h('div', { class: 'ovr-head' },
@@ -1457,7 +1462,7 @@ import {
       h('div', { class: 'ovr-group' },
         h('div', { class: 'ovr-head' }, h('b', { text: 'Connection & Capabilities' })),
         form),
-      adv, result,
+      loraSection, adv, result, // WP-91002B: picker inside the profile editor only
       h('div', { class: 'row', style: 'margin-top:12px' },
         savePendingBtn,
         (cal.is_hosted || String(body.tier || '').toLowerCase() === 'hosted') && X.which === 'user' ? hostedRescanButton(name, hcRender) : null,

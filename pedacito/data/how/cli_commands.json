@@ -6590,5 +6590,48 @@
       }
     ],
     "common": false
+  },
+  {
+    "name": "trajectories",
+    "usage": "pedacito trajectories export [--format jsonl] [--out FILE] [--root PATH] [--json]",
+    "summary": "Export recorded .pedacito/trajectories/*.json captures as deterministic, sanitized Pedacito-format JSONL (schema pedacito.trajectory/1) ready for external training harness adapters, with zero training dependencies in core. Every record runs union redaction for secrets and private host paths, is re-validated as JSON, and malformed files are skipped safely. Default output: .pedacito/trajectories_export.jsonl (use --out - for stdout).",
+    "keywords": [
+      "trajectories",
+      "trajectory export",
+      "jsonl",
+      "training data",
+      "SFT",
+      "redacted export",
+      "pedacito.trajectory/1"
+    ],
+    "examples": [
+      "pedacito trajectories export",
+      "pedacito trajectories export --format jsonl --out .pedacito/trajectories_export.jsonl",
+      "pedacito trajectories export --out - --root .",
+      "pedacito trajectories export --root . --json"
+    ],
+    "flags": [
+      {
+        "flag": "export",
+        "help": "write sanitized Pedacito-format JSONL trajectories"
+      },
+      {
+        "flag": "--format jsonl",
+        "help": "export format (default jsonl)"
+      },
+      {
+        "flag": "--out FILE",
+        "help": "output file (default .pedacito/trajectories_export.jsonl; '-' = stdout)"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root (default: current directory)"
+      },
+      {
+        "flag": "--json",
+        "help": "print the export summary as JSON"
+      }
+    ],
+    "common": false
   }
 ]

@@ -2704,6 +2704,185 @@ function routerCard(d, save) {
       h('span', { class: 'muted', text: t('settings.router.threshold', null, 'Threshold') + ':' }), thr));
 }
 
+// ----- WP-91002B: LoRA adapter picker + trajectory export ---------------------
+
+// Collapsed-by-default section state. Both sections only ever render inside the
+// advanced Settings surfaces (Profiles tab), so the default screen stays clean.
+const LORA = { open: false };
+const TRAJ = { open: false, busy: false };
+
+// Settings payload contract (WP-91002B Slice 8A): `lora_adapters` maps profile
+// name -> [{ id, name, source: "server"|"file", path, advertised, compatible }].
+// An absent/empty map (older backend, discovery disabled, nothing found)
+// degrades to [] — the picker then only offers None plus the raw override.
+function loraAdaptersFor(ctx, name) {
+  const map = (ctx.data && ctx.data.lora_adapters) || null;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return [];
+  const list = map[name];
+  if (!Array.isArray(list)) return [];
+  return list.filter(function (r) { return r && typeof r === 'object'; });
+}
+
+function loraRowId(r) {
+  return String(r.id || r.name || r.path || '');
+}
+
+function loraRowLabel(r) {
+  const id = loraRowId(r) || '?';
+  const suffix = r.compatible === false ? ' (' + t('settings.lora.incompatible', null, 'incompatible') + ')'
+    : (r.path && r.path !== id ? ' \u2014 ' + r.path : '');
+  return id + suffix;
+}
+
+// Profile-editor subsection (advanced Profiles tab): a collapsed group holding
+// the auto-discovered `lora_adapter` dropdown plus a manual raw-value field.
+// Binding mirrors the other profile keys: a change parks the value in
+// X.pending under `lora_adapter`, and the existing Save button commits it via
+// /api/settings/set (an empty pick removes the key; the raw TOML value is
+// always preserved as the "Custom:" option until changed).
+function loraAdapterSection(ctx, name, body) {
+  if (!name) return null;
+  const rows = loraAdaptersFor(ctx, name);
+  const current = (function () {
+    const pend = ctx.pending ? ctx.pending.lora_adapter : undefined;
+    if (pend !== undefined) return pend === null ? '' : String(pend);
+    return (body.lora_adapter === undefined || body.lora_adapter === null)
+      ? '' : String(body.lora_adapter);
+  })();
+  const head = h('button', {
+    type: 'button', class: 'pair-head', 'aria-expanded': LORA.open ? 'true' : 'false',
+    title: t('settings.lora.toggle_title', null, 'Show or hide the LoRA adapter options for this profile'),
+    onclick: function () { LORA.open = !LORA.open; ctx.render(); },
+  },
+    h('span', { class: 'pair-caret', text: LORA.open ? '\u25BE' : '\u25B8' }),
+    h('b', { text: t('settings.lora.title', null, 'LoRA Adapter (optional, local servers)') }),
+    !LORA.open ? h('span', { class: 'tag' + (current ? ' act' : ''),
+      text: current || t('settings.lora.off', null, 'none \u2014 base model') }) : null,
+    h('span', { class: 'grow' }),
+    h('span', { class: 'muted small-text',
+      text: LORA.open ? t('settings.lora.hide', null, 'Hide') : t('settings.lora.configure', null, 'Configure') }));
+  const box = h('div', { class: 'note-box pair-box', id: 'profileLoraSection' }, head);
+  if (!LORA.open) return box;
+  const sel = h('select', { id: 'profileLoraSelect', 'data-setting-key': 'lora_adapter' });
+  sel.appendChild(h('option', { value: '', text: t('settings.lora.none', null, 'None (base model)') }));
+  const optFor = function (r) { return h('option', { value: loraRowId(r), text: loraRowLabel(r) }); };
+  const serverRows = rows.filter(function (r) { return r.source !== 'file'; });
+  const fileRows = rows.filter(function (r) { return r.source === 'file'; });
+  if (serverRows.length) {
+    sel.appendChild(h('optgroup', { label: t('settings.lora.group_server', null, 'Server-advertised') },
+      serverRows.map(optFor)));
+  }
+  if (fileRows.length) {
+    sel.appendChild(h('optgroup', { label: t('settings.lora.group_file', null, 'Local .gguf files') },
+      fileRows.map(optFor)));
+  }
+  const known = rows.map(loraRowId);
+  if (current && known.indexOf(current) < 0) {
+    sel.appendChild(h('option', { value: current,
+      text: t('settings.lora.custom', { value: current }, 'Custom (raw config): ' + current) }));
+  }
+  sel.value = current;
+  if (sel.value !== current && current) sel.appendChild(h('option', { value: current, text: current }));
+  sel.value = current;
+  const custom = h('input', {
+    type: 'text', id: 'profileLoraCustom', class: 'mono', spellcheck: false, autocomplete: 'off',
+    placeholder: t('settings.lora.custom_ph', null, 'custom adapter id or .gguf path'),
+    title: t('settings.lora.custom_title', null,
+      'Manual override kept verbatim in the profile (raw TOML value survives round-trips)'),
+  });
+  sel.addEventListener('change', function () {
+    const v = sel.value;
+    custom.value = (v && known.indexOf(v) < 0) ? v : '';
+    ctx.setPending('lora_adapter', v === '' ? null : v);
+  });
+  custom.addEventListener('change', function () {
+    const raw = custom.value.trim();
+    if (!raw) return;
+    if (known.indexOf(raw) < 0 && !sel.querySelector('option[value="' + raw.replace(/"/g, '\\"') + '"]')) {
+      sel.appendChild(h('option', { value: raw,
+        text: t('settings.lora.custom', { value: raw }, 'Custom (raw config): ' + raw) }));
+    }
+    sel.value = raw;
+    ctx.setPending('lora_adapter', raw);
+  });
+  box.appendChild(h('div', { class: 'pair-body' },
+    h('div', { class: 'small-text',
+      text: t('settings.lora.help', null, 'Optionally attach a LoRA adapter to this profile. Only compatible local inference servers receive it; hosted APIs never do. Discovered server adapters and local .gguf files are listed below.') }),
+    h('div', { class: 'form', style: 'margin-top:6px' },
+      h('label', { text: t('settings.lora.label', null, 'Adapter') }), sel,
+      h('label', { text: t('settings.lora.custom_label', null, 'Custom value') }), custom),
+    !rows.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
+      text: t('settings.lora.none_found', null, 'No adapters discovered yet \u2014 the local servers and configured adapter directories expose none (nothing is downloaded or probed beyond the configured endpoints).') }) : null,
+    h('div', { class: 'help', style: 'margin-top:4px',
+      text: t('settings.lora.hint', null, 'Attaching, removing or swapping an adapter invalidates this profile\u2019s calibration (the model-card fingerprint changes) \u2014 recalibrate before trusting card values again.') })));
+  return box;
+}
+
+// Advanced Profiles tab footer: export sanitized Pedacito-format JSONL
+// trajectories through POST /api/trajectories/export. Collapsed by default and
+// fully self-updating (no settings re-render), so a failed export can never
+// break the surrounding editor.
+function trajectoryExportSection(render) {
+  const rerender = typeof render === 'function' ? render : null;
+  const head = h('button', {
+    type: 'button', class: 'pair-head', 'aria-expanded': TRAJ.open ? 'true' : 'false',
+    title: t('settings.trajectory.toggle_title', null, 'Show or hide the trajectory export controls'),
+    onclick: function () { TRAJ.open = !TRAJ.open; if (rerender) rerender(); },
+  },
+    h('span', { class: 'pair-caret', text: TRAJ.open ? '\u25BE' : '\u25B8' }),
+    h('b', { text: t('settings.trajectory.title', null, 'Trajectory Export (training JSONL)') }),
+    h('span', { class: 'grow' }),
+    h('span', { class: 'muted small-text',
+      text: TRAJ.open ? t('settings.trajectory.hide', null, 'Hide') : t('settings.trajectory.configure', null, 'Export') }));
+  const box = h('div', { class: 'note-box pair-box', id: 'trajectoryExportSection' }, head);
+  if (!TRAJ.open) return box;
+  const pathIn = h('input', {
+    type: 'text', id: 'trajectoryExportPath', class: 'grow mono', spellcheck: false, autocomplete: 'off',
+    placeholder: t('settings.trajectory.path_ph', null, 'output path (optional \u2014 default: the session data dir)'),
+  });
+  const out = h('div', { id: 'trajectoryExportResult', class: 'small-text', style: 'margin-top:6px; white-space:pre-wrap' });
+  const runLabel = function () {
+    return TRAJ.busy ? t('settings.trajectory.running', null, 'Exporting\u2026')
+      : t('settings.trajectory.run', null, 'Export JSONL');
+  };
+  const btn = h('button', { id: 'trajectoryExportBtn', class: 'small primary', text: runLabel(), disabled: TRAJ.busy });
+  btn.addEventListener('click', function () {
+    if (TRAJ.busy) return;
+    TRAJ.busy = true;
+    btn.disabled = true; btn.textContent = runLabel();
+    const payload = { format: 'jsonl' };
+    const p = String(pathIn.value || '').trim();
+    if (p) payload.out_path = p;
+    const finish = function () {
+      TRAJ.busy = false;
+      btn.disabled = false; btn.textContent = runLabel();
+    };
+    PDC.api('/api/trajectories/export', payload).then(function (j) {
+      finish();
+      if (!j || j.ok === false) {
+        out.textContent = '\u2717 ' + ((j && (j.detail || j.error))
+          || t('settings.trajectory.failed', null, 'Export failed \u2014 the GUI server did not answer.'));
+        return;
+      }
+      out.textContent = '\u2713 ' + t('settings.trajectory.done',
+        { count: Number(j.count || 0), path: String(j.path || '?'),
+          redacted: Number(j.redacted || 0), skipped: Number(j.skipped || 0) },
+        'Exported ' + Number(j.count || 0) + ' trajectory step(s) to ' + String(j.path || '?')
+        + ' (redacted fields: ' + Number(j.redacted || 0) + ', skipped: ' + Number(j.skipped || 0) + ').');
+    }).catch(function () {
+      finish();
+      out.textContent = '\u2717 ' + t('settings.trajectory.failed', null,
+        'Export failed \u2014 the GUI server did not answer.');
+    });
+  });
+  box.appendChild(h('div', { class: 'pair-body' },
+    h('div', { class: 'small-text',
+      text: t('settings.trajectory.hint', null, 'Writes the current session history as sanitized Pedacito-format JSONL for external training harnesses. Union redaction strips secrets, API keys and private host paths before anything is written; nothing is uploaded.') }),
+    h('div', { class: 'row', style: 'margin-top:8px' }, btn, pathIn),
+    out));
+  return box;
+}
+
 export {
   CLOUD, HC, SCAN,
   currentCalibration, modelError, modelField,
@@ -2722,4 +2901,5 @@ export {
   PRICE_KEYS, ratePillCtx, pricingRatesSection, hostedPriceCell,
   hcImportStamp, hcImportList,
   loadCatalogStatus, catalogAction, catalogSection,
+  loraAdapterSection, loraAdaptersFor, trajectoryExportSection,
 };

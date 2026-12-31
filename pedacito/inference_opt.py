@@ -767,6 +767,7 @@ COMPAT_DIMENSIONS = (
     "reasoning_parser",
     "kv_cache_headroom",
     "context",
+    "lora_adapter",
 )
 
 # The dimensions a capability profile must be able to compare; used by the
@@ -1081,6 +1082,36 @@ def _compat_template(cfg, info: dict) -> dict:
                          "no chat template reported or configured")
 
 
+def _compat_lora_adapter(cfg, info: dict) -> dict:
+    """Optional local LoRA adapter identity. A configured profile adapter
+    (including an explicit empty value = removed) is authoritative; otherwise
+    server metadata may advertise one. An absent adapter is ``unavailable``
+    with an empty value so old cards without this dimension keep the same
+    digest (backward compatibility); attaching, removing or swapping an
+    adapter adds/changes the value and flips the digest."""
+    raw = ""
+    configured = False
+    if cfg is not None:
+        raw = str(getattr(cfg, "lora_adapter", "") or "").strip()
+        configured = True
+    else:
+        raw = str(info.get("lora_adapter") or info.get("lora")
+                  or info.get("adapter") or "").strip()
+    if not raw:
+        return _compat_field("", UNAVAILABLE,
+                             "no LoRA adapter configured or reported")
+    try:
+        from .lora import lora_adapter_fingerprint_value
+        root = getattr(cfg, "_root", None) if cfg is not None else None
+        value = lora_adapter_fingerprint_value(raw, root=root)
+    except Exception:
+        value = f"server:{raw}"
+    return _compat_field(
+        value, ESTIMATED if configured else MEASURED,
+        ("configured lora_adapter profile setting" if configured
+         else "server-reported LoRA adapter"))
+
+
 def _compat_reasoning_parser(cfg, card, thinking) -> dict:
     """The reasoning/thinking parse surface: which wire mechanism carries the
     reasoning and which levels exist. The live ``probe_thinking_control``
@@ -1201,6 +1232,7 @@ def compatibility_fingerprint(cfg, *, info=None, label: str = "",
         "reasoning_parser": _compat_reasoning_parser(cfg, card, thinking),
         "kv_cache_headroom": _compat_kv_headroom(cfg, card),
         "context": _compat_context(cfg, info, card),
+        "lora_adapter": _compat_lora_adapter(cfg, info),
     }
     return {"version": COMPAT_VERSION, "fields": fields,
             "digest": _compat_digest(fields)}

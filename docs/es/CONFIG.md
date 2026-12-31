@@ -771,6 +771,24 @@ Elige un perfil con `default_profile =`, `PEDACITO_PROFILE`, `--profile` o
 `/profile` en `chat` (precedencia creciente). Un perfil puede anular cualquier
 ajuste, no solo el modelo.
 
+Un perfil también puede adjuntar un adaptador LoRA local opcional: la clave
+`lora_adapter` (predeterminado `""`, es decir, ninguno) acepta un id de
+adaptador anunciado por el servidor o un archivo adaptador `.gguf` local. Pedacito
+descubre automáticamente las opciones compatibles en endpoints locales de
+llama.cpp / llama-server, Lemonade y vLLM (sondeos solo GET de los endpoints
+configurados; nunca se descarga nada), además de los archivos `.gguf` locales
+en `lora_adapter_dirs` (una lista TOML, anulable con
+`PEDACITO_LORA_ADAPTER_DIRS`; `~` se expande, los directorios que no existen
+se omiten y el escaneo está acotado). El adaptador se envía solo a endpoints
+locales compatibles — las APIs alojadas y los transportes nativos
+Responses/Anthropic/Gemini nunca lo reciben — y forma parte de la huella
+digital de la tarjeta del modelo, por lo que adjuntar, quitar o cambiar un
+adaptador invalida la calibración de ese perfil hasta que recalibres. El
+editor de perfiles de la GUI (ajustes avanzados), `pdc profile` con
+`--lora-adapter NAME` / `--clear-lora-adapter` y el TUI `/profile
+lora_adapter ...` editan la misma clave, y el valor TOML crudo siempre se
+conserva.
+
 `tier = "tiny" | "small" | "medium" | "large" | "local-moe" | "hosted"` completa todos los presupuestos de tokens
 (`max_tokens_*`, `flat_map_token_budget`, `max_gathered_chars`, ...)
 a partir de un preajuste; `tiny` sirve para modelos de ≤4B con una ventana de ~4k. Cuando no se define, el nivel

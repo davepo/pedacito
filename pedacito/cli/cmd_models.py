@@ -20,6 +20,56 @@ def _cmd_profile(args) -> int:
     from .. import profiler
     if getattr(args, "advise", False):
         return _cmd_profile_advise(args)
+    # `--lora-adapter NAME` / `--clear-lora-adapter`: edit the selected
+    # profile's lora_adapter in the config file, preserving comments/raw TOML.
+    _lora_arg = getattr(args, "lora_adapter", None)
+    _clear_lora = bool(getattr(args, "clear_lora_adapter", False))
+    if _lora_arg is not None or _clear_lora:
+        cfg_for_write = None
+        try:
+            cfg_for_write = _light_config(args)
+        except ConfigError as exc:
+            if not getattr(args, "profile", None):
+                print(f"Config error: {exc}", file=sys.stderr)
+                return 2
+        _target_profile = str(
+            getattr(args, "profile", None)
+            or (getattr(cfg_for_write, "active_profile", "")
+                if cfg_for_write is not None else "") or "").strip()
+        if not _target_profile:
+            print("profile: select a profile with --profile NAME (or set "
+                  "default_profile) before setting lora_adapter",
+                  file=sys.stderr)
+            return 2
+        _path = (Path(args.config) if getattr(args, "config", None)
+                 else USER_CONFIG)
+        _value = str(_lora_arg or "").strip() if _lora_arg is not None else ""
+        _remove = _clear_lora or not _value
+        try:
+            _changed = config_editor.set_profile_key(
+                _path, _target_profile, "lora_adapter",
+                value=_value, remove=_remove)
+        except ConfigError as exc:
+            print(f"Config error: {exc}", file=sys.stderr)
+            return 2
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "ok": True,
+                "profile": _target_profile,
+                "lora_adapter": "" if _remove else _value,
+                "path": _changed or str(_path),
+                "changed": bool(_changed),
+            }, indent=1, ensure_ascii=False))
+        elif _remove:
+            print(f"Cleared lora_adapter for profile '{_target_profile}'"
+                  + (f" ({_changed})" if _changed
+                     else " (nothing to clear)"))
+        else:
+            print(f"Set lora_adapter = {_value!r} for profile "
+                  f"'{_target_profile}'"
+                  + (f" ({_changed})" if _changed
+                     else " (already set)"))
+        return 0
     action = ("run" if getattr(args, "run", False)
               else "reset" if getattr(args, "reset", False) else "show")
     cfg = None
@@ -60,10 +110,42 @@ def _cmd_profile(args) -> int:
                   file=sys.stderr)
             return 1
     report = profiler.build_report(cfg, probe=probe, fetch_metadata=True)
+    # LoRA adapter state + auto-discovered options for the active/profile
+    # (bounded, non-raising; offline file scan + short local GET probes).
+    _profile_name = str(getattr(args, "profile", None)
+                        or getattr(cfg, "active_profile", "") or "")
+    _lora_current = str(getattr(cfg, "lora_adapter", "") or "")
+    _lora_available: list = []
+    try:
+        from .. import discovery as discovery_mod
+        _lora_available = discovery_mod.discover_lora_adapters_for_profile(
+            cfg, _profile_name, root=_root(args), timeout=0.5)
+    except Exception:
+        _lora_available = []
+    report["lora_adapter"] = _lora_current
+    report["lora_adapters"] = _lora_available
     if getattr(args, "json", False):
         print(json.dumps(report, indent=1, default=str))
     else:
         print(profiler.format_profile_report(report))
+        print()
+        print(f"LoRA adapter: {_lora_current or '(none)'}")
+        if _lora_available:
+            print("Discovered LoRA adapters:")
+            for _item in _lora_available:
+                _name = str(_item.get("name") or _item.get("id") or "")
+                _source = str(_item.get("source") or "")
+                _path = str(_item.get("path") or "")
+                _flags = []
+                if _item.get("advertised"):
+                    _flags.append("advertised")
+                if not _item.get("compatible", True):
+                    _flags.append("incompatible")
+                _extra = f" [{', '.join(_flags)}]" if _flags else ""
+                _detail = f" ({_path})" if _path and _path != _name else ""
+                print(f"  - {_name} <{_source}>{_extra}{_detail}")
+        else:
+            print("Discovered LoRA adapters: (none)")
     return 0
 
 

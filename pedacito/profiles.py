@@ -197,6 +197,9 @@ def list_profiles(cfg) -> list[dict]:
             # stamp, so an expired card still reads as stale, not absent.
             "is_hosted": roles.profile_is_hosted(cfg, name),
             "is_image": is_image,
+            "lora_adapter": str(
+                body.get("lora_adapter",
+                         getattr(cfg, "lora_adapter", "") or "") or ""),
         }
         rec["eval"] = (rep.get("summary") or {}).get("pass_rate") \
             if isinstance(rep, dict) else None
@@ -336,6 +339,8 @@ def list_profiles(cfg) -> list[dict]:
                     getattr(cfg, "kv_cache_bytes_per_token", 0) or 0),
                 reserve_tokens=body.get(
                     "reserve_tokens", getattr(cfg, "reserve_tokens", 0) or 0),
+                lora_adapter=body.get(
+                    "lora_adapter", getattr(cfg, "lora_adapter", "") or ""),
             )
             rec["compat"] = inference_opt.compatibility_diagnostics(
                 row_probe,

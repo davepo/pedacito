@@ -2356,3 +2356,49 @@ def _settings_policy_post(q, body):
         if user_rev:
             out["user_revision"] = user_rev
     return 200, {"ok": True, **out}
+
+
+@post("/api/trajectories/export")
+def _trajectories_export(q, body):
+    """Export `.pedacito/trajectories/*.json` as sanitized JSONL.
+
+    Body: `{"format": "jsonl", "out_path"?: "<project-relative path>"}`.
+    Returns `{ok, count, path, redacted, skipped}` (plus format/schema and
+    bounded skipped_files). Always redacted: secrets and private host paths
+    are masked and each line is re-scanned/validated before writing."""
+    from .. import trajectories
+    body = body if isinstance(body, dict) else {}
+    fmt = str(body.get("format") or "jsonl").strip().lower()
+    if fmt not in ("jsonl",):
+        return 400, {"ok": False,
+                     "detail": "format must be 'jsonl'"}
+    with STATE.lock:
+        root = STATE.root
+    if root is None:
+        return 400, {"ok": False,
+                     "detail": "Open a project first to export trajectories."}
+    out_path = body.get("out_path")
+    if out_path is None:
+        out_path = body.get("out")
+    out_path = str(out_path).strip() if out_path is not None else None
+    if out_path == "":
+        out_path = None
+    if out_path == "-":
+        return 400, {"ok": False,
+                     "detail": "out_path must be a project-relative file path"}
+    try:
+        with _isolation.owner_config_change():
+            summary = trajectories.export_jsonl(
+                root, out_path=out_path, fmt=fmt)
+    except Exception as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    return 200, {
+        "ok": True,
+        "count": int(summary.get("count", 0) or 0),
+        "path": str(summary.get("path") or ""),
+        "redacted": int(summary.get("redacted", 0) or 0),
+        "skipped": int(summary.get("skipped", 0) or 0),
+        "format": str(summary.get("format") or "jsonl"),
+        "schema": str(summary.get("schema") or trajectories.EXPORT_SCHEMA),
+        "skipped_files": list(summary.get("skipped_files") or []),
+    }

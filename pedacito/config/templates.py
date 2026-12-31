@@ -424,6 +424,14 @@ thinking_suffix = ""
 # thinking_level = "default"
 # max_thinking_level = "high"
 # allow_orchestrator_thinking_override = true
+# Optional local LoRA adapter for compatible local servers (llama.cpp /
+# llama-server, Lemonade, vLLM, or a generic local loopback/LAN server): a
+# server-advertised adapter id or a local .gguf adapter file. Empty = none;
+# never sent to hosted APIs or native Responses/Anthropic/Gemini transports.
+# lora_adapter = ""
+# Local directories scanned for .gguf LoRA adapter files (missing dirs are
+# skipped; PEDACITO_LORA_ADAPTER_DIRS overrides this list).
+# lora_adapter_dirs = []
 # Local inference acceleration (self-hosted endpoints only; hosted servers
 # never see these keys). cache_prompt keeps the KV prefix of the replayed
 # gather context warm between steps; the lookup pair switches on n-gram
@@ -752,6 +760,8 @@ max_tokens_build = 8000
 base_url = "http://localhost:1234/v1"
 model    = "REPLACE_WITH_MODEL_ID"
 # modality = ""                 # text | image | audio | embedding (auto = "")
+# lora_adapter = ""             # server-advertised id or local .gguf adapter file
+# lora_adapter_dirs = []        # local directories scanned for .gguf adapters
 '''
 
 

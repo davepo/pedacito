@@ -240,6 +240,7 @@ _ROUTE_ORDER = {
         '/api/campaign/gate',
         '/api/campaign/restore',
         '/api/campaign/takeover',
+        '/api/trajectories/export',
     ),
 }
 

@@ -353,6 +353,8 @@ def calibration_report(cfg=None, *, rows=None, cards=None, now=None,
                          if isinstance(row.get("fallback"), dict) else {}),
             "manual_overrides": list(row.get("manual_overrides") or ()),
         }
+        if row.get("lora_adapter"):
+            entries["lora_adapter"] = str(row.get("lora_adapter") or "")
         if stale_reason:
             entries["stale_reason"] = stale_reason
         profile_entries.append(entries)

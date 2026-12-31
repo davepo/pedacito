@@ -97,6 +97,17 @@ class Config:
     # Servers are probed with a 1.5 s timeout; no other server is touched.
     auto_evict_servers: bool = True
     model: str = "google/gemma-3-27b"
+    # Optional local LoRA adapter for compatible local servers (llama.cpp /
+    # llama-server, Lemonade, vLLM, or a generic local loopback/LAN server):
+    # a server-advertised adapter id or a local .gguf adapter file. Empty =
+    # no adapter. Passed only to compatible local endpoints; hosted APIs and
+    # native Responses/Anthropic/Gemini transports never receive it.
+    lora_adapter: str = ""
+    # Local directories scanned for .gguf LoRA adapter files (a TOML list;
+    # PEDACITO_LORA_ADAPTER_DIRS overrides). "~" is expanded, missing
+    # directories are skipped, and only local files are inspected (no
+    # downloads). Used by auto-discovery in the GUI/TUI and `pdc profile`.
+    lora_adapter_dirs: tuple[str, ...] = ()
     # Discovery modality of this model/server: "" (auto-detect from the model
     # id and server metadata), "text", "image", "audio" or "embedding". Only
     # "image" opens the local image-generation path; a profile marked "image"
@@ -1959,7 +1970,8 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "allowed_read_roots", "allowed_write_roots",
                  "hybrid_rescue_allowed_providers",
                  "hybrid_rescue_allowed_categories",
-                 "hybrid_rescue_allowed_endpoints")
+                 "hybrid_rescue_allowed_endpoints",
+                 "lora_adapter_dirs")
 
 
 # Settings that are a bool or a number, or None when the model card (or the

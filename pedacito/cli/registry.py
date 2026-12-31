@@ -52,6 +52,7 @@ COMMAND_HANDLERS = {
     "security": ("cmd_ops", "_cmd_security"),
     "init": ("cmd_tools", "_cmd_init"),
     "profile": ("cmd_models", "_cmd_profile"),
+    "trajectories": ("cmd_state", "_cmd_trajectories"),
     # early, but a ConfigError must surface as exit 2 (R2-05)
     "workflow": ("cmd_ops", "_cmd_workflow"),
     "workspace": ("cmd_ops", "_cmd_workspace"),
@@ -149,7 +150,7 @@ COMMAND_HANDLERS = {
 EARLY_COMMANDS = (
     "recover", "import", "daemon", "instance", "sessions", "agents", "worktree",
     "update", "deps", "dataset", "train", "distill", "bundle", "setup",
-    "project", "security", "init", "profile",
+    "project", "security", "init", "profile", "trajectories",
 )
 
 # Early dispatch wrapped in ConfigError -> exit 2.

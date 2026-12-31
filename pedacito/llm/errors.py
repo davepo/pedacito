@@ -86,6 +86,8 @@ class SecretConfirmationRequired(LLMError):
 
     def __init__(self, findings, provider: str = ""):
         self.findings = list(findings or ())
+        self.host = str(provider or "")
+        self.provider = self.host
         lines = [security_mod.format_finding(f) for f in self.findings[:8]]
         where = f" to {provider}" if provider else " to an external provider"
         super().__init__(

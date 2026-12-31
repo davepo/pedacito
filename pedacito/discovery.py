@@ -1092,3 +1092,543 @@ def too_big_for_vram(size_bytes: int, vram_gb: int) -> bool:
     if not size_bytes or not vram_gb:
         return False
     return int(size_bytes) > int(vram_gb) * _GIB
+
+
+# ---------------------------------------------------------------------------
+# Local LoRA adapter discovery (WP-91002B)
+# ---------------------------------------------------------------------------
+
+_LORA_ADAPTER_DIRS_ENV = "PEDACITO_LORA_ADAPTER_DIRS"
+_LORA_MAX_FILES = 200
+
+
+def _lora_cfg_value(cfg, key, default=None):
+    if cfg is None:
+        return default
+    if isinstance(cfg, dict):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
+def lora_target_context(cfg=None, *, profile=None, root=None, base_url=None,
+                        provider=None, server_kind=None, model=None) -> dict:
+    """Resolve the adapter-discovery context for a cfg/profile/url.
+
+    `cfg` may be a Config, a profile body mapping, or None. Explicit keyword
+    overrides win; otherwise a named profile body is layered over `cfg`.
+    Pure data: no network or filesystem access.
+    """
+    body: dict = {}
+    if cfg is not None and profile:
+        profiles = _lora_cfg_value(cfg, "profiles", {}) or {}
+        if isinstance(profiles, dict):
+            candidate = profiles.get(profile)
+            if isinstance(candidate, dict):
+                body = candidate
+
+    def pick(key, override):
+        if override is not None:
+            return override
+        if key in body and body.get(key) not in (None, ""):
+            return body.get(key)
+        return _lora_cfg_value(cfg, key, "")
+
+    base = str(pick("base_url", base_url) or "").strip()
+    prov = str(pick("provider", provider) or "").strip()
+    kind = str(pick("server_kind", server_kind) or "").strip()
+    mid = str(pick("model", model) or "").strip()
+    raw_dirs = []
+    if profile and isinstance(body, dict):
+        body_dirs = body.get("lora_adapter_dirs")
+        if isinstance(body_dirs, (list, tuple)):
+            raw_dirs.extend(body_dirs)
+        elif isinstance(body_dirs, str) and body_dirs.strip():
+            raw_dirs.append(body_dirs)
+    if not raw_dirs and cfg is not None:
+        cfg_dirs = _lora_cfg_value(cfg, "lora_adapter_dirs", ()) or ()
+        if isinstance(cfg_dirs, str):
+            cfg_dirs = (cfg_dirs,)
+        if isinstance(cfg_dirs, (list, tuple)):
+            raw_dirs.extend(cfg_dirs)
+    env_dirs = os.environ.get(_LORA_ADAPTER_DIRS_ENV, "")
+    if env_dirs:
+        for chunk in env_dirs.split(","):
+            for item in chunk.split(os.pathsep):
+                if item.strip():
+                    raw_dirs.append(item.strip())
+    dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    for raw in raw_dirs:
+        text = str(raw or "").strip()
+        if text and text not in seen_dirs:
+            seen_dirs.add(text)
+            dirs.append(text)
+
+    # Resolve the effective root for relative adapter directories.
+    eff_root = root
+    if eff_root is None and cfg is not None:
+        eff_root = _lora_cfg_value(cfg, "_root", None)
+    hosted = bool(_lora_cfg_value(cfg, "_hosted_server", False))
+    tier = str(_lora_cfg_value(cfg, "active_tier", "")
+               or _lora_cfg_value(cfg, "tier", "") or "").strip().lower()
+    if tier == "hosted":
+        hosted = True
+    is_local = False
+    if base:
+        scope = url_scope(base)
+        is_local = (scope in ("loopback", "lan")) and not hosted
+    compatible = False
+    if is_local:
+        try:
+            from .lora import lora_passthrough_supported
+            if cfg is not None:
+                compatible = bool(lora_passthrough_supported(cfg))
+            else:
+                from types import SimpleNamespace
+                compatible = bool(lora_passthrough_supported(SimpleNamespace(
+                    base_url=base, provider=prov, server_kind=kind,
+                    _hosted_server=hosted, active_tier=tier)))
+        except Exception:
+            compatible = True
+    elif not base and not hosted:
+        # No endpoint supplied: configured local files are still usable.
+        compatible = True
+    return {
+        "base_url": base,
+        "provider": prov,
+        "server_kind": kind,
+        "model": mid,
+        "dirs": dirs,
+        "root": eff_root,
+        "is_local": is_local,
+        "compatible": compatible,
+        "hosted": hosted,
+    }
+
+
+def _expand_adapter_dirs(raw_dirs, root=None) -> list:
+    from pathlib import Path
+    out = []
+    seen: set[str] = set()
+    for raw in raw_dirs or ():
+        try:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            p = Path(text).expanduser()
+            if not p.is_absolute() and root:
+                p = Path(str(root)).expanduser() / p
+            p = p.resolve(strict=False)
+            if not p.is_dir():
+                continue
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return out
+
+
+def _scan_lora_adapter_files(dirs, *, max_files: int = _LORA_MAX_FILES,
+                             deadline=None) -> list[dict]:
+    """Bounded, non-raising scan of local `.gguf` adapter files."""
+    from pathlib import Path
+    found: list[dict] = []
+    seen_paths: set[str] = set()
+    max_files = max(1, int(max_files or _LORA_MAX_FILES))
+    for base in dirs:
+        if len(found) >= max_files:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        visited_dirs = 0
+        try:
+            walker = os.walk(str(base), followlinks=False)
+            for current, dirnames, filenames in walker:
+                visited_dirs += 1
+                if len(found) >= max_files or visited_dirs > 2000:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                try:
+                    depth = len(Path(current).relative_to(base).parts)
+                except ValueError:
+                    depth = 0
+                sort_dirs = []
+                if depth < 4:
+                    for d in sorted(dirnames):
+                        if d.startswith(".") or d in ("__pycache__",
+                                                       "node_modules"):
+                            continue
+                        sort_dirs.append(d)
+                dirnames[:] = sort_dirs
+                for filename in sorted(filenames):
+                    if len(found) >= max_files:
+                        break
+                    if deadline is not None \
+                            and time.monotonic() >= deadline:
+                        break
+                    if not filename.lower().endswith(".gguf"):
+                        continue
+                    p = Path(current) / filename
+                    try:
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        key = str(p.resolve(strict=False))
+                        if key in seen_paths:
+                            continue
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    seen_paths.add(key)
+                    found.append({
+                        "id": key,
+                        "name": p.stem or p.name,
+                        "source": "file",
+                        "path": key,
+                        "advertised": False,
+                        "compatible": True,
+                        "mtime_ns": int(st.st_mtime_ns),
+                        "size_bytes": int(st.st_size),
+                    })
+        except (OSError, ValueError):
+            continue
+    found.sort(key=lambda item: str(item.get("path") or "").casefold())
+    return found
+
+
+def _adapter_from_server_item(item, *, base_url: str = "") -> dict | None:
+    """Normalise one server-advertised adapter value into the public record."""
+    path = ""
+    raw_id = ""
+    name = ""
+    extra: dict = {}
+    if isinstance(item, str):
+        raw_id = item.strip()
+        if not raw_id:
+            return None
+        looks_path = (raw_id.lower().endswith(".gguf")
+                      or os.path.isabs(raw_id)
+                      or "/" in raw_id or "\\" in raw_id)
+        if looks_path:
+            path = raw_id
+            name = raw_id.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            if name.lower().endswith(".gguf"):
+                name = name[:-5]
+        else:
+            name = raw_id
+    elif isinstance(item, dict):
+        path = str(item.get("path") or item.get("file")
+                   or item.get("adapter_path") or item.get("source_path")
+                   or "").strip()
+        raw_id = str(item.get("id") or item.get("name")
+                     or item.get("model") or item.get("adapter")
+                     or item.get("alias") or path or "").strip()
+        if not raw_id:
+            return None
+        if not path and (raw_id.lower().endswith(".gguf")
+                         or os.path.isabs(raw_id)):
+            path = raw_id
+        name = str(item.get("name") or item.get("alias") or "").strip()
+        if not name:
+            if path:
+                base = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                name = base[:-5] if base.lower().endswith(".gguf") else base
+            else:
+                name = raw_id
+        # llama.cpp /lora-adapters reports numeric ids plus a path; the path is
+        # the useful stable identifier for that server.
+        if raw_id.isdigit() and path:
+            raw_id = path
+        for key in ("mtime_ns", "size_bytes"):
+            try:
+                if item.get(key) is not None:
+                    extra[key] = int(item[key])
+            except (TypeError, ValueError):
+                pass
+    else:
+        return None
+    if not raw_id:
+        return None
+    rec = {
+        "id": raw_id,
+        "name": name or raw_id,
+        "source": "server",
+        "path": path,
+        "advertised": True,
+        "compatible": True,
+    }
+    rec.update(extra)
+    return rec
+
+
+def _collect_adapter_items(value, *, base_url: str = "") -> list[dict]:
+    out: list[dict] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            rec = _adapter_from_server_item(item, base_url=base_url)
+            if rec is not None:
+                out.append(rec)
+    elif isinstance(value, dict):
+        # A single adapter object, or a name->adapter table.
+        if any(k in value for k in ("id", "name", "path", "adapter", "model",
+                                    "alias", "file")):
+            rec = _adapter_from_server_item(value, base_url=base_url)
+            if rec is not None:
+                out.append(rec)
+        else:
+            for key in sorted(value, key=lambda x: str(x)):
+                val = value[key]
+                if isinstance(val, str) and val.strip():
+                    rec = _adapter_from_server_item(
+                        {"id": str(key), "path": val}, base_url=base_url)
+                elif isinstance(val, dict):
+                    merged = dict(val)
+                    merged.setdefault("id", str(key))
+                    rec = _adapter_from_server_item(merged, base_url=base_url)
+                else:
+                    rec = None
+                if rec is not None:
+                    out.append(rec)
+    elif isinstance(value, str) and value.strip():
+        rec = _adapter_from_server_item(value, base_url=base_url)
+        if rec is not None:
+            out.append(rec)
+    return out
+
+
+_LORA_META_KEYS = ("lora_adapters", "loaded_lora_adapters", "adapters",
+                   "lora", "adapter")
+
+
+def _collect_nested_metadata_adapters(value, *, base_url: str = "",
+                                      depth: int = 2) -> list[dict]:
+    """Find advertised adapters under known metadata keys, a few levels deep."""
+    out: list[dict] = []
+    if depth < 0:
+        return out
+    if isinstance(value, dict):
+        for key, val in value.items():
+            k = str(key or "").strip().lower()
+            if k in _LORA_META_KEYS:
+                out.extend(_collect_adapter_items(val, base_url=base_url))
+            elif isinstance(val, (dict, list, tuple)) and depth > 0:
+                out.extend(_collect_nested_metadata_adapters(
+                    val, base_url=base_url, depth=depth - 1))
+    elif isinstance(value, (list, tuple)) and depth > 0:
+        for item in value:
+            if isinstance(item, (dict, list, tuple)):
+                out.extend(_collect_nested_metadata_adapters(
+                    item, base_url=base_url, depth=depth - 1))
+    return out
+
+
+def _probe_server_lora_adapters(base_url: str, timeout: float, headers=None,
+                                deadline=None) -> list[dict]:
+    """GET-only probe of local server-advertised LoRA adapters.
+
+    Supports llama.cpp `GET /lora-adapters` + `/props`, vLLM adapter entries in
+    `/v1/models` (entries carrying `parent`/`root`), and Lemonade/other local
+    servers that advertise adapters in model metadata. Never POSTs and never
+    triggers a load or download; every failure is swallowed.
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        return []
+    root = _root(raw)
+    timeout = max(0.05, min(float(timeout or 1.0), 2.0))
+    found: list[dict] = []
+
+    def add(records):
+        for rec in records:
+            if rec:
+                rec["compatible"] = True
+                found.append(rec)
+
+    def get_json(path: str):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        resp = _get(root + path, timeout, headers, deadline)
+        return _data(resp) if resp is not None else None
+
+    try:
+        # llama.cpp server: list of loaded adapters.
+        data = get_json("/lora-adapters")
+        add(_collect_adapter_items(data, base_url=raw))
+        add(_collect_nested_metadata_adapters(data, base_url=raw, depth=1))
+    except Exception:
+        pass
+    try:
+        props = get_json("/props")
+        if props is not None:
+            add(_collect_nested_metadata_adapters(props, base_url=raw,
+                                                  depth=2))
+    except Exception:
+        pass
+    for adapter_path in ("/adapters", "/api/v1/adapters"):
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            data = get_json(adapter_path)
+            add(_collect_adapter_items(data, base_url=raw))
+            add(_collect_nested_metadata_adapters(data, base_url=raw, depth=1))
+        except Exception:
+            pass
+    for path in ("/v1/models", "/api/v1/models"):
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            data = get_json(path)
+            entries = _entries_from(data) or []
+            if isinstance(data, dict):
+                add(_collect_nested_metadata_adapters(data, base_url=raw,
+                                                      depth=1))
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                add(_collect_nested_metadata_adapters(entry, base_url=raw,
+                                                      depth=1))
+                mid = _model_id(entry) or ""
+                parent = (entry.get("parent") or entry.get("root")
+                          or entry.get("base_model") or "")
+                if mid and parent and str(parent) != mid:
+                    # vLLM lists loaded LoRA adapters as model entries whose
+                    # parent/root names the base model.
+                    rec = _adapter_from_server_item(
+                        {"id": mid, "name": mid, "model": mid,
+                         "parent": str(parent)}, base_url=raw)
+                    if rec is not None:
+                        found.append(rec)
+                elif mid and (entry.get("is_lora")
+                              or entry.get("lora_adapter") is True):
+                    rec = _adapter_from_server_item(
+                        {"id": mid, "name": mid}, base_url=raw)
+                    if rec is not None:
+                        found.append(rec)
+        except Exception:
+            continue
+    return found
+
+
+def discover_lora_adapters(cfg=None, *, root=None, profile=None,
+                           base_url=None, provider=None, server_kind=None,
+                           model=None, dirs=None, headers=None,
+                           timeout: float = 1.0, deadline=None,
+                           include_server: bool = True,
+                           include_files: bool = True,
+                           max_files: int = _LORA_MAX_FILES) -> list[dict]:
+    """Discover local LoRA adapters from a local server and/or local files.
+
+    Returns a deterministic list of dicts::
+
+        {"id": str, "name": str, "source": "server"|"file",
+         "path": str, "advertised": bool, "compatible": bool,
+         optional "mtime_ns": int, "size_bytes": int}
+
+    Server discovery is GET-only, probes only a loopback/LAN endpoint (never a
+    hosted/external API), uses short timeouts, and never triggers downloads or
+    raises when a server is unreachable or advertises nothing. File discovery
+    scans the configured `lora_adapter_dirs` / `PEDACITO_LORA_ADAPTER_DIRS`
+    (bounded, `~` expanded, missing directories skipped) for `*.gguf` files.
+    """
+    out: list[dict] = []
+    try:
+        if dirs is None and base_url is None and isinstance(cfg, (str, bytes)):
+            dirs = [str(cfg)]
+            cfg = None
+        elif dirs is None and base_url is None and isinstance(cfg, (list, tuple)):
+            dirs = list(cfg)
+            cfg = None
+        elif dirs is None and base_url is None and hasattr(cfg, "__fspath__"):
+            dirs = [str(cfg)]
+            cfg = None
+        ctx = lora_target_context(
+            cfg, profile=profile, root=root, base_url=base_url,
+            provider=provider, server_kind=server_kind, model=model)
+        if deadline is None:
+            # A small overall cap so a GUI settings payload never stalls on a
+            # slow local/LAN host.
+            try:
+                deadline = time.monotonic() + min(
+                    2.0, max(0.2, float(timeout) * 4.0))
+            except (TypeError, ValueError):
+                deadline = time.monotonic() + 2.0
+        raw_dirs = list(dirs) if dirs is not None else ctx.get("dirs", [])
+        if dirs is not None and ctx.get("dirs"):
+            # Explicit caller directories replace configured ones.
+            raw_dirs = list(dirs)
+        try:
+            max_files_i = max(1, int(max_files or _LORA_MAX_FILES))
+        except (TypeError, ValueError):
+            max_files_i = _LORA_MAX_FILES
+
+        def add(records):
+            seen = {str(r.get("id") or "").casefold() for r in out}
+            for rec in records or ():
+                if not isinstance(rec, dict):
+                    continue
+                rid = str(rec.get("id") or "").strip()
+                if not rid or rid.casefold() in seen:
+                    continue
+                seen.add(rid.casefold())
+                out.append(rec)
+
+        if include_server and ctx.get("is_local") and ctx.get("base_url"):
+            try:
+                server_records = _probe_server_lora_adapters(
+                    ctx["base_url"], timeout, headers=headers,
+                    deadline=deadline)
+                compat = bool(ctx.get("compatible", True))
+                for rec in server_records:
+                    rec["compatible"] = bool(rec.get("compatible", True)
+                                             and compat)
+                add(server_records)
+            except Exception:
+                pass
+        if include_files:
+            try:
+                dirs_expanded = _expand_adapter_dirs(
+                    raw_dirs, root=ctx.get("root"))
+                file_records = _scan_lora_adapter_files(
+                    dirs_expanded, max_files=max_files_i, deadline=deadline)
+                if ctx.get("base_url"):
+                    file_compat = bool(ctx.get("is_local")
+                                       and ctx.get("compatible"))
+                else:
+                    file_compat = True
+                for rec in file_records:
+                    rec["compatible"] = file_compat
+                add(file_records)
+            except Exception:
+                pass
+        return out
+    except Exception:
+        return out
+
+
+def discover_lora_adapters_for_profile(cfg, profile_name: str = "", *,
+                                       root=None, **kwargs) -> list[dict]:
+    """`discover_lora_adapters` for one profile of `cfg` (or the active one)."""
+    try:
+        name = str(profile_name or getattr(cfg, "active_profile", "") or "")
+        if not name and isinstance(cfg, dict):
+            name = str(cfg.get("active_profile") or "")
+        return discover_lora_adapters(
+            cfg, profile=name or None, root=root, **kwargs)
+    except Exception:
+        return []
+
+
+def discover_lora_adapters_for_url(base_url: str, *, provider: str = "",
+                                   server_kind: str = "", dirs=(),
+                                   headers=None, timeout: float = 1.0,
+                                   deadline=None, include_server: bool = True,
+                                   include_files: bool = True,
+                                   max_files: int = _LORA_MAX_FILES) -> list[dict]:
+    """`discover_lora_adapters` for an explicit local base URL."""
+    return discover_lora_adapters(
+        None, base_url=base_url, provider=provider, server_kind=server_kind,
+        dirs=list(dirs or ()), headers=headers, timeout=timeout,
+        deadline=deadline, include_server=include_server,
+        include_files=include_files, max_files=max_files)

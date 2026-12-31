@@ -3575,8 +3575,12 @@ class RenderMixin:
             if self._closed:
                 return
             body = _untrusted_text(text)
-            if len(body) > 12000:
-                body = body[:12000] + "\n[truncated in the transcript view]"
+            # WP-91002B: the /help block grew past the old 12000-char view
+            # cap (the new /profile lora_adapter and /trajectories entries),
+            # which clipped whole sections mid-line. 16000 keeps the bounded
+            # transcript view while leaving the help's command list intact.
+            if len(body) > 16000:
+                body = body[:16000] + "\n[truncated in the transcript view]"
             # TUI-06: keep a multi-line message as ONE entry so `_wrap_...`
             # puts the role marker (◆ / ») only on the first line and keeps a
             # ```diff fence spanning the whole block.

@@ -527,6 +527,30 @@ def card_fingerprint(info: dict | None = None, cfg=None) -> dict:
         ).strip()
     if server_build:
         fp["server_build"] = server_build
+    # Optional LoRA adapter identity: attaching, removing or swapping an
+    # adapter invalidates calibration. The configured value wins when cfg is
+    # present (including an explicit empty value = adapter removed); otherwise
+    # fall back to live server metadata. A local file contributes its mtime,
+    # size and content digest, while a server-advertised id is kept verbatim.
+    lora_raw = None
+    if cfg is not None:
+        lora_raw = getattr(cfg, "lora_adapter", "")
+    else:
+        lora_raw = (info.get("lora_adapter") or info.get("lora")
+                    or info.get("adapter") or "")
+    if isinstance(lora_raw, dict):
+        lora_raw = (lora_raw.get("id") or lora_raw.get("name")
+                    or lora_raw.get("path") or "")
+    lora_raw = str(lora_raw or "").strip()
+    if lora_raw:
+        try:
+            from .lora import lora_adapter_fingerprint_value
+            root = getattr(cfg, "_root", None) if cfg is not None else None
+            lora_id = lora_adapter_fingerprint_value(lora_raw, root=root)
+        except Exception:
+            lora_id = lora_raw
+        if lora_id:
+            fp["lora_adapter"] = lora_id
     return fp
 
 
@@ -546,6 +570,8 @@ def _legacy_card_fingerprint(card) -> dict:
         "template": measured.get("template") or card.get("template"),
         "resolved_model": card.get("resolved_model"),
         "server_build": measured.get("server_build") or card.get("server_build"),
+        "lora_adapter": (measured.get("lora_adapter")
+                         or card.get("lora_adapter")),
     }
     return card_fingerprint(pseudo_info, None)
 
@@ -560,6 +586,7 @@ _FINGERPRINT_FIELDS = (
     "template",
     "resolved_model",
     "server_build",
+    "lora_adapter",
 )
 
 
@@ -581,6 +608,16 @@ def fingerprint_drift(card, info: dict | None = None, cfg=None) -> list[str]:
         key for key in _FINGERPRINT_FIELDS
         if fp.get(key) and now.get(key) and str(fp[key]).lower() != str(now[key]).lower()
     ]
+    # LoRA adapter identity is special: attaching OR removing an adapter must
+    # drift, not only swapping one. An old card with no lora_adapter field and
+    # a cfg with no adapter both normalise to "" and stay valid (backward
+    # compatibility); a card that saved an adapter against a cfg that now has
+    # none drifts, and vice versa.
+    if "lora_adapter" not in drift:
+        stored_lora = str(fp.get("lora_adapter") or "").strip().lower()
+        now_lora = str(now.get("lora_adapter") or "").strip().lower()
+        if stored_lora != now_lora:
+            drift.append("lora_adapter")
     card_url = str(card.get("url") or "").strip()
     cfg_url = str(getattr(cfg, "base_url", "") or "").strip() if cfg is not None else ""
     if card_url and cfg_url:
@@ -751,6 +788,9 @@ def compat_invalidation(card, cfg=None, *, info=None) -> dict:
             current_info.pop("resolved_model", None)
             current_info.pop("canonical_model", None)
             current_info.pop("model", None)
+        # The profile's configured adapter (including empty = removed) wins
+        # over any old value copied from the saved card fingerprint.
+        current_info.pop("lora_adapter", None)
     try:
         current = inference_opt.compatibility_diagnostics(
             cfg, info=current_info, card=card, thinking=card)
@@ -873,10 +913,31 @@ def calibration_map(cfg) -> dict:
         stamp = (st.st_mtime_ns, st.st_size)
     except OSError:
         stamp = (0, 0)
+    # LoRA adapter changes (configured value, per-profile override, or a local
+    # adapter file's stat/content) must invalidate the cached badge map even
+    # when the card file itself did not change.
+    lora_sig: tuple = ()
+    try:
+        from .lora import lora_adapter_fingerprint_value
+        _root = getattr(cfg, "_root", None)
+        _profiles_sig = []
+        _cfg_lora = getattr(cfg, "lora_adapter", "") or ""
+        for _pname, _pbody in sorted(
+                (getattr(cfg, "profiles", None) or {}).items()):
+            _pbody = _pbody if isinstance(_pbody, dict) else {}
+            _val = (_pbody.get("lora_adapter")
+                    if "lora_adapter" in _pbody and _pbody.get("lora_adapter")
+                    is not None else _cfg_lora)
+            _profiles_sig.append(
+                (str(_pname), lora_adapter_fingerprint_value(_val, root=_root)))
+        lora_sig = (lora_adapter_fingerprint_value(_cfg_lora, root=_root),
+                    tuple(_profiles_sig))
+    except Exception:
+        lora_sig = ()
     # `Config` is an unhashable dataclass, so key by its identity; the config
     # object is held in the cache value so its id cannot be reused while the
     # entry lives.
-    key = (stamp, id(cfg))
+    key = (stamp, id(cfg), lora_sig)
     with _calibration_map_lock:
         hit = _calibration_map_cache.get(key)
     if hit is not None:
@@ -926,6 +987,7 @@ def calibration_map(cfg) -> dict:
                     tokenizer=_body_field("tokenizer", ""),
                     chat_template=_body_field("chat_template", ""),
                     template=_body_field("template", ""),
+                    lora_adapter=_body_field("lora_adapter", ""),
                 )
                 drift = fingerprint_drift(card, cfg=probe)
                 if drift:

@@ -169,7 +169,7 @@ COMMAND_GROUPS = (
     ("Sessions & Checkpoints", (
         "sessions", "agents", "checkpoints", "tree", "checkout", "recover",
         "undo", "restore", "history", "context", "worktree", "reset", "prune",
-        "export", "new", "inbox")),
+        "export", "trajectories", "new", "inbox")),
     ("Models & Config", (
         "models", "config", "profile", "profiles", "calibrate", "mcp",
         "memory", "trust", "connect", "serve", "remote", "daemon", "instance",
@@ -1747,6 +1747,13 @@ COMMAND_SPECS = [
                      "(-ngl, -fa, KV quant, MoE) for the active "
                      "model; offline, no model call"),
         ),
+        arg(("--lora-adapter",), dest="lora_adapter", metavar="NAME",
+            default=None,
+            help="set lora_adapter on the selected/active profile "
+                 "(server-advertised id or local .gguf adapter path)"),
+        arg(("--clear-lora-adapter",), dest="clear_lora_adapter",
+            action="store_true",
+            help="remove lora_adapter from the selected/active profile"),
         arg(("--json",), action="store_true",
             help="print structured JSON (show/run/advise)"),
         arg(("--config",), metavar="FILE"),
@@ -3262,5 +3269,34 @@ COMMAND_SPECS = [
              ]},
         ], dest="visual_action", required=True,
             metavar="{capture,replay}"),
+    ]},
+    {"name": "trajectories",
+     "help": "export recorded .pedacito/trajectories/*.json captures as "
+             "sanitized Pedacito-format JSONL (zero training dependencies)",
+     "description": "Export recorded trajectories under "
+                    ".pedacito/trajectories/ as deterministic one-record-per-"
+                    "line JSONL with schema pedacito.trajectory/1, ready for "
+                    "external training harness adapters. Every record runs "
+                    "union redaction (secrets + private host paths) and is "
+                    "validated as JSON; malformed captures are skipped safely.",
+     "args": [
+        sub([
+            {"name": "export",
+             "help": "write redacted Pedacito-format JSONL trajectories",
+             "args": [
+                 arg(("--format",), choices=("jsonl",), default="jsonl",
+                     help="export format (jsonl)"),
+                 arg(("--out",), metavar="FILE", default=None,
+                     help="output file (default "
+                          ".pedacito/trajectories_export.jsonl; '-' = stdout)"),
+                 arg(("--root",), default=None, metavar="PATH",
+                     help="project root (default: current directory)"),
+                 arg(("--json",), action="store_true",
+                     help="print the export summary as JSON"),
+                 arg(("--lang",), choices=LANGS, default=SUPPRESS,
+                     help=t_("cli.opt.lang")),
+             ]},
+        ], dest="trajectories_action", required=True,
+            metavar="{export}"),
     ]},
 ]  # COMMAND_SPECS_END

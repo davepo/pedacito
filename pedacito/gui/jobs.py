@@ -37,7 +37,8 @@ from .. import session_ctx
 from .. import update as update_mod
 from ..agent import Agent
 from ..config import ConfigError
-from ..llm import BudgetExceeded, CancelledError, LLMClient, LLMError
+from ..llm import (BudgetExceeded, CancelledError, LLMClient, LLMError,
+                   SecretConfirmationRequired)
 from ..llm.errors import RateLimitPausedError
 from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
                    args_for, remember_recent, saved_thread_profile,
@@ -1776,7 +1777,17 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 if job.control.paused:
                     job.control.worker_boundary(job.cancel_event, finishing=True)
                     job.control.begin_atomic()
-                fn(job)
+                try:
+                    fn(job)
+                except SecretConfirmationRequired as _sec_exc:
+                    _sec_sess = session_ctx.current_session()
+                    _sec_cfg = (
+                        getattr(_sec_sess, "cfg", None)
+                        or getattr(getattr(job, "client", None), "cfg", None)
+                        or run_cfg)
+                    handle_job_secret_confirmation(
+                        job, _sec_cfg, _sec_exc, root=root)
+                    fn(job)
                 job.control.worker_boundary(job.cancel_event, finishing=True)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
@@ -5692,6 +5703,42 @@ def _apply_security_choices(cfg, opts: dict) -> None:
     _apply_run_capability_opts(cfg, opts)
 
 
+def handle_job_secret_confirmation(job, cfg, exc, *, root=None) -> str:
+    """Resolve a caught outbound ``SecretConfirmationRequired`` for a GUI job.
+
+    Routes through the interactive broker / session auto-redact policy and
+    applies the safe action to this run's cloned config.  Returns the
+    canonical action (``redact``, ``acknowledge``, ``auto_redact`` or
+    ``cancel``); cancel raises ``CancelledError`` so nothing is sent and the
+    job stops honestly.  Exposed for tests and reused by run_task/run_auto.
+    """
+    findings = getattr(exc, "findings", ()) or ()
+    host = str(getattr(exc, "host", "") or getattr(exc, "provider", "") or "")
+    action = security_mod.resolve_outbound_secret_confirmation(
+        findings, host, cfg, root=root)
+    if action == security_mod.SECRET_DECISION_CANCEL:
+        raise CancelledError(
+            "Cancelled: outbound secrets were not approved for sending.")
+    try:
+        msg = {
+            "redact": "Outbound secrets redacted before sending.",
+            "acknowledge": "Outbound secrets acknowledged for this request.",
+            "auto_redact": "Auto-redacting outbound secrets for this run.",
+        }.get(action, "Outbound secret confirmation handled.")
+        STATE.bus.publish("security", message=msg)
+    except Exception:
+        pass
+    try:
+        if job is not None:
+            job.stop_reason = str(getattr(job, "stop_reason", "") or "")
+    except Exception:
+        pass
+    return action
+
+
+_handle_secret_confirmation = handle_job_secret_confirmation
+
+
 def _apply_run_capability_opts(cfg, opts: dict) -> None:
     """Apply explicit run-only capability toggles (e.g. allow_subagents).
 
@@ -6100,9 +6147,18 @@ def run_task(job: Job, opts: dict) -> None:
                     plan=True, stats=_usage_stats(client),
                     **_job_inline_meta(job), **_route_fields(opts))
                 return
-            tr = loop.run_task(root, cfg, client, p.agent, idx, task,
-                               apply=apply, review=reviewing,
-                               images=images or None)
+            tr = None
+            for _sec_try in range(2):
+                try:
+                    tr = loop.run_task(root, cfg, client, p.agent, idx, task,
+                                       apply=apply, review=reviewing,
+                                       images=images or None)
+                    break
+                except SecretConfirmationRequired as _sec_exc:
+                    _sec_action = handle_job_secret_confirmation(
+                        job, cfg, _sec_exc, root=root)
+                    if _sec_try:
+                        raise
             job.checkpoint_id = str(getattr(tr, "checkpoint_id", "") or "")
             if (getattr(tr, "ok", None) is False
                     and not job.cancelled and not job.terminal_status):
@@ -7201,7 +7257,16 @@ def run_auto(job: Job, opts: dict) -> None:
             client = p.client      # per-job client installed by session()
             if not _budget_active(cfg):
                 client.warmup()
-            code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
+            code = None
+            for _sec_try in range(2):
+                try:
+                    code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
+                    break
+                except SecretConfirmationRequired as _sec_exc:
+                    handle_job_secret_confirmation(
+                        job, cfg, _sec_exc, root=root)
+                    if _sec_try:
+                        raise
             detail = budget.check_refusal()
             if detail:
                 stop = _budget_abort_stop_reason(

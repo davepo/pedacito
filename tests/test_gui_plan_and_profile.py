@@ -123,8 +123,10 @@ def test_new_goal_archives_completed_plan_and_generates_immediately(
     cfg = config_mod.Config()
     cfg.auto_plan_file = "PLAN.md"
     emitted = []
+    # `generate_tasks` grew the keyword-only `auto_delegation` flag (Plan 08
+    # Auto delegation; `cmd_run` passes it), so the stub must accept it too.
     monkeypatch.setattr(loop, "generate_tasks",
-                        lambda spec, client, cfg, root=None:
+                        lambda spec, client, cfg, root=None, **kw:
                         ["Restyle the bio page", "Polish the link badges"])
     monkeypatch.setattr(cli.roles_mod, "client_for",
                         lambda cfg, role, client: client)
