@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 from .. import (browser, env_resolve, proc, safety, sandbox, security,
                 vision)
@@ -477,6 +478,14 @@ def _approve_command(cfg, command, root, *, install_refusal="",
                            root=root)
     if policy_err:
         return [], policy_err
+    if bool(getattr(cfg, "_subagent_inherited_workspace_shell", False)):
+        if not security.sandbox_workspace_shell_allowed(
+                effective_cmd, root=root):
+            return [], (
+                "ERROR: denied by policy (subagent:inherited_workspace_shell): "
+                "command is outside the inherited sandboxed workspace-shell "
+                "grant (denylist, out-of-tree paths and protected config "
+                "stay blocked).")
     denied = _allowlist_error(cfg, argv)
     proj_ok = security.matches_shell_allowlist(
         argv, _project_shell_patterns(cfg, root))
@@ -2840,6 +2849,7 @@ def _build_child_cfg(
     root: Path | None,
     parent_cfg,
     inherited_workspace_write: bool = False,
+    inherited_workspace_shell: bool = False,
 ):
     from .. import session_ctx
     from ..loop.types import detach_task_context
@@ -2910,6 +2920,7 @@ def _build_child_cfg(
         child._subagent_readonly = True
         try:
             child._subagent_inherited_workspace_write = False
+            child._subagent_inherited_workspace_shell = False
         except Exception:
             pass
     else:
@@ -2930,13 +2941,27 @@ def _build_child_cfg(
         if inherited_workspace_write:
             parent_write = True
         parent_shell = bool(getattr(parent_cfg, "allow_shell", False))
+        if not parent_shell:
+            try:
+                from .. import security as _security
+                parent_shell = bool(_security.has_workspace_shell_grant(
+                    parent_cfg, root=root,
+                    session=session_ctx.current_session(),
+                ))
+            except Exception:
+                parent_shell = False
+        if inherited_workspace_shell:
+            parent_shell = True
         pol_mode = str(getattr(narrowed_policy, "mode", "") or "").lower()
         pol_sandbox = str(getattr(narrowed_policy, "sandbox_mode", "") or "").lower()
-        if (pol_mode in ("plan", "read_only", "readonly")
-                or pol_sandbox == "read-only"
-                or bool(getattr(parent_cfg, "safe_mode", False))
-                or bool(getattr(child, "safe_mode", False))):
+        readonly_posture = (
+            pol_mode in ("plan", "read_only", "readonly")
+            or pol_sandbox == "read-only"
+            or bool(getattr(parent_cfg, "safe_mode", False))
+            or bool(getattr(child, "safe_mode", False)))
+        if readonly_posture:
             parent_write = False
+            parent_shell = False
         try:
             from ..config.schema import capability_explicitly_disabled
             if capability_explicitly_disabled(parent_cfg, "allow_write") \
@@ -2947,11 +2972,15 @@ def _build_child_cfg(
         child.allow_write = parent_write
         try:
             child._subagent_inherited_workspace_write = bool(parent_write)
+            child._subagent_inherited_workspace_shell = bool(parent_shell)
             for engine in (narrowed_policy,
                            getattr(narrowed_policy, "_base", narrowed_policy)):
                 try:
+                    setattr(engine, "_subagent_child_cfg", child)
                     setattr(engine, "_subagent_inherited_workspace_write",
                             bool(parent_write))
+                    setattr(engine, "_subagent_inherited_workspace_shell",
+                            bool(parent_shell))
                 except Exception:
                     pass
         except Exception:
@@ -2998,11 +3027,29 @@ def _prepare_child_plan_item(
     scope = tuple(item.get("evidence_scope") or ())
     req_profile = str(item.get("profile") or "").strip()
     session_id = str(item.get("session_id") or "").strip()
+    scope_inferred = False
+    if scope and role == "general":
+        # Auto-mode delegation plans infer scopes from file names mentioned in
+        # the goal; those are advisory partitions for display/telemetry, not an
+        # explicit caller-declared disjoint scope. Explicit parallel scopes
+        # remain strictly enforced.
+        plan = getattr(cfg, "_delegation_plan", None)
+        if getattr(plan, "_evidence_scope_inferred", False):
+            for worker in list(getattr(plan, "workers", ()) or ()):
+                try:
+                    w_role = str(getattr(worker, "role", "") or "").lower()
+                    w_scope = tuple(getattr(worker, "evidence_scope", ()) or ())
+                except Exception:
+                    continue
+                if w_role == "general" and w_scope == scope:
+                    scope_inferred = True
+                    break
 
     # 1. Authority validation via delegation_plan.derive_child_policy()
     try:
         narrowed_policy = delegation_plan.derive_child_policy(
-            parent_policy, cfg, role, evidence_scope=scope,
+            parent_policy, cfg, role,
+            evidence_scope=() if scope_inferred else scope,
         )
     except (PermissionError, ValueError) as exc:
         return None, f"ERROR: {exc}"
@@ -3278,6 +3325,7 @@ def _prepare_child_plan_item(
         "role": role,
         "brief": brief,
         "evidence_scope": scope,
+        "evidence_scope_inferred": bool(scope_inferred),
         "profile_ref": req_profile,
         "effective_profile": eff_profile,
         "profile": prof_res,
@@ -3362,6 +3410,8 @@ def _run_prepared_child(
     emit_lifecycle: bool = True,
     child_event_id: str = "",
     inherited_workspace_write: bool = False,
+    inherited_workspace_shell: bool = False,
+    timeout_source_cfg: Any = None,
 ) -> dict:
     """Execute one pre-validated child item using interleaved or two_phase."""
     import uuid as _uuid
@@ -3465,7 +3515,13 @@ def _run_prepared_child(
         root=child_root,
         parent_cfg=parent_cfg,
         inherited_workspace_write=inherited_workspace_write,
+        inherited_workspace_shell=inherited_workspace_shell,
     )
+    if timeout_source_cfg is not None:
+        try:
+            child_cfg._subagent_timeout_source = timeout_source_cfg
+        except Exception:
+            pass
     try:
         child_cfg._action_role = str(role or "subagent")
         child_cfg._action_child_id = str(event_cid)
@@ -3604,7 +3660,17 @@ def _run_prepared_child(
             tr_ok = getattr(tr, "ok", True)
             ok = (tr_ok is not False) and not digest.startswith("ERROR")
             if not ok:
-                error = digest if digest.startswith("ERROR") else "general subagent failed"
+                term_err = str(getattr(tr, "terminal_error", "") or "").strip()
+                bud_reason = str(getattr(tr, "budget_reason", "") or "").strip()
+                if digest.startswith("ERROR"):
+                    error = digest
+                elif term_err:
+                    error = term_err
+                elif str(getattr(tr, "stop_reason", "") or "") in (
+                        "max_task_seconds", "progress_timeout"):
+                    error = bud_reason or str(getattr(tr, "stop_reason", ""))
+                else:
+                    error = "general subagent failed"
             return
 
         # two_phase explore / verifier
@@ -3998,6 +4064,10 @@ def make_subagent_runner(
                 inherited_workspace_write=bool(
                     getattr(getattr(child_ctx, "cfg", None),
                             "_subagent_inherited_workspace_write", False)),
+                inherited_workspace_shell=bool(
+                    getattr(getattr(child_ctx, "cfg", None),
+                            "_subagent_inherited_workspace_shell", False)),
+                timeout_source_cfg=getattr(child_ctx, "cfg", None),
             )
             if outcomes_meta is not None:
                 with queue_lock:
@@ -4197,6 +4267,8 @@ def tool_task_dispatch(
                 brief=p["brief"],
                 evidence_scope=p["evidence_scope"],
                 profile=p.get("effective_profile") or p["profile_ref"],
+                evidence_scope_inferred=bool(
+                    p.get("evidence_scope_inferred", False)),
             )
             for p in prepared_list
         ]
@@ -4290,6 +4362,8 @@ def tool_task_dispatch(
             brief=prep["brief"],
             evidence_scope=prep["evidence_scope"],
             profile=prep.get("effective_profile") or prep["profile_ref"],
+            evidence_scope_inferred=bool(
+                prep.get("evidence_scope_inferred", False)),
         )
         parent_ctx, wrapped_sess = _build_parent_ctx()
         outcomes_meta = {}
@@ -4365,6 +4439,11 @@ def tool_task_dispatch(
                 getattr(cfg, "_subagent_inherited_workspace_write", False)
                 or getattr(cfg, "allow_write", False)
                 or security.has_workspace_write_grant(
+                    cfg, root=root_path, session=cur_sess)),
+            inherited_workspace_shell=bool(
+                getattr(cfg, "_subagent_inherited_workspace_shell", False)
+                or getattr(cfg, "allow_shell", False)
+                or security.has_workspace_shell_grant(
                     cfg, root=root_path, session=cur_sess)),
         )
     finally:

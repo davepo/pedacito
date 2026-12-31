@@ -860,6 +860,42 @@ def _security_hosted_review(q, body):
     return 200, result
 
 
+@get("/api/integrations")
+def _integrations_get(q, body=None):
+    """Read-only auto-detection of supported editors, local MCP servers and
+    optional Node/TypeScript runtimes. No downloads, installs or network."""
+    from .. import ide_detect
+    try:
+        cfg = _how_config()
+    except Exception:
+        cfg = None
+    return 200, ide_detect.detect_integrations(cfg=cfg)
+
+
+@post("/api/integrations/enable")
+def _integrations_enable(q, body):
+    """Sticky one-click opt-in for one editor, existing MCP server or
+    optional runtime. Never downloads/installs anything and never broadens
+    permissions; unknown/unsafe input is refused."""
+    from .. import ide_detect
+    body = body if isinstance(body, dict) else {}
+    kind = str(body.get("kind") or "").strip().lower()
+    ident = str(body.get("id") or body.get("name") or "").strip()
+    try:
+        cfg = _how_config()
+    except Exception:
+        cfg = None
+    result = ide_detect.enable_integration(kind, ident, cfg=cfg)
+    if not result.get("ok"):
+        status = 403 if result.get("refused") else 400
+        return status, result
+    try:
+        result = {**result, "detection": ide_detect.detect_integrations(cfg=cfg)}
+    except Exception:
+        pass
+    return 200, result
+
+
 @get("/api/mcp/tools")
 def _mcp_tools(q, body=None):
     """The named-MCP-server tool inventory for the GUI: every listed tool

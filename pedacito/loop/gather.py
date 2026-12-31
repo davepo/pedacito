@@ -2996,6 +2996,8 @@ def run_gather(agent, task: str, verbose: bool = True,
         except CancelledError:
             raise
         except LLMError as e:
+            from .types import note_timeout_from_error
+            note_timeout_from_error(agent.cfg, e)
             # A step that cannot produce JSON ends gather, not the run:
             # the answer phase works from whatever was gathered. Re-ask
             # a couple of times first so earlier lookups are not wasted.

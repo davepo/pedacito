@@ -14,7 +14,9 @@
   "activationEvents": [
     "onStartupFinished",
     "onCommand:pedacito.tree",
-    "onCommand:pedacito.prompt"
+    "onCommand:pedacito.prompt",
+    "onCommand:pedacito.cancel",
+    "onCommand:pedacito.connect"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -26,6 +28,14 @@
       {
         "command": "pedacito.prompt",
         "title": "Pedacito: Send Prompt"
+      },
+      {
+        "command": "pedacito.cancel",
+        "title": "Pedacito: Cancel Task"
+      },
+      {
+        "command": "pedacito.connect",
+        "title": "Pedacito: Reconnect"
       }
     ],
     "configuration": {

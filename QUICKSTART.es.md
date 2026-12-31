@@ -1441,6 +1441,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Tareas disparadas por archivos con antirrebote: ejecuta la tarea cuando cambia un archivo vigilado (omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y symlinks) |
 | `pedacito mcp list` | Muestra las herramientas de los servidores MCP con nombre y sus indicadores de confianza |
 | `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Agrega una plantilla MCP curada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`); `remove`/`test`/`probe NAME` eliminan o sondean un servidor con nombre |
+| `pedacito ide [status\|list\|json]` / `pedacito ide enable editor\|mcp\|runtime ID` | Autodetecta VS Code/Zed, servidores MCP locales y el estado del runtime opcional Node/TypeScript (presente/ausente/incompatible) con guía en EN/ES; activación explícita de un clic en Ajustes → Integraciones/MCP y en la TUI `/integrations`; nunca descarga, amplía permisos ni afecta al núcleo offline de Python |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero (o `--spec FILE`); `--no-complex` (alias `--single`) desactiva la escalada automática a Complex |
 | `pedacito auto PROJ -t "..."` | Planifica una meta y luego la implementa tarea por tarea |
 | `pedacito goal [PROJ] -c "..."` | Bucle continuo `/goal`: itera hasta que se cumpla la condición, acotado por iteraciones/costo/minutos |

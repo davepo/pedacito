@@ -67,6 +67,8 @@ from ..types import (
     resume_task_lineage,
     safe_text,
     task_context,
+    timeout_stop_info,
+    timeout_stop_message,
     LoopServices,
 )
 from ..verify import (
@@ -841,7 +843,7 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
         spent_calls = int(tr_stats.get("calls", 0) or 0)
         exhausted = ""
         if _orig_sec > 0 and (_orig_sec - spent_sec) <= 0:
-            exhausted = f"{spent_sec:.0f}s wall clock >= max_task_seconds={_orig_sec:.0f}"
+            exhausted = timeout_stop_message("max_task_seconds", _orig_sec)
         elif _orig_tok > 0 and (_orig_tok - spent_tok) <= 0:
             exhausted = (f"{spent_tok:,} output tokens >= "
                          f"max_task_completion_tokens={_orig_tok:,}")
@@ -1078,6 +1080,30 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
             cfg.max_total_model_calls = saved_calls
             if isinstance(sources, dict):
                 sources["max_total_model_calls"] = source
+    # Honest timeout attribution: interleaved reports max_task_seconds as its
+    # stop reason, and a progress_timeout surface error arrives as an LLMError.
+    # A worker bound that set the child cancel_event may surface as generic
+    # "cancelled"; the scheduler marks cfg._subagent_timeout_reason so that
+    # timeout is distinguishable from a real user Stop.
+    _res_stop = str(getattr(res, "stop_reason", "") or "")
+    _res_err = str(getattr(res, "error", "") or "")
+    _timeout_src = getattr(cfg, "_subagent_timeout_source", None)
+    _preferred_timeout = str(
+        getattr(cfg, "_subagent_timeout_reason", "") or ""
+        or getattr(_timeout_src, "_subagent_timeout_reason", "") or ""
+        or getattr(cfg, "_last_timeout_message", "") or "")
+    _t_reason, _t_msg = timeout_stop_info(
+        _res_stop, _res_err, cfg=cfg,
+        preferred=_preferred_timeout,
+        extra=str(getattr(res, "reply", "") or ""))
+    if _t_reason:
+        try:
+            res.stop_reason = _t_reason
+            res.error = _t_msg
+        except Exception:
+            pass
+        _res_stop = _t_reason
+        _res_err = _t_msg
     if capture is not None:
         # _ClientProxy intercepts chat/chat_stream, not chat_tools: record the
         # whole conversation as one trajectory entry instead.
@@ -1194,15 +1220,18 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     no_change_needed = bool(
         res_ok and not settled
         and not getattr(res, "changed_files", None))
+    _final_stop = str(getattr(res, "stop_reason", "") or "")
     tr = TaskResult(results, reply, applied, changed, idx, session,
                     steps_log, backup_dir=backup_dir,
                     live_ok=bool(live_kinds) if live_kinds else None,
                     live_kinds=tuple(live_kinds) if live_kinds else None,
                     stats=stats, tests_ok=res.tests_green,
-                    budget_hit=bool(getattr(res, "stop_reason", "") in (
-                        "max_task_seconds", "max_task_completion_tokens",
+                    budget_hit=bool(_final_stop in (
+                        "max_task_seconds", "progress_timeout",
+                        "max_task_completion_tokens",
                         "max_total_model_calls")),
-                    budget_reason=str(getattr(res, "stop_reason", "") or ""),
+                    budget_reason=_final_stop,
+                    stop_reason=_final_stop,
                     schema_rejections=list(
                         getattr(agent, "schema_rejections", None) or []),
                     ok=res_ok, settled=settled,
@@ -1219,6 +1248,11 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     if not res_ok and str(getattr(res, "error", "") or "").strip():
         try:
             setattr(tr, "terminal_error", str(res.error).strip())
+        except Exception:
+            pass
+    if _t_reason:
+        try:
+            tr.terminal_error = _t_msg
         except Exception:
             pass
     return _attach_result_telemetry(
@@ -1695,6 +1729,11 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     ``tr.critic_result`` and flags gaps without starting a retry loop.
     """
     tr = None
+    try:
+        cfg._last_timeout_reason = ""
+        cfg._last_timeout_message = ""
+    except Exception:
+        pass
     for _secret_try in range(2):
         try:
             tr = _run_task_impl(
@@ -1837,7 +1876,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         if _orig_sec > 0:
             rem_sec = _orig_sec - spent_sec
             if rem_sec <= 0:
-                return f"{spent_sec:.0f}s wall clock >= max_task_seconds={_orig_sec:.0f}"
+                return timeout_stop_message("max_task_seconds", _orig_sec)
             cfg.max_task_seconds = max(0.001, round(rem_sec, 3))
         if _orig_tok > 0:
             rem_tok = _orig_tok - _cum_tok
@@ -3618,6 +3657,11 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
                     budget_reason=str(getattr(agent, "_task_budget_hit", "")
                                       or ""),
+                    stop_reason=(
+                        "max_task_seconds"
+                        if "max_task_seconds" in str(
+                            getattr(agent, "_task_budget_hit", "") or "")
+                        else ""),
                     clauses=clauses, clause_texts=clause_texts,
                     unaccepted=unaccepted, ok=task_ok,
                     settled=settled, no_change_needed=no_change_needed,
@@ -3635,6 +3679,25 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             ("external_effect_receipts", external_receipts)):
         try:
             setattr(tr, attr, value)
+        except Exception:
+            pass
+    _tp_timeout_msg = str(
+        getattr(cfg, "_last_timeout_message", "") or "").strip()
+    _bud_txt = str(getattr(tr, "budget_reason", "") or "").strip()
+    if not _tp_timeout_msg and _bud_txt.startswith("Timed out:"):
+        _tp_timeout_msg = _bud_txt
+    if _tp_timeout_msg:
+        try:
+            tr.stop_reason = str(
+                getattr(cfg, "_last_timeout_reason", "") or tr.stop_reason
+                or ("max_task_seconds" if "max_task_seconds" in _tp_timeout_msg
+                    else "progress_timeout"))
+            tr.budget_hit = True
+            if not str(getattr(tr, "budget_reason", "") or "").startswith(
+                    "Timed out:"):
+                tr.budget_reason = tr.stop_reason or tr.budget_reason
+            if not getattr(tr, "terminal_error", ""):
+                tr.terminal_error = _tp_timeout_msg
         except Exception:
             pass
     return tr

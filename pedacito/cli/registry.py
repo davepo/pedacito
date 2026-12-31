@@ -107,6 +107,7 @@ COMMAND_HANDLERS = {
     "connect": ("cmd_ops", "_cmd_connect"),
     "remote": ("cmd_ops", "_cmd_remote"),
     "mcp": ("cmd_tools", "_cmd_mcp"),
+    "ide": ("cmd_tools", "_cmd_ide"),
     "image": ("cmd_models", "_cmd_image"),
     "commit": ("cmd_ops", "_cmd_commit"),
     "schedule": ("cmd_ops", "_cmd_schedule"),
@@ -166,7 +167,7 @@ LIGHT_COMMANDS = frozenset({
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",
     "remote",
-    "mcp", "image", "commit", "schedule", "watch", "pr", "issue", "review",
+    "mcp", "ide", "image", "commit", "schedule", "watch", "pr", "issue", "review",
     "fix-ci", "tune", "scorecard", "audit", "campaign", "evolve",
     "inbox", "supervision", "compare", "attempt-compare",
 })

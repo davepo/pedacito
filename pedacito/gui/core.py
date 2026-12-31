@@ -4832,6 +4832,18 @@ class State:
                 return True
         return False
 
+    def has_sandbox_workspace_shell_grant(self, root=None) -> bool:
+        """True when this session holds a sandboxed workspace-shell grant."""
+        del root
+        with self.lock:
+            grants = list(self.run_allow) + list(self.session_allow)
+        sentinel = security.SANDBOX_WORKSPACE_SHELL_SENTINEL
+        for cat, key in grants:
+            if cat in (security.CAT_SHELL, security.CAT_TEST_EXECUTION) \
+                    and str(key) == sentinel:
+                return True
+        return False
+
     def _grant_live_allow_write(self) -> None:
         """Set allow_write=True on live/current-session config in memory only."""
         with self.lock:
@@ -7334,6 +7346,8 @@ _gui_permission_hook.revalidate_policy_grants = (
 )
 _gui_permission_hook.has_workspace_write_grant = (
     lambda root=None: STATE.has_workspace_write_grant(root=root))
+_gui_permission_hook.has_sandbox_workspace_shell_grant = (
+    lambda root=None: STATE.has_sandbox_workspace_shell_grant(root=root))
 
 
 def install_permission_broker() -> None:

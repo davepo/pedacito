@@ -134,6 +134,7 @@ __all__ = [
     "permission_denial_for",
     "permission_handler",
     "has_workspace_write_grant",
+    "has_workspace_shell_grant",
     "post_origin_allowed",
     "record_permission_denial",
     "protected_host_target",
@@ -1530,6 +1531,24 @@ class SessionPermissionBroker:
         except Exception:
             pass
 
+    def has_sandbox_workspace_shell_grant(self, root: Any = None) -> bool:
+        """True when this session holds a sandboxed workspace-shell grant.
+
+        This is the shell counterpart of the workspace-write sentinel: a human
+        explicitly approved ``allow_sandbox_shell`` for this session, so a
+        ``general`` subagent may inherit the same narrow workspace-only shell
+        boundary (still enforced per command by
+        :func:`sandbox_workspace_shell_allowed`).
+        """
+        del root
+        with self._lock:
+            grants = list(self._run_grants) + list(self._session_grants)
+        sentinel = SANDBOX_WORKSPACE_SHELL_SENTINEL
+        for cat, key in grants:
+            if cat in (CAT_SHELL, CAT_TEST_EXECUTION) and key == sentinel:
+                return True
+        return False
+
     def _apply_grant_for_decision(self, req: PermissionRequest,
                                   decision: str) -> None:
         """Record the standing authorization an explicit decision carries.
@@ -2784,6 +2803,94 @@ def has_workspace_write_grant(cfg=None, *, root=None, session=None) -> bool:
                         if text.startswith("mode_escalation:allow_write"):
                             return True
                         if text in ("allow_write", "workspace_write:*"):
+                            return True
+                except Exception:
+                    pass
+    return False
+
+
+def has_workspace_shell_grant(cfg=None, *, root=None, session=None) -> bool:
+    """True when the parent session already carries a safe workspace shell grant.
+
+    Mirrors :func:`has_workspace_write_grant` for ``run``: a parent with
+    ``allow_shell = true`` or an explicit ``allow_sandbox_shell`` broker grant
+    may hand that same narrow, workspace-scoped shell permission to a
+    write-capable ``general`` subagent inside its isolated worktree. Callers
+    still intersect with the child role/policy and every command is re-checked
+    by :func:`sandbox_workspace_shell_allowed` (denylist, out-of-tree paths and
+    protected-config blocks stay enforced).
+    """
+    if cfg is not None:
+        if bool(getattr(cfg, "safe_mode", False)):
+            return False
+        if bool(getattr(cfg, "allow_shell", False)):
+            return True
+    sess = session or session_ctx.current_session()
+    candidates: list[Any] = []
+    if sess is not None:
+        broker = getattr(sess, "permission_broker", None)
+        if broker is not None:
+            candidates.append(broker)
+    hook = permission_handler()
+    if hook is not None and hook not in candidates:
+        candidates.append(hook)
+    sentinel = SANDBOX_WORKSPACE_SHELL_SENTINEL
+    for broker in candidates:
+        fn = getattr(broker, "has_sandbox_workspace_shell_grant", None)
+        if callable(fn):
+            try:
+                if fn(root=root):
+                    return True
+            except TypeError:
+                try:
+                    if fn():
+                        return True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        fn2 = getattr(broker, "has_workspace_shell_grant", None)
+        if callable(fn2) and fn2 is not fn:
+            try:
+                if fn2(root=root):
+                    return True
+            except TypeError:
+                try:
+                    if fn2():
+                        return True
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        owners = [broker]
+        owner = getattr(broker, "__self__", None)
+        if owner is not None and owner is not broker:
+            owners.append(owner)
+        for obj in owners:
+            for attr in ("_run_grants", "_session_grants",
+                         "run_allow", "session_allow"):
+                try:
+                    grants = getattr(obj, attr, None)
+                    if not grants:
+                        continue
+                    for item in grants:
+                        try:
+                            cat, key = item
+                        except (TypeError, ValueError):
+                            continue
+                        if cat in (CAT_SHELL, CAT_TEST_EXECUTION) \
+                                and str(key) == sentinel:
+                            return True
+                except Exception:
+                    pass
+            for attr in ("_run_allows", "_session_allows"):
+                try:
+                    grants = getattr(obj, attr, None)
+                    if not grants:
+                        continue
+                    for item in grants:
+                        text = str(item or "").strip().lower()
+                        if text.startswith("sandbox_workspace_shell"):
                             return True
                 except Exception:
                     pass

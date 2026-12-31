@@ -322,7 +322,8 @@ class Agent:
         secs, toks = self._task_budget_spent()
         why = ""
         if cap_t > 0 and secs >= cap_t:
-            why = f"{secs:.0f}s wall clock >= max_task_seconds={cap_t:.0f}"
+            from .types import timeout_stop_message
+            why = timeout_stop_message("max_task_seconds", cap_t)
         elif cap_k > 0 and toks >= cap_k:
             why = (f"{toks:,} output tokens >= "
                    f"max_task_completion_tokens={cap_k:,}")

@@ -5209,6 +5209,66 @@
     ]
   },
   {
+    "name": "ide",
+    "usage": "pedacito ide [status|list|json] | pedacito ide enable <editor|mcp|runtime> <id> [--json]",
+    "summary": "Read-only auto-detection of installed VS Code/Zed editors, local MCP servers and optional Node/TypeScript runtime status (present/missing/incompatible) with plain-language EN/ES on-demand guidance; explicit sticky one-click opt-in (pedacito ide enable ...) records only opt-in state (0o600) and never downloads, installs, broadens permissions or affects the offline Python core.",
+    "keywords": [
+      "ide",
+      "vscode",
+      "vs code",
+      "zed",
+      "editor",
+      "editor integration",
+      "node",
+      "typescript",
+      "runtime",
+      "integrations",
+      "detect editors",
+      "opt-in"
+    ],
+    "examples": [
+      "pedacito ide",
+      "pedacito ide status --json",
+      "pedacito ide enable editor vscode",
+      "pedacito ide enable mcp docs",
+      "pedacito ide enable runtime node"
+    ],
+    "flags": [
+      {
+        "flag": "status|list|json|enable",
+        "help": "read-only detection (status/list/json) or explicit opt-in (enable)"
+      },
+      {
+        "flag": "kind",
+        "help": "with enable: editor, mcp or runtime (shorthand vscode/zed/node/typescript accepted)"
+      },
+      {
+        "flag": "id",
+        "help": "with enable: editor id, configured MCP server name or runtime id"
+      },
+      {
+        "flag": "--json",
+        "help": "print machine-readable JSON"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root"
+      },
+      {
+        "flag": "--config FILE",
+        "help": "use this config file"
+      },
+      {
+        "flag": "--profile NAME",
+        "help": "apply a profile block"
+      },
+      {
+        "flag": "--lang LANG",
+        "help": "language for human guidance (en/es; 7 UI languages accepted)"
+      }
+    ]
+  },
+  {
     "name": "memory",
     "usage": "pedacito memory PROJECT [--add TEXT | --forget TEXT | --consolidate]",
     "summary": "List, add or forget the facts Pedacito remembers about a project, or consolidate the recent session history into a handoff checkpoint.",

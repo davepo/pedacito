@@ -452,6 +452,11 @@ class SubagentSpec:
     max_tokens: int = 0
     max_seconds: float = 0.0
     timeout_s: float = 0.0
+    # True when evidence_scope was auto-inferred from the goal text (not an
+    # explicit disjoint parallel partition); general worktree workers then
+    # keep the scope for reporting but do not hard-block other in-workspace
+    # repo files.
+    evidence_scope_inferred: bool = False
 
 
 @dataclass(frozen=True)
@@ -696,16 +701,20 @@ class _ScopedPolicyEngine:
     attribute/call forwards to the base, and only ``evaluate`` first denies a
     scoped file-access capability whose target path falls outside the scope."""
 
-    def __init__(self, base: Any, scope: tuple[str, ...]):
+    def __init__(self, base: Any, scope: tuple[str, ...],
+                 root: Any = None):
         self._base = base
         self._scope = tuple(scope or ())
+        self._root = root if root is not None else (
+            getattr(base, "root", None)
+            or getattr(getattr(base, "cfg", None), "_root", None))
 
     def _scope_denial(self, req: Any) -> Any:
         capability = str(getattr(req, "capability", "") or "")
         if capability not in _SCOPED_CAPABILITIES:
             return None
         target = str(getattr(req, "target", "") or "")
-        if target and not _in_scope(target, self._scope):
+        if target and not _in_scope(target, self._scope, root=self._root):
             from . import policy as policy_mod
             return policy_mod.PolicyDecision(
                 "deny", "evidence_scope",
@@ -888,8 +897,11 @@ def _child_context(
     # ARCH-18: enforce `evidence_scope` inside the child's PolicyEngine (not
     # only by post-hoc span filtering), and attach it to the cloned cfg so
     # `policy.enforce` picks the narrowed engine up during gather/answer.
-    if spec.evidence_scope:
-        narrowed = _ScopedPolicyEngine(narrowed, spec.evidence_scope)
+    # An auto-inferred scope on a general worktree worker is advisory only.
+    enforced_scope = _effective_evidence_scope(spec, cfg)
+    if enforced_scope:
+        narrowed = _ScopedPolicyEngine(narrowed, enforced_scope,
+                                       root=getattr(parent_ctx, "root", None))
     child.policy = narrowed
     try:
         cfg.policy = narrowed
@@ -905,15 +917,19 @@ def _child_context(
                 setattr(cfg, flag, False)
             except Exception:
                 pass
-        try:
-            cfg._subagent_inherited_workspace_write = False
-        except Exception:
-            pass
+        for attr in ("_subagent_inherited_workspace_write",
+                     "_subagent_inherited_workspace_shell"):
+            try:
+                setattr(cfg, attr, False)
+            except Exception:
+                pass
     else:
         # A write-capable `general` worker inherits ONLY the parent's safe
-        # in-workspace write grant (never out-of-worktree/protected/destructive
-        # capabilities), intersected with the narrowed policy.
+        # in-workspace write and sandboxed workspace-shell grants (never
+        # out-of-worktree/protected/destructive capabilities), intersected
+        # with the narrowed policy.
         inherited_write = False
+        inherited_shell = False
         try:
             from . import security as _security
             granted = _security.has_workspace_write_grant(
@@ -921,23 +937,40 @@ def _child_context(
                 root=getattr(parent_ctx, "root", None),
                 session=parent_ctx,
             )
+            shell_granted = _security.has_workspace_shell_grant(
+                parent_cfg_for_actions,
+                root=getattr(parent_ctx, "root", None),
+                session=parent_ctx,
+            )
             pol_mode = str(getattr(narrowed, "mode", "") or "").lower()
             pol_sandbox = str(getattr(narrowed, "sandbox_mode", "") or "").lower()
+            safe = bool(getattr(cfg, "safe_mode", False))
             if (granted
                     and pol_mode not in ("plan", "read_only", "readonly")
                     and pol_sandbox != "read-only"
-                    and not bool(getattr(cfg, "safe_mode", False))):
+                    and not safe):
                 inherited_write = True
+            if (shell_granted
+                    and pol_mode not in ("plan", "read_only", "readonly")
+                    and pol_sandbox != "read-only"
+                    and not safe):
+                inherited_shell = True
         except Exception:
             inherited_write = False
+            inherited_shell = False
         try:
             cfg.allow_write = bool(inherited_write)
+            cfg.allow_shell = bool(inherited_shell)
             cfg._subagent_inherited_workspace_write = bool(inherited_write)
+            cfg._subagent_inherited_workspace_shell = bool(inherited_shell)
             base_policy = getattr(narrowed, "_base", narrowed)
             for engine in (narrowed, base_policy):
                 try:
+                    setattr(engine, "_subagent_child_cfg", cfg)
                     setattr(engine, "_subagent_inherited_workspace_write",
                             bool(inherited_write))
+                    setattr(engine, "_subagent_inherited_workspace_shell",
+                            bool(inherited_shell))
                 except Exception:
                     pass
         except Exception:
@@ -945,21 +978,83 @@ def _child_context(
     return child
 
 
-def _in_scope(path: str, scope: tuple[str, ...]) -> bool:
+def _scope_rel_path(path: Any, root: Any = None) -> str:
+    """Normalize a path to a root-relative POSIX path (or '' when outside)."""
+    raw = str(path or "").strip().strip("`\"'").replace("\\", "/")
+    if not raw:
+        return ""
+    try:
+        from . import policy as policy_mod
+        norm = policy_mod._norm_path(raw, root)
+        if norm is not None:
+            return norm
+        if root is not None:
+            return ""          # absolute/escape outside this workspace root
+    except Exception:
+        pass
+    while raw.startswith("./"):
+        raw = raw[2:]
+    return raw.lstrip("/")
+
+
+def _in_scope(path: str, scope: tuple[str, ...], root: Any = None) -> bool:
     if not scope:
         return True
-    rel = str(path or "").replace("\\", "/").lstrip("./")
+    raw = str(path or "").strip().replace("\\", "/")
+    rel = _scope_rel_path(raw, root=root)
+    if not rel:
+        return False
+    if rel == ".":
+        rel = ""
     for entry in scope:
         pattern = _norm_scope_entry(entry).rstrip("/")
         if not pattern:
             return True
+        # Scope entries may also be written as absolute worktree paths.
+        if root is not None:
+            norm_entry = _scope_rel_path(pattern, root=root)
+            if norm_entry:
+                pattern = norm_entry.rstrip("/")
         if fnmatch.fnmatch(rel, pattern) or rel == pattern:
             return True
         if rel.startswith(pattern + "/"):
             return True
+        if pattern.startswith("**/") and (
+                fnmatch.fnmatch(rel, pattern[3:])
+                or rel == pattern[3:]):
+            return True
         if pattern.endswith("/**") and rel.startswith(pattern[:-3] + "/"):
             return True
     return False
+
+
+def _effective_evidence_scope(spec: SubagentSpec, cfg: Any = None
+                              ) -> tuple[str, ...]:
+    """The scope actually enforced for `spec`.
+
+    A general worker's auto-inferred scope is advisory (reported for context,
+    never a hard edit/read denial); explicitly declared disjoint scopes stay
+    strictly enforced. Omitted scopes are empty and therefore unrestricted.
+    """
+    scope = tuple(getattr(spec, "evidence_scope", ()) or ())
+    if not scope:
+        return ()
+    if str(getattr(spec, "role", "") or "").lower() != "general":
+        return scope
+    if bool(getattr(spec, "evidence_scope_inferred", False)):
+        return ()
+    if cfg is not None:
+        plan = getattr(cfg, "_delegation_plan", None)
+        if getattr(plan, "_evidence_scope_inferred", False):
+            for worker in list(getattr(plan, "workers", ()) or ()):
+                try:
+                    w_role = str(getattr(worker, "role", "") or "").lower()
+                    w_scope = tuple(getattr(worker, "evidence_scope", ()) or ())
+                except Exception:
+                    continue
+                if w_role == "general" and w_scope == scope:
+                    return ()
+    return scope
 
 
 def _default_runner(
@@ -988,8 +1083,10 @@ def _default_runner(
         agent = Agent(idx, client, cfg)
         gathered = agent.gather(spec.brief, verbose=False)
         digest = agent.answer(spec.brief, gathered, stream=False)
+        scope = _effective_evidence_scope(spec, cfg)
         spans = [s for s in getattr(agent.evidence, "spans", [])
-                 if _in_scope(getattr(s, "file", ""), spec.evidence_scope)]
+                 if _in_scope(getattr(s, "file", ""), scope,
+                              root=getattr(ctx, "root", None))]
         return SubagentOutcome(spec.role, ctx.session_id, True,
                                str(digest or ""), spans)
     except Exception as exc:  # a worker never kills the fan-out
@@ -1998,6 +2095,14 @@ class SubagentScheduler:
                 pass
         return steps, tokens
 
+    def _set_child_timeout_reason(self, child: session_ctx.SessionContext,
+                                  message: str) -> None:
+        try:
+            if getattr(child, "cfg", None) is not None:
+                child.cfg._subagent_timeout_reason = str(message)
+        except Exception:
+            pass
+
     def _run_bounded_runner(
         self, spec: SubagentSpec, child: session_ctx.SessionContext,
         evidence: Any, attempt: int,
@@ -2069,11 +2174,31 @@ class SubagentScheduler:
                     f"({tokens_now} tokens > {max_tokens})")
                 break
             if deadline is not None and time.monotonic() >= deadline:
+                try:
+                    from .loop.types import timeout_stop_message
+                except Exception:
+                    timeout_stop_message = None
+                cfg_now = getattr(self.parent_ctx, "cfg", None)
+                try:
+                    cfg_max = float(getattr(cfg_now, "max_task_seconds", 0) or 0)
+                except (TypeError, ValueError):
+                    cfg_max = 0.0
+                if (timeout_stop_message is not None
+                        and cfg_max > 0
+                        and abs(float(max_seconds) - cfg_max) < 1e-3):
+                    error_detail = timeout_stop_message(
+                        "max_task_seconds", max_seconds)
+                elif timeout_stop_message is not None:
+                    error_detail = (
+                        f"Timed out: worker time bound "
+                        f"({max_seconds:g}s) reached")
+                else:
+                    error_detail = (
+                        f"Timed out: worker exceeded elapsed time bound "
+                        f"({max_seconds:g}s) reached")
+                self._set_child_timeout_reason(child, error_detail)
                 child.cancel_event.set()
                 error_kind = "timeout"
-                error_detail = (
-                    f"worker exceeded elapsed time bound "
-                    f"({max_seconds:.3f}s)")
                 break
             try:
                 budget = session_ctx.current_run_budget(
@@ -2081,9 +2206,12 @@ class SubagentScheduler:
                 if (budget is not None
                         and budget.deadline_monotonic is not None
                         and time.monotonic() >= float(budget.deadline_monotonic)):
+                    error_detail = (
+                        "Timed out: max_task_seconds reached "
+                        "(run deadline)")
+                    self._set_child_timeout_reason(child, error_detail)
                     child.cancel_event.set()
                     error_kind = "deadline"
-                    error_detail = "worker cancelled at run deadline"
                     break
             except Exception:
                 pass
@@ -3063,15 +3191,25 @@ class SubagentScheduler:
         except Exception:
             pass
         narrowed = _narrow_policy_for_root(self.parent_ctx, spec, staging.path)
-        if spec.evidence_scope:
-            narrowed = _ScopedPolicyEngine(narrowed, spec.evidence_scope)
+        enforced_scope = _effective_evidence_scope(
+            spec, getattr(child, "cfg", None))
+        if enforced_scope:
+            narrowed = _ScopedPolicyEngine(narrowed, enforced_scope,
+                                           root=staging.path)
         inherited_write = bool(getattr(
             getattr(child, "cfg", None),
             "_subagent_inherited_workspace_write", False))
+        inherited_shell = bool(getattr(
+            getattr(child, "cfg", None),
+            "_subagent_inherited_workspace_shell", False))
         for engine in (narrowed, getattr(narrowed, "_base", narrowed)):
             try:
+                setattr(engine, "_subagent_child_cfg",
+                        getattr(child, "cfg", None))
                 setattr(engine, "_subagent_inherited_workspace_write",
                         inherited_write)
+                setattr(engine, "_subagent_inherited_workspace_shell",
+                        inherited_shell)
             except Exception:
                 pass
         child.policy = narrowed
@@ -3091,7 +3229,8 @@ class SubagentScheduler:
         cfg = getattr(self.parent_ctx, "cfg", None)
         result = sp.patch_back(
             getattr(self.parent_ctx, "root", None), staging.baseline, diff,
-            evidence_scope=spec.evidence_scope,
+            evidence_scope=_effective_evidence_scope(
+                spec, getattr(self.parent_ctx, "cfg", None)),
             policy=getattr(child, "policy", None),
             cfg=cfg,
             review=bool(getattr(cfg, "review", False)),
@@ -3377,7 +3516,7 @@ class SubagentScheduler:
             submissions.append(sp.CombinedSubmission(
                 child_id=cid,
                 diff=entry["diff"],
-                evidence_scope=tuple(spec.evidence_scope or ()),
+                evidence_scope=_effective_evidence_scope(spec),
                 policy=entry.get("policy"),
                 worktree_branch=str(entry.get("branch", "") or ""),
                 attempt_id=attempt,

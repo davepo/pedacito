@@ -1065,6 +1065,9 @@ class TaskResult:
     budget_hit: bool = False
     # The specific task budget that caused the stop, for an honest CLI verdict.
     budget_reason: str = ""
+    # Canonical terminal stop reason (e.g. "max_task_seconds",
+    # "progress_timeout", "finish"), propagated to GUI/CLI/RPC surfaces.
+    stop_reason: str = ""
     # Bounded reasons the structured-edit validator refused a reply (the
     # `schema_rejection` events). The CLI explains them when no edit landed.
     schema_rejections: list = field(default_factory=list)
@@ -1347,6 +1350,150 @@ def _cancel_requested(cfg, client=None) -> bool:
         except Exception:
             continue
     return False
+
+
+def _format_timeout_seconds(value: Any) -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if num <= 0 or num != num:
+        return ""
+    if abs(num - round(num)) < 1e-6:
+        return str(int(round(num)))
+    return f"{num:g}"
+
+
+def timeout_stop_message(reason: str, limit: Any = None) -> str:
+    """Honest, machine- and human-readable timeout abort text.
+
+    Examples: ``"Timed out: max_task_seconds (900s) reached"`` and
+    ``"Timed out: progress_timeout (120s) reached"``.
+    """
+    name = str(reason or "").strip().lower()
+    if name in ("progress_timeout", "server_stall"):
+        name = "progress_timeout"
+    secs = _format_timeout_seconds(limit)
+    if name in ("max_task_seconds", "progress_timeout"):
+        if secs:
+            return f"Timed out: {name} ({secs}s) reached"
+        return f"Timed out: {name} reached"
+    label = name or "timeout"
+    if secs:
+        return f"Timed out: {label} ({secs}s) reached"
+    return f"Timed out: {label} reached"
+
+
+_TIMEOUT_LIMIT_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _extract_timeout_limit(text: str, reason: str, cfg: Any = None) -> float | None:
+    key = str(reason or "")
+    pat = _TIMEOUT_LIMIT_RE_CACHE.get(key)
+    if pat is None:
+        pat = re.compile(
+            re.escape(key) + r"\s*(?:=|\()\s*([0-9]+(?:\.[0-9]+)?)",
+            re.IGNORECASE)
+        _TIMEOUT_LIMIT_RE_CACHE[key] = pat
+    m = pat.search(str(text or ""))
+    if m:
+        try:
+            return float(m.group(1))
+        except (TypeError, ValueError):
+            pass
+    if cfg is not None:
+        attr = "progress_timeout" if key == "progress_timeout" else key
+        try:
+            val = float(getattr(cfg, attr, 0) or 0)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def timeout_reason_from_text(text: str, *, cfg: Any = None) -> tuple[str, str]:
+    """Return ``(canonical_reason, explicit_message)`` for timeout abort text.
+
+    Recognizes ``progress_timeout`` / server-stall aborts and
+    ``max_task_seconds`` / wall-clock budget stops. Returns ``("", "")`` for
+    ordinary errors and real user cancellations.
+    """
+    low = " ".join(str(text or "").split()).lower()
+    if not low:
+        return "", ""
+    if ("progress_timeout" in low
+            or "server_stall" in low
+            or "no response or token progress" in low
+            or "server at " in low and "stalled" in low):
+        limit = _extract_timeout_limit(str(text or ""), "progress_timeout", cfg)
+        return "progress_timeout", timeout_stop_message(
+            "progress_timeout", limit)
+    if ("max_task_seconds" in low or "wall clock >=" in low):
+        # `max_task_seconds=900` in wall-clock strings uses `=`, and the
+        # explicit message form uses `(...)`; both are handled above.
+        if "wall clock >=" in low and "max_task_seconds" not in low:
+            limit = None
+        else:
+            limit = _extract_timeout_limit(str(text or ""), "max_task_seconds", cfg)
+        return "max_task_seconds", timeout_stop_message(
+            "max_task_seconds", limit)
+    return "", ""
+
+
+def timeout_stop_info(stop_reason: str = "", error: str = "", *,
+                      cfg: Any = None, extra: str = "",
+                      preferred: str = "") -> tuple[str, str]:
+    """Normalize timeout stop fields to ``(canonical_reason, explicit_text)``."""
+    sr = str(stop_reason or "").strip()
+    sr_low = sr.lower()
+    if sr_low in ("progress_timeout", "server_stall"):
+        limit = None
+        if cfg is not None:
+            try:
+                limit = float(getattr(cfg, "progress_timeout", 0) or 0) or None
+            except (TypeError, ValueError):
+                limit = None
+        return "progress_timeout", (
+            sr if sr.lower().startswith("timed out:")
+            else timeout_stop_message("progress_timeout", limit))
+    if sr_low == "max_task_seconds":
+        limit = None
+        if cfg is not None:
+            try:
+                limit = float(getattr(cfg, "max_task_seconds", 0) or 0) or None
+            except (TypeError, ValueError):
+                limit = None
+        return "max_task_seconds", (
+            sr if sr.lower().startswith("timed out:")
+            else timeout_stop_message("max_task_seconds", limit))
+    for text in (preferred, extra, error, sr):
+        reason, msg = timeout_reason_from_text(text, cfg=cfg)
+        if reason:
+            return reason, msg
+    if str(preferred or "").strip().lower().startswith("timed out:"):
+        pref = str(preferred).strip()
+        low = pref.lower()
+        if "progress_timeout" in low:
+            return "progress_timeout", pref
+        if "max_task_seconds" in low:
+            return "max_task_seconds", pref
+        return "timeout", pref
+    return "", ""
+
+
+def note_timeout_from_error(cfg: Any, exc: BaseException | str) -> str:
+    """Record a timeout abort on ``cfg`` when the error text names one."""
+    if cfg is None:
+        return ""
+    try:
+        reason, msg = timeout_reason_from_text(str(exc), cfg=cfg)
+        if reason:
+            cfg._last_timeout_reason = reason
+            cfg._last_timeout_message = msg
+        return msg
+    except Exception:
+        return ""
 
 
 def _emit_run_cancelled(root, cfg, stage: str, **fields) -> None:

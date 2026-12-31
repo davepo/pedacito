@@ -1798,20 +1798,49 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     target_state.add_message(
                         "system", "Stopped. Anything already written can be "
                         "undone with Restore (project menu).", kind="cancelled")
-            except CancelledError:
-                # A streamed call aborted through its cancel_event (the clean
-                # path Stop uses); show the user-facing stop state instead of
-                # an opaque transport error.
-                job.stop_reason = job.stop_reason or "Stopped by user"
-                job.stream_phase = "stopped"
-                job.terminal_status = "cancelled"
-                if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
-                    _uninterruptible(_finalize_user_stopped_assistant,
-                                     target_state, job)
-                    target_state.add_message(
-                        "system", "Stopped by user. Anything already written can "
-                        "be undone with Restore (project menu).",
-                        kind="cancelled")
+            except CancelledError as _cancel_exc:
+                # A timeout abort can surface as CancelledError (e.g. an
+                # interleaved worker whose cancel_event was set by a bound).
+                # Report the explicit timeout instead of mislabelling it as a
+                # user Stop; a real Stop keeps the existing cancelled path.
+                try:
+                    from ..loop.types import timeout_stop_info
+                    _cfg_c = run_cfg
+                    _client_cfg_c = getattr(
+                        getattr(job, "client", None), "cfg", None)
+                    _pref_c = str(
+                        getattr(job, "_timeout_reason", "") or ""
+                        or getattr(_client_cfg_c, "_timeout_reason", "") or "")
+                    _t_rs, _t_msg = timeout_stop_info(
+                        str(job.stop_reason or ""),
+                        str(getattr(job, "last_task_error", "") or _cancel_exc),
+                        cfg=_cfg_c, preferred=_pref_c)
+                except Exception:
+                    _t_rs, _t_msg = "", ""
+                if _t_rs and not job.cancelled and not job.cancel_event.is_set():
+                    job.stop_reason = _t_msg or _t_rs
+                    job.stream_phase = "stopped"
+                    job.terminal_status = "failed"
+                    err = _t_msg or _t_rs
+                    if _owns_state(target_state, job):
+                        target_state.add_message(
+                            "error", err,
+                            **_job_budget_meta(job))
+                    record_turn_failure(error=err)
+                else:
+                    # A streamed call aborted through its cancel_event (the clean
+                    # path Stop uses); show the user-facing stop state instead of
+                    # an opaque transport error.
+                    job.stop_reason = job.stop_reason or "Stopped by user"
+                    job.stream_phase = "stopped"
+                    job.terminal_status = "cancelled"
+                    if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
+                        _uninterruptible(_finalize_user_stopped_assistant,
+                                         target_state, job)
+                        target_state.add_message(
+                            "system", "Stopped by user. Anything already written can "
+                            "be undone with Restore (project menu).",
+                            kind="cancelled")
             except RateLimitPausedError as e:
                 err = str(e)
                 job.terminal_status = "blocked"
@@ -1859,6 +1888,17 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 else:
                     err = detail
                 job.terminal_status = "failed"
+                try:
+                    from ..loop.types import timeout_stop_info
+                    _cfg_e = getattr(
+                        getattr(job, "client", None), "cfg", None) or run_cfg
+                    _t_rs, _t_msg = timeout_stop_info(
+                        "", err, cfg=_cfg_e,
+                        preferred=str(getattr(job, "_timeout_reason", "") or ""))
+                    if _t_rs:
+                        err = _t_msg or _t_rs
+                except Exception:
+                    pass
                 err_stop = _budget_abort_stop_reason(err)
                 budget_stop = err_stop
                 if not budget_stop and isinstance(e, BudgetExceeded):
@@ -2728,7 +2768,13 @@ def _job_inline_meta(job: Job | None) -> dict:
 
 
 def _budget_abort_stop_reason(*texts) -> str:
-    """Canonical stop_reason for an aborted/budget-stopped run."""
+    """Canonical stop_reason for an aborted/budget-stopped run.
+
+    Timeout aborts carry the explicit human/API-facing reason
+    (``"Timed out: progress_timeout (120s) reached"`` /
+    ``"Timed out: max_task_seconds (900s) reached"``) instead of a generic
+    classifier or opaque ``"cancelled"``.
+    """
     parts = [str(t) for t in texts
              if t is not None and str(t).strip()]
     if not parts:
@@ -2738,8 +2784,27 @@ def _budget_abort_stop_reason(*texts) -> str:
         return "max_total_model_calls"
     if "max_task_completion_tokens" in low or "output tokens >=" in low:
         return "max_task_completion_tokens"
+    if ("progress_timeout" in low or "server_stall" in low
+            or "no response or token progress" in low):
+        try:
+            from ..loop.types import timeout_reason_from_text
+            _, msg = timeout_reason_from_text(" ".join(parts))
+            if msg:
+                return msg
+        except Exception:
+            pass
+        return "Timed out: progress_timeout reached"
     if "max_task_seconds" in low or "wall clock >=" in low:
-        return "max_task_seconds"
+        try:
+            from ..loop.types import timeout_reason_from_text
+            _, msg = timeout_reason_from_text(" ".join(parts))
+            if msg:
+                return msg
+        except Exception:
+            pass
+        return "Timed out: max_task_seconds reached"
+    if low.strip().startswith("timed out:"):
+        return " ".join(str(parts[0]).split())
     if "budget_stop" in low or "max_minutes" in low \
             or "run_deadline" in low:
         return "budget_stop"
@@ -3228,6 +3293,58 @@ class _Feed:
 
     def event(self, kind: str, f: dict) -> None:
         STATE.note_event(kind, f)      # feeds the ACTIVITY & PLAN panel
+        if kind == "timeout":
+            _sid = str(f.get("session_id") or "").strip()
+            _rid = str(getattr(self.job, "run_id", "") or "").strip()
+            _is_child = bool(
+                f.get("child_id") or f.get("site") == "subagent"
+                or (_sid and _rid and _sid != _rid))
+            if not _is_child:
+                try:
+                    from ..loop.types import timeout_stop_message
+                    _rc = str(f.get("reason_code") or "").strip().lower()
+                    if _rc == "server_stall":
+                        _msg = timeout_stop_message(
+                            "progress_timeout", f.get("timeout_s"))
+                    elif _rc == "max_task_seconds":
+                        _msg = timeout_stop_message(
+                            "max_task_seconds", f.get("timeout_s"))
+                    elif _rc == "run_deadline":
+                        _msg = "Timed out: max_task_seconds reached (run deadline)"
+                    else:
+                        _msg = ""
+                    if _msg:
+                        self.job._timeout_reason = _msg
+                except Exception:
+                    pass
+        if kind in ("finish", "task_finish"):
+            _sid = str(f.get("session_id") or "").strip()
+            _rid = str(getattr(self.job, "run_id", "") or "").strip()
+            _is_child = bool(
+                _sid and _rid and _sid != _rid)
+            if not _is_child:
+                try:
+                    from ..loop.types import timeout_stop_info
+                    _cfg = getattr(getattr(self, "client", None), "cfg", None) \
+                        or getattr(self.job, "cfg", None)
+                    _pref = str(getattr(self.job, "_timeout_reason", "") or "")
+                    _t_reason, _t_msg = timeout_stop_info(
+                        str(f.get("stop_reason") or ""),
+                        str(f.get("error") or ""),
+                        cfg=_cfg, preferred=_pref)
+                    if _t_reason:
+                        f["stop_reason"] = _t_msg or _t_reason
+                        if f.get("error") or _pref:
+                            f["error"] = _t_msg or _t_reason
+                        try:
+                            self.job._timeout_reason = _t_msg or _t_reason
+                            self.job.last_task_stop_reason = (
+                                _t_msg or _t_reason)
+                            self.job.last_task_error = _t_msg or _t_reason
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
         if kind in ("subagent_start", "subagent_step",
                     "subagent_finished", "subagent_failed"):
             try:
@@ -6160,12 +6277,38 @@ def run_task(job: Job, opts: dict) -> None:
                     if _sec_try:
                         raise
             job.checkpoint_id = str(getattr(tr, "checkpoint_id", "") or "")
+            try:
+                from ..loop.types import timeout_stop_info
+                _cfg_t = getattr(client, "cfg", None) or cfg
+                _tr_stop = str(getattr(tr, "stop_reason", "") or "")
+                _tr_err = (str(getattr(tr, "terminal_error", "") or "")
+                           or str(getattr(tr, "budget_reason", "") or ""))
+                _t_rs, _t_msg = timeout_stop_info(
+                    _tr_stop, _tr_err, cfg=_cfg_t,
+                    preferred=str(getattr(job, "_timeout_reason", "") or ""),
+                    extra=str(getattr(tr, "reply", "") or ""))
+                if _t_rs:
+                    try:
+                        tr.stop_reason = _t_rs
+                        tr.terminal_error = _t_msg
+                        tr.budget_hit = True
+                        tr.budget_reason = _t_rs
+                    except Exception:
+                        pass
+                    job._timeout_reason = _t_msg
+                    job.stop_reason = _t_msg
+                    job.last_task_stop_reason = _t_msg
+                    job.last_task_error = _t_msg
+            except Exception:
+                pass
             if (getattr(tr, "ok", None) is False
                     and not job.cancelled and not job.terminal_status):
                 job.terminal_status = "failed"
+                _tr_term = str(getattr(tr, "terminal_error", "") or "")
                 own_reason = (
-                    str(getattr(job, "last_task_stop_reason", "") or "")
-                    or str(getattr(tr, "terminal_error", "") or "")
+                    _tr_term if _tr_term.startswith("Timed out:")
+                    else str(getattr(job, "last_task_stop_reason", "") or "")
+                    or _tr_term
                     or str(getattr(tr, "budget_reason", "") or "")
                     or "task failed")
                 if (not job.stop_reason or job.stop_reason == "failed"

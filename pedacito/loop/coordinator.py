@@ -60,6 +60,8 @@ from .types import (
     _fire,
     _snapshot_stats,
     _transport_outage,
+    timeout_stop_message,
+    timeout_reason_from_text,
     LoopServices,
     bind_agent_attempt,
     resume_task_lineage,
@@ -626,7 +628,7 @@ class RunCoordinator:
             if has_s and orig_s > 0:
                 rem_s = orig_s - spent_sec
                 if rem_s <= 0:
-                    return f"{spent_sec:.0f}s >= max_task_seconds={orig_s:.0f}"
+                    return timeout_stop_message("max_task_seconds", orig_s)
                 cfg.max_task_seconds = max(0.001, round(rem_s, 3))
             if has_t and orig_t > 0:
                 rem_t = orig_t - int(state["tok"])
@@ -1315,8 +1317,14 @@ class RunCoordinator:
                     "WARN")
                 continue
             except LLMError as e:
-                print(f"  task failed: {e}", file=sys.stderr)
-                workspace.log_event(root, f"task failed: {e}", "ERROR")
+                _t_reason, _t_msg = timeout_reason_from_text(str(e), cfg=cfg)
+                if _t_reason:
+                    self.state.stop_reason = _t_msg or _t_reason
+                    print(f"  {_t_msg}", file=sys.stderr)
+                    workspace.log_event(root, _t_msg, "ERROR")
+                else:
+                    print(f"  task failed: {e}", file=sys.stderr)
+                    workspace.log_event(root, f"task failed: {e}", "ERROR")
                 if isinstance(e, CircuitOpenError) \
                         or _transport_outage(e):
                     # A model-server outage (circuit breaker open, connection

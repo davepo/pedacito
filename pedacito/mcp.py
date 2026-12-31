@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import http.client
 import ipaddress
 import json
 import logging
@@ -428,6 +429,8 @@ class _Session:
             shell=False, **kwargs)
         self._child_record = _register_child_record(self.proc.pid, self.name)
         self._next_id = 1
+        self._handled_server_ids: set = set()
+        self._seen_response_ids: set = set()
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
@@ -475,6 +478,23 @@ class _Session:
         rid = msg.get("id")
         if rid is None:
             return
+        # Stale approval/server-request rejection: a closed/dropped/rotated
+        # session (or a duplicate request id replayed after reconnect) must
+        # never invoke sampling/elicitation/permission handlers again.
+        if getattr(self, "_closed", False):
+            return
+        proc_obj = getattr(self, "proc", None)
+        if proc_obj is not None:
+            try:
+                if proc_obj.poll() is not None:
+                    return
+            except Exception:
+                pass
+        handled = getattr(self, "_handled_server_ids", None)
+        if handled is not None:
+            if rid in handled:
+                return
+            handled.add(rid)
         method = str(msg.get("method") or "")
         params = msg.get("params") or {}
         if not isinstance(params, dict):
@@ -555,8 +575,13 @@ class _Session:
                     self._q.put(_EOF)
                     raise MCPError(f"{method} failed: MCP server closed stdout")
                 if msg.get("id") == rid and "method" not in msg:
+                    seen = getattr(self, "_seen_response_ids", None)
+                    if seen is not None:
+                        if rid in seen:
+                            continue
+                        seen.add(rid)
                     if "error" in msg:
-                        raise MCPError(str(msg["error"])[:400])
+                        raise MCPError(_redact_mcp(str(msg["error"])[:400]))
                     return msg.get("result") or {}
 
     def notify(self, method: str):
@@ -1307,10 +1332,166 @@ def _read_bounded(resp, limit: int = _MAX_HTTP_BYTES) -> bytes:
     return data
 
 
+def _redact_mcp(text: Any) -> str:
+    """Scrub OAuth/API credentials from MCP error/log text."""
+    raw = str(text if text is not None else "")
+    try:
+        from . import mcp_oauth
+        return mcp_oauth.redact_credentials(raw)
+    except Exception:
+        try:
+            return safety.redact(raw)
+        except Exception:
+            return raw
+
+
+_MISSING = object()
+
+
+class _TransientMCPError(MCPError):
+    """Transport failure that is safe to retry with bounded reconnect."""
+
+
+class _SessionExpiredError(_TransientMCPError):
+    """Server forgot our Mcp-Session-Id (HTTP 404); retry without it."""
+
+
+class _AuthNeededError(MCPError):
+    """HTTP 401/403: refresh OAuth once if configured, else fail cleanly."""
+
+    def __init__(self, status: int, detail: str = ""):
+        self.status = int(status)
+        self.detail = _redact_mcp(detail)
+        super().__init__(f"HTTP {self.status}: {self.detail}")
+
+
+def _try_json_obj(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+class _SseParser:
+    """Incremental, tolerant SSE JSON parser.
+
+    Supports both standard blank-line separated events and the historical
+    line-oriented `data: {...}` stream emitted by some MCP servers. Duplicate
+    response frames are swallowed by the consumer via ids, and incomplete
+    trailing payloads are tracked so a mid-stream disconnect is detectable.
+    """
+
+    def __init__(self):
+        self._buf = ""
+        self._data: list[str] = []
+        self._event = ""
+        self.incomplete = False
+
+    def feed(self, text: str) -> list[dict]:
+        if not text:
+            return []
+        self._buf += str(text)
+        out: list[dict] = []
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            out.extend(self._line(line.rstrip("\r")))
+        return out
+
+    def finish(self) -> list[dict]:
+        out: list[dict] = []
+        if self._buf:
+            line, self._buf = self._buf, ""
+            out.extend(self._line(line.rstrip("\r")))
+        out.extend(self._flush())
+        if self._buf.strip() or self._data:
+            self.incomplete = True
+        return out
+
+    def _line(self, line: str) -> list[dict]:
+        if line == "":
+            return self._flush()
+        if line.startswith(":"):
+            return []
+        if line.startswith("event:"):
+            self._event = line[6:].strip()
+            return []
+        if line.startswith("data:"):
+            payload = line[5:].lstrip()
+            parsed = _try_json_obj(payload)
+            if parsed is not None:
+                return self._expand(parsed)
+            self._data.append(payload)
+            joined = "\n".join(self._data)
+            parsed = _try_json_obj(joined)
+            if parsed is not None:
+                self._data = []
+                return self._expand(parsed)
+            return []
+        return []
+
+    def _flush(self) -> list[dict]:
+        self._event = ""
+        if not self._data:
+            return []
+        joined = "\n".join(self._data)
+        self._data = []
+        parsed = _try_json_obj(joined)
+        if parsed is None:
+            self.incomplete = True
+            return []
+        return self._expand(parsed)
+
+    @staticmethod
+    def _expand(parsed: Any) -> list[dict]:
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)]
+        return []
+
+
+def _consume_sse_msg(msg: dict, rid: Any, seen_ids: set) -> Any:
+    """Process one SSE JSON frame.
+
+    Returns the result for `rid` (or `_MISSING` while waiting). Server-initiated
+    requests (method+id, e.g. sampling/elicitation/permission) are ignored and
+    never handled, so stale approvals from a previous/reconnected stream can
+    never execute. Duplicate/stale response ids are ignored.
+    """
+    if not isinstance(msg, dict):
+        return _MISSING
+    if "method" in msg:
+        # Server-initiated request/notification inside a response stream: do
+        # not invoke approval/sampling handlers for stale or cross-stream
+        # requests. Always safe to ignore in the client response path.
+        logger.debug("MCP SSE ignored server-initiated frame method=%r",
+                     _redact_mcp(str(msg.get("method") or ""))[:120])
+        return _MISSING
+    mid = msg.get("id")
+    if mid is None:
+        return _MISSING
+    if mid in seen_ids:
+        return _MISSING
+    seen_ids.add(mid)
+    if mid != rid:
+        return _MISSING
+    if "error" in msg:
+        raise MCPError(_redact_mcp(str(msg["error"])[:400]))
+    return msg.get("result") or {}
+
+
 class _HttpSession:
-    """MCP Streamable HTTP client on stdlib urllib: one JSON-RPC message per
-    POST, the server's `Mcp-Session-Id` echoed back on every later request,
-    and an SSE body reduced to the message carrying our request id."""
+    """MCP Streamable HTTP + legacy SSE client on stdlib urllib.
+
+    Streamable HTTP sends one JSON-RPC message per POST, echoes the server's
+    `Mcp-Session-Id`, and reduces a `text/event-stream` body to the single
+    message carrying our request id. A URL whose path ends in `/sse` uses the
+    legacy GET event-stream endpoint negotiation with POSTs to the announced
+    message endpoint. Mid-stream disconnects/resets/incomplete streams retry
+    the SAME request id with bounded exponential backoff; completed results are
+    cached per session so a reconnect can never execute a completed tools/call
+    twice, duplicate/stale SSE frames are ignored, and OAuth tokens refresh +
+    redact on every error path."""
 
     def __init__(self, url: str, timeout: int = 30, env: dict | None = None,
                  *, allow_sampling: bool = False,
@@ -1327,13 +1508,45 @@ class _HttpSession:
         self.allow_elicitation = bool(allow_elicitation)
         self.oauth = dict(oauth) if isinstance(oauth, dict) else {}
         self._oauth_token = None
+        self._oauth_fresh_once = False
         self._oauth_lock = threading.Lock()
         self._cfg = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._next_id = 1
         self.session_id = ""
+        # Bounded reconnect policy (tests/operators can tune the attributes).
+        self.max_attempts = 3
+        self.backoff_base = 0.05
+        self.backoff_max = 0.5
+        self._completed: dict[Any, dict] = {}
+        self._seen_frame_ids: set = set()
+        self._generation = 0
+        # Legacy SSE (/sse) transport state.
+        self._legacy_sse = urlparse(url).path.rstrip("/").endswith("/sse")
+        self._legacy_resp = None
+        self._legacy_endpoint = ""
+        self._legacy_gen = 0
+        self._legacy_endpoint_ready = threading.Event()
+        self._legacy_q: queue.Queue = queue.Queue()
+        self._legacy_error = ""
+        self._legacy_dead = False
+        self._legacy_thread = None
 
-    def _ensure_oauth_token(self, cfg) -> None:
+    def _oauth_dict(self, cfg) -> dict:
+        """Discover OAuth metadata lazily when endpoints are not configured."""
+        if not self.oauth:
+            return self.oauth
+        if not str(self.oauth.get("token_url") or "").strip() \
+                or not str(self.oauth.get("authorization_url") or "").strip():
+            try:
+                from . import mcp_oauth
+                self.oauth = mcp_oauth.ensure_oauth_metadata(
+                    cfg, self.oauth, self.url)
+            except Exception:
+                pass
+        return self.oauth
+
+    def _ensure_oauth_token(self, cfg, *, force_refresh: bool = False) -> None:
         """Load (and refresh) the OAuth token for this server, failing cleanly
         when unconfigured or the keyring backend is unavailable."""
         if not self.oauth:
@@ -1341,6 +1554,20 @@ class _HttpSession:
         with self._oauth_lock:
             try:
                 from . import mcp_oauth
+                self._oauth_dict(cfg)
+                if force_refresh and self._oauth_token is not None:
+                    account = str(self.oauth.get("keyring_account")
+                                  or self.name or "default")
+                    refreshed = mcp_oauth.refresh_token(
+                        cfg, self.oauth, account, self._oauth_token)
+                    if refreshed is not None:
+                        try:
+                            mcp_oauth.TokenStore().save(account, refreshed)
+                        except Exception:
+                            pass
+                        self._oauth_token = refreshed
+                        self._oauth_fresh_once = True
+                        return
                 token = mcp_oauth.resolve_token(
                     cfg, self.oauth, self.name)
             except Exception:
@@ -1370,19 +1597,20 @@ class _HttpSession:
                 _NoAutoRedirect, urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=self.timeout)
 
-    def _post(self, obj: dict, want_reply: bool):
-        headers = {"Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
+    def _base_headers(self, accept: str) -> dict:
+        headers = {"Content-Type": "application/json", "Accept": accept}
         with self._lock:
             sid_cur = self.session_id
         if sid_cur:
             headers["Mcp-Session-Id"] = sid_cur
         # OAuth 2.1: resolve/refresh the keyring token before every request so
-        # an expired access token is transparently renewed (fail cleanly when
-        # unconfigured or the keyring backend is unavailable).
+        # an expired access token is transparently renewed.
         if self.oauth:
             cfg = getattr(self, "_cfg", None)
-            self._ensure_oauth_token(cfg)
+            if self._oauth_fresh_once and self._oauth_token is not None:
+                self._oauth_fresh_once = False
+            else:
+                self._ensure_oauth_token(cfg)
             if self._oauth_token is not None and self._oauth_token.access_token:
                 headers["Authorization"] = f"Bearer {self._oauth_token.access_token}"
         # A server table's env is the natural place for an auth token; the two
@@ -1391,6 +1619,150 @@ class _HttpSession:
             key = str(k)
             if key.lower() in ("authorization", "x_api_key", "x-api-key"):
                 headers[key.replace("_", "-")] = str(v)
+        return headers
+
+    def _remember_completed(self, rid: Any, result: dict) -> None:
+        if rid is None:
+            return
+        with self._lock:
+            self._completed[rid] = result
+            # Keep the cache bounded for long-lived sessions.
+            while len(self._completed) > 256:
+                first = next(iter(self._completed))
+                self._completed.pop(first, None)
+
+    def _cached_result(self, rid: Any) -> Any:
+        if rid is None:
+            return _MISSING
+        with self._lock:
+            if rid in self._completed:
+                return self._completed[rid]
+        return _MISSING
+
+    def _note_session_id(self, sid: str) -> None:
+        if not sid:
+            return
+        with self._lock:
+            if sid != self.session_id:
+                # Server-side session rotation: old cached request ids and
+                # stale server-request approvals no longer belong to this
+                # session.
+                if self.session_id:
+                    self._generation += 1
+                    self._completed.clear()
+                    self._seen_frame_ids.clear()
+                self.session_id = sid
+
+    def _read_sse_reply(self, resp, rid: Any, *, ctype: str = "") -> dict:
+        parser = _SseParser()
+        seen_ids: set = set()
+        result: Any = _MISSING
+
+        def _process(msgs: list[dict]) -> Any:
+            nonlocal result
+            for msg in msgs:
+                got = _consume_sse_msg(msg, rid, seen_ids)
+                if got is not _MISSING:
+                    result = got
+                    return result
+            return _MISSING
+
+        def _feed(text: str) -> Any:
+            return _process(parser.feed(text))
+
+        try:
+            readline = getattr(resp, "readline", None)
+            if callable(readline):
+                while True:
+                    try:
+                        raw_line = readline(65536)
+                    except TypeError:
+                        raw_line = readline()
+                    if not raw_line:
+                        break
+                    if isinstance(raw_line, bytes):
+                        line = raw_line.decode("utf-8", "replace")
+                    else:
+                        line = str(raw_line)
+                    got = _feed(line)
+                    if got is not _MISSING:
+                        return got
+                got = _process(parser.finish())
+                if got is not _MISSING:
+                    return got
+            else:
+                try:
+                    data = resp.read()
+                except TypeError:
+                    data = resp.read(65536)
+                if isinstance(data, bytes):
+                    text = data.decode("utf-8", "replace")
+                else:
+                    text = str(data or "")
+                if len(text) > _MAX_HTTP_BYTES:
+                    raise MCPError(
+                        f"HTTP MCP reply exceeded {_MAX_HTTP_BYTES} bytes")
+                got = _feed(text)
+                if got is not _MISSING:
+                    return got
+                got = _process(parser.finish())
+                if got is not _MISSING:
+                    return got
+        except MCPError:
+            raise
+        except http.client.IncompleteRead as exc:
+            partial = getattr(exc, "partial", b"") or b""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", "replace")
+            got = _feed(str(partial))
+            if got is not _MISSING:
+                return got
+            got = _process(parser.finish())
+            if got is not _MISSING:
+                return got
+            raise _TransientMCPError(
+                f"incomplete SSE event stream for request {rid}") from exc
+        except (ConnectionResetError, BrokenPipeError, TimeoutError,
+                urllib.error.URLError, OSError) as exc:
+            got = _process(parser.finish())
+            if got is not _MISSING:
+                return got
+            raise _TransientMCPError(
+                _redact_mcp(f"SSE stream disconnected: {str(exc)[:200]}")) from exc
+        if result is not _MISSING:
+            return result
+        raise _TransientMCPError(
+            f"incomplete SSE event stream: no reply for request {rid}")
+
+    def _read_json_reply(self, resp, rid: Any, ctype: str) -> dict:
+        try:
+            data = _read_bounded(resp)
+        except MCPError:
+            raise
+        except http.client.IncompleteRead as exc:
+            raise _TransientMCPError(
+                "incomplete HTTP reply (connection reset mid-body)") from exc
+        except (ConnectionResetError, BrokenPipeError, TimeoutError,
+                urllib.error.URLError, OSError) as exc:
+            raise _TransientMCPError(
+                _redact_mcp(f"HTTP MCP server unreachable: {str(exc)[:200]}")) from exc
+        raw = data.decode("utf-8", "replace")
+        if "text/event-stream" in (ctype or "").lower() \
+                or raw.lstrip().startswith("event:"):
+            return self._pick_reply(raw, "text/event-stream", rid)
+        try:
+            msg = json.loads(raw or "{}")
+        except ValueError as e:
+            raise MCPError(
+                _redact_mcp(f"malformed JSON reply: {str(e)[:200]}")) from e
+        if not isinstance(msg, dict):
+            raise MCPError("unexpected JSON reply shape")
+        if "error" in msg:
+            raise MCPError(_redact_mcp(str(msg["error"])[:400]))
+        return msg.get("result") or {}
+
+    def _post_once(self, obj: dict, want_reply: bool) -> dict:
+        headers = self._base_headers("application/json, text/event-stream")
         data = json.dumps(obj).encode("utf-8")
         initial_origin = self._origin(self.url)
         initial_host = initial_origin[1]
@@ -1429,10 +1801,27 @@ class _HttpSession:
                                 f"MCP HTTP redirect refused: {bad or 'empty Location'}")
                         current_url = nxt
                         continue
-                    raw = _read_bounded(r).decode("utf-8", "replace")
                     sid = r.headers.get("Mcp-Session-Id") or ""
                     ctype = r.headers.get("Content-Type") or ""
-                    break
+                    if sid:
+                        self._note_session_id(sid)
+                    if not want_reply:
+                        try:
+                            _read_bounded(r)
+                        except Exception:
+                            pass
+                        return {}
+                    try:
+                        if "text/event-stream" in ctype.lower():
+                            return self._read_sse_reply(r, obj.get("id"),
+                                                       ctype=ctype)
+                        return self._read_json_reply(r, obj.get("id"), ctype)
+                    except _TransientMCPError:
+                        raise
+                    except MCPError:
+                        raise
+            except MCPError:
+                raise
             except urllib.error.HTTPError as e:
                 if e.code in (301, 302, 303, 307, 308):
                     loc = ((e.headers.get("Location") if e.headers else "")
@@ -1459,33 +1848,358 @@ class _HttpSession:
                         e.close()
                     except Exception:
                         pass
-                raise MCPError(f"HTTP {e.code}: {detail or e.reason}") from e
-            except (urllib.error.URLError, OSError) as e:
-                raise MCPError(f"HTTP MCP server unreachable: {str(e)[:200]}") from e
-        else:
-            raise MCPError("HTTP MCP server exceeded maximum redirects")
-        if sid:
+                detail = _redact_mcp(detail)
+                if e.code == 401 or e.code == 403:
+                    raise _AuthNeededError(e.code, detail or str(e.reason)) from e
+                if e.code == 404 and not str(obj.get("method") or "").startswith(
+                        "notifications/"):
+                    raise _SessionExpiredError(
+                        f"HTTP {e.code}: {detail or e.reason}") from e
+                if e.code >= 500 or e.code == 429:
+                    raise _TransientMCPError(
+                        f"HTTP {e.code}: {detail or e.reason}") from e
+                raise MCPError(
+                    _redact_mcp(f"HTTP {e.code}: {detail or e.reason}")) from e
+            except (urllib.error.URLError, ConnectionResetError,
+                    BrokenPipeError, TimeoutError, OSError) as e:
+                raise _TransientMCPError(
+                    _redact_mcp(f"HTTP MCP server unreachable: "
+                                f"{str(e)[:200]}")) from e
+        raise MCPError("HTTP MCP server exceeded maximum redirects")
+
+    def _legacy_headers(self, accept: str) -> dict:
+        headers = self._base_headers(accept)
+        headers["Content-Type"] = "application/json"
+        return headers
+
+    def _legacy_close_stream(self) -> None:
+        resp = self._legacy_resp
+        self._legacy_resp = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _legacy_reader(self, resp, gen: int) -> None:
+        event = ""
+        data_lines: list[str] = []
+
+        def _dispatch() -> None:
+            nonlocal event, data_lines
+            ev = event.strip().lower()
+            joined = "\n".join(data_lines).strip()
+            event = ""
+            data_lines = []
+            if not joined:
+                return
+            if ev == "endpoint":
+                with self._lock:
+                    if self._legacy_gen != gen or self._closed_legacy():
+                        return
+                    self._legacy_endpoint = urljoin(self.url, joined)
+                self._legacy_endpoint_ready.set()
+                return
+            parsed = _try_json_obj(joined)
+            if parsed is None:
+                # A raw line-oriented stream may hold one JSON object per line.
+                msgs: list[dict] = []
+                for line in joined.splitlines():
+                    obj = _try_json_obj(line)
+                    if isinstance(obj, dict):
+                        msgs.append(obj)
+            elif isinstance(parsed, list):
+                msgs = [x for x in parsed if isinstance(x, dict)]
+            elif isinstance(parsed, dict):
+                msgs = [parsed]
+            else:
+                msgs = []
+            for msg in msgs:
+                if "method" in msg:
+                    # Never process server-initiated requests/permissions from
+                    # a stale or rotated legacy stream.
+                    continue
+                if msg.get("id") is None:
+                    continue
+                self._legacy_q.put((gen, msg))
+
+        def _feed_line(line: str) -> None:
+            nonlocal event, data_lines
+            if line == "":
+                _dispatch()
+                return
+            if line.startswith(":"):
+                return
+            if line.startswith("event:"):
+                event = line[6:].strip()
+                return
+            if line.startswith("data:"):
+                payload = line[5:].lstrip()
+                parsed = _try_json_obj(payload)
+                if parsed is not None:
+                    # Fast path: one JSON payload per data line.
+                    data_lines = [payload]
+                    _dispatch()
+                else:
+                    data_lines.append(payload)
+                    if _try_json_obj("\n".join(data_lines)) is not None:
+                        _dispatch()
+        try:
+            readline = getattr(resp, "readline", None)
+            if callable(readline):
+                while True:
+                    try:
+                        raw_line = readline(65536)
+                    except TypeError:
+                        raw_line = readline()
+                    if not raw_line:
+                        break
+                    line = (raw_line.decode("utf-8", "replace")
+                            if isinstance(raw_line, bytes) else str(raw_line))
+                    _feed_line(line.rstrip("\r\n"))
+            else:
+                try:
+                    raw = resp.read()
+                except TypeError:
+                    raw = resp.read(65536)
+                text = (raw.decode("utf-8", "replace")
+                        if isinstance(raw, bytes) else str(raw or ""))
+                for line in text.splitlines():
+                    _feed_line(line)
+            if data_lines:
+                _dispatch()
+        except Exception as exc:
+            self._legacy_error = _redact_mcp(str(exc)[:200])
+        finally:
             with self._lock:
-                self.session_id = sid
-        if not want_reply:
-            return {}
-        return self._pick_reply(raw, ctype, obj.get("id"))
+                stale = self._legacy_gen != gen
+                if not stale:
+                    self._legacy_dead = True
+            if not stale:
+                self._legacy_q.put((gen, {"__disconnect__": True}))
+
+    def _closed_legacy(self) -> bool:
+        return self._legacy_gen < 0
+
+    def _legacy_connect(self) -> None:
+        with self._lock:
+            self._legacy_close_stream()
+            self._legacy_gen += 1
+            gen = self._legacy_gen
+            self._legacy_endpoint = ""
+            self._legacy_endpoint_ready.clear()
+            self._legacy_error = ""
+            self._legacy_dead = False
+            self._generation += 1
+            self._completed.clear()
+            self._seen_frame_ids.clear()
+            self._legacy_q = queue.Queue()
+            headers = self._legacy_headers("text/event-stream")
+            headers.pop("Content-Type", None)
+            initial_origin = self._origin(self.url)
+            host = initial_origin[1]
+            ips = _validate_mcp_host(host, (host,))
+            from . import net
+            req = urllib.request.Request(
+                self.url, headers=headers, method="GET")
+            pin_header = net.pin_host_header(urlparse(self.url))
+            try:
+                resp = self._open(req, pin_host=host, pin_ip=ips[0],
+                                  pin_header=pin_header)
+            except (MCPError, urllib.error.URLError, OSError) as exc:
+                raise _TransientMCPError(
+                    _redact_mcp(f"legacy MCP SSE connect failed: "
+                                f"{str(exc)[:200]}")) from exc
+            self._legacy_resp = resp
+            thread = threading.Thread(
+                target=self._legacy_reader, args=(resp, gen), daemon=True,
+                name="pedacito-mcp-sse")
+            self._legacy_thread = thread
+            thread.start()
+        if not self._legacy_endpoint_ready.wait(timeout=min(self.timeout, 10)):
+            raise _TransientMCPError(
+                "legacy MCP SSE stream did not announce an endpoint")
+        with self._lock:
+            if self._legacy_gen != gen or not self._legacy_endpoint:
+                raise _TransientMCPError(
+                    _redact_mcp(self._legacy_error
+                                or "legacy MCP SSE endpoint missing"))
+
+    def _legacy_post(self, obj: dict) -> Any:
+        endpoint = self._legacy_endpoint
+        bad = http_url_error(endpoint)
+        if bad:
+            raise MCPError(bad)
+        if self._origin(endpoint) != self._origin(self.url):
+            raise MCPError("legacy MCP SSE endpoint must stay on the same origin")
+        host = self._origin(endpoint)[1]
+        ips = _validate_mcp_host(host, (host,))
+        headers = self._legacy_headers("application/json, text/event-stream")
+        req = urllib.request.Request(
+            endpoint, data=json.dumps(obj).encode("utf-8"),
+            headers=headers, method="POST")
+        from . import net
+        pin_header = net.pin_host_header(urlparse(endpoint))
+        try:
+            with self._open(req, pin_host=host, pin_ip=ips[0],
+                            pin_header=pin_header) as r:
+                status = getattr(r, "status", 200)
+                if status in (301, 302, 303, 307, 308):
+                    raise MCPError("legacy MCP SSE redirect refused")
+                ctype = r.headers.get("Content-Type") or ""
+                if "text/event-stream" in ctype.lower():
+                    return self._read_sse_reply(r, obj.get("id"), ctype=ctype)
+                raw = _read_bounded(r).decode("utf-8", "replace")
+                if raw.strip():
+                    msg = _try_json_obj(raw)
+                    if isinstance(msg, dict) and msg.get("id") is not None:
+                        if "error" in msg:
+                            raise MCPError(_redact_mcp(str(msg["error"])[:400]))
+                        if msg.get("id") == obj.get("id"):
+                            return msg.get("result") or {}
+                return _MISSING
+        except MCPError:
+            raise
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = _read_bounded(e, 4096).decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            if e.code in (401, 403):
+                raise _AuthNeededError(e.code, detail or str(e.reason)) from e
+            if e.code >= 500 or e.code == 429:
+                raise _TransientMCPError(
+                    f"HTTP {e.code}: {_redact_mcp(detail) or e.reason}") from e
+            raise MCPError(
+                _redact_mcp(f"HTTP {e.code}: {detail or e.reason}")) from e
+        except (urllib.error.URLError, ConnectionResetError,
+                BrokenPipeError, TimeoutError, OSError) as e:
+            raise _TransientMCPError(
+                _redact_mcp(f"legacy MCP SSE POST failed: "
+                            f"{str(e)[:200]}")) from e
+
+    def _legacy_ensure_connected(self) -> None:
+        with self._lock:
+            need = (self._legacy_resp is None or self._legacy_dead
+                    or not self._legacy_endpoint)
+        if need:
+            self._legacy_connect()
+
+    def _legacy_request_once(self, obj: dict) -> dict:
+        rid = obj.get("id")
+        self._legacy_ensure_connected()
+        with self._lock:
+            gen = self._legacy_gen
+        direct = self._legacy_post(obj)
+        if direct is not _MISSING:
+            return direct
+        deadline = time.monotonic() + self.timeout
+        seen_ids: set = set()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _TransientMCPError(
+                    f"legacy MCP SSE timed out for request {rid}")
+            try:
+                msg_gen, msg = self._legacy_q.get(timeout=remaining)
+            except queue.Empty:
+                raise _TransientMCPError(
+                    f"legacy MCP SSE timed out for request {rid}")
+            with self._lock:
+                current = self._legacy_gen
+            if msg_gen != current or msg_gen != gen:
+                continue
+            if msg.get("__disconnect__"):
+                raise _TransientMCPError(
+                    _redact_mcp(self._legacy_error
+                                or "legacy MCP SSE stream disconnected"))
+            got = _consume_sse_msg(msg, rid, seen_ids)
+            if got is not _MISSING:
+                return got
+
+    def _request_with_retries(self, obj: dict, want_reply: bool) -> dict:
+        rid = obj.get("id")
+        if want_reply and rid is not None:
+            cached = self._cached_result(rid)
+            if cached is not _MISSING:
+                return cached
+        attempts = max(1, int(self.max_attempts))
+        auth_retried = False
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            if want_reply and rid is not None:
+                cached = self._cached_result(rid)
+                if cached is not _MISSING:
+                    return cached
+            try:
+                if self._legacy_sse:
+                    if want_reply:
+                        result = self._legacy_request_once(obj)
+                    else:
+                        self._legacy_ensure_connected()
+                        self._legacy_post(obj)
+                        result = {}
+                    if result is _MISSING:
+                        result = {}
+                else:
+                    result = self._post_once(obj, want_reply)
+                if want_reply and rid is not None:
+                    self._remember_completed(rid, result)
+                return result
+            except _AuthNeededError as exc:
+                last_error = exc
+                if self.oauth and not auth_retried:
+                    auth_retried = True
+                    cfg = getattr(self, "_cfg", None)
+                    self._ensure_oauth_token(cfg, force_refresh=True)
+                    continue
+                raise MCPError(_redact_mcp(str(exc))) from exc
+            except _SessionExpiredError as exc:
+                last_error = exc
+                with self._lock:
+                    self.session_id = ""
+                    self._generation += 1
+                if attempt < attempts - 1:
+                    time.sleep(min(self.backoff_max,
+                                   self.backoff_base * (2 ** attempt)))
+                    continue
+                raise MCPError(_redact_mcp(str(exc))) from exc
+            except _TransientMCPError as exc:
+                last_error = exc
+                if attempt < attempts - 1:
+                    time.sleep(min(self.backoff_max,
+                                   self.backoff_base * (2 ** attempt)))
+                    continue
+                raise MCPError(_redact_mcp(str(exc))) from exc
+            except MCPError as exc:
+                raise MCPError(_redact_mcp(str(exc))) from exc
+        raise MCPError(_redact_mcp(
+            str(last_error) if last_error is not None
+            else "MCP HTTP request failed"))
+
+    def _post(self, obj: dict, want_reply: bool):
+        return self._request_with_retries(obj, want_reply)
 
     @staticmethod
     def _pick_reply(raw: str, ctype: str, rid) -> dict:
         if "text/event-stream" in ctype or raw.lstrip().startswith("event:"):
-            for line in raw.splitlines():
-                if not line.startswith("data:"):
-                    continue
-                try:
-                    msg = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
-                if (isinstance(msg, dict) and msg.get("id") == rid
-                        and "method" not in msg):
-                    if "error" in msg:
-                        raise MCPError(str(msg["error"])[:400])
-                    return msg.get("result") or {}
+            parser = _SseParser()
+            seen_ids: set = set()
+            msgs = parser.feed(raw)
+            msgs.extend(parser.finish())
+            for msg in msgs:
+                got = _consume_sse_msg(msg, rid, seen_ids)
+                if got is not _MISSING:
+                    return got
+            if parser.incomplete:
+                raise MCPError(
+                    "incomplete SSE event stream: no matching reply")
             raise MCPError("no matching reply in the SSE stream")
         try:
             msg = json.loads(raw or "{}")
@@ -1494,19 +2208,21 @@ class _HttpSession:
         if not isinstance(msg, dict):
             raise MCPError("unexpected JSON reply shape")
         if "error" in msg:
-            raise MCPError(str(msg["error"])[:400])
+            raise MCPError(_redact_mcp(str(msg["error"])[:400]))
         return msg.get("result") or {}
 
     def request(self, method: str, params: dict | None = None) -> dict:
         with self._lock:
             rid = self._next_id
             self._next_id += 1
-        return self._post({"jsonrpc": "2.0", "id": rid, "method": method,
-                           "params": params or {}}, want_reply=True)
+        return self._request_with_retries(
+            {"jsonrpc": "2.0", "id": rid, "method": method,
+             "params": params or {}}, True)
 
     def notify(self, method: str):
         try:
-            self._post({"jsonrpc": "2.0", "method": method}, want_reply=False)
+            self._request_with_retries(
+                {"jsonrpc": "2.0", "method": method}, False)
         except MCPError:
             pass       # notifications legitimately reply 202-empty
 
@@ -1520,11 +2236,10 @@ class _HttpSession:
         self.notify("notifications/initialized")
 
     def close(self):
-        """Best-effort Streamable HTTP session termination.
-
-        Sends an HTTP ``DELETE`` carrying the ``Mcp-Session-Id`` header so the
-        server can release the session; any failure is ignored (the connection
-        and the session simply expire server-side)."""
+        """Best-effort Streamable HTTP / legacy SSE session termination."""
+        with self._lock:
+            self._legacy_gen = -1
+        self._legacy_close_stream()
         sid = self.session_id
         if not sid:
             return

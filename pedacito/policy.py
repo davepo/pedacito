@@ -1103,6 +1103,20 @@ class PolicyEngine:
         self._last_state_key = state_key
         self.fingerprint = hashlib.sha256(
             repr(state_key).encode("utf-8")).hexdigest()
+        # A policy change (including a narrowing revalidation) invalidates any
+        # inherited subagent workspace grant. The child must re-derive it from
+        # the current parent policy rather than keep a stale allowance.
+        _child_cfg = getattr(self, "_subagent_child_cfg", None)
+        for _grant_attr in ("_subagent_inherited_workspace_write",
+                            "_subagent_inherited_workspace_shell"):
+            for _target in (self, self.cfg, _child_cfg):
+                if _target is None:
+                    continue
+                if bool(getattr(_target, _grant_attr, False)):
+                    try:
+                        setattr(_target, _grant_attr, False)
+                    except Exception:
+                        pass
         return True
 
     def revalidate(self) -> bool:
@@ -1128,11 +1142,17 @@ class PolicyEngine:
             decision = _stricter(decision, managed)
         if self.parent_policy is not None:
             parent = self.parent_policy.evaluate(request)
+            inherited_shell_ask = (
+                parent.decision == "ask"
+                and decision.decision == "allow"
+                and parent.matched_rule != "taint:quarantined"
+                and self._inherited_workspace_shell_allowed(request)
+            )
             if not (
                 parent.matched_rule == "taint:quarantined"
                 and parent.decision in ("ask", "deny")
                 and self._inherited_workspace_write_allowed(request)
-            ):
+            ) and not inherited_shell_ask:
                 decision = _stricter(parent, decision)
         self._emit(request, decision)
         return decision
@@ -1846,6 +1866,39 @@ class PolicyEngine:
         except Exception:
             return False
 
+    def _inherited_workspace_shell_allowed(self, req: PolicyRequest) -> bool:
+        """True when a general child inherits the parent's safe workspace shell.
+
+        Only a plain workspace-scoped command (``sandbox_workspace_shell_allowed``)
+        is covered: destructive commands, package installers, git push/remote,
+        out-of-tree paths and protected-config targets stay refused. Explore and
+        verifier children and safe_mode/read-only sandboxes never qualify.
+        """
+        if str(getattr(req, "capability", "") or "") != "run":
+            return False
+        cfg = self.cfg
+        if not bool(getattr(self, "_subagent_inherited_workspace_shell", False)
+                    or getattr(cfg, "_subagent_inherited_workspace_shell", False)):
+            return False
+        if (bool(getattr(cfg, "safe_mode", False))
+                or bool(getattr(cfg, "_subagent_readonly", False))):
+            return False
+        mode = str(getattr(self, "mode", "") or "").strip().lower()
+        if mode in ("plan", "read_only", "readonly"):
+            return False
+        if str(getattr(self, "sandbox_mode", "") or "").strip().lower() == "read-only":
+            return False
+        root = getattr(self, "root", None) or getattr(cfg, "_root", None)
+        target = str(getattr(req, "target", "") or "").strip()
+        if not root or not target:
+            return False
+        try:
+            from . import security
+            return bool(security.sandbox_workspace_shell_allowed(
+                target, root=str(root)))
+        except Exception:
+            return False
+
     def _apply_approval_policy(self, req: PolicyRequest,
                                d: PolicyDecision) -> PolicyDecision:
         # The taint gate runs FIRST, before any early return on `allow`: in
@@ -1860,6 +1913,10 @@ class PolicyEngine:
             # A write-capable general subagent inside its own worktree inherits
             # the parent session's already-granted in-workspace write scope.
             taint_need = False
+        if taint_need and self._inherited_workspace_shell_allowed(req):
+            # The inherited shell grant is already narrowed to plain,
+            # workspace-scoped commands by sandbox_workspace_shell_allowed.
+            taint_need = False
         if taint_need:
             if self.approval_policy == "never" or req.is_background:
                 self._emit_taint(req, taint_reason)
@@ -1870,6 +1927,22 @@ class PolicyEngine:
                                   d.requires_sandbox)
         if d.decision != "ask":
             return d
+        if (str(getattr(req, "capability", "") or "") == "run"
+                and bool(getattr(self, "_subagent_inherited_workspace_shell", False)
+                         or getattr(self.cfg,
+                                    "_subagent_inherited_workspace_shell",
+                                    False))):
+            if self._inherited_workspace_shell_allowed(req):
+                return PolicyDecision(
+                    "allow", "subagent:inherited_workspace_shell",
+                    "workspace-scoped shell inherited from parent session grant",
+                    requires_sandbox=self.sandbox_mode in (
+                        "read-only", "workspace-write"))
+            return PolicyDecision(
+                "deny", "subagent:inherited_workspace_shell",
+                "command is outside the inherited sandboxed workspace-shell "
+                "grant (denylist, out-of-tree paths and protected config "
+                "stay blocked)", False)
         if self.approval_policy == "never" or req.is_background:
             return PolicyDecision("deny", "approval_policy:never",
                                   "unattended/never policy refuses any ask",

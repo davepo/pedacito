@@ -87,6 +87,12 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   "/trajectories"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
+# WP-91003: on-demand editor / local-MCP / runtime detection (the /ide alias
+# sits beside it). Detection and one-click opt-in only — nothing on the
+# default screen (Invariant 7), nothing enabled without an explicit command.
+for _integ_cmd in ("/integrations", "/ide"):
+    if _integ_cmd not in _tui_common._SLASH_COMMANDS:
+        _tui_common._SLASH_COMMANDS.append(_integ_cmd)
 for _prefix, _completion in (("/as", "/ask "),
                              ("/ho", "/how "),
                              ("/ag", "/agents "),
@@ -613,6 +619,11 @@ Pedacito TUI commands
   /extensions enable|disable|rollback|remove NAME
                             lifecycle actions (remove unwinds registrations)
   /extensions test PATH     offline extension test harness (no network)
+  /integrations [list]      detected editors, local MCP servers and the
+  /ide                      optional Node/TypeScript runtime status with
+                            plain-language guidance (opt-in only)
+  /integrations enable KIND ID
+                            one-click opt-in: KIND is editor|mcp|runtime
   /autopsy [RUN_ID]         offline typed-event diagnosis (0 model calls)
   /debug-report [json|recheck]  redacted local bug report
   /bench intelligence       Ability/Speed/Cost scorecard for the curated task
@@ -926,6 +937,11 @@ Comandos de Pedacito TUI
                             acciones de ciclo de vida (remove deshace los
                             registros de forma determinista)
   /extensions test RUTA     banco de pruebas offline de extensiones (sin red)
+  /integrations [list]      editores, servidores MCP locales y estado del
+  /ide                      runtime opcional Node/TypeScript con guía en tu
+                            idioma (solo activación explícita)
+  /integrations enable TIPO ID
+                            activación opt-in: TIPO es editor|mcp|runtime
   /autopsy [RUN_ID]         diagnóstico offline por eventos tipados
   /debug-report [json|recheck]  informe local redactado de errores
   /bench intelligence       tarjeta de capacidad/velocidad/coste de la suite de
@@ -5554,6 +5570,197 @@ class CommandsMixin:
         except (TypeError, ValueError, OverflowError, OSError):
             return _untrusted_text(str(value))
 
+    def _integrations_command(self, arg: str) -> None:
+        """WP-91003: /integrations (alias /ide) — on-demand auto-detected
+        editors (VS Code, Zed), local MCP servers and the optional
+        Node/TypeScript runtime status with plain-language EN/ES guidance.
+
+        Everything is explicit opt-in: nothing is enabled, downloaded or
+        started unless the user asks, and nothing here paints on the default
+        screen (Invariant 7). The offline Python core boundary is untouched:
+        the command only *reports*, or enables on request through the
+        `ide_detect` helpers imported defensively so a missing or broken
+        module degrades to a clear message instead of crashing the session."""
+        tt = self._tt
+        parts = str(arg or "").split()
+        sub = parts[0].lower() if parts else "list"
+        rest = parts[1:]
+        es = i18n.normalize_lang(self.lang) == "es"
+
+        try:
+            from .. import ide_detect
+        except Exception as exc:
+            self._append(tt(
+                "tui.integrations.unavailable",
+                "Editor detection unavailable: {err}",
+                err=f"{type(exc).__name__}: {exc}"), "error")
+            return
+
+        def _fn(*names):
+            for name in names:
+                fn = getattr(ide_detect, name, None)
+                if callable(fn):
+                    return fn
+            return None
+
+        if sub in ("help", "usage"):
+            self._append(tt(
+                "tui.integrations.usage",
+                "Usage:\n"
+                "  /integrations [list]        show detected editors, local MCP servers and the Node/TypeScript runtime status\n"
+                "  /integrations enable editor|runtime ID\n"
+                "                              one-click opt-in enablement (never automatic)\n"
+                "  /integrations connect mcp ID\n"
+                "                              opt-in connect a detected local MCP server"),
+                "system")
+            return
+
+        if sub in ("", "list", "status", "ls", "detect"):
+            data: dict = {}
+            detect = _fn("detect_integrations", "detect_all", "detect", "snapshot")
+            if detect is not None:
+                ok, val = _try_call_shapes(detect)
+                if ok is False:
+                    self._append(tt(
+                        "tui.integrations.detect_failed",
+                        "Detection failed: {err}",
+                        err=f"{val}"), "error")
+                    return
+                if ok and isinstance(val, dict):
+                    data = val
+            if "editors" not in data:
+                ed = _fn("detect_editors", "editors")
+                if ed is not None:
+                    ok, val = _try_call_shapes(ed)
+                    if ok and val is not None:
+                        data["editors"] = val
+            if "runtime" not in data:
+                rt = _fn("detect_runtime", "runtime_status", "runtime")
+                if rt is not None:
+                    ok, val = _try_call_shapes(rt)
+                    if ok and val is not None:
+                        data["runtime"] = val
+            if "mcp_servers" not in data:
+                ms = _fn("detect_mcp_servers", "detect_local_mcp", "local_mcp_servers")
+                if ms is not None:
+                    ok, val = _try_call_shapes(ms)
+                    if ok and val is not None:
+                        data["mcp_servers"] = val
+
+            editors = data.get("editors") or []
+            if not isinstance(editors, (list, tuple)):
+                editors = []
+            servers = data.get("mcp_servers") or data.get("local_mcp") or []
+            if not isinstance(servers, (list, tuple)):
+                servers = []
+            runtime = data.get("runtime") or {}
+            if not isinstance(runtime, dict):
+                runtime = {}
+
+            lines = [tt(
+                "tui.integrations.title",
+                "Detected editors, local MCP servers and the optional runtime:")]
+            if not editors:
+                lines.append(tt(
+                    "tui.integrations.no_editors",
+                    "  No VS Code or Zed installation detected on this machine."))
+            for item in editors:
+                entry = item if isinstance(item, dict) else {"id": str(item), "name": str(item)}
+                eid = str(entry.get("id") or entry.get("name") or "?")
+                name = str(entry.get("name") or eid)
+                installed = entry.get("installed")
+                state = tt("tui.integrations.detected", "installed") \
+                    if installed is not False and installed != "no" \
+                    else tt("tui.integrations.not_detected", "not detected")
+                line = f"  {name} \u2014 {state}"
+                path = str(entry.get("path") or "")
+                if path:
+                    line += f" ({path})"
+                lines.append(line)
+            if not servers:
+                lines.append(tt(
+                    "tui.integrations.no_mcp",
+                    "  No local MCP servers detected."))
+            for item in servers:
+                entry = item if isinstance(item, dict) else {"id": str(item), "name": str(item)}
+                mid = str(entry.get("id") or entry.get("name") or "?")
+                name = str(entry.get("name") or mid)
+                line = f"  MCP {name}"
+                command = str(entry.get("command") or "")
+                if command:
+                    line += f" ({command})"
+                lines.append(line)
+            for rt_name in ("node", "typescript"):
+                rt = runtime.get(rt_name)
+                if isinstance(rt, str):
+                    rt = {"status": rt}
+                if not isinstance(rt, dict):
+                    rt = {}
+                status = str(rt.get("status") or "unknown")
+                status_label = {
+                    "present": tt("tui.integrations.rt_present", "present"),
+                    "missing": tt("tui.integrations.rt_missing", "missing"),
+                    "incompatible": tt("tui.integrations.rt_incompatible",
+                                       "incompatible"),
+                }.get(status, tt("tui.integrations.rt_unknown", "unknown"))
+                version = str(rt.get("version") or "")
+                line = (f"  {rt_name}: {status_label}"
+                        + (f" ({version})" if version else ""))
+                guidance = ""
+                if es:
+                    guidance = str(rt.get("guidance_es") or rt.get("guidance") or "")
+                else:
+                    guidance = str(rt.get("guidance_en") or rt.get("guidance") or "")
+                if guidance and status != "present":
+                    line += f"\n    {guidance}"
+                lines.append(line)
+            lines.append(tt(
+                "tui.integrations.opt_in_note",
+                "  Opt-in only: nothing was enabled, downloaded or started."
+                " The offline Python core needs none of this."))
+            self._append("\n".join(lines), "system")
+            return
+
+        if sub in ("enable", "connect", "on"):
+            if len(rest) < 2:
+                self._append(tt(
+                    "tui.integrations.enable_need_target",
+                    "Usage: /integrations enable editor|runtime ID "
+                    "(or: /integrations connect mcp ID)"), "system")
+                return
+            if sub == "connect":
+                kind, target = "mcp", rest[0]
+            else:
+                kind, target = rest[0].lower(), rest[1]
+            enable = _fn("enable", "enable_integration", "enable_editor",
+                         "request_enable", "opt_in")
+            if enable is None:
+                self._append(tt(
+                    "tui.integrations.enable_unavailable",
+                    "Enablement is not available in this build; the core "
+                    "stays fully functional offline."), "error")
+                return
+            ok, val = _try_call_shapes(enable, kind=kind, id=target)
+            if ok is None:
+                ok, val = _try_call_shapes(enable, kind, target)
+            if ok and _inbox_result_ok(val):
+                self._append(tt(
+                    "tui.integrations.enabled",
+                    "Enabled {kind} {id} (explicit opt-in).",
+                    kind=kind, id=target), "system")
+            else:
+                err = "" if ok else f"{val}"
+                self._append(tt(
+                    "tui.integrations.enable_failed",
+                    "Could not enable {kind} {id}: {err}",
+                    kind=kind, id=target, err=err), "error")
+            return
+
+        self._append(tt(
+            "tui.integrations.unknown_sub",
+            "Unknown /integrations subcommand: {sub}",
+            sub=sub), "system")
+
     def _extensions_command(self, arg: str) -> None:
         """WP-91002A: /extensions — the offline extensions manager.
 
@@ -6555,6 +6762,9 @@ class CommandsMixin:
                 # WP-91002A: extension install/remove mutate the workspace
                 # files, so they wait for an idle session like /undo does.
                 or (cmd == "extensions" and sub in ("install", "remove"))
+                # WP-91003: opt-in enablement writes integration config, so
+                # it also waits for an idle session like the writers do.
+                or (cmd in ("integrations", "ide") and sub in ("enable", "connect"))
                 # WP-91002B: a trajectory export writes a file; keep it off
                 # a busy session's transcript window like the other writers.
                 or (cmd == "trajectories" and sub == "export")):
@@ -6592,6 +6802,9 @@ class CommandsMixin:
             return
         if cmd == "extensions":
             self._extensions_command(arg)
+            return
+        if cmd in ("integrations", "ide"):
+            self._integrations_command(arg)
             return
         if cmd == "trajectories":
             self._trajectories_command(arg)

@@ -1454,13 +1454,34 @@ def _cmd_mcp(args) -> int:
         if spec is None:
             print(f"Unknown MCP server '{name}'.", file=sys.stderr)
             return 2
-        oauth = spec.get("oauth") or {}
-        if not oauth.get("client_id") or not oauth.get("authorization_url") \
-                or not oauth.get("token_url"):
-            print(f"Server '{name}' has no OAuth config (client_id, "
-                  "authorization_url, token_url).", file=sys.stderr)
-            return 2
+        oauth = dict(spec.get("oauth") or {})
         from .. import mcp_oauth
+        if (not oauth.get("authorization_url")
+                or not oauth.get("token_url")):
+            src = (spec.get("url") or oauth.get("resource")
+                   or oauth.get("url") or oauth.get("server_url")
+                   or oauth.get("issuer")
+                   or oauth.get("authorization_server") or "")
+            if src:
+                try:
+                    oauth = mcp_oauth.discover_metadata(cfg, src, oauth)
+                except mcp_oauth.OAuthError as exc:
+                    if not oauth.get("authorization_url") \
+                            and not oauth.get("token_url"):
+                        print(f"OAuth metadata discovery failed: {exc}",
+                              file=sys.stderr)
+                        return 1
+        if not oauth.get("authorization_url") \
+                or not oauth.get("token_url"):
+            print(f"Server '{name}' has no OAuth discovery metadata or "
+                  "explicit authorization_url/token_url.", file=sys.stderr)
+            return 2
+        if not oauth.get("client_id"):
+            print(f"Server '{name}' needs an OAuth client_id (metadata "
+                  "registration_endpoint: "
+                  f"{oauth.get('registration_endpoint') or 'not advertised'}).",
+                  file=sys.stderr)
+            return 2
         try:
             token = mcp_oauth.authorize_pkce(cfg, name, oauth)
         except mcp_oauth.OAuthError as exc:
@@ -1482,6 +1503,129 @@ def _cmd_mcp(args) -> int:
         return 0
     print(f"unknown mcp action: {action}", file=sys.stderr)
     return 2
+
+
+def _print_ide_status(payload: dict, *, lang: str = "en") -> None:
+    """Human-readable status for `pedacito ide` (no default-screen clutter)."""
+    es = str(lang or "").lower().startswith("es")
+    editors = payload.get("editors") or []
+    print("Editors (optional):" if not es else "Editores (opcional):")
+    for row in editors:
+        installed = ("installed" if row.get("installed") else "not found")
+        if es:
+            installed = ("instalado" if row.get("installed") else "no encontrado")
+        state = ("configured" if row.get("configured") else "not enabled")
+        if es:
+            state = ("configurado" if row.get("configured") else "no activado")
+        where = f" at {row.get('path')}" if row.get("path") else ""
+        if es and row.get("path"):
+            where = f" en {row.get('path')}"
+        print(f"  {row.get('name')} ({row.get('id')}): {installed}{where}; "
+              f"{state}")
+        hint = row.get("hint_es") if es else row.get("hint_en")
+        if hint:
+            print(f"    {hint}")
+    servers = payload.get("mcp_servers") or []
+    print("\nLocal MCP servers:" if not es else "\nServidores MCP locales:")
+    if not servers:
+        print("  (none configured or detected)"
+              if not es else "  (ninguno configurado o detectado)")
+    for row in servers:
+        trust = ("trusted" if row.get("trusted") else "asks permission")
+        if es:
+            trust = "de confianza" if row.get("trusted") else "pide permiso"
+        enabled = ("enabled" if row.get("enabled") else "disabled")
+        if es:
+            enabled = "activo" if row.get("enabled") else "desactivado"
+        configured = ("configured" if row.get("configured") else "detected")
+        if es:
+            configured = "configurado" if row.get("configured") else "detectado"
+        print(f"  {row.get('id')} [{row.get('transport')}] {enabled}, "
+              f"{trust}, {configured}")
+    runtime = payload.get("runtime") or {}
+    print("\nOptional runtimes (never downloaded automatically; offline "
+          "Python core works without them):"
+          if not es else
+          "\nEntornos opcionales (nunca se descargan automáticamente; el "
+          "núcleo Python sin conexión funciona sin ellos):")
+    for name in ("node", "typescript"):
+        row = runtime.get(name) or {}
+        label = "Node.js" if name == "node" else "TypeScript"
+        version = f" {row.get('version')}" if row.get("version") else ""
+        status = str(row.get("status") or "missing")
+        if es:
+            status_labels = {"present": "presente", "missing": "ausente",
+                             "incompatible": "incompatible"}
+            status = status_labels.get(status, status)
+        print(f"  {label}: {status}{version}")
+        guidance = row.get("guidance_es") if es else row.get("guidance_en")
+        if guidance:
+            print(f"    {guidance}")
+    core = payload.get("core") or {}
+    print("\nCore isolation: offline Python coding is intact "
+          f"(offline_python={bool(core.get('offline_python', True))}); "
+          "no downloads were started and no permissions were broadened."
+          if not es else
+          "\nAislamiento del núcleo: la programación Python sin conexión sigue "
+          f"intacta (offline_python={bool(core.get('offline_python', True))}); "
+          "no se inició ninguna descarga ni se ampliaron permisos.")
+
+
+def _cmd_ide(args) -> int:
+    """`pedacito ide [status|list|json|enable] ...`: read-only auto-detection
+    and explicit sticky opt-in for editors, local MCP servers and optional
+    Node/TypeScript runtimes. Never downloads/installs or broadens permissions."""
+    from .. import ide_detect
+    cfg = _light_config(args)
+    action = str(getattr(args, "action", "status") or "status").strip().lower()
+    want_json = bool(getattr(args, "json", False)) or action == "json"
+    lang = str(getattr(args, "lang", None) or getattr(cfg, "language", "") or
+               i18n.get_current_lang() or "en")
+    if action == "enable":
+        raw_kind = str(getattr(args, "kind", "") or "").strip()
+        raw_id = str(getattr(args, "id", "") or "").strip()
+        if not raw_kind:
+            print("usage: pedacito ide enable <editor|mcp|runtime> <id>",
+                  file=sys.stderr)
+            return 2
+        if ":" in raw_kind and not raw_id:
+            raw_kind, raw_id = raw_kind.split(":", 1)
+        elif not raw_id and raw_kind.lower() in ide_detect.SUPPORTED_EDITORS:
+            raw_id, raw_kind = raw_kind, "editor"
+        elif not raw_id and raw_kind.lower() in ide_detect.SUPPORTED_RUNTIMES:
+            raw_id, raw_kind = raw_kind, "runtime"
+        result = ide_detect.enable_integration(
+            raw_kind, raw_id, cfg=cfg,
+            env=None, which=None, roots=None,
+            platform_name=None)
+        if want_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2,
+                             default=str))
+        elif result.get("ok"):
+            print(f"Enabled opt-in for {result.get('kind')} "
+                  f"'{result.get('id')}' (no download, no permission change).")
+            hint = result.get("hint_es") if lang.lower().startswith("es") \
+                else result.get("hint_en")
+            if hint:
+                print(hint)
+            if result.get("guidance_en"):
+                print(result.get("guidance_es")
+                      if lang.lower().startswith("es")
+                      else result.get("guidance_en"))
+            if isinstance(result.get("config"), dict):
+                print(json.dumps(result["config"], ensure_ascii=False,
+                                 indent=2, default=str))
+        else:
+            print(str(result.get("detail_es") if lang.lower().startswith("es")
+                      else result.get("detail") or "opt-in refused"),
+                  file=sys.stderr)
+        return 0 if result.get("ok") else (2 if result.get("refused") else 1)
+    payload = ide_detect.detect_integrations(cfg=cfg)
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+    else:
+        _print_ide_status(payload, lang=lang)
+    return 0
 
 
 def _cmd_memory(args) -> int:
@@ -5402,6 +5546,6 @@ def _cmd_evidence(args) -> int:
     return 2
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_visual', '_cmd_skills', '_cmd_evidence', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_ide', '_print_ide_status', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_visual', '_cmd_skills', '_cmd_evidence', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

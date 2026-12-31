@@ -92,18 +92,24 @@ class _Prompt:
     """One in-flight ``session/prompt`` request."""
 
     __slots__ = ("jsonrpc_id", "session_id", "rpc_id", "event", "frame",
-                 "streamed", "streamed_text", "task", "last_result_before")
+                 "streamed", "streamed_text", "task", "last_result_before",
+                 "generation", "finished", "cancelled", "terminal_received")
 
-    def __init__(self, jsonrpc_id: Any, session_id: str, rpc_id: str):
+    def __init__(self, jsonrpc_id: Any, session_id: str, rpc_id: str,
+                 generation: int = 0):
         self.jsonrpc_id = jsonrpc_id
         self.session_id = session_id
         self.rpc_id = rpc_id
+        self.generation = int(generation)
         self.event = threading.Event()
         self.frame: Optional[dict] = None
         self.streamed = False
         self.streamed_text = ""
         self.task = ""
         self.last_result_before = None
+        self.finished = False
+        self.cancelled = False
+        self.terminal_received = False
 
 
 class AcpOut(rpc.RpcOut):
@@ -162,9 +168,10 @@ class AcpServer:
         self._prompts: dict[str, _Prompt] = {}
         self._active: Optional[_Prompt] = None
         self._last_session: str = ""
-        self._pending_perms: dict[str, tuple[str, str]] = {}
+        self._pending_perms: dict[str, tuple] = {}
         self._perm_seq = 0
         self._req_seq = 0
+        self._generation = 0
         self._watchers: list[threading.Thread] = []
         self._prev_permission_hook = None
         self._initialized = False
@@ -222,10 +229,20 @@ class AcpServer:
             raise AcpError(-32002, str(exc)) from exc
         self._initialized = True
         ident = _instance_paths.current_identity()
+        runtime_meta = {
+            "core": "python",
+            "offlinePython": True,
+            "nodeOptional": True,
+            "typescriptOptional": True,
+            "editorNeutral": True,
+            "protocol": "acp",
+        }
         pedacito_meta = {
             "protocolVersion": rpc.PROTOCOL_VERSION,
             "capabilities": dict(rpc.CAPABILITIES),
             "instance": _instance_paths.identity_payload(ident),
+            "editorNeutral": True,
+            "runtime": dict(runtime_meta),
             "session": {
                 "tree": True,
                 "fork": True,
@@ -257,6 +274,8 @@ class AcpServer:
                 "capabilities": dict(rpc.CAPABILITIES),
                 "instance": _instance_paths.identity_payload(ident),
                 "instanceName": ident.name,
+                "editorNeutral": True,
+                "runtime": dict(runtime_meta),
             },
         }
 
@@ -879,7 +898,8 @@ class AcpServer:
         with self._lock:
             self._req_seq += 1
             rpc_id = f"acp-{session['id'][:8]}-{self._req_seq}"
-            prompt = _Prompt(req_id, session["id"], rpc_id)
+            prompt = _Prompt(req_id, session["id"], rpc_id,
+                             generation=self._generation)
             prompt.task = text
             if self._get_last_result is not None:
                 try:
@@ -888,6 +908,10 @@ class AcpServer:
                     prompt.last_result_before = None
             self._prompts[rpc_id] = prompt
             if self._active is None:
+                # A new active prompt gets a fresh generation; a busy-refused
+                # sibling never invalidates the active prompt's permissions.
+                self._generation += 1
+                prompt.generation = self._generation
                 self._active = prompt
         msg = {
             "id": rpc_id,
@@ -966,18 +990,43 @@ class AcpServer:
         except Exception:
             pass
 
+    @staticmethod
+    def _pending_matches(pending: Any, sid: str, generation: int,
+                         rpc_id: str) -> bool:
+        """True when a pending permission belongs to this prompt/generation."""
+        if not isinstance(pending, tuple) or not pending:
+            return False
+        if len(pending) >= 4:
+            _req, p_sid, p_gen, p_rpc = pending[0], pending[1], pending[2], pending[3]
+            if str(p_sid) != str(sid):
+                return False
+            if str(p_rpc or ""):
+                return str(p_rpc) == str(rpc_id)
+            return int(p_gen) == int(generation)
+        if len(pending) >= 2:
+            return str(pending[1]) == str(sid)
+        return False
+
     def _finish_prompt(self, prompt: _Prompt) -> None:
-        self._clear_grants(
-            self._sessions.get(prompt.session_id), include_session=False)
+        # One terminal result per prompt request: duplicate terminal frames or
+        # a second watcher/refusal path must never emit a second response.
         with self._lock:
+            if prompt.finished:
+                return
+            prompt.finished = True
+            prompt.terminal_received = True
+            sid = prompt.session_id
+            for rid, pending in list(self._pending_perms.items()):
+                if self._pending_matches(pending, sid, prompt.generation,
+                                         prompt.rpc_id):
+                    self._pending_perms.pop(rid, None)
             self._prompts.pop(prompt.rpc_id, None)
             was_active = self._active is prompt
             if was_active:
                 self._active = None
-                self._last_session = prompt.session_id
-                for rid, (_, sid) in list(self._pending_perms.items()):
-                    if sid == prompt.session_id:
-                        self._pending_perms.pop(rid, None)
+                self._last_session = sid
+        self._clear_grants(
+            self._sessions.get(prompt.session_id), include_session=False)
         frame = prompt.frame or {}
         stop, error = _stop_reason(frame)
         result = frame.get("result") if isinstance(frame.get("result"),
@@ -1040,6 +1089,12 @@ class AcpServer:
                     owned = {str(active.jsonrpc_id), str(active.rpc_id)}
                     owns_active = requested in owned
             if owns_active:
+                active.cancelled = True
+                # Invalidate the prompt's permission generation and clear any
+                # pending permission replies so a late client approval can
+                # never be applied after cancel.
+                self._generation += 1
+                self._pending_perms.clear()
                 frame = self.server.dispatch({
                     "id": f"acp-cancel-{uuid.uuid4().hex[:6]}",
                     "method": "cancel"})
@@ -1084,8 +1139,16 @@ class AcpServer:
             sid = str(frame.get("id"))
             with self._lock:
                 prompt = self._prompts.get(sid)
+                if prompt is not None:
+                    if (prompt.finished or prompt.terminal_received
+                            or prompt.frame is not None):
+                        # Duplicate/stale terminal frame: ignore; exactly one
+                        # result is emitted per prompt request.
+                        prompt = None
+                    else:
+                        prompt.terminal_received = True
+                        prompt.frame = frame
             if prompt is not None:
-                prompt.frame = frame
                 prompt.event.set()
         elif kind in ("rate_limit", "rate_limit_pause"):
             sid = self._active_session_id()
@@ -1276,14 +1339,28 @@ class AcpServer:
     # permissions (agent -> client request, client response back to RPC)
     # ------------------------------------------------------------------ #
     def _ask_permission(self, frame: dict) -> None:
+        request_id = str(frame.get("request_id") or "")
         with self._lock:
             prompt = self._prompts.get(str(frame.get("req_id")))
-            sid = prompt.session_id if prompt is not None \
-                else self._active_session_id()
+            active = self._active
+            stale = (
+                prompt is None or active is not prompt
+                or prompt.finished or prompt.terminal_received
+                or prompt.cancelled
+                or prompt.generation != self._generation
+                or (active is not None
+                    and active.generation != self._generation)
+            )
+            if stale:
+                # Stale permission request after cancel/finish/generation
+                # change or crash/reconnect: ignore it safely (never grant,
+                # never emit a stale approval frame).
+                return
+            sid = prompt.session_id
             self._perm_seq += 1
             req_id = f"acp-perm-{self._perm_seq}"
-            request_id = str(frame.get("request_id") or "")
-            self._pending_perms[req_id] = (request_id, sid)
+            self._pending_perms[req_id] = (
+                request_id, sid, prompt.generation, prompt.rpc_id)
         params = {
             "sessionId": sid,
             "toolCall": {
@@ -1314,9 +1391,26 @@ class AcpServer:
         rid = msg.get("id")
         with self._lock:
             pending = self._pending_perms.pop(rid, None)
-        if pending is None:
-            return                        # late/unknown response: just ignore
-        request_id, _sid = pending
+            if pending is None:
+                return                    # late/unknown response: just ignore
+            request_id, sid = pending[0], pending[1]
+            generation = int(pending[2]) if len(pending) >= 4 else None
+            rpc_id = str(pending[3]) if len(pending) >= 4 else ""
+            active = self._active
+            stale = (
+                active is None or active.finished or active.terminal_received
+                or active.cancelled
+                or active.generation != self._generation
+                or str(active.session_id) != str(sid)
+                or (generation is not None
+                    and (generation != self._generation
+                         or active.generation != generation))
+                or (rpc_id and active.rpc_id != rpc_id)
+            )
+            if stale:
+                # Stale permission response after cancel/finish/generation
+                # change: reject/ignore without dispatching a reply.
+                return
         decision = _decision_from(msg)
         self.server.dispatch({
             "id": f"acp-pr-{uuid.uuid4().hex[:6]}",
@@ -1576,6 +1670,11 @@ def _stop_reason(frame: dict) -> tuple[str, str]:
         return "end_turn", ""
     error = str(frame.get("error") or "")
     low = error.lower()
+    # Honest timeout reporting: a "Timed out: ..." abort is an error stop
+    # reason, never misreported as a user cancellation even when the RPC
+    # result also carries cancelled=True.
+    if error.startswith("Timed out:") or low.startswith("timed out:"):
+        return "error", error
     if error == "cancelled" or res.get("cancelled") \
             or "cancelled" in low or "canceled" in low \
             or "stopped by user" in low:

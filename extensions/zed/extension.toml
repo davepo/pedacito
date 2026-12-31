@@ -3,9 +3,19 @@ name = "Pedacito"
 version = "0.6.0"
 schema_version = 1
 authors = ["Pedacito contributors"]
-description = "Thin Zed ACP adapter for the Pedacito Python agent."
+description = "Thin Zed ACP adapter for the Pedacito Python offline agent."
 repository = "https://github.com/davepo/pedacito"
 
+# Pedacito is launched over stdio exactly as installed: no bundling, no Node
+# runtime, no downloads. The command must resolve in the environment Zed
+# spawns agents from (PATH, or an absolute path set in Zed settings.json).
 [agent_servers.Pedacito]
 command = "pedacito"
 args = ["acp"]
+
+# Agent-level environment (applies to every launch): pin UTF-8 stdio so the
+# JSON-RPC frames survive non-ASCII content on every platform. To select a
+# different interpreter or executable, override `agent_servers.Pedacito` in
+# Zed's settings.json with `command`/`args`/`env` (see README.md).
+[agent_servers.Pedacito.env]
+PYTHONUTF8 = "1"

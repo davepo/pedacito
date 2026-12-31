@@ -556,6 +556,11 @@ def answer_structured(agent, task: str, gathered: str,
         except CancelledError:
             raise
         except LLMError as e:
+            try:
+                from .types import note_timeout_from_error as _note_to
+                _note_to(agent.cfg, e)
+            except Exception:
+                pass
             _record_schema_rejection(
                 agent, f"call failed: {str(e)[:120]}")
             feedback = f"the request failed ({str(e).splitlines()[0][:120]})"
@@ -1477,6 +1482,11 @@ def plan_edit_intents(agent, task: str, gathered: str,
     except CancelledError:
         raise
     except LLMError as e:
+        try:
+            from .types import note_timeout_from_error as _note_to
+            _note_to(agent.cfg, e)
+        except Exception:
+            pass
         if verbose:
             print(f"  [edit-intent plan failed ({type(e).__name__}); "
                   "using the ordinary answer path]", file=sys.stderr)
@@ -2623,6 +2633,11 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             except CancelledError:
                 raise
             except LLMError as e:
+                try:
+                    from .types import note_timeout_from_error as _note_to
+                    _note_to(agent.cfg, e)
+                except Exception:
+                    pass
                 last_results = [Result(
                     False, rel, f"edit generation failed: {type(e).__name__}")]
                 break
@@ -3719,6 +3734,11 @@ def answer_continue(agent, task: str, brief: str, stream: bool,
     except CancelledError:
         raise
     except LLMError as e:
+        try:
+            from .types import note_timeout_from_error as _note_to
+            _note_to(agent.cfg, e)
+        except Exception:
+            pass
         detail = " ".join(str(e).split())
         if len(detail) > 360:
             detail = detail[:357].rsplit(" ", 1)[0] + "..."

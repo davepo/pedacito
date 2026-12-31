@@ -1147,6 +1147,24 @@ def _auto_delegation_scopes(text: str, count: int) -> list[tuple[str, ...]]:
     return [tuple(g) for g in groups if g]
 
 
+def _mark_auto_inferred_scope(plan):
+    """Tag an auto-built DelegationRunPlan's scopes as advisory/inferred.
+
+    ``_auto_delegation_scopes`` extracts filenames mentioned in the goal text;
+    they group work for display/validation but are not an explicit disjoint
+    partition chosen by the caller. A ``general`` worktree worker must still
+    be able to edit any valid in-workspace repo file, so execution treats these
+    scopes as non-blocking for edits (explicit parallel scopes stay strict).
+    """
+    if plan is None:
+        return plan
+    try:
+        object.__setattr__(plan, "_evidence_scope_inferred", True)
+    except Exception:
+        pass
+    return plan
+
+
 def _build_auto_delegation_plan(text: str, cfg, parsed, mentioned: list[str]):
     """Deterministic Auto-mode delegation roster (implementation -> general)."""
     from .. import delegation_plan as dp
@@ -1191,7 +1209,7 @@ def _build_auto_delegation_plan(text: str, cfg, parsed, mentioned: list[str]):
         plan = None
     if plan is not None and getattr(plan, "valid", False) \
             and list(getattr(plan, "workers", ()) or ()):
-        return plan
+        return _mark_auto_inferred_scope(plan)
     # Fallback: a single write-capable general worker without a narrow scope
     # (empty scope allows the whole project, so it never blocks patch-back).
     if selected and role == "general":
@@ -1204,7 +1222,7 @@ def _build_auto_delegation_plan(text: str, cfg, parsed, mentioned: list[str]):
             plan = None
         if plan is not None and getattr(plan, "valid", False) \
                 and list(getattr(plan, "workers", ()) or ()):
-            return plan
+            return _mark_auto_inferred_scope(plan)
     return None
 
 

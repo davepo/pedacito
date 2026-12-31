@@ -171,7 +171,7 @@ COMMAND_GROUPS = (
         "undo", "restore", "history", "context", "worktree", "reset", "prune",
         "export", "trajectories", "new", "inbox")),
     ("Models & Config", (
-        "models", "config", "profile", "profiles", "calibrate", "mcp",
+        "models", "config", "profile", "profiles", "calibrate", "mcp", "ide",
         "memory", "trust", "connect", "serve", "remote", "daemon", "instance",
         "procs", "lsp", "tests", "parsers")),
     ("Advanced & Power Tools", (
@@ -1931,6 +1931,29 @@ COMMAND_SPECS = [
         arg(("--root",), default=None),
         arg(("--config",), metavar="FILE"),
         arg(("--profile",), metavar="NAME"),
+    ]},
+    {"name": "ide",
+     "help": "detect VS Code, Zed, local MCP servers and optional "
+             "Node/TypeScript runtimes; explicit one-click opt-in (offline, "
+             "never downloads or installs)",
+     "args": [
+        arg(("action",), nargs="?", default="status",
+            choices=["status", "list", "json", "enable"],
+            help="status/list/json (read-only detection) or enable <kind> <id> "
+                 "(sticky opt-in: editor, mcp, runtime)"),
+        arg(("kind",), nargs="?", default="",
+            help="with enable: editor, mcp or runtime (or shorthand "
+                 "editor:id / vscode / zed / node / typescript)"),
+        arg(("id",), nargs="?", default="",
+            help="with enable: editor id (vscode/zed), configured MCP server "
+                 "name, or runtime id (node/typescript)"),
+        arg(("--root",), default=None),
+        arg(("--json",), action="store_true",
+            help="print machine-readable JSON"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS,
+            help=t_("cli.opt.lang")),
     ]},
     {"name": "mcp", "help": t_("cli.cmd.mcp"), "args": [
         arg(("action",), nargs="?", default="list",

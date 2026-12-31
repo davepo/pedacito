@@ -1462,6 +1462,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito attempt-compare [preview\|run\|dispatch\|status\|select\|integrate\|list] [--json]` | Alias of `pedacito compare` |
 | `pedacito mcp list` | Show the tools of the named MCP servers and their trust flags |
 | `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Add a curated offline MCP server template (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`); `remove`/`test`/`probe NAME` delete or probe a named server |
+| `pedacito ide [status\|list\|json]` / `pedacito ide enable editor\|mcp\|runtime ID` | Auto-detect VS Code/Zed, local MCP servers and optional Node/TypeScript runtime status (present/missing/incompatible) with EN/ES on-demand guidance; explicit one-click opt-in under Settings → Integrations/MCP and TUI `/integrations`; never downloads, broadens permissions or affects the offline Python core |
 | `pedacito new DIR -t "..."` | Start a project from scratch (or `--spec FILE`); `--no-complex` (alias `--single`) turns off the automatic Complex escalation |
 | `pedacito auto PROJ -t "..."` | Plan a goal, then implement it task by task |
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, bounded by iterations/cost/minutes |
