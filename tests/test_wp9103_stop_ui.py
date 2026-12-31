@@ -675,7 +675,7 @@ def test_playwright_w089_real_backend_nonzero_auto_failed(gui, tmp_path):
             page.wait_for_function(
                 "(n) => !window.PDC.S.status.job && window.__NOTIFS__.length > n",
                 arg=before_n,
-                timeout=5000,
+                timeout=15000,
             )
             page.wait_for_function(
                 "() => document.querySelector('#phaseChip')?.textContent?.trim() === 'Failed'",

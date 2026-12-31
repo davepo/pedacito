@@ -623,6 +623,7 @@ const RT = {
   loadTraceView: null,
   bindCoreSseHandlers: null,
 };
+PDC.RT = RT;
 
 const BASE_DOC_TITLE = document.title || 'pedacito';
 let lastAlertPermId = '';

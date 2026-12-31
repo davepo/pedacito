@@ -109,6 +109,12 @@ function restoreComposerEditor(el, restoreFocus = false) {
   const text = S.drafts[S.mode] || '';
   if (el.value !== text) el.value = text;
   if (!text || el.disabled || !RT.identityResolved) return;
+  if (document.activeElement === el) {
+    // The live editor already owns focus: keep the user's current caret and
+    // selection (and persist it) instead of clobbering it with a stale range.
+    rememberComposerSelection(el);
+    return;
+  }
   const saved = RT.scopedEditors[key] || safeJsonMap(ssGet(SELECTIONS_KEY))[key]
     || safeJsonMap(lsGet(SELECTIONS_KEY))[key];
   if (!saved || (saved.text != null && saved.text !== text) || saved.length !== text.length ||

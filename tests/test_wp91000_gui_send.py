@@ -59,6 +59,9 @@ def _open_page(gui):
         page.set_default_timeout(10000)
         page.goto(f"http://127.0.0.1:{gui.port}/")
         page.wait_for_function("() => document.getElementById('input') != null")
+        page.wait_for_function(
+            "() => window.PDC && window.PDC.S && window.PDC.S.statusLoaded "
+            "&& window.PDC.RT && window.PDC.RT.identityResolved", timeout=10000)
         try:
             yield page
         finally:
@@ -184,6 +187,11 @@ def test_send_dispatch_in_brand_new_chat_tab(gui, tmp_path):
             "> 1"
             " || document.querySelectorAll('#sessionTabs [data-session-id]')"
             ".length > 1", timeout=10000)
+        page.wait_for_function(
+            "() => window.PDC && window.PDC.S && window.PDC.S.statusLoaded "
+            "&& window.PDC.RT && window.PDC.RT.identityResolved "
+            "&& window.PDC.S.activeSessionId "
+            "&& window.PDC.S.activeSessionId !== 'gui-default'", timeout=10000)
         page.evaluate(RECORD_CALLS)
         page.fill("#input", "prompt in a brand-new chat tab")
         page.press("#input", "Enter")

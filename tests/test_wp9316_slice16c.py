@@ -178,9 +178,15 @@ def test_browser_control_reconnect_preserves_editor(gui):  # noqa: F811
             page = browser.new_page()
             page.goto(f"http://127.0.0.1:{gui.port}/", wait_until="domcontentloaded")
             page.wait_for_selector('button[aria-expanded]:has-text("safe step")')
+            page.wait_for_function(
+                "() => window.PDC && window.PDC.S && window.PDC.S.statusLoaded "
+                "&& window.PDC.RT && window.PDC.RT.identityResolved", timeout=10000)
             _dismiss_overlays(page)
             page.fill("#input", "draft text")
-            page.eval_on_selector("#input", "el => el.setSelectionRange(2, 6)")
+            page.eval_on_selector(
+                "#input",
+                "el => { el.setSelectionRange(2, 6); "
+                "el.dispatchEvent(new Event('select', {bubbles: true})); }")
             page.evaluate("""async () => {
               const app = await import('/static/app.js');
               await app.loadSnapshot();

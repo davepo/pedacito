@@ -459,6 +459,9 @@ def test_gui_policy_preview_six_modes_save_cancel_reload_revoke_and_narrow(
             assert "price_version_changed" in text or "invalidated" in text
 
             # Keyboard activation of Preview and Escape/focus restoration.
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame("
+                "() => requestAnimationFrame(r)))")
             page.focus("#policyPreviewBtn")
             with page.expect_response(
                     lambda r: r.url.endswith("/api/settings/policy/preview")):
