@@ -13,7 +13,7 @@ import {
   wizard as renderWizard, importKeepDefaultControl, hostedRescanButton,
   hcImportBody, hostedPriceCell, hcImportList, hcImportStamp, PRICE_KEYS, ratePillCtx, pricingRatesSection,
   catalogSection,
-  loraAdapterSection, trajectoryExportSection,
+  loraAdapterSection, trajectoryExportSection, enterpriseProvidersSection,
 } from './views/settings_providers.js';
 import { MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp } from './views/settings_mcp.js';
 import { resetExtensions, loadExtensions, extensionsTab } from './views/settings_extensions.js';
@@ -1301,7 +1301,7 @@ import {
         title: t('settings.profile.add_hosted_title', null, 'Connect a hosted API key, verify it live, and import its models as profiles') })));
     return h('div', {}, scoutSection(f), h('div', { class: 'set-layout' }, side,
       X.profile ? profileForm(f.profiles[X.profile] || {}) : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })),
-      trajectoryExportSection(render)); // WP-91002B: advanced-only, collapsed
+      trajectoryExportSection(render), enterpriseProvidersSection(render)); // WP-91002B + WP-91004: advanced-only, collapsed
   }
   function askName(title, initial, then) {
     var inp = h('input', { type: 'text', value: initial || '', class: 'grow', placeholder: 'e.g. qwen-27b' });

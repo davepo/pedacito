@@ -183,6 +183,54 @@ def _coerce(name: str, value, path: Path | None = None):
         raise ConfigError(
             f"{where}{name} must be a whole number of bytes, "
             f"got {value!r}")
+    if name == "ca_bundle_path":
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} must be a path string, got {value!r}")
+        try:
+            from .. import net as _net
+            return _net.validate_ca_bundle(value)
+        except Exception as exc:
+            raise ConfigError(f"{where}{name}: {exc}") from exc
+    if name in ("http_proxy", "https_proxy", "proxy"):
+        if not isinstance(value, str):
+            raise ConfigError(
+                f"{where}{name} must be a proxy URL string, got {value!r}")
+        try:
+            from .. import net as _net
+            return _net.validate_proxy_url(value, label=name)
+        except Exception as exc:
+            raise ConfigError(f"{where}{name}: {exc}") from exc
+    if name in ("max_cost", "daily_max_cost",
+                "enterprise_price_input_per_mtok",
+                "enterprise_price_output_per_mtok",
+                "enterprise_price_cached_per_mtok",
+                "enterprise_price_cache_write_per_mtok",
+                "enterprise_price_reasoning_per_mtok"):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(
+                f"{where}{name} must be a non-negative number, got {value!r}")
+        if float(value) < 0 or float(value) != float(value) \
+                or float(value) in (float("inf"), float("-inf")):
+            raise ConfigError(
+                f"{where}{name} must be a finite non-negative number, "
+                f"got {value!r}")
+        return float(value)
+    if name == "vertex_token_expires_at":
+        if isinstance(value, str):
+            try:
+                value = float(value.strip())
+            except ValueError as exc:
+                raise ConfigError(
+                    f"{where}{name} must be a Unix timestamp or 0.0, "
+                    f"got {value!r}") from exc
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(
+                f"{where}{name} must be a Unix timestamp or 0.0, got {value!r}")
+        if float(value) < 0:
+            raise ConfigError(
+                f"{where}{name} must be non-negative, got {value!r}")
+        return float(value)
     target = _FIELDS[name].type
     if isinstance(target, str):  # from __future__ annotations
         target = {"str": str, "float": float, "int": int, "bool": bool}.get(
@@ -1151,7 +1199,53 @@ def load(root: Path | None = None, explicit: Path | None = None,
         blind = _endpoints.cost_blind_warning(cfg)
         if blind:
             print(f"[config warning] {blind}", file=sys.stderr)
+    _validate_transport_settings(cfg)
     return cfg
+
+
+def _validate_transport_settings(cfg) -> None:
+    """Post-load validation for enterprise proxy/CA/TLS settings (fail closed).
+
+    Re-checks values regardless of source layer (config file, env var or
+    profile) so an invalid CA path or proxy URL never reaches the network as a
+    silent unverified fallback.
+    """
+    try:
+        from .. import net as _net
+    except Exception:
+        return
+    ca = str(getattr(cfg, "ca_bundle_path", "") or "").strip()
+    if ca:
+        try:
+            cfg.ca_bundle_path = _net.validate_ca_bundle(ca)
+        except Exception as exc:
+            raise ConfigError(f"ca_bundle_path: {exc}") from exc
+    for field in ("http_proxy", "https_proxy", "proxy"):
+        val = str(getattr(cfg, field, "") or "").strip()
+        if val:
+            try:
+                setattr(cfg, field, _net.validate_proxy_url(val, label=field))
+            except Exception as exc:
+                raise ConfigError(f"{field}: {exc}") from exc
+    if getattr(cfg, "verify_ssl", True) is False:
+        raise ConfigError(
+            "TLS certificate verification cannot be disabled; remove "
+            "verify_ssl = false and configure ca_bundle_path instead")
+    for field in ("max_cost", "daily_max_cost"):
+        try:
+            val = float(getattr(cfg, field, 0.0) or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{field} must be a number") from exc
+        if val < 0 or val != val or val in (float("inf"), float("-inf")):
+            raise ConfigError(
+                f"{field} must be a finite non-negative number, got {val!r}")
+    if bool(getattr(cfg, "daily_max_cost", 0.0) or 0.0) > 0.0:
+        # Managed daily ceilings use the strict-budget enforcement path.
+        sources = getattr(cfg, "sources", None)
+        if isinstance(sources, dict) and str(
+                sources.get("strict_cost_budget", "default")) == "default":
+            cfg.strict_cost_budget = True
+            sources["strict_cost_budget"] = "daily_max_cost (strict ceiling)"
 
 
 def _parse_env(name: str, raw: str):

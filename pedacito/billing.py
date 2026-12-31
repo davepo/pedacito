@@ -491,6 +491,14 @@ def _normalize_endpoint(url: str) -> str:
 
 def _is_cfg_local(cfg) -> bool:
     try:
+        from . import transport_enterprise as _te
+        if _te.is_enterprise_provider(cfg):
+            # Native enterprise providers are metered cloud transports even when
+            # a contract test points their base_url at a loopback mock.
+            return False
+    except Exception:
+        pass
+    try:
         from .llm.routing import _is_local_server
         return bool(_is_local_server(cfg))
     except Exception:
@@ -827,17 +835,63 @@ def resolve_rates(
     if billing_mode == BILLING_LOCAL_GPU and (exp_in or exp_out):
         billing_mode = BILLING_METERED_API
 
+    # WP-91004: enterprise providers never inherit direct-provider catalog or
+    # discount pricing. Only explicit enterprise/regional config (or an
+    # explicitly verified enterprise catalog entry) yields rates; otherwise the
+    # quote stays unknown so strict ceilings refuse before egress.
+    is_enterprise = False
+    rate_source = src_in or src_out or ""
+    try:
+        from . import transport_enterprise as _te_rates
+        is_enterprise = bool(_te_rates.is_enterprise_provider(cfg)
+                             or _te_rates.is_enterprise_provider(provider))
+    except Exception:
+        is_enterprise = False
+    if is_enterprise and p_in is None and p_out is None:
+        ent = {}
+        try:
+            cat = getattr(cfg, "enterprise_pricing_catalog", None)
+            ent = _te_rates.resolve_enterprise_pricing(
+                cfg, provider=provider, model=model, endpoint=ep,
+                catalog=cat if isinstance(cat, dict) else None)
+        except Exception:
+            ent = {}
+        if ent.get("price_status") in ("known", "explicit_zero"):
+            p_in = ent.get("input_per_mtok")
+            p_out = ent.get("output_per_mtok")
+            p_cached = ent.get("cached_per_mtok")
+            p_write = ent.get("cache_write_per_mtok")
+            rate_source = str(ent.get("rate_source") or "enterprise_config")
+        else:
+            return ResolvedRates(
+                model=model,
+                endpoint=ep,
+                provider=provider,
+                billing_mode=billing_mode,
+                price_status=PRICE_STATUS_UNKNOWN,
+                input_per_mtok=None,
+                output_per_mtok=None,
+                cached_per_mtok=None,
+                cache_write_per_mtok=None,
+                rate_source="enterprise_unknown",
+                resolved_at=now,
+                cache_storage_per_mtok_hour=storage_rate,
+                storage_source=storage_source,
+            )
+    elif is_enterprise:
+        rate_source = rate_source or "enterprise_config"
+
     if exp_in and p_out is None:
         p_out = 0.0
     if exp_out and p_in is None:
         p_in = 0.0
 
-    rate_source = src_in or src_out or ""
+    rate_source = rate_source or src_in or src_out or ""
 
     # Fallback to offline model catalog / provider price table ONLY when
-    # explicit scoped prices are absent.
+    # explicit scoped prices are absent (never for enterprise providers).
     catalog_meta: dict = {}
-    if p_in is None and p_out is None:
+    if not is_enterprise and p_in is None and p_out is None:
         cat_in = cat_out = cat_cached = cat_write = None
         cat_source = ""
         try:

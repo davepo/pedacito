@@ -1279,6 +1279,374 @@ class LLMClient(
             json_schema=json_schema,
             cancel_event=cancel_event, on_stream=on_stream)
 
+    def _dispatch_post(self, url: str, **kw):
+        """Host-boundary dispatch: resolve enterprise surrogate handles fail-closed."""
+        headers = kw.get("headers")
+        if isinstance(headers, dict):
+            try:
+                from .. import surrogate_proxy
+                if any(surrogate_proxy.is_surrogate_handle(v)
+                       for v in headers.values()):
+                    kw["headers"] = surrogate_proxy.apply_headers(url, headers)
+            except PermissionError:
+                raise
+            except Exception:
+                raise
+        return super()._dispatch_post(url, **kw)
+
+    def _http_post(self, url: str, **kw):
+        """Per-request fail-closed TLS/proxy setup (no stale session cache)."""
+        from .. import net as _net
+        opts = _net.request_transport_options(
+            self.cfg, url_or_scheme=url)
+        from .routing import requests as _requests
+        fn = _requests.post
+        if fn is not _REAL_POST:
+            if opts.get("verify") is not True:
+                kw.setdefault("verify", opts["verify"])
+            if opts.get("proxies"):
+                kw.setdefault("proxies", dict(opts["proxies"]))
+            return super()._http_post(url, **kw)
+        try:
+            with self._session_lock:
+                sess = self._session
+            target = sess
+            if type(sess).__name__ == "_ThreadLocalSession":
+                target = sess._get()
+            _net.configure_session_transport(
+                target, self.cfg, url_or_scheme=url)
+        except Exception as exc:
+            if type(exc).__name__ == "TransportConfigError":
+                raise
+        return super()._http_post(url, **kw)
+
+    @request_scope
+    def _chat_once(self, messages: list[dict], max_tokens: int,
+                   schema: dict | None = None, stream: bool = False,
+                   disable_thinking: bool | None = None,
+                   thinking_level: str | None = None,
+                   json_schema: dict | None = None, cancel_event=None,
+                   on_stream=None, _count_call: bool = True,
+                   trip_circuit: bool = True, tools=None,
+                   tool_choice=None) -> str:
+        """Route native enterprise providers; all other configs keep the
+        existing OpenAI/Anthropic/Gemini/Responses dispatch untouched."""
+        try:
+            from .. import transport_enterprise as _te
+            enterprise = _te.is_enterprise_provider(self.cfg)
+        except Exception:
+            enterprise = False
+        if not enterprise:
+            return super()._chat_once(
+                messages, max_tokens, schema=schema, stream=stream,
+                disable_thinking=disable_thinking,
+                thinking_level=thinking_level, json_schema=json_schema,
+                cancel_event=cancel_event, on_stream=on_stream,
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                tools=tools, tool_choice=tool_choice)
+        self._check_budget()
+        max_tokens = self._role_max_tokens(max_tokens)
+        external_cancel = (cancel_event if cancel_event is not None
+                           else getattr(self, "cancel_event", None))
+        self._cancel.clear()
+        if self._token_set(external_cancel):
+            raise RunCancelledError(
+                "Cancelled before the request left; nothing was sent.")
+        self.last_schema_enforcement = "prompt_only"
+        try:
+            from .. import prompt_inspect
+            prompt_inspect.note_request(messages, schema)
+        except Exception:
+            pass
+        from .. import model_policy as _mp
+        from .routing import cost_route
+        prompt_est = estimate_messages(messages, self.estimate_tokens)
+        try:
+            cliff_result = self.context_manager.maybe_context_cliff_compact(
+                messages, prompt_est)
+            if cliff_result is not None and cliff_result.compacted:
+                prompt_est = estimate_messages(messages, self.estimate_tokens)
+        except Exception:
+            pass
+        policy_res = self._bind_request(prompt_est or None, max_tokens)
+        cost_decision = cost_route(
+            self.cfg, role=self._cost_role(),
+            background=bool(getattr(self.cfg, "_background_task", False)),
+            prompt_tokens=prompt_est, expected_output_tokens=max_tokens,
+            is_reasoning_turn=not bool(
+                getattr(self.cfg, "disable_thinking", False)),
+            cache_status=self.cache_ttl_status(),
+            spent_usd=float(self.stats.get("cost", 0.0) or 0.0),
+            policy_res=policy_res)
+        self.last_cost_route = cost_decision
+        if cost_decision.disable_thinking is not None \
+                and disable_thinking is None:
+            disable_thinking = cost_decision.disable_thinking
+        if cost_decision.policy_route and "|" in cost_decision.policy_route:
+            routed_ep = cost_decision.policy_route.partition("|")[0].rstrip("/")
+            bound_ep = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+            if routed_ep and bound_ep and routed_ep != bound_ep:
+                raise _mp.ModelPolicyError(
+                    f"model policy route endpoint {routed_ep!r} does not "
+                    f"match bound client endpoint {bound_ep!r}")
+        return self._chat_once_enterprise(
+            messages, max_tokens, schema=schema, stream=stream,
+            disable_thinking=disable_thinking,
+            thinking_level=thinking_level, json_schema=json_schema,
+            cancel_event=cancel_event, on_stream=on_stream,
+            _count_call=_count_call, trip_circuit=trip_circuit,
+            cost_decision=cost_decision, tools=tools,
+            tool_choice=tool_choice, prompt_est=prompt_est,
+            external_cancel=external_cancel)
+
+    def _chat_once_enterprise(
+        self, messages: list[dict], max_tokens: int,
+        schema: dict | None = None, stream: bool = False,
+        disable_thinking: bool | None = None,
+        thinking_level: str | None = None,
+        json_schema: dict | None = None,
+        cancel_event=None, on_stream=None,
+        _count_call: bool = True, trip_circuit: bool = True,
+        cost_decision=None, tools=None, tool_choice=None,
+        prompt_est: int = 0, external_cancel=None,
+    ) -> str:
+        """One native Azure OpenAI / Bedrock / Vertex AI request through the
+        shared HTTP, streaming, retry and BillingLedger accounting paths."""
+        from .. import transport_enterprise as te
+        prov = te.canonical_provider(self.cfg)
+        fmt_schema = json_schema if json_schema is not None else schema
+        native = self._native_for(schema, stream)
+        effective_effort = self._routed_effort(cost_decision)
+        want_off = bool(
+            disable_thinking if disable_thinking is not None
+            else getattr(self.cfg, "disable_thinking", False))
+        want_off = want_off or effective_effort == "off"
+        msgs = self._attach_cached_reasoning_items(
+            [dict(m) for m in messages], transport=f"enterprise:{prov}")
+        msgs = self._apply_outbound_guard({"messages": msgs}).get(
+            "messages", msgs)
+        openai_tools = None
+        openai_tool_choice = None
+        if tools is not None:
+            openai_tools = tools
+            openai_tool_choice = tool_choice if tool_choice is not None else None
+        elif fmt_schema is not None and not stream and (
+                native or prov in (te.AWS_BEDROCK,)):
+            openai_tools = [{"type": "function", "function": {
+                "name": "step",
+                "description": "Choose the next action for the task.",
+                "parameters": fmt_schema}}]
+            openai_tool_choice = {
+                "type": "function", "function": {"name": "step"}}
+        hosted, pinned_temp = _hosted_sampling(self.cfg)
+        omit_temp = _omit_hosted_temp(self.cfg, hosted, pinned_temp)
+        temp = (pinned_temp if pinned_temp is not None
+                else self._temp_override if self._temp_override is not None
+                else self.cfg.temperature)
+        if omit_temp or want_off:
+            temp = None
+        wire_model = self._routed_wire_model(cost_decision)
+        service_tier = ""
+        if cost_decision is not None:
+            tier = str(getattr(cost_decision, "service_tier", "") or "")
+            if tier and tier != "auto":
+                service_tier = tier
+        auth_hint = ""
+        headers: dict[str, str] = {}
+        if prov == te.AZURE_OPENAI:
+            dep = str(getattr(self.cfg, "azure_openai_deployment", "")
+                      or wire_model)
+            endpoint = te.azure_endpoint(cfg=self.cfg, deployment=dep)
+            auth_mode = str(getattr(
+                self.cfg, "azure_openai_auth_mode", "api-key") or "api-key")
+            try:
+                headers = te.enterprise_auth_headers(
+                    self.cfg, provider=prov, auth_mode=auth_mode)
+            except ValueError as exc:
+                raise LLMError(str(exc)) from exc
+            idem = self.idempotency_key()
+            if idem:
+                headers["Idempotency-Key"] = idem
+            payload = te.azure_build_request(
+                self.cfg, msgs, max_tokens, stream=stream,
+                disable_thinking=want_off, tools=openai_tools,
+                tool_choice=openai_tool_choice, temperature=temp,
+                deployment=dep, model=wire_model,
+                service_tier=service_tier or None,
+                json_schema=fmt_schema if not openai_tools else None)
+            auth_hint = (
+                "Azure OpenAI rejected the credentials\n"
+                "  - Configure api_key / api_key_env / api_key_keyring, "
+                "azure_openai_auth_mode = \"aad\" with an AAD token, or the "
+                "encrypted headless credential store.")
+        elif prov == te.GOOGLE_VERTEX:
+            try:
+                te.vertex_validate_token(self.cfg)
+                headers = te.enterprise_auth_headers(
+                    self.cfg, provider=prov)
+            except ValueError as exc:
+                raise LLMError(str(exc)) from exc
+            endpoint = te.vertex_endpoint(
+                cfg=self.cfg, model=wire_model, stream=stream)
+            payload = te.vertex_build_request(
+                self.cfg, msgs, max_tokens, stream=stream,
+                disable_thinking=want_off, tools=openai_tools,
+                tool_choice=openai_tool_choice, temperature=temp,
+                response_schema=fmt_schema if not openai_tools else None)
+            auth_hint = (
+                "Vertex AI rejected the OAuth credentials\n"
+                "  - Refresh the access token (VERTEX_ACCESS_TOKEN / "
+                "GOOGLE_OAUTH_ACCESS_TOKEN), check vertex_token_expires_at, "
+                "or store the credential in the encrypted headless store.")
+        else:  # AWS_BEDROCK
+            endpoint = te.bedrock_endpoint(
+                cfg=self.cfg, model=wire_model, stream=stream)
+            payload = te.bedrock_build_request(
+                self.cfg, msgs, max_tokens, stream=stream,
+                tools=openai_tools, tool_choice=openai_tool_choice,
+                temperature=temp, model=wire_model)
+            body_bytes = json.dumps(payload).encode("utf-8")
+            try:
+                base_headers = te.enterprise_auth_headers(
+                    self.cfg, provider=prov)
+                headers = te.bedrock_build_headers(
+                    cfg=self.cfg, url=endpoint, body=body_bytes,
+                    headers=base_headers, require_credentials=False)
+            except ValueError as exc:
+                raise LLMError(str(exc)) from exc
+            auth_hint = (
+                "Amazon Bedrock rejected the request credentials\n"
+                "  - Configure AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or an "
+                "aws_bedrock_signing_hook; SigV4 signing fails closed when "
+                "credentials are invalid.")
+        if stream and "Accept" not in headers:
+            headers["Accept"] = ("application/vnd.amazon.eventstream"
+                                 if prov == te.AWS_BEDROCK
+                                 else "text/event-stream")
+        self._reserve_rendered_attempt(
+            payload=payload, messages=msgs, max_tokens=int(max_tokens or 0),
+            endpoint=endpoint, cost_decision=cost_decision,
+            effort=effective_effort)
+        if _count_call:
+            with self._stats_lock:
+                self.stats["calls"] += 1
+        t0 = self._begin_native_call(stream, prompt_est)
+        self.stream_tokens_committed = False
+        provider_name = te.enterprise_provider_label(prov)
+        if not stream:
+            self._mark_attempt_dispatched()
+            try:
+                r = self._native_http_post(
+                    endpoint, payload, headers, stream=False,
+                    auth_hint=auth_hint, trip_circuit=trip_circuit)
+            except Exception as exc:
+                self._handle_transport_exception(exc)
+                raise
+            try:
+                with self._active_response_lock:
+                    self._active_response = r
+                if self._response_is_sse(r):
+                    return self._run_native_stream_resilient(
+                        r,
+                        parse_stream_fn=(
+                            te.bedrock_parse_converse_stream
+                            if prov == te.AWS_BEDROCK else
+                            te.azure_parse_sse_stream
+                            if prov == te.AZURE_OPENAI else
+                            te.vertex_parse_sse_stream),
+                        stream_cancelled_cls=te.StreamCancelled,
+                        stream_error_cls=te.StreamError,
+                        on_json_fallback=lambda d: self._consume_enterprise_data(
+                            d, prov=prov, native=native,
+                            prompt_est=prompt_est, t0=t0),
+                        native=native, prompt_est=prompt_est, t0=t0,
+                        external_cancel=external_cancel, on_stream=on_stream,
+                        provider_name=provider_name, stream=False,
+                        on_parsed_extra=lambda parsed, text: (
+                            self._record_enterprise_parsed(
+                                parsed, text, prov=prov)),
+                        reasoning_transport=f"enterprise:{prov}")
+                data = self._parse_json_response(r, provider_name=provider_name)
+            except Exception as exc:
+                if (self._active_reservation is not None
+                        or self._active_ledger_reservation is not None):
+                    self._handle_transport_exception(exc)
+                raise
+            finally:
+                with self._active_response_lock:
+                    if self._active_response is r:
+                        self._active_response = None
+                _close(r)
+            return self._consume_enterprise_data(
+                data, prov=prov, native=native,
+                prompt_est=prompt_est, t0=t0)
+        self._mark_attempt_dispatched()
+        try:
+            r = self._native_http_post(
+                endpoint, payload, headers, stream=True,
+                auth_hint=auth_hint, trip_circuit=trip_circuit)
+        except Exception as exc:
+            self._handle_transport_exception(exc)
+            raise
+        try:
+            parse_fn = (te.bedrock_parse_converse_stream
+                        if prov == te.AWS_BEDROCK else
+                        te.azure_parse_sse_stream
+                        if prov == te.AZURE_OPENAI else
+                        te.vertex_parse_sse_stream)
+            return self._run_native_stream_resilient(
+                r, parse_stream_fn=parse_fn,
+                stream_cancelled_cls=te.StreamCancelled,
+                stream_error_cls=te.StreamError,
+                on_json_fallback=lambda d: self._consume_enterprise_data(
+                    d, prov=prov, native=native,
+                    prompt_est=prompt_est, t0=t0),
+                native=native, prompt_est=prompt_est, t0=t0,
+                external_cancel=external_cancel, on_stream=on_stream,
+                provider_name=provider_name, stream=True,
+                on_parsed_extra=lambda parsed, text: (
+                    self._record_enterprise_parsed(parsed, text, prov=prov)),
+                reasoning_transport=f"enterprise:{prov}")
+        except Exception as exc:
+            if (self._active_reservation is not None
+                    or self._active_ledger_reservation is not None):
+                self._handle_transport_exception(exc)
+            raise
+
+    def _record_enterprise_parsed(self, parsed: dict, text: str,
+                                  *, prov: str) -> None:
+        from .. import transport_enterprise as te
+        self.last_finish_reason = str(parsed.get("finish_reason") or "")
+        if self.last_finish_reason == "length":
+            self.stream_truncated = True
+        self.last_reasoning_chars = len(parsed.get("reasoning") or "")
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
+        self._record_reasoning(
+            text, f"enterprise:{prov}", parsed.get("reasoning_items"),
+            parsed.get("reasoning") or "",
+            tool_calls=parsed.get("tool_calls"))
+        model = str(getattr(self.cfg, "model", "") or "")
+        request_id = str(getattr(self._active_quote, "attempt_id", "") or "")
+        try:
+            self.last_enterprise_receipt = te.enterprise_usage_receipt(
+                prov, model=model, usage=parsed.get("usage") or {},
+                cfg=self.cfg, request_id=request_id)
+        except Exception:
+            self.last_enterprise_receipt = {}
+
+    def _consume_enterprise_data(self, data: dict, *, prov: str,
+                                 native: bool, prompt_est: int,
+                                 t0: float) -> str:
+        from .. import transport_enterprise as te
+        parsed = te.parse_response(data, provider=prov)
+        text = self._anthropic_text(parsed, native)
+        if native and self._native_ok is None and text:
+            self._native_ok = True
+        self._record_enterprise_parsed(parsed, text, prov=prov)
+        self._account(parsed.get("usage") or {}, None, time.time() - t0,
+                      prompt_est, text)
+        return text
+
     def _post(self, payload: dict, stream: bool = False, trip_circuit: bool = True):
         """Wrap transport ``_post`` to route/observe verified LH3 KV slot identity."""
         payload = self._prepare_kv_post_payload(payload)

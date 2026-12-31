@@ -4873,6 +4873,406 @@ def _cmd_config_preset(args, cfg, rest: list[str]) -> int:
     return 0
 
 
+def _cmd_config_enterprise(args, cfg, rest: list[str]) -> int:
+    """`pdc config enterprise ...`: configure/validate enterprise providers,
+    proxies/CA roots, managed ceilings and the encrypted headless credential
+    store. Never prints secrets and never performs network I/O."""
+    import copy as _copy
+    from .. import config as config_mod
+    from .. import config_editor
+    from .. import fileio
+    from .. import net as net_mod
+    from .. import secrets_store
+    from .. import transport_enterprise as te
+
+    rest = [str(x) for x in (rest or []) if str(x)]
+    action = ""
+    subaction = ""
+    if rest and rest[0] in ("configure", "config", "update", "set"):
+        action = "configure"
+        rest = rest[1:]
+    elif rest and rest[0] in ("validate", "check", "status", "show"):
+        action = "validate"
+        rest = rest[1:]
+    elif rest and rest[0] in (
+            "credential", "credentials", "creds", "keys",
+            "set-credential", "store-credential", "credential-set"):
+        action = "credentials"
+        if rest[0] in ("set-credential", "store-credential", "credential-set"):
+            rest = ["set"] + rest[1:]
+        rest = rest[1:]
+        if rest:
+            subaction = rest[0].lower()
+            rest = rest[1:]
+        if subaction in ("set", "put", "add", "store"):
+            subaction = "set"
+        elif subaction in ("rm", "delete", "remove", "del"):
+            subaction = "delete"
+        elif subaction in ("test", "check", "verify"):
+            subaction = "test"
+        elif subaction in ("list", "ls", ""):
+            subaction = "list"
+        else:
+            print(f"ERROR: unknown credential action {subaction!r} "
+                  "(list, set, delete, test)", file=sys.stderr)
+            return 2
+    has_set_secret = bool(
+        getattr(args, "set_credential", False)
+        or getattr(args, "secret_env", None)
+        or getattr(args, "secret_stdin", False)
+        or getattr(args, "credential_secret", None) is not None
+        or getattr(args, "credential_id", None))
+    if not action:
+        if getattr(args, "enterprise_validate", False):
+            action = "validate"
+        elif has_set_secret:
+            action = "credentials"
+            subaction = "set"
+        elif any(getattr(args, f, None) is not None for f in (
+                "provider", "azure_openai_resource", "azure_openai_deployment",
+                "azure_openai_api_version", "azure_openai_auth_mode",
+                "aws_bedrock_region", "aws_bedrock_signing_hook",
+                "vertex_project", "vertex_location", "vertex_token_expires_at",
+                "ca_bundle_path", "http_proxy", "https_proxy", "proxy",
+                "max_cost", "daily_max_cost", "strict_cost_budget",
+                "credential_store_path", "credential_store_key_env",
+                "enterprise_credential_ref")):
+            action = "configure"
+        else:
+            action = "validate"
+
+    def _provider_of(args_, cfg_) -> str:
+        raw = getattr(args_, "provider", None) or getattr(cfg_, "provider", "")
+        return te.canonical_provider(raw) or ""
+
+    def _store_kwargs(cfg_) -> dict:
+        path = getattr(args, "credential_store_path", None)
+        if path is None:
+            path = str(getattr(cfg_, "credential_store_path", "") or "") or None
+        key_env = getattr(args, "credential_store_key_env", None)
+        if key_env is None:
+            key_env = str(getattr(
+                cfg_, "credential_store_key_env", "") or
+                secrets_store.ENCRYPTED_STORE_KEY_ENV)
+        return {"path": path, "key_env": key_env, "cfg": cfg_}
+
+    if action == "credentials":
+        prov = _provider_of(args, cfg)
+        if not prov:
+            print("ERROR: --provider azure-openai|aws-bedrock|google-vertex "
+                  "is required for enterprise credentials", file=sys.stderr)
+            return 2
+        cred_id = (rest[0] if rest else "") or str(
+            getattr(args, "credential_id", "") or "") or "default"
+        kw = _store_kwargs(cfg)
+        try:
+            if subaction == "list":
+                names = secrets_store.list_enterprise_credentials(**kw)
+                rows = [n for n in names if n.startswith(prov + ":") or n == prov]
+                if getattr(args, "json", False):
+                    print(json.dumps({"ok": True, "provider": prov,
+                                      "credentials": rows}, indent=1))
+                else:
+                    if not rows:
+                        print("No enterprise credentials stored for "
+                              f"{prov}.")
+                    for name in rows:
+                        print(f"  {name}")
+                return 0
+            if subaction == "delete":
+                deleted = secrets_store.delete_enterprise_credential(
+                    prov, cred_id, **{k: v for k, v in kw.items()
+                                      if k != "cfg"} | {"cfg": cfg})
+                if getattr(args, "json", False):
+                    print(json.dumps({"ok": True, "provider": prov,
+                                      "credential_id": cred_id,
+                                      "deleted": bool(deleted)}, indent=1))
+                else:
+                    print(
+                        f"{'Deleted' if deleted else 'Not found'}: "
+                        f"encrypted credential {prov}:{cred_id}")
+                return 0 if deleted else 1
+            if subaction == "test":
+                try:
+                    value = secrets_store.resolve_enterprise_credential(
+                        prov, credential_id=cred_id, **kw)
+                except secrets_store.SecretStoreError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 1
+                ok = bool(value)
+                if getattr(args, "json", False):
+                    print(json.dumps({"ok": ok, "provider": prov,
+                                      "credential_id": cred_id}, indent=1))
+                else:
+                    print(f"{prov}:{cred_id}: "
+                          f"{'OK (credential resolves)' if ok else 'Missing'}")
+                return 0 if ok else 1
+            # set
+            secret = ""
+            env_name = str(getattr(args, "secret_env", "") or "").strip()
+            if env_name:
+                secret = os.environ.get(env_name, "")
+                if not secret:
+                    print(f"ERROR: environment variable {env_name} is not set",
+                          file=sys.stderr)
+                    return 2
+            elif getattr(args, "credential_secret", None) is not None:
+                secret = str(args.credential_secret)
+            elif getattr(args, "secret_stdin", False):
+                secret = sys.stdin.read().strip("\r\n")
+            else:
+                try:
+                    if not sys.stdin.isatty():
+                        secret = sys.stdin.read().strip("\r\n")
+                except Exception:
+                    secret = ""
+            if not secret:
+                print("ERROR: no secret supplied; pass --secret-env VAR, "
+                      "--secret-stdin, or pipe the secret on stdin",
+                      file=sys.stderr)
+                return 2
+            ref = secrets_store.store_enterprise_credential(
+                prov, cred_id, secret, **kw)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "provider": prov,
+                                  "credential_id": cred_id, "ref": ref,
+                                  "path": str(secrets_store._default_store_path(
+                                      kw.get("path"), cfg))}, indent=1))
+            else:
+                print(f"Stored encrypted credential for {prov}:{cred_id} "
+                      f"({ref}); secret not displayed.")
+            return 0
+        except secrets_store.SecretStoreError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+    if action == "configure":
+        changes: dict = {}
+        provider_arg = getattr(args, "provider", None)
+        if provider_arg:
+            prov = te.canonical_provider(provider_arg)
+            if not prov:
+                print(f"ERROR: unknown enterprise provider {provider_arg!r}",
+                      file=sys.stderr)
+                return 2
+            changes["provider"] = prov
+        field_map = (
+            ("azure_openai_resource", "azure_openai_resource"),
+            ("azure_openai_deployment", "azure_openai_deployment"),
+            ("azure_openai_api_version", "azure_openai_api_version"),
+            ("azure_openai_auth_mode", "azure_openai_auth_mode"),
+            ("aws_bedrock_region", "aws_bedrock_region"),
+            ("aws_bedrock_signing_hook", "aws_bedrock_signing_hook"),
+            ("vertex_project", "vertex_project"),
+            ("vertex_location", "vertex_location"),
+            ("vertex_token_expires_at", "vertex_token_expires_at"),
+            ("ca_bundle_path", "ca_bundle_path"),
+            ("http_proxy", "http_proxy"),
+            ("https_proxy", "https_proxy"),
+            ("proxy", "proxy"),
+            ("max_cost", "max_cost"),
+            ("daily_max_cost", "daily_max_cost"),
+            ("credential_store_path", "credential_store_path"),
+            ("credential_store_key_env", "credential_store_key_env"),
+            ("enterprise_credential_ref", "enterprise_credential_ref"),
+        )
+        for attr, key in field_map:
+            val = getattr(args, attr, None)
+            if val is not None:
+                changes[key] = val
+        if getattr(args, "strict_cost_budget", None):
+            changes["strict_cost_budget"] = True
+        # Validate auth mode/provider-specific values before writing.
+        if "azure_openai_auth_mode" in changes:
+            norm = str(changes["azure_openai_auth_mode"]).strip().lower()
+            norm = {"aad": "aad", "bearer": "aad", "entra": "aad",
+                    "azure-ad": "aad", "api-key": "api-key",
+                    "apikey": "api-key", "key": "api-key"}.get(norm)
+            if not norm:
+                print("ERROR: --auth-mode must be api-key or aad",
+                      file=sys.stderr)
+                return 2
+            changes["azure_openai_auth_mode"] = norm
+        target = Path(getattr(args, "path", None) or getattr(
+            args, "config", None) or config_mod.USER_CONFIG)
+        try:
+            text = target.read_text(encoding="utf-8-sig") if target.exists() else ""
+            updated = config_editor.set_values(text, changes) if changes else text
+            config_editor.validate_text(updated, str(target))
+            if updated != text:
+                fileio.write_bytes(target, updated.encode("utf-8"))
+        except ConfigError as exc:
+            print(f"Config error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"ERROR: could not write {target}: {exc}", file=sys.stderr)
+            return 2
+        payload = {"ok": True, "path": str(target), "changes": changes}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=1, default=str))
+        else:
+            if changes:
+                print(f"Updated enterprise settings in {target}: "
+                      + ", ".join(sorted(changes)))
+            else:
+                print("No enterprise settings supplied; nothing changed.")
+        return 0
+
+    # action == validate
+    eff = _copy.copy(cfg)
+    for attr in (
+            "azure_openai_resource", "azure_openai_deployment",
+            "azure_openai_api_version", "azure_openai_auth_mode",
+            "aws_bedrock_region", "aws_bedrock_signing_hook",
+            "vertex_project", "vertex_location", "vertex_token_expires_at",
+            "ca_bundle_path", "http_proxy", "https_proxy", "proxy",
+            "max_cost", "daily_max_cost", "credential_store_path",
+            "credential_store_key_env", "enterprise_credential_ref"):
+        val = getattr(args, attr, None)
+        if val is not None:
+            setattr(eff, attr, val)
+    if getattr(args, "strict_cost_budget", None):
+        eff.strict_cost_budget = True
+    if getattr(args, "provider", None):
+        prov = te.canonical_provider(args.provider)
+        if not prov:
+            print(f"ERROR: unknown enterprise provider {args.provider!r}",
+                  file=sys.stderr)
+            return 2
+        eff.provider = prov
+    prov = te.canonical_provider(eff.provider)
+    errors: list[str] = []
+    missing: list[str] = []
+    result: dict = {"ok": False, "provider": prov}
+    if not prov:
+        errors.append(
+            "provider must be azure-openai, aws-bedrock or google-vertex")
+    else:
+        mapping = te.enterprise_deployment_mapping(eff, provider=prov)
+        pricing = te.resolve_enterprise_pricing(eff, provider=prov)
+        if prov == te.AZURE_OPENAI:
+            has_resource = bool(
+                str(getattr(eff, "azure_openai_resource", "") or "").strip()
+                or str(getattr(eff, "azure_openai_endpoint", "") or "").strip()
+                or str(getattr(eff, "base_url", "") or "").strip())
+            if not has_resource:
+                missing.append("azure_openai_resource")
+            if not str(getattr(eff, "azure_openai_deployment", "") or
+                       getattr(eff, "model", "") or "").strip():
+                missing.append("azure_openai_deployment")
+            mode = str(getattr(eff, "azure_openai_auth_mode", "api-key") or
+                       "api-key").strip().lower()
+            if mode not in ("api-key", "key", "aad", "bearer", "entra",
+                            "azure-ad"):
+                errors.append("azure_openai_auth_mode must be api-key or aad")
+            if not str(getattr(eff, "azure_openai_api_version", "") or "").strip():
+                missing.append("azure_openai_api_version")
+        elif prov == te.AWS_BEDROCK:
+            if not str(getattr(eff, "aws_bedrock_region", "") or
+                       os.environ.get("AWS_REGION", "") or
+                       os.environ.get("AWS_DEFAULT_REGION", "")).strip():
+                missing.append("aws_bedrock_region")
+            try:
+                signer = te.resolve_bedrock_signer(eff)
+                result["signing_hook"] = (
+                    "custom" if signer is not None else "sigv4")
+            except ValueError as exc:
+                errors.append(str(exc))
+        elif prov == te.GOOGLE_VERTEX:
+            if not str(getattr(eff, "vertex_project", "") or "").strip():
+                missing.append("vertex_project")
+            if not str(getattr(eff, "vertex_location", "") or "").strip():
+                missing.append("vertex_location")
+            try:
+                token_meta = te.vertex_validate_token(eff)
+                result["token_metadata"] = token_meta
+            except ValueError as exc:
+                errors.append(str(exc))
+        # Config-level transport validation (CA bundle, proxy URLs, budgets).
+        try:
+            ca = net_mod.validate_ca_bundle(getattr(eff, "ca_bundle_path", ""))
+            result["ca_bundle_path"] = ca
+        except Exception as exc:
+            errors.append(str(exc))
+        for field in ("http_proxy", "https_proxy", "proxy"):
+            try:
+                net_mod.validate_proxy_url(getattr(eff, field, ""),
+                                           label=field)
+            except Exception as exc:
+                errors.append(str(exc))
+        try:
+            cred = secrets_store.resolve_provider_credential(eff, prov)
+            result["credential_present"] = bool(cred)
+        except secrets_store.SecretStoreError as exc:
+            errors.append(str(exc))
+            result["credential_present"] = False
+        result["approved_hosts"] = list(
+            te.enterprise_approved_hosts(prov, eff))
+        result["mapping"] = mapping
+        result["pricing"] = pricing
+        result["service_tier"] = mapping.get("service_tier", "standard")
+        result["cache_behavior"] = mapping.get("cache_behavior", {})
+        result["retention"] = mapping.get("retention", {})
+        result["max_cost"] = float(getattr(eff, "max_cost", 0.0) or 0.0)
+        result["daily_max_cost"] = float(
+            getattr(eff, "daily_max_cost", 0.0) or 0.0)
+        result["strict_cost_budget"] = bool(
+            getattr(eff, "strict_cost_budget", False))
+        if getattr(eff, "credential_store_path", ""):
+            try:
+                st = secrets_store.EncryptedCredentialStore(
+                    getattr(eff, "credential_store_path"),
+                    key_env=str(getattr(
+                        eff, "credential_store_key_env", "") or
+                        secrets_store.ENCRYPTED_STORE_KEY_ENV),
+                    cfg=eff).status()
+                result["credential_store"] = st
+                if st.get("corrupt"):
+                    errors.append(str(st.get("error") or
+                                      "credential store is corrupt"))
+            except secrets_store.SecretStoreError as exc:
+                errors.append(str(exc))
+    # WP-91004: always surface the collected diagnostics -- including the
+    # no-provider case -- so `config enterprise validate --json` never
+    # drops the errors/missing keys (fail-closed payload contract).
+    result["missing"] = missing
+    result["errors"] = errors
+    result["ok"] = not missing and not errors
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=1, default=str))
+    else:
+        print(f"Enterprise provider: {prov or '(not set)'}")
+        if result.get("mapping"):
+            m = result["mapping"]
+            print(f"  endpoint: {m.get('endpoint', '')}")
+            if m.get("deployment"):
+                print(f"  deployment: {m['deployment']}")
+            if m.get("region"):
+                print(f"  region: {m['region']}")
+            if m.get("location"):
+                print(f"  location: {m['location']}")
+        if result.get("approved_hosts"):
+            print("  approved hosts: "
+                  + ", ".join(result["approved_hosts"]))
+        if "credential_present" in result:
+            print("  credential: "
+                  + ("present" if result["credential_present"] else "missing"))
+        if result.get("pricing"):
+            pr = result["pricing"]
+            print(f"  pricing: {pr.get('price_status')} "
+                  f"({pr.get('rate_source')}); direct discounts inherited: no")
+        if result.get("credential_store"):
+            st = result["credential_store"]
+            print(f"  credential store: {st.get('path')} "
+                  f"encrypted={st.get('encrypted')} corrupt={st.get('corrupt')}")
+        if result.get("missing"):
+            print("  missing: " + ", ".join(result["missing"]))
+        for err in result.get("errors") or []:
+            print(f"  ERROR: {err}", file=sys.stderr)
+        print("  validation: " + ("OK" if result.get("ok") else "FAILED"))
+    return 0 if result.get("ok") else 1
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
@@ -4884,6 +5284,25 @@ def _cmd_config(args, cfg) -> int:
     # `pdc config --keys` / `pdc config keys`: named credential slots.
     if getattr(args, "keys", False) or (paths and paths[0] == "keys"):
         return _cmd_config_keys(args, cfg)
+    # WP-91004 enterprise provider / transport / headless credential wiring.
+    enterprise_path = bool(paths and paths[0] in (
+        "enterprise", "enterprise-provider"))
+    enterprise_flags = any(
+        getattr(args, name, None) not in (None, False, "")
+        for name in (
+            "provider", "azure_openai_resource", "azure_openai_deployment",
+            "azure_openai_api_version", "azure_openai_auth_mode",
+            "aws_bedrock_region", "aws_bedrock_signing_hook",
+            "vertex_project", "vertex_location", "vertex_token_expires_at",
+            "ca_bundle_path", "http_proxy", "https_proxy", "proxy",
+            "max_cost", "daily_max_cost", "strict_cost_budget",
+            "credential_store_path", "credential_store_key_env",
+            "credential_id", "secret_env", "secret_stdin",
+            "credential_secret", "enterprise_credential_ref",
+            "enterprise_validate", "set_credential", "enterprise"))
+    if enterprise_path or enterprise_flags:
+        rest = paths[1:] if enterprise_path else []
+        return _cmd_config_enterprise(args, cfg, rest)
     if getattr(args, "bundle", None) is not None:
         return _cmd_doctor_bundle(args, cfg)
     if getattr(args, "fix", False):

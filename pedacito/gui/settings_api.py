@@ -3006,7 +3006,9 @@ def provider_presets() -> dict:
     route wraps this in `{"ok": True, ...}`. Every key here must exist on the
     JS mirror `PDC.FALLBACK_PROVIDER_CATALOG` in static/app.js (and vice
     versa): the UI seeds from the fallback and replaces it with this answer."""
-    return {"presets": [dict(p) for p in CLOUD_PROVIDERS]}
+    return {"presets": [dict(p) for p in CLOUD_PROVIDERS],
+            "enterprise_presets": [
+                dict(p) for p in providers.enterprise_provider_presets()]}
 
 
 # Tokens that add nothing to an auto-suggested profile name: the vendor's own

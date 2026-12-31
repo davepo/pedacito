@@ -1702,6 +1702,44 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 </details>
 
 <details>
+<summary>Complete advanced settings reference (Enterprise providers, proxies &amp; headless credentials)</summary>
+
+Native Azure OpenAI, Amazon Bedrock and Google Vertex AI transports stay strictly opt-in under **Advanced / Enterprise Providers** (`provider = "azure-openai" | "aws-bedrock" | "google-vertex"`). Enterprise pricing resolves only from explicit enterprise/regional configuration or an explicitly verified catalog entry; when unset, pricing is unknown and strict managed ceilings (`strict_cost_budget`, `max_cost`, `daily_max_cost`) refuse the call before egress. Direct-provider discounts and model-catalog prices are never copied into an enterprise quote. TLS verification is always fail-closed: `ca_bundle_path` must point to an existing readable PEM bundle, and certificate verification can never be disabled. Credentials are stored host-side and sent to sandboxed tools only as opaque surrogate handles; encrypted headless storage is AES-256-GCM in a `0600` file and fails closed on corruption, unreadable/unwritable paths, or missing key material with zero plaintext fallback.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `azure_openai_resource` | `""` | Azure OpenAI resource name (or full endpoint URL); maps to `https://<resource>.openai.azure.com/openai/deployments/<deployment>/...`. |
+| `azure_openai_deployment` | `""` | Azure OpenAI deployment name used in the deployment path; falls back to the model id when unset. |
+| `azure_openai_api_version` | `"2024-10-21"` | `api-version` query parameter sent with Azure OpenAI requests. |
+| `azure_openai_auth_mode` | `"api-key"` | `api-key` / `key` sends the `api-key` header; `aad` / `bearer` / `entra` sends `Authorization: Bearer <token>`. |
+| `azure_openai_endpoint` | `""` | Explicit Azure OpenAI endpoint override (custom gateway or offline loopback mock) instead of resource mapping. |
+| `aws_bedrock_region` | `""` | AWS region for the regional `bedrock-runtime.<region>.amazonaws.com` endpoint (defaults to `us-east-1` when unset). |
+| `aws_bedrock_endpoint` | `""` | Explicit Amazon Bedrock endpoint override (custom gateway or offline loopback mock). |
+| `aws_bedrock_signing_hook` | `""` | SigV4-compatible signing hook: `sigv4` (built-in stdlib signer), `boto3` (lazy optional botocore import), a callable, or `module:function`. |
+| `vertex_project` | `""` | Google Cloud project id used in Vertex AI resource paths. |
+| `vertex_location` | `""` | Vertex AI location/region (defaults to `us-central1` when unset). |
+| `vertex_endpoint` | `""` | Explicit Vertex AI endpoint override (custom gateway or offline loopback mock). |
+| `vertex_auth_mode` | `"oauth"` | `oauth` sends OAuth Bearer credentials in `Authorization`; `api-key` sends an API key header. |
+| `vertex_token_expires_at` | `0.0` | Vertex OAuth token expiry metadata (Unix epoch seconds; `0` = unset). Expired tokens fail closed before egress. |
+| `http_proxy` | `""` | Corporate HTTP proxy URL (resolved per request; configured proxy wins over ambient `HTTP_PROXY`/`ALL_PROXY`, respecting `NO_PROXY`). |
+| `https_proxy` | `""` | Corporate HTTPS proxy URL (resolved per request; configured proxy wins over ambient `HTTPS_PROXY`/`ALL_PROXY`, respecting `NO_PROXY`). |
+| `proxy` | `""` | Shared fallback proxy URL for HTTP and HTTPS when the scheme-specific proxy is unset. Invalid proxy URLs fail closed. |
+| `ca_bundle_path` | `""` | Custom PEM CA root bundle path. Must exist and be readable; missing/invalid paths raise a clear error and TLS verification is never disabled. |
+| `credential_store_path` | `""` | Encrypted headless credential store file (`0600`, AES-256-GCM authenticated encryption, fail closed with zero plaintext fallback). Empty uses the default beside the user config. |
+| `credential_store_key_env` | `"PEDACITO_CREDENTIAL_STORE_KEY"` | Environment variable holding the credential-store encryption key; if unset, an owner-only sidecar `<path>.key` file is used/created (`0600`). |
+| `enterprise_credential_id` | `""` | Named enterprise credential id resolved from the encrypted headless credential store. |
+| `enterprise_credential_ref` | `""` | Explicit encrypted credential reference (`store:<provider>:<id>` / `credential-store:...`); missing, corrupt or unreadable stores fail closed. |
+| `enterprise_price_input_per_mtok` | 0 | Explicit enterprise/regional input price in USD per million tokens. Unset keeps enterprise pricing unknown. |
+| `enterprise_price_output_per_mtok` | 0 | Explicit enterprise/regional output price in USD per million tokens. Unset keeps enterprise pricing unknown. |
+| `enterprise_price_cached_per_mtok` | 0 | Explicit enterprise/regional cached-input price in USD per million tokens; no direct-provider cache discount is inherited. |
+| `enterprise_price_cache_write_per_mtok` | 0 | Explicit enterprise/regional cache-write price in USD per million tokens where the provider reports cache writes. |
+| `enterprise_price_reasoning_per_mtok` | 0 | Optional explicit enterprise/regional reasoning-token price in USD per million tokens. |
+| `enterprise_pricing_catalog` | `{}` | Explicit regional/enterprise pricing catalog table. Only configured/verified entries yield known pricing; direct-provider prices and discounts are never auto-copied. |
+| `retention` | `""` | Informational provider-side data-retention note attached to enterprise receipts/metadata; zero data retention is never assumed unless the deployment configures it. |
+
+</details>
+
+<details>
 <summary>Complete advanced settings reference (Indexing & Chunking)</summary>
 
 | Setting | Default | Meaning |

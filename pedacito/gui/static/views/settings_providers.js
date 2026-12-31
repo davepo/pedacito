@@ -82,11 +82,74 @@ const HC = {
   importing: false, modal: null, body: null,
 };
 
+// ----- WP-91004 Invariant 7: enterprise provider separation -------------------
+// Azure OpenAI, Amazon Bedrock and Google Vertex AI are enterprise presets:
+// they must NEVER appear in the personal "Add Hosted Provider" picker, the
+// first-run hosted wizard or any default provider list. Every personal
+// selector reads _presets(), which filters them out defense-in-depth even
+// when /api/providers/presets starts returning them (enterprise marker,
+// gateway-only marker or a known enterprise id/alias).
+const ENTERPRISE_PRESET_IDS = ['azure-openai', 'aws-bedrock', 'google-vertex'];
+const ENTERPRISE_PRESET_ALIASES = ['azure_openai', 'azure', 'aws_bedrock',
+  'bedrock', 'aws', 'vertex', 'vertex_ai', 'vertex-ai', 'google_vertex'];
+const ENTERPRISE_LABELS = {
+  'azure-openai': 'Azure OpenAI',
+  'aws-bedrock': 'AWS Bedrock',
+  'google-vertex': 'Google Vertex AI',
+};
+
+function presetIsEnterprise(p) {
+  if (!p || typeof p !== 'object') return false;
+  if (p.enterprise === true || p.gateway_only === true) return true;
+  const id = String(p.id || '').trim().toLowerCase().replace(/-/g, '_');
+  if (!id) return false;
+  const canon = ENTERPRISE_PRESET_IDS.map((x) => x.replace(/-/g, '_'));
+  return canon.indexOf(id) >= 0 || ENTERPRISE_PRESET_ALIASES.indexOf(id) >= 0;
+}
+
 function _presets() {
   if (!CLOUD.presets.length && Array.isArray(PDC.FALLBACK_PROVIDER_CATALOG)) {
     CLOUD.presets = PDC.FALLBACK_PROVIDER_CATALOG.slice();
   }
-  return CLOUD.presets;
+  return CLOUD.presets.filter((p) => !presetIsEnterprise(p));
+}
+
+// The Advanced / Enterprise Providers section reads the same catalog source as
+// _presets(), keeps only the enterprise entries, and falls back to a fixed
+// offline list so the section stays usable on servers whose presets API does
+// not expose them yet.
+function _enterprisePresets() {
+  const src = CLOUD.presets.length
+    ? CLOUD.presets
+    : (Array.isArray(PDC.FALLBACK_PROVIDER_CATALOG)
+      ? PDC.FALLBACK_PROVIDER_CATALOG.slice() : []);
+  const canon = {};
+  ENTERPRISE_PRESET_IDS.forEach((id) => { canon[id] = null; });
+  // Normalize every enterprise-looking row (marker or known id/alias) onto its
+  // canonical id so alias-shaped rows never produce duplicate entries.
+  src.forEach((p) => {
+    if (!presetIsEnterprise(p)) return;
+    const norm = String(p.id || '').trim().toLowerCase().replace(/-/g, '_');
+    const idx = ENTERPRISE_PRESET_IDS.map((x) => x.replace(/-/g, '_'))
+      .indexOf(norm);
+    const id = idx >= 0 ? ENTERPRISE_PRESET_IDS[idx] : '';
+    if (!id) return;
+    if (!canon[id]) canon[id] = Object.assign({}, p, { id });
+  });
+  ENTERPRISE_PRESET_IDS.forEach((id) => {
+    if (!canon[id]) {
+      canon[id] = { id, label: ENTERPRISE_LABELS[id], enterprise: true };
+    }
+  });
+  return ENTERPRISE_PRESET_IDS.map((id) => canon[id]);
+}
+
+function enterpriseLabel(id) {
+  const ps = _enterprisePresets();
+  for (let i = 0; i < ps.length; i++) {
+    if (ps[i].id === id) return String(ps[i].label || ENTERPRISE_LABELS[id] || id);
+  }
+  return ENTERPRISE_LABELS[id] || id;
 }
 
 // First-run wizard state.
@@ -619,6 +682,10 @@ function buildHcRender(ctx) {
       text: HC.probed ? 'live model list from ' + HC.base.trim()
         : 'one GET to <base URL>/models (8s timeout) \u2014 nothing is written yet',
     })));
+  // WP-91004 Invariant 7: the personal preset select above never lists the
+  // enterprise providers; the Advanced expander below is the only place the
+  // hosted dialog reveals them (collapsed by default, zero default clutter).
+  box.appendChild(enterpriseProvidersSection(ctx.hcRender));
   if (HC.err) {
     box.appendChild(h('div', {
       class: 'note-box err',
@@ -2883,6 +2950,304 @@ function trajectoryExportSection(render) {
   return box;
 }
 
+// ----- WP-91004: Advanced / Enterprise Providers section ----------------------
+// Collapsed-by-default advanced surface (Invariant 7): Azure OpenAI, Amazon
+// Bedrock and Google Vertex AI live ONLY here (and inside the hosted dialog's
+// matching "Advanced / Enterprise Providers…" expander) — never in the
+// personal provider pickers. Configuration persists as flat user-config keys
+// through the existing /api/settings/set contract; validation errors from the
+// save response are surfaced verbatim, never swallowed.
+
+const ENT = {
+  open: false, busy: false, loaded: false, loading: false,
+  err: '', note: '',
+  pick: 'azure-openai',
+  forms: {},       // per-provider draft values
+  ceilings: { strict_cost_budget: false, max_cost: '', daily_max_cost: '' },
+};
+
+// Flat user-config key for a provider's base URL / resource (the shared
+// `base_url` name cannot carry three providers at once).
+const ENT_BASE_KEY = {
+  'azure-openai': 'azure_openai_base_url',
+  'aws-bedrock': 'bedrock_base_url',
+  'google-vertex': 'vertex_base_url',
+};
+
+// Per-provider fields: [formKey, i18n key, English fallback]. Azure carries
+// deployment/API-version/AAD-or-key; Bedrock a region (SigV4 signing hook
+// note); Vertex project + location (OAuth bearer note).
+const ENT_FIELDS = {
+  'azure-openai': [
+    ['azure_deployment', 'settings.enterprise.azure_deployment',
+      'Deployment / model mapping (e.g. gpt-4o-deploy)'],
+    ['api_version', 'settings.enterprise.api_version',
+      'API version (e.g. 2024-10-01)'],
+    ['azure_auth_mode', 'settings.enterprise.azure_auth_mode',
+      'Auth mode (key or aad)'],
+  ],
+  'aws-bedrock': [
+    ['region', 'settings.enterprise.region', 'AWS region (e.g. us-east-1)'],
+  ],
+  'google-vertex': [
+    ['project_id', 'settings.enterprise.project_id', 'GCP project ID'],
+    ['location', 'settings.enterprise.location', 'Location (e.g. us-central1)'],
+  ],
+};
+
+// Fields shared by every enterprise provider (flat config keys).
+const ENT_COMMON_FIELDS = [
+  ['service_tier', 'settings.enterprise.service_tier',
+    'Service tier (auto / standard / flex / batch)'],
+  ['retention', 'settings.enterprise.retention',
+    'Retention metadata note (provider-side data retention)'],
+  ['http_proxy', 'settings.enterprise.http_proxy',
+    'HTTP proxy URL (corporate proxy)'],
+  ['https_proxy', 'settings.enterprise.https_proxy',
+    'HTTPS proxy URL (corporate proxy)'],
+  ['ca_bundle_path', 'settings.enterprise.ca_bundle_path',
+    'Custom CA bundle path'],
+  ['credential_id', 'settings.enterprise.credential_id',
+    'Named credential ID (API Keys tab)'],
+];
+
+function entForm(id) {
+  if (!ENT.forms[id]) {
+    ENT.forms[id] = {
+      base_url: '', azure_deployment: '', api_version: '',
+      azure_auth_mode: 'key', region: '', project_id: '', location: '',
+      service_tier: '', retention: '', http_proxy: '', https_proxy: '',
+      ca_bundle_path: '', credential_id: '',
+    };
+  }
+  return ENT.forms[id];
+}
+
+// Load persisted enterprise values once per open: effective ceilings come from
+// the resolved settings, everything else from the persisted user file (both
+// read defensively so older payloads just leave the drafts blank).
+function entLoad(render) {
+  if (ENT.loaded || ENT.loading) return;
+  ENT.loading = true;
+  PDC.api('/api/settings').then((j) => {
+    ENT.loading = false; ENT.loaded = true;
+    const user = ((j && j.user) || {}).settings || {};
+    const resolved = (j && j.resolved) || {};
+    const pick = (k) => (k in user ? user[k] : resolved[k]);
+    ENT.ceilings.strict_cost_budget = !!(pick('strict_cost_budget'));
+    const mc = Number(pick('max_cost'));
+    ENT.ceilings.max_cost = Number.isFinite(mc) && mc > 0 ? String(mc) : '';
+    const dc = Number(pick('daily_max_cost'));
+    ENT.ceilings.daily_max_cost = Number.isFinite(dc) && dc > 0 ? String(dc) : '';
+    ENTERPRISE_PRESET_IDS.forEach((id) => {
+      const f = entForm(id);
+      f.base_url = String(pick(ENT_BASE_KEY[id]) || '');
+      ENT_FIELDS[id].forEach((spec) => {
+        f[spec[0]] = String(pick(spec[0]) || '');
+      });
+      ENT_COMMON_FIELDS.forEach((spec) => {
+        f[spec[0]] = String(pick(spec[0]) || '');
+      });
+    });
+    render();
+  }, () => {
+    ENT.loading = false; ENT.loaded = true;
+    render();
+  });
+}
+
+// Build the /api/settings/set changes/removes pair from the active provider's
+// draft plus the managed ceilings: a blank field removes its key, numbers are
+// parsed, the strict toggle is a boolean.
+function entCollect() {
+  const id = ENT.pick;
+  const f = entForm(id);
+  const changes = {};
+  const removes = [];
+  const put = (key, val, kind) => {
+    const raw = String(val === undefined || val === null ? '' : val).trim();
+    if (!raw) { removes.push(key); return; }
+    if (kind === 'number') {
+      const n = Number(raw);
+      changes[key] = Number.isFinite(n) && n >= 0 ? n : 0;
+      return;
+    }
+    changes[key] = raw;
+  };
+  put(ENT_BASE_KEY[id], f.base_url);
+  (ENT_FIELDS[id] || []).forEach((spec) => {
+    if (spec[0] === 'azure_auth_mode') {
+      put('azure_auth_mode', f.azure_auth_mode === 'aad' ? 'aad' : 'key');
+      return;
+    }
+    put(spec[0], f[spec[0]]);
+  });
+  ENT_COMMON_FIELDS.forEach((spec) => { put(spec[0], f[spec[0]]); });
+  changes.strict_cost_budget = !!ENT.ceilings.strict_cost_budget;
+  put('max_cost', ENT.ceilings.max_cost, 'number');
+  put('daily_max_cost', ENT.ceilings.daily_max_cost, 'number');
+  return { changes, removes };
+}
+
+function entSave(render) {
+  if (ENT.busy) return;
+  const body = entCollect();
+  body.file = 'user';
+  ENT.busy = true; ENT.err = ''; ENT.note = ''; render();
+  PDC.api('/api/settings/set', body).then((j) => {
+    ENT.busy = false;
+    if (!j || j.ok === false) {
+      // Surface the server's validation error verbatim (never swallowed).
+      ENT.err = (j && (j.detail || j.error)) || 'the server refused the save';
+      render();
+      return;
+    }
+    ENT.loaded = false;
+    ENT.note = t('settings.enterprise.saved', null,
+      'Enterprise provider settings saved.');
+    render();
+  }, () => {
+    ENT.busy = false;
+    ENT.err = 'The GUI server did not answer.';
+    render();
+  });
+}
+
+function entTextField(spec, value, onchange) {
+  const inp = h('input', {
+    type: 'text', class: 'mono', value: value, autocomplete: 'off',
+    spellcheck: false, placeholder: '',
+    'data-ent-field': spec[0],
+  });
+  inp.addEventListener('input', () => onchange(inp.value));
+  return inp;
+}
+
+// The collapsed "Advanced / Enterprise Providers…" section body: provider
+// chooser, per-provider configuration fields with honest notes, shared
+// transport/credential fields and the managed spend ceilings, then Save.
+function enterpriseProvidersSection(render) {
+  const head = h('button', {
+    type: 'button', class: 'pair-head', 'aria-expanded': ENT.open ? 'true' : 'false',
+    title: t('settings.enterprise.toggle_title', null,
+      'Show or hide the enterprise provider configuration (Azure OpenAI, AWS Bedrock, Google Vertex AI)'),
+    onclick: () => {
+      ENT.open = !ENT.open;
+      if (ENT.open) entLoad(render);
+      render();
+    },
+  },
+    h('span', { class: 'pair-caret', text: ENT.open ? '\u25BE' : '\u25B8' }),
+    h('b', { text: t('settings.enterprise.title', null, 'Advanced / Enterprise Providers\u2026') }),
+    !ENT.open ? h('span', { class: 'tag',
+      text: t('settings.enterprise.collapsed_tag', null, 'Azure / Bedrock / Vertex') }) : null,
+    h('span', { class: 'grow' }),
+    h('span', { class: 'muted small-text',
+      text: ENT.open ? t('settings.enterprise.hide', null, 'Hide')
+        : t('settings.enterprise.configure', null, 'Configure') }));
+  const box = h('div', { class: 'note-box pair-box', id: 'enterpriseProvidersSection' }, head);
+  if (!ENT.open) return box;
+  const ps = _enterprisePresets();
+  const sel = h('select', { id: 'enterpriseProviderSelect' },
+    ps.map((p) => h('option', { value: p.id, text: p.label || enterpriseLabel(p.id) })));
+  if (!ps.some((p) => p.id === ENT.pick)) ENT.pick = ps[0] ? ps[0].id : 'azure-openai';
+  sel.value = ENT.pick;
+  sel.addEventListener('change', () => { ENT.pick = sel.value; ENT.note = ''; render(); });
+  const f = entForm(ENT.pick);
+  const put = (key, val) => { f[key] = val; };
+  const rows = [];
+  rows.push(h('div', { class: 'form', style: 'margin-top:6px' },
+    h('label', { text: t('settings.enterprise.provider', null, 'Provider') }), sel,
+    h('label', { text: t('settings.enterprise.base_url', null, 'Base URL / resource') }),
+    entTextField([ENT_BASE_KEY[ENT.pick], ''], f.base_url, (v) => put('base_url', v))));
+  const notes = {
+    'azure-openai': t('settings.enterprise.azure_note', null,
+      'Azure OpenAI: key mode sends the subscription-key header; AAD mode uses an OAuth token from the selected credential.'),
+    'aws-bedrock': t('settings.enterprise.bedrock_note', null,
+      'AWS Bedrock: requests are signed with the region\u2019s SigV4-compatible signing hook; credentials come from the selected named credential (or the standard AWS chain).'),
+    'google-vertex': t('settings.enterprise.vertex_note', null,
+      'Vertex AI: project + location build the endpoint; auth is an OAuth bearer token from the selected named credential.'),
+  };
+  rows.push(h('div', { class: 'muted small-text', style: 'margin:4px 0 6px',
+    text: notes[ENT.pick] || '' }));
+  const form = h('div', { class: 'form' });
+  (ENT_FIELDS[ENT.pick] || []).forEach((spec) => {
+    if (spec[0] === 'azure_auth_mode') {
+      const modeSel = h('select', {}, [
+        h('option', { value: 'key', text: t('settings.enterprise.auth_key', null, 'API key (subscription key)') }),
+        h('option', { value: 'aad', text: t('settings.enterprise.auth_aad', null, 'Microsoft Entra ID (AAD)') }),
+      ]);
+      modeSel.value = f.azure_auth_mode === 'aad' ? 'aad' : 'key';
+      modeSel.addEventListener('change', () => { put('azure_auth_mode', modeSel.value); });
+      form.appendChild(h('label', { text: t(spec[1], null, spec[2]) }));
+      form.appendChild(modeSel);
+      return;
+    }
+    form.appendChild(h('label', { text: t(spec[1], null, spec[2]) }));
+    form.appendChild(entTextField(spec, f[spec[0]], (v) => put(spec[0], v)));
+  });
+  ENT_COMMON_FIELDS.forEach((spec) => {
+    form.appendChild(h('label', { text: t(spec[1], null, spec[2]) }));
+    form.appendChild(entTextField(spec, f[spec[0]], (v) => put(spec[0], v)));
+  });
+  rows.push(form);
+  // Honest transport/credential notes (fail-closed TLS is a hard invariant).
+  rows.push(h('div', { class: 'muted small-text', style: 'margin-top:4px',
+    text: t('settings.enterprise.ca_note', null,
+      'TLS stays fail-closed: the custom CA bundle adds trust, certificate verification can never be disabled. Enterprise tokens route through the surrogate proxy so sandboxed tools never see raw credentials.') }));
+  rows.push(h('div', { class: 'muted small-text', style: 'margin-top:2px',
+    text: t('settings.enterprise.cred_note', null,
+      'Pick a named credential from the API Keys tab (OS keyring, or the encrypted headless store that fails closed when no store is available). Raw tokens are never written into config.toml.') }));
+  // Managed spend ceilings.
+  const strictChk = h('input', {
+    type: 'checkbox', checked: !!ENT.ceilings.strict_cost_budget,
+    onchange: () => { ENT.ceilings.strict_cost_budget = !!strictChk.checked; },
+  });
+  const maxIn = h('input', {
+    type: 'number', min: '0', step: 'any', class: 'mono', style: 'width:8em',
+    value: ENT.ceilings.max_cost, placeholder: '0',
+    onchange: () => { ENT.ceilings.max_cost = maxIn.value; },
+  });
+  const dailyIn = h('input', {
+    type: 'number', min: '0', step: 'any', class: 'mono', style: 'width:8em',
+    value: ENT.ceilings.daily_max_cost, placeholder: '0',
+    onchange: () => { ENT.ceilings.daily_max_cost = dailyIn.value; },
+  });
+  rows.push(h('div', { class: 'row small-text', style: 'gap:10px;flex-wrap:wrap;margin-top:8px;align-items:center' },
+    h('label', { class: 'chk', title: t('settings.enterprise.strict_title', null,
+      'Refuse calls with unknown pricing or unbounded output before dispatch') },
+      strictChk, ' ', t('settings.enterprise.strict', null, 'Strict managed spend ceiling')),
+    h('label', { class: 'row', style: 'gap:6px;align-items:center' },
+      h('span', { class: 'muted', text: t('settings.enterprise.max_cost', null, 'Max cost (USD)') + ':' }), maxIn),
+    h('label', { class: 'row', style: 'gap:6px;align-items:center' },
+      h('span', { class: 'muted', text: t('settings.enterprise.daily_max_cost', null, 'Daily max cost (USD)') + ':' }), dailyIn)));
+  rows.push(h('div', { class: 'row', style: 'margin-top:8px' },
+    h('button', {
+      class: 'primary small', disabled: ENT.busy,
+      text: ENT.busy ? t('settings.enterprise.saving', null, 'Saving\u2026')
+        : t('settings.enterprise.save', null, 'Save enterprise settings'),
+      onclick: () => entSave(render),
+    }),
+    h('span', { class: 'muted small-text grow',
+      text: t('settings.enterprise.save_hint', null,
+        'Persists to the user config through /api/settings/set; blank fields remove their key.') })));
+  rows.forEach((el) => box.appendChild(el));
+  if (ENT.loading) {
+    box.appendChild(h('div', { class: 'tip',
+      text: t('settings.enterprise.loading', null, 'Loading saved values\u2026') }));
+  }
+  if (ENT.note) {
+    box.appendChild(h('div', { class: 'note-box', style: 'margin-top:8px', text: ENT.note }));
+  }
+  if (ENT.err) {
+    box.appendChild(h('div', {
+      class: 'note-box err', role: 'alert', style: 'margin-top:8px',
+      text: ENT.err,
+    }));
+  }
+  return box;
+}
+
 export {
   CLOUD, HC, SCAN,
   currentCalibration, modelError, modelField,
@@ -2902,4 +3267,6 @@ export {
   hcImportStamp, hcImportList,
   loadCatalogStatus, catalogAction, catalogSection,
   loraAdapterSection, loraAdaptersFor, trajectoryExportSection,
+  enterpriseProvidersSection, presetIsEnterprise, enterpriseLabel,
+  _enterprisePresets,
 };

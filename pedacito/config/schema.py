@@ -1036,6 +1036,50 @@ class Config:
     # every billable call and refusing unknown pricing, unknown usage, or
     # unbounded output. Default False keeps the legacy estimate-only `max_cost`.
     strict_cost_budget: bool = False
+    # --- Enterprise providers & offline network controls (WP-91004) ---------
+    # Opt-in native enterprise transport settings. Provider selection still
+    # uses `provider = "azure-openai" | "aws-bedrock" | "google-vertex"`; the
+    # fields below configure each provider's endpoint/deployment/auth metadata.
+    azure_openai_resource: str = ""
+    azure_openai_deployment: str = ""
+    azure_openai_api_version: str = "2024-10-21"
+    # "api-key" sends the api-key header; "aad" sends Authorization: Bearer.
+    azure_openai_auth_mode: str = "api-key"
+    azure_openai_endpoint: str = ""
+    aws_bedrock_region: str = ""
+    aws_bedrock_endpoint: str = ""
+    # Optional SigV4-compatible signing hook: "sigv4" (built-in), "boto3"
+    # (lazy optional import), callable, or "module:function".
+    aws_bedrock_signing_hook: str = ""
+    # Provider-side retention metadata note (informational; zero-retention is
+    # never assumed unless the deployment explicitly configures it).
+    retention: str = ""
+    vertex_project: str = ""
+    vertex_location: str = ""
+    vertex_endpoint: str = ""
+    vertex_auth_mode: str = "oauth"
+    vertex_token_expires_at: float = 0.0
+    # Corporate HTTP(S) proxy and custom CA root bundle. TLS verification is
+    # always enforced (there is no opt-out); an invalid ca_bundle_path is a
+    # configuration error rather than a silent unverified fallback.
+    http_proxy: str = ""
+    https_proxy: str = ""
+    proxy: str = ""
+    ca_bundle_path: str = ""
+    # Encrypted headless credential store (0600, authenticated encryption,
+    # fail closed with zero plaintext fallback).
+    credential_store_path: str = ""
+    credential_store_key_env: str = "PEDACITO_CREDENTIAL_STORE_KEY"
+    enterprise_credential_id: str = ""
+    enterprise_credential_ref: str = ""
+    # Explicit enterprise/regional pricing (USD per million tokens). Never
+    # copied from direct-provider discount tables; unset stays unknown.
+    enterprise_price_input_per_mtok: float = 0.0
+    enterprise_price_output_per_mtok: float = 0.0
+    enterprise_price_cached_per_mtok: float = 0.0
+    enterprise_price_cache_write_per_mtok: float = 0.0
+    enterprise_price_reasoning_per_mtok: float = 0.0
+    enterprise_pricing_catalog: dict = field(default_factory=dict)
     # Hosted cost optimization (WP-8006): "auto" applies the cache-first
     # routing ladder only when it is safe, "aggressive" also steps reasoning
     # effort down under budget pressure, "off" disables every hosted saving.
@@ -1616,6 +1660,95 @@ class Config:
 
         return _cfg_pkg.is_local_moe(self)
 
+    # --- Enterprise provider flat-key compatibility aliases (WP-91004) -----
+    # The GUI Advanced / Enterprise Providers form and TUI /enterprise command
+    # use these concise flat keys; config-file aliases canonicalise to the
+    # primary fields, and these properties keep in-memory Config objects and
+    # TUI inspection consistent without duplicate storage.
+    @property
+    def azure_openai_base_url(self) -> str:
+        return self.azure_openai_endpoint
+
+    @azure_openai_base_url.setter
+    def azure_openai_base_url(self, value) -> None:
+        self.azure_openai_endpoint = str(value or "")
+
+    @property
+    def bedrock_base_url(self) -> str:
+        return self.aws_bedrock_endpoint
+
+    @bedrock_base_url.setter
+    def bedrock_base_url(self, value) -> None:
+        self.aws_bedrock_endpoint = str(value or "")
+
+    @property
+    def vertex_base_url(self) -> str:
+        return self.vertex_endpoint
+
+    @vertex_base_url.setter
+    def vertex_base_url(self, value) -> None:
+        self.vertex_endpoint = str(value or "")
+
+    @property
+    def azure_deployment(self) -> str:
+        return self.azure_openai_deployment
+
+    @azure_deployment.setter
+    def azure_deployment(self, value) -> None:
+        self.azure_openai_deployment = str(value or "")
+
+    @property
+    def api_version(self) -> str:
+        return self.azure_openai_api_version
+
+    @api_version.setter
+    def api_version(self, value) -> None:
+        self.azure_openai_api_version = str(value or "")
+
+    @property
+    def azure_auth_mode(self) -> str:
+        return self.azure_openai_auth_mode
+
+    @azure_auth_mode.setter
+    def azure_auth_mode(self, value) -> None:
+        self.azure_openai_auth_mode = str(value or "")
+
+    @property
+    def region(self) -> str:
+        return self.aws_bedrock_region
+
+    @region.setter
+    def region(self, value) -> None:
+        self.aws_bedrock_region = str(value or "")
+
+    @property
+    def project_id(self) -> str:
+        return self.vertex_project
+
+    @project_id.setter
+    def project_id(self, value) -> None:
+        self.vertex_project = str(value or "")
+
+    @property
+    def location(self) -> str:
+        return self.vertex_location
+
+    @location.setter
+    def location(self, value) -> None:
+        self.vertex_location = str(value or "")
+
+    @property
+    def credential_id(self) -> str:
+        return (self.enterprise_credential_id
+                or str(getattr(self, "api_key_ref", "") or ""))
+
+    @credential_id.setter
+    def credential_id(self, value) -> None:
+        text = str(value or "")
+        self.enterprise_credential_id = text
+        if text and not str(getattr(self, "api_key_ref", "") or ""):
+            self.api_key_ref = text
+
 
 # Capabilities that a fresh interactive config leaves at their built-in
 # implicit default so the existing approval surface prompts per action rather
@@ -1958,7 +2091,8 @@ PROFILE_SECTION = "profiles"
 # table when it uses the named [mcp_servers.<name>] format and a tuple when it
 # uses the legacy list-of-command-strings format, so it is coerced specially.
 _TABLE_FIELDS = ("sampler", "roles", "hooks", "lsp_servers", "mcp_servers",
-                 "shell_allowlist_by_project", "role_max_tokens", "credentials")
+                 "shell_allowlist_by_project", "role_max_tokens", "credentials",
+                 "enterprise_pricing_catalog")
 
 
 _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
@@ -2057,6 +2191,29 @@ _ALIASES = {
     "type": "provider",
     "server_type": "provider",
     "provider_type": "provider",
+    # WP-91004 enterprise transport aliases (accepted in config files).
+    "azure_resource": "azure_openai_resource",
+    "azure_deployment": "azure_openai_deployment",
+    "azure_api_version": "azure_openai_api_version",
+    "azure_auth_mode": "azure_openai_auth_mode",
+    "bedrock_region": "aws_bedrock_region",
+    "bedrock_signing_hook": "aws_bedrock_signing_hook",
+    "bedrock_endpoint": "aws_bedrock_endpoint",
+    "vertex_project_id": "vertex_project",
+    "vertex_region": "vertex_location",
+    "ca_bundle": "ca_bundle_path",
+    "credential_store": "credential_store_path",
+    # GUI Advanced / Enterprise Providers + TUI /enterprise flat key spellings.
+    "azure_openai_base_url": "azure_openai_endpoint",
+    "azure_base_url": "azure_openai_endpoint",
+    "bedrock_base_url": "aws_bedrock_endpoint",
+    "aws_bedrock_base_url": "aws_bedrock_endpoint",
+    "vertex_base_url": "vertex_endpoint",
+    "google_vertex_base_url": "vertex_endpoint",
+    "api_version": "azure_openai_api_version",
+    "region": "aws_bedrock_region",
+    "project_id": "vertex_project",
+    "location": "vertex_location",
 }
 
 
@@ -2137,8 +2294,11 @@ _ENUM_FIELDS = {
                              "quality_first", "custom"),
     "hybrid_rescue_max_sensitivity": ("public", "internal", "private",
                                       "confidential", "secret", "unknown"),
-    "service_tier": ("auto", "standard", "flex", "batch"),
+    "service_tier": ("auto", "standard", "priority", "flex", "batch"),
     "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
+    "azure_openai_auth_mode": ("api-key", "key", "aad", "bearer", "entra",
+                               "azure-ad"),
+    "vertex_auth_mode": ("oauth", "api-key", "api_key"),
 }
 
 
@@ -2324,6 +2484,20 @@ EXEC_FIELDS = ("hooks", "mcp_servers", "auto_verify", "test_command",
                "mcp_codemode_timeout",
                "base_url", "api_key", "api_key_env", "api_key_keyring",
                "api_key_ref",
+               "azure_openai_resource", "azure_openai_deployment",
+               "azure_openai_api_version", "azure_openai_auth_mode",
+               "azure_openai_endpoint", "aws_bedrock_region",
+               "aws_bedrock_endpoint", "aws_bedrock_signing_hook",
+               "vertex_project", "vertex_location", "retention",
+               "vertex_endpoint", "vertex_auth_mode", "vertex_token_expires_at",
+               "http_proxy", "https_proxy", "proxy", "ca_bundle_path",
+               "enterprise_credential_id", "enterprise_credential_ref",
+               "enterprise_price_input_per_mtok",
+               "enterprise_price_output_per_mtok",
+               "enterprise_price_cached_per_mtok",
+               "enterprise_price_cache_write_per_mtok",
+               "enterprise_price_reasoning_per_mtok",
+               "enterprise_pricing_catalog",
                "load_cmd", "unload_cmd",
                "scrub_env", "env_passthrough",
                "verify_tests", "verify_dom", "dom_entry",

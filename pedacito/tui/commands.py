@@ -84,7 +84,12 @@ for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
                   # WP-91002B: sanitized Pedacito-format trajectory export
                   # (opt-in, explicit subcommand only — nothing on the default
                   # screen, nothing exported without /trajectories export).
-                  "/trajectories"):
+                  "/trajectories",
+                  # WP-91004 Invariant 7: enterprise providers (Azure OpenAI,
+                  # AWS Bedrock, Google Vertex AI) are configured only through
+                  # this explicit advanced command — the default provider
+                  # surfaces never list them.
+                  "/enterprise"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 # WP-91003: on-demand editor / local-MCP / runtime detection (the /ide alias
@@ -101,7 +106,10 @@ for _prefix, _completion in (("/as", "/ask "),
                              ("/ext", "/extensions "),
                              # WP-91002B: /traj is unambiguous (/tree is
                              # "/tre", /tools is "/too").
-                             ("/traj", "/trajectories ")):
+                             ("/traj", "/trajectories "),
+                             # WP-91004: /ent is unambiguous (/expand is "/exp",
+                             # /exit is "/exi", /effort is "/eff").
+                             ("/ent", "/enterprise ")):
     _tui_common._TAB_PREFIX.setdefault(_prefix, _completion)
 
 
@@ -645,6 +653,11 @@ Pedacito TUI commands
   /trajectories export [PATH]
                             export sanitized Pedacito-format JSONL trajectories
                             (redacted; secrets and private paths never leak)
+  /enterprise [azure|bedrock|vertex]
+                            advanced enterprise providers (Azure OpenAI, AWS
+                            Bedrock, Google Vertex AI; never in the default
+                            pickers) and managed spend ceilings; set KEY VALUE
+                            or clear KEY configures (credentials via /auth)
   /tools [TASK]             show which tools the model is offered for a task,
                             the reason each is on or off, and its permission
   /undo                     restore the state before the last run (or the
@@ -966,6 +979,12 @@ Comandos de Pedacito TUI
                             exporta trayectorias JSONL en formato Pedacito
                             sanitizadas (redactadas; secretos y rutas privadas
                             nunca se filtran)
+  /enterprise [azure|bedrock|vertex]
+                            proveedores empresariales avanzados (Azure OpenAI,
+                            AWS Bedrock, Google Vertex AI; nunca en los
+                            selectores por defecto) y techos de gasto
+                            gestionados; set KEY VALUE o clear KEY configura
+                            (credenciales vía /auth)
   /tools [TAREA]            muestra qué herramientas se ofrecen al modelo para una tarea,
                             el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
@@ -6178,6 +6197,178 @@ class CommandsMixin:
                         count="?", path=str(result), redacted="?",
                         skipped="?"), "system")
 
+    # --- WP-91004: /enterprise — advanced enterprise providers & ceilings ----
+    # Invariant 7 companion: Azure OpenAI, AWS Bedrock and Google Vertex AI
+    # never appear in the default provider surfaces; this explicit command is
+    # the headless/TUI entry point to view and configure them plus the managed
+    # spend ceilings. Read-only by default; only `set`/`clear` write, through
+    # the same CAS-protected settings_api path the GUI uses.
+    _ENTERPRISE_KEYS = (
+        "azure_openai_base_url", "api_version", "azure_deployment",
+        "azure_auth_mode", "bedrock_base_url", "region", "vertex_base_url",
+        "project_id", "location", "service_tier", "retention", "http_proxy",
+        "https_proxy", "ca_bundle_path", "credential_id",
+        "strict_cost_budget", "max_cost", "daily_max_cost",
+    )
+    _ENTERPRISE_NUMBERS = ("max_cost", "daily_max_cost")
+
+    def _enterprise_view(self, tt) -> list[str]:
+        """The read-only enterprise configuration summary lines."""
+        lines = [tt("tui.enterprise.header",
+                    "Enterprise providers (advanced \u2014 never in the "
+                    "default provider pickers):")]
+        providers = (
+            ("azure-openai", ("azure_openai_base_url", "azure_deployment",
+                              "api_version", "azure_auth_mode")),
+            ("aws-bedrock", ("bedrock_base_url", "region")),
+            ("google-vertex", ("vertex_base_url", "project_id", "location")),
+        )
+        for pid, keys in providers:
+            lines.append(tt("tui.enterprise.provider",
+                            "  {provider}:", provider=pid))
+            shown = False
+            for field in keys:
+                val = getattr(self.cfg, field, None)
+                if val in (None, ""):
+                    continue
+                shown = True
+                lines.append(f"    {field} = {val}")
+            if not shown:
+                lines.append(tt("tui.enterprise.unconfigured",
+                                "    (not configured)"))
+        shared = ("service_tier", "retention", "http_proxy", "https_proxy",
+                  "ca_bundle_path", "credential_id")
+        for field in shared:
+            val = getattr(self.cfg, field, None)
+            if val not in (None, ""):
+                lines.append(f"  {field} = {val}")
+        strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        max_cost = getattr(self.cfg, "max_cost", 0.0) or 0.0
+        daily = getattr(self.cfg, "daily_max_cost", 0.0) or 0.0
+        lines.append(tt("tui.enterprise.ceilings",
+                        "  Managed spend ceilings: strict={strict} "
+                        "max_cost=${max_cost:.2f} daily_max_cost=${daily:.2f}",
+                        strict="on" if strict else "off",
+                        max_cost=float(max_cost), daily=float(daily)))
+        lines.append(tt("tui.enterprise.tls_note",
+                        "  TLS stays fail-closed: a custom CA bundle adds "
+                        "trust, certificate verification can never be "
+                        "disabled."))
+        return lines
+
+    def _enterprise_command(self, arg: str) -> None:
+        """`/enterprise [azure|bedrock|vertex]` view, or
+        `/enterprise set KEY VALUE` / `/enterprise clear KEY` to configure.
+
+        Secrets are never printed or accepted here: credentials live in the
+        named credential store (`/auth`), referenced by id only."""
+        tt = self._tt
+        parts = str(arg or "").split(None, 1)
+        action = parts[0].lower() if parts else ""
+        if action in ("", "show", "status", "list"):
+            self._append("\n".join(self._enterprise_view(tt)), "system")
+            self._append(tt(
+                "tui.enterprise.usage",
+                "Usage: /enterprise [azure|bedrock|vertex] to focus one "
+                "provider, or /enterprise set KEY VALUE / clear KEY "
+                "(keys: " + ", ".join(self._ENTERPRISE_KEYS) + ")."),
+                "system")
+            return
+        if action == "set" and len(parts) > 1:
+            bits = parts[1].split(None, 1)
+            field = bits[0].strip().lower()
+            raw = bits[1].strip() if len(bits) > 1 else ""
+            if field not in self._ENTERPRISE_KEYS or not raw:
+                self._append(tt(
+                    "tui.enterprise.usage",
+                    "Usage: /enterprise set KEY VALUE \u2014 keys: "
+                    + ", ".join(self._ENTERPRISE_KEYS) + "."), "error")
+                return
+            if field == "azure_auth_mode":
+                raw = "aad" if raw.lower() in ("aad", "entra", "oauth") \
+                    else "key"
+            elif field != "credential_id" and ("secret" in field or "token" in field
+                                             or field.endswith("_key")):
+                self._append(tt(
+                    "tui.enterprise.credential_refused",
+                    "Credentials are never typed here: store the key "
+                    "once with /auth (keyring or encrypted headless "
+                    "store), then reference it by id with "
+                    "/enterprise set credential_id NAME."), "error")
+                return
+            value: object = raw
+            if field == "strict_cost_budget":
+                value = raw.lower() in ("1", "on", "true", "yes", "si", "s\u00ed")
+            elif field in self._ENTERPRISE_NUMBERS:
+                try:
+                    value = max(0.0, float(raw))
+                except ValueError:
+                    self._append(tt(
+                        "tui.enterprise.bad_number",
+                        "{field} must be a USD amount (0 disables it).",
+                        field=field), "error")
+                    return
+            try:
+                from ..gui import settings_api
+                path = settings_api.USER_CONFIG
+                revision = (settings_api._file_revision(path)
+                            if path.exists() else None)
+                settings_api.apply_changes(
+                    "user", None, {field: value}, [],
+                    expected_revision=revision)
+            except Exception as exc:
+                self._append(tt(
+                    "tui.enterprise.save_failed",
+                    "Could not save {field}: {err}",
+                    field=field, err=f"{type(exc).__name__}: {exc}"), "error")
+                return
+            # Live cfg mirror: new tasks pick the value up immediately.
+            try:
+                setattr(self.cfg, field, value)
+                self.cfg.sources[field] = "tui /enterprise"
+            except Exception:
+                pass
+            self._dirty = True
+            self._append(tt(
+                "tui.enterprise.saved",
+                "Enterprise setting saved: {field} = {value} (user config).",
+                field=field, value=str(value)), "receipt")
+            return
+        if action == "clear" and len(parts) > 1:
+            field = parts[1].split(None, 1)[0].strip().lower()
+            if field not in self._ENTERPRISE_KEYS:
+                self._append(tt(
+                    "tui.enterprise.usage",
+                    "Usage: /enterprise clear KEY \u2014 keys: "
+                    + ", ".join(self._ENTERPRISE_KEYS) + "."), "error")
+                return
+            try:
+                from ..gui import settings_api
+                path = settings_api.USER_CONFIG
+                revision = (settings_api._file_revision(path)
+                            if path.exists() else None)
+                settings_api.apply_changes(
+                    "user", None, {}, [field], expected_revision=revision)
+            except Exception as exc:
+                self._append(tt(
+                    "tui.enterprise.save_failed",
+                    "Could not clear {field}: {err}",
+                    field=field, err=f"{type(exc).__name__}: {exc}"), "error")
+                return
+            self._dirty = True
+            self._append(tt("tui.enterprise.cleared",
+                            "Enterprise setting {field} removed from the user "
+                            "config.", field=field), "receipt")
+            return
+        if action in ("azure", "azure_openai", "azure-openai", "bedrock",
+                      "aws", "aws-bedrock", "vertex", "vertex-ai",
+                      "google-vertex"):
+            self._append("\n".join(self._enterprise_view(tt)), "system")
+            return
+        self._append(tt("tui.enterprise.usage",
+                        "Usage: /enterprise [azure|bedrock|vertex] | "
+                        "set KEY VALUE | clear KEY."), "error")
+
     def _remote_command(self, arg: str) -> None:
         from .. import remote_connect
         parts = str(arg or "").split()
@@ -6767,7 +6958,10 @@ class CommandsMixin:
                 or (cmd in ("integrations", "ide") and sub in ("enable", "connect"))
                 # WP-91002B: a trajectory export writes a file; keep it off
                 # a busy session's transcript window like the other writers.
-                or (cmd == "trajectories" and sub == "export")):
+                or (cmd == "trajectories" and sub == "export")
+                # WP-91004: /enterprise set|clear writes the user config, so
+                # it waits for an idle session like the other writers.
+                or (cmd == "enterprise" and sub in ("set", "clear"))):
             if self._reject_busy(f"/{cmd}"):
                 return
         if cmd == "control":
@@ -6808,6 +7002,9 @@ class CommandsMixin:
             return
         if cmd == "trajectories":
             self._trajectories_command(arg)
+            return
+        if cmd == "enterprise":
+            self._enterprise_command(arg)
             return
         self._append(f"\u00bb {line}", "user")
 

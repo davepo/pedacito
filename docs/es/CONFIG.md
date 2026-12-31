@@ -1718,6 +1718,44 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 </details>
 
 <details>
+<summary>Referencia completa de ajustes avanzados (Proveedores empresariales, proxies y credenciales headless)</summary>
+
+Los transportes nativos de Azure OpenAI, Amazon Bedrock y Google Vertex AI son estrictamente opcionales en **Advanced / Enterprise Providers** (`provider = "azure-openai" | "aws-bedrock" | "google-vertex"`). El precio empresarial se resuelve solo desde configuración empresarial/regional explícita o una entrada de catálogo verificada explícitamente; si no está definido, el precio es desconocido y los techos gestionados estrictos (`strict_cost_budget`, `max_cost`, `daily_max_cost`) rechazan la llamada antes de salir a la red. Los descuentos del proveedor directo y los precios del catálogo de modelos nunca se copian a una cotización empresarial. La verificación TLS siempre falla cerrada: `ca_bundle_path` debe apuntar a un paquete PEM existente y legible, y la verificación de certificados nunca se puede desactivar. Las credenciales se guardan del lado del host y se envían a herramientas en sandbox solo como identificadores sustitutos opacos; el almacenamiento cifrado headless usa AES-256-GCM en un archivo `0600` y falla cerrado ante corrupción, rutas ilegibles/no escribibles o falta de clave, sin reserva en texto plano.
+
+| Ajuste | Por defecto | Significado |
+|---|---|---|
+| `azure_openai_resource` | `""` | Nombre del recurso Azure OpenAI (o URL completa del endpoint); se asigna a `https://<resource>.openai.azure.com/openai/deployments/<deployment>/...`. |
+| `azure_openai_deployment` | `""` | Nombre del despliegue de Azure OpenAI usado en la ruta del despliegue; si está vacío usa el id del modelo. |
+| `azure_openai_api_version` | `"2024-10-21"` | Parámetro de consulta `api-version` enviado con las peticiones de Azure OpenAI. |
+| `azure_openai_auth_mode` | `"api-key"` | `api-key` / `key` envía la cabecera `api-key`; `aad` / `bearer` / `entra` envía `Authorization: Bearer <token>`. |
+| `azure_openai_endpoint` | `""` | Anulación explícita del endpoint de Azure OpenAI (pasarela personalizada o mock local sin red) en vez del mapeo por recurso. |
+| `aws_bedrock_region` | `""` | Región de AWS para el endpoint regional `bedrock-runtime.<region>.amazonaws.com` (por defecto `us-east-1` si está vacío). |
+| `aws_bedrock_endpoint` | `""` | Anulación explícita del endpoint de Amazon Bedrock (pasarela personalizada o mock local sin red). |
+| `aws_bedrock_signing_hook` | `""` | Hook de firma compatible con SigV4: `sigv4` (firmador integrado con stdlib), `boto3` (importación opcional perezosa de botocore), un callable o `module:function`. |
+| `vertex_project` | `""` | Id del proyecto de Google Cloud usado en las rutas de recursos de Vertex AI. |
+| `vertex_location` | `""` | Ubicación/región de Vertex AI (por defecto `us-central1` si está vacía). |
+| `vertex_endpoint` | `""` | Anulación explícita del endpoint de Vertex AI (pasarela personalizada o mock local sin red). |
+| `vertex_auth_mode` | `"oauth"` | `oauth` envía credenciales OAuth Bearer en `Authorization`; `api-key` envía una cabecera de clave de API. |
+| `vertex_token_expires_at` | `0.0` | Metadatos de caducidad del token OAuth de Vertex (segundos de época Unix; `0` = sin definir). Los tokens caducados fallan cerrado antes de salir a la red. |
+| `http_proxy` | `""` | URL del proxy HTTP corporativo (se resuelve por petición; el proxy configurado gana sobre `HTTP_PROXY`/`ALL_PROXY` ambientales y respeta `NO_PROXY`). |
+| `https_proxy` | `""` | URL del proxy HTTPS corporativo (se resuelve por petición; el proxy configurado gana sobre `HTTPS_PROXY`/`ALL_PROXY` ambientales y respeta `NO_PROXY`). |
+| `proxy` | `""` | URL de proxy compartida para HTTP y HTTPS cuando el proxy específico del esquema no está definido. Las URLs de proxy inválidas fallan cerrado. |
+| `ca_bundle_path` | `""` | Ruta del paquete de raíces CA PEM personalizado. Debe existir y ser legible; rutas ausentes o inválidas producen un error claro y la verificación TLS nunca se desactiva. |
+| `credential_store_path` | `""` | Archivo del almacén cifrado de credenciales headless (`0600`, cifrado autenticado AES-256-GCM, falla cerrado sin reserva en texto plano). Vacío usa el valor por defecto junto a la configuración de usuario. |
+| `credential_store_key_env` | `"PEDACITO_CREDENTIAL_STORE_KEY"` | Variable de entorno con la clave de cifrado del almacén de credenciales; si no está definida, se usa/crea un archivo lateral `<path>.key` solo para el propietario (`0600`). |
+| `enterprise_credential_id` | `""` | Id de credencial empresarial con nombre resuelto desde el almacén cifrado de credenciales headless. |
+| `enterprise_credential_ref` | `""` | Referencia explícita de credencial cifrada (`store:<provider>:<id>` / `credential-store:...`); almacenes ausentes, corruptos o ilegibles fallan cerrado. |
+| `enterprise_price_input_per_mtok` | 0 | Precio explícito empresarial/regional de entrada en USD por millón de tokens. Sin definir mantiene el precio empresarial desconocido. |
+| `enterprise_price_output_per_mtok` | 0 | Precio explícito empresarial/regional de salida en USD por millón de tokens. Sin definir mantiene el precio empresarial desconocido. |
+| `enterprise_price_cached_per_mtok` | 0 | Precio explícito empresarial/regional de entrada en caché en USD por millón de tokens; no se hereda ningún descuento de caché del proveedor directo. |
+| `enterprise_price_cache_write_per_mtok` | 0 | Precio explícito empresarial/regional de escritura de caché en USD por millón de tokens donde el proveedor reporta escrituras de caché. |
+| `enterprise_price_reasoning_per_mtok` | 0 | Precio opcional explícito empresarial/regional de tokens de razonamiento en USD por millón de tokens. |
+| `enterprise_pricing_catalog` | `{}` | Tabla de catálogo de precios regional/empresarial explícita. Solo entradas configuradas/verificadas producen precio conocido; los precios y descuentos del proveedor directo nunca se copian automáticamente. |
+| `retention` | `""` | Nota informativa de retención de datos del proveedor adjunta a los recibos/metadatos empresariales; no se asume retención cero salvo que el despliegue lo configure. |
+
+</details>
+
+<details>
 <summary>Referencia completa de ajustes avanzados (Indexación y fragmentación)</summary>
 
 | Ajuste | Por defecto | Significado |

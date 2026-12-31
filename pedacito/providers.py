@@ -162,6 +162,9 @@ class Provider:
     label: str = ""
     local: bool = False
     gateway_only: bool = False
+    # WP-91004: enterprise transports are tucked under Advanced / Enterprise
+    # Providers, never in personal quick-add pickers.
+    enterprise: bool = False
     economics: ProviderEconomics = field(default_factory=ProviderEconomics)
     thinking_spec: dict | None = None
 
@@ -455,7 +458,7 @@ PROVIDERS: tuple[Provider, ...] = (
             "https://{resource}.openai.azure.com/openai/deployments/"
             "{deployment}"),
         hosts=(".openai.azure.com", ".cognitiveservices.azure.com"),
-        gateway_only=True,
+        gateway_only=True, enterprise=True,
         capabilities=_caps(source=(
             "unverified: requires configured OpenAI-compatible gateway")),
     ),
@@ -465,7 +468,7 @@ PROVIDERS: tuple[Provider, ...] = (
         base_url_template=(
             "https://bedrock-runtime.{region}.amazonaws.com"),
         hosts=("bedrock-runtime.*.amazonaws.com", "bedrock.*.amazonaws.com"),
-        gateway_only=True,
+        gateway_only=True, enterprise=True,
         capabilities=_caps(source=(
             "unverified: requires configured OpenAI-compatible gateway")),
     ),
@@ -476,7 +479,7 @@ PROVIDERS: tuple[Provider, ...] = (
             "https://{region}-aiplatform.googleapis.com/v1/projects/"
             "{project}/locations/{location}/endpoints/openapi"),
         hosts=(".aiplatform.googleapis.com",),
-        gateway_only=True,
+        gateway_only=True, enterprise=True,
         capabilities=_caps(source=(
             "unverified: requires configured OpenAI-compatible gateway")),
     ),
@@ -855,6 +858,18 @@ def gateway_provider_ids() -> tuple[str, ...]:
     return tuple(p.id for p in PROVIDERS if p.gateway_only)
 
 
+def enterprise_provider_ids() -> tuple[str, ...]:
+    """Enterprise provider ids (Advanced / Enterprise Providers only)."""
+    return tuple(p.id for p in PROVIDERS if p.enterprise)
+
+
+def is_enterprise_provider_id(provider_id: str) -> bool:
+    key = _PROVIDER_ID_ALIASES.get(str(provider_id or "").strip().lower(),
+                                   str(provider_id or "").strip().lower())
+    prov = _BY_ID.get(key)
+    return bool(prov is not None and prov.enterprise)
+
+
 def local_runtime_ids() -> tuple[str, ...]:
     return tuple(p.id for p in PROVIDERS if p.local)
 
@@ -1019,8 +1034,13 @@ def find_configured_profile(
     return None
 
 
-def provider_presets() -> tuple[dict, ...]:
-    """The quick-add catalog consumed by the GUI (one source of truth)."""
+def provider_presets(*, include_enterprise: bool = False) -> tuple[dict, ...]:
+    """The quick-add catalog consumed by the GUI (one source of truth).
+
+    Personal presets stay byte-identical; enterprise providers are returned
+    separately by :func:`enterprise_provider_presets` (Invariant 7: zero
+    personal-picker clutter) unless ``include_enterprise=True``.
+    """
     presets: list[dict] = []
     for preset_id in _PRESET_IDS:
         provider = _BY_ID[preset_id]
@@ -1034,6 +1054,74 @@ def provider_presets() -> tuple[dict, ...]:
             "suggest": meta["suggest"],
             "context_tokens": meta["context_tokens"],
             "models": list(meta["models"]),
+        })
+    if include_enterprise:
+        presets.extend(enterprise_provider_presets())
+    return tuple(presets)
+
+
+_ENTERPRISE_PRESET_META = {
+    "azure-openai": {
+        "label": "Azure OpenAI",
+        "api_key_env": "AZURE_OPENAI_API_KEY",
+        "auth_kind": "api-key",
+        "suggest": "azure-openai",
+        "required_fields": ("azure_openai_resource", "azure_openai_deployment"),
+        "optional_fields": ("azure_openai_api_version", "azure_openai_auth_mode",
+                            "azure_openai_endpoint"),
+        "models": ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o4-mini"],
+    },
+    "aws-bedrock": {
+        "label": "Amazon Bedrock",
+        "api_key_env": "AWS_SECRET_ACCESS_KEY",
+        "auth_kind": "sigv4",
+        "suggest": "aws-bedrock",
+        "required_fields": ("aws_bedrock_region",),
+        "optional_fields": ("aws_bedrock_signing_hook",),
+        "models": ["anthropic.claude-sonnet-4-5-20250929-v1:0",
+                   "amazon.nova-pro-v1:0"],
+    },
+    "google-vertex": {
+        "label": "Google Vertex AI",
+        "api_key_env": "VERTEX_ACCESS_TOKEN",
+        "auth_kind": "oauth-bearer",
+        "suggest": "google-vertex",
+        "required_fields": ("vertex_project", "vertex_location"),
+        "optional_fields": ("vertex_endpoint", "vertex_token_expires_at"),
+        "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+}
+
+
+def enterprise_presets() -> tuple[dict, ...]:
+    """Alias for :func:`enterprise_provider_presets`."""
+    return enterprise_provider_presets()
+
+
+def enterprise_provider_presets() -> tuple[dict, ...]:
+    """Enterprise provider presets for the Advanced / Enterprise UI section.
+
+    Kept separate from personal quick-add presets; carries only public facts
+    (metadata, endpoint template, env/auth shape, required config fields).
+    """
+    presets: list[dict] = []
+    for provider_id in enterprise_provider_ids():
+        provider = _BY_ID[provider_id]
+        meta = _ENTERPRISE_PRESET_META.get(provider_id, {})
+        presets.append({
+            "id": provider.id,
+            "label": meta.get("label") or provider.label,
+            "provider": provider.id,
+            "enterprise": True,
+            "transport": "enterprise",
+            "base_url": provider.base_url_template,
+            "api_key_env": meta.get("api_key_env", ""),
+            "auth_kind": meta.get("auth_kind", provider.auth_kind),
+            "suggest": meta.get("suggest", provider.id),
+            "required_fields": list(meta.get("required_fields", ())),
+            "optional_fields": list(meta.get("optional_fields", ())),
+            "models": list(meta.get("models", ())),
+            "capabilities": provider.capabilities.to_dict(),
         })
     return tuple(presets)
 
