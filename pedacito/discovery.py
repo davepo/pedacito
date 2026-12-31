@@ -588,7 +588,15 @@ def discover_servers(timeout: float = 2.0, urls=(), ports=None,
         if key in seen:
             continue
         request_headers = {**(headers or {}), **_auth_headers(root, auth)}
-        result = _probe_root(root, timeout, request_headers or None, deadline)
+        # One unresponsive listener must not starve later healthy candidates:
+        # cap each candidate probe to a small slice of the shared budget.
+        candidate_deadline = deadline
+        if deadline is not None:
+            candidate_deadline = min(
+                deadline,
+                time.monotonic() + max(0.5, float(timeout) * 4.0))
+        result = _probe_root(root, timeout, request_headers or None,
+                             candidate_deadline)
         if result is not None:
             seen.add(key)
             found.append(result)
@@ -653,15 +661,20 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
         if key in seen:
             continue
         request_headers = {**(headers or {}), **_auth_headers(root, auth)}
-        if not _listening(root, timeout, deadline):
+        candidate_deadline = deadline
+        if deadline is not None:
+            candidate_deadline = min(
+                deadline,
+                time.monotonic() + max(0.5, float(timeout) * 4.0))
+        if not _listening(root, timeout, candidate_deadline):
             unreachable.append(root)
             candidates.append({"root": root, "status": "unreachable",
                                "label": "", "base_url": "", "models": [],
                                "evidence": {}})
             continue
         evidence: dict = {}
-        result = _probe_root(root, timeout, request_headers or None, deadline,
-                             evidence=evidence)
+        result = _probe_root(root, timeout, request_headers or None,
+                             candidate_deadline, evidence=evidence)
         if result is None:
             # Distinguish a listening but auth-gated runtime (HTTP 401/403,
             # e.g. LM Studio with a token requirement) from a plain no-answer

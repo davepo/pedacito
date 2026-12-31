@@ -439,8 +439,9 @@ def test_baseline_saved_with_strict_0600_mode_and_roundtrip(tmp_path):
     path = tmp_path / "nested" / "baseline.json"
     saved = security_lan.save_baseline(_diff_new_report(), path)
     assert Path(saved) == path
-    mode = stat.S_IMODE(Path(saved).stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        mode = stat.S_IMODE(Path(saved).stat().st_mode)
+        assert mode == 0o600
     loaded = security_lan.load_baseline(path)
     assert loaded == _diff_new_report()
     # Missing/invalid baselines load as None, never raise.

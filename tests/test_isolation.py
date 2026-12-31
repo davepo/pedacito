@@ -499,6 +499,11 @@ print("RESULT=" + json.dumps(out))
 def test_enforce_isolated_recognizes_seatbelt_child(monkeypatch):
     from types import SimpleNamespace
     iso = SimpleNamespace(backend="seatbelt", project_roots=())
+    # enforce_isolated mutates process globals; restore them so later tests in
+    # the same worker never see a phantom inherited isolation boundary.
+    monkeypatch.setattr(isolation, "_ISOLATED_ENFORCED", False)
+    monkeypatch.setattr(isolation, "_ACTIVE_ISO", None)
+    monkeypatch.setattr(isolation, "_ACTIVE_BACKEND", "")
     monkeypatch.setattr(isolation, "verify_owner_only_paths", lambda env: None)
     monkeypatch.setattr(
         isolation, "select_backend",

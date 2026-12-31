@@ -1234,7 +1234,8 @@ def _load_config_text(text: str) -> Config:
 
 def test_loader_rejects_bad_ca_proxy_and_budgets(ca_bundle):
     # valid CA bundle loads and is expanded
-    cfg = _load_config_text(f'ca_bundle_path = "{ca_bundle}"\n')
+    cfg = _load_config_text(
+        f'ca_bundle_path = {json.dumps(str(ca_bundle))}\n')
     assert cfg.ca_bundle_path == ca_bundle
     # missing / invalid CA fail closed at load time
     with pytest.raises(config_mod.ConfigError, match="ca_bundle_path"):

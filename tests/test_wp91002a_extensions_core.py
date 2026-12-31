@@ -352,8 +352,8 @@ def test_export_workflow_is_sanitized_and_contains_no_local_paths(tmp_path):
         description=f"uses token {secret} from {tmp_path}",
         extra=(
             '\n[workflow]\nname = "demo"\n'
-            f'url = "https://user:{secret}@example.com/path?token={secret}"\n'
-            f'notes = "see {tmp_path}/secret.txt and {secret}"\n'
+            f'url = {json.dumps(f"https://user:{secret}@example.com/path?token={secret}")}\n'
+            f'notes = {json.dumps(f"see {tmp_path}/secret.txt and {secret}")}\n'
             'steps = ["read", "count"]\n'))
     exported = mgr.export_workflow("demo-ext")
     text = json.dumps(exported)

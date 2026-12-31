@@ -159,6 +159,20 @@ _RATE_SOURCES = ("explicit", "provider", "signed_catalog", "models_dev",
 _REMOTE_GRANT_PRESETS = ("view_only", "pause_approve", "followup_approve")
 
 
+def _split_tui_args(rest: str) -> list[str]:
+    """Split TUI arguments without eating Windows path backslashes."""
+    text = str(rest or "")
+    if os.name != "nt":
+        return shlex.split(text)
+    tokens = shlex.split(text, posix=False)
+    out: list[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            tok = tok[1:-1]
+        out.append(tok)
+    return out
+
+
 def _rate_num(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -2461,7 +2475,7 @@ class CommandsMixin:
         """`/security diff [--baseline PATH] [--json]`: diff the current
         surface against the saved `0o600` baseline (read-only)."""
         try:
-            tokens = shlex.split(str(rest or ""))
+            tokens = _split_tui_args(rest)
         except ValueError as exc:
             self._append(safety.redact(f"security diff: {exc}"), "error")
             return
@@ -2592,7 +2606,7 @@ class CommandsMixin:
         `--consent` only a local file write happens — the TUI itself makes no
         outbound call for an export."""
         try:
-            tokens = shlex.split(str(rest or ""))
+            tokens = _split_tui_args(rest)
         except ValueError as exc:
             self._append(safety.redact(f"security export: {exc}"), "error")
             return
