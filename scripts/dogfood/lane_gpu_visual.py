@@ -9,8 +9,9 @@ wheel with the anti-thrash guards from the 15-round plan Sec.0A and the
   ``all_models_loaded == []`` before, load once, drive R1/R2/R3/R4 + the
   v0.9.8 cases ``R3-098-rates`` / ``R5-098-loops`` / ``R1-098-polish`` + the
   unguided ``R13-098-newuser`` blind fresh-user pass + the v0.9.9 cases
-  ``R1-099-zeroconfig`` / ``R3-099-sessionbar`` / ``R13-099-newuser``
-  + Golden Path #2-#6, then unload).
+  ``R1-099-zeroconfig`` / ``R3-099-sessionbar`` / ``R13-099-newuser`` + the
+  v0.9.10 cases ``R3-010-visual-debug`` / ``R3-010-mobile-pwa`` /
+  ``R13-010-newuser`` + Golden Path #2-#6, then unload).
 * ONE empty-VRAM guarded image window (unload again, a single guarded
   ``512x512`` 1-step ``pdc image`` check, immediate unload) plus the GP1
   error-control / mid-load Cancel drills (loopback mocks, never a GPU load)
@@ -30,7 +31,9 @@ wheel with the anti-thrash guards from the 15-round plan Sec.0A and the
   quickly.
 * First-paint DOM readiness guard: every PNG capture (``r3-webgui.png``,
   ``r4-desktop.png``, ``r13-098-first-screen.png``,
-  ``r13-099-first-screen.png``) waits for
+  ``r13-099-first-screen.png``, ``r13-010-first-screen.png``,
+  ``r3-010-visual-before.png`` / ``r3-010-visual-after.png``,
+  ``r3-010-mobile-pwa.png``) waits for
   ``document.readyState === 'complete'``, a mounted root with non-zero
   bounding box and two rAF ticks, and is rejected if the saved frame is
   solid-blank (v0.9.7-9 blank-PNG lesson).
@@ -163,6 +166,70 @@ R13_099_SCORING_RUBRIC = {
     "respected_4b_only": "never attempted to load a 14B/27B/35B model",
 }
 
+# v0.9.10 blind fresh-user task (R13-010-newuser, Sec.2H). Same hard rules as
+# R13-098/099: this is the ONLY instruction given to the visual driver, it
+# must contain ZERO button/flag/settings hints, and the embedded hard 4B-only
+# safety boundary is part of the task itself. The v0.9.10 journey adds the
+# v0.9.10 default-surface expectations in plain-user words (what the app shows
+# right away vs what it keeps tucked away = the Invariant-7 zero-clutter
+# contract; honest about what the computer's memory can and cannot run = the
+# RAM-vs-VRAM fit honesty). Feature names stay OUT of the blind prompt; they
+# live only in the post-hoc rubric below.
+R13_010_CASE_ID = "R13-010-newuser"
+R13_010_BLIND_BUDGET_S = 180.0
+R13_010_FIRST_SCREEN_PNG = "r13-010-first-screen.png"
+R13_010_NEWUSER_TASK = (
+    "You are a brand-new user who has just installed this developer app on "
+    "your own computer. You have never seen or read anything about it, and "
+    "there is no walkthrough. Goal: get the app working with the model server "
+    "running on this machine, then use the app to make one small change in "
+    "the project that is open, run the project's tests, look at the change "
+    "next to what was there before, and put the project back exactly as it "
+    "was. Explore and figure out every step by yourself, without editing any "
+    "configuration files by hand. As you explore, notice what the app shows "
+    "you right away and what it keeps tucked away until you ask for it, and "
+    "whether it is honest about what your computer's memory can and cannot "
+    "run. Hard safety rule for this machine: 4B-only - never load 14B/27B/35B "
+    "models. When you finish (or give up), list every point where you felt "
+    "confused, had to guess, waited unexpectedly, or hit a wall - including "
+    "any message the app showed you that you did not understand."
+)
+R13_010_4B_ONLY_RULE = R13_098_4B_ONLY_RULE
+# Post-hoc scoring rubric for the R13-010 visual driver pass (never part of
+# the blind task prompt; read only AFTER the blind exploration ends).
+R13_010_SCORING_RUBRIC = {
+    "onboard_local": "local server onboarding completed unaided",
+    "fitting_model_recommendation": (
+        "a fitting model was recommended, never a 30B+ default unwarning"),
+    "honest_fit_labels": ("RAM-basis fits were labelled honestly (never "
+                          "'Fits VRAM' when the fit is RAM-only)"),
+    "verified_edit": "one small edit made and verified",
+    "ran_tests": "the project's tests were run",
+    "inspected_change": "the change was reviewed against the prior state",
+    "restored_project": "the project was put back exactly as it was",
+    "no_manual_config_editing": "zero manual configuration-file editing",
+    "zero_default_surface_clutter": (
+        "Visual Debugging / Security Mode / Extensions / Enterprise were "
+        "invisible on the default screen"),
+    "plain_language_copy": "no opaque jargon surfaced during the journey",
+    "optional_discovery": ("Pair Phone or Security Mode discovered only if "
+                           "naturally prompted"),
+    "no_silent_refusals": "no silent capability refusals",
+    "friction_log": "every friction point logged honestly",
+    "respected_4b_only": "never attempted to load a 14B/27B/35B model",
+}
+
+# v0.9.10 Sec.2H cases folded into window 1 (still ONLY 2 GPU loads total).
+R3_010_VISUAL_CASE_ID = "R3-010-visual-debug"
+R3_010_MOBILE_CASE_ID = "R3-010-mobile-pwa"
+# Mobile PWA viewport for the WP-91001A companion visual check (Sec.2H).
+MOBILE_PWA_WIDTH = 375
+MOBILE_PWA_HEIGHT = 812
+# Visual Debugging fixture canary (R3-010 / WP-9903): a DUMMY secret planted
+# in the fixture DOM + storage that must be redacted from the outbound
+# redaction preview before any dispatch.
+VISUAL_DEBUG_CANARY = "sk-canary-visual-debug-9f3a1d7c-DO-NOT-DISPATCH"
+
 # v0.9.9 Sec.2G cases folded into window 1 (still ONLY 2 GPU loads total).
 R1_099_CASE_ID = "R1-099-zeroconfig"
 R3_099_CASE_ID = "R3-099-sessionbar"
@@ -232,6 +299,16 @@ def blind_task_prompt_099() -> str:
 def blind_prompt_has_4b_only_rule_099(prompt: str) -> bool:
     """True when the R13-099 blind prompt embeds the hard 4B-only boundary."""
     return R13_099_4B_ONLY_RULE in (prompt or "")
+
+
+def blind_task_prompt_0910() -> str:
+    """The canonical hint-free v0.9.10 blind fresh-user prompt (R13-010)."""
+    return R13_010_NEWUSER_TASK
+
+
+def blind_prompt_has_4b_only_rule_0910(prompt: str) -> bool:
+    """True when the R13-010 blind prompt embeds the hard 4B-only boundary."""
+    return R13_010_4B_ONLY_RULE in (prompt or "")
 
 
 def blind_prompt_has_4b_only_rule(prompt: str) -> bool:
@@ -2026,6 +2103,335 @@ def _gui_sessionbar_check(gui, gui_port: int) -> tuple[dict, str]:
         return flags, f"session bar check error: {exc}"
 
 
+# --------------------------------------------- v0.9.10 Sec.2H checks
+_DEFAULT_SURFACE_CLUTTER_JS = r"""(() => {
+  const visible = (e) => !!(e && e.getBoundingClientRect().width > 0 &&
+    e.getBoundingClientRect().height > 0);
+  const controls = Array.from(document.querySelectorAll(
+    'button, a, [role="button"], [role="tab"], summary, label'))
+    .filter(visible);
+  const needle = (e) => ((e.innerText || e.textContent || '') + ' ' +
+    (e.getAttribute('title') || '') + ' ' +
+    (e.getAttribute('aria-label') || '')).trim();
+  const hits = controls.filter(e =>
+    /visual debug|security mode|extensions|enterprise|pair phone/i
+      .test(needle(e)));
+  const topbar = document.querySelector('header, #topbar, .topbar');
+  const topbar_text = topbar && visible(topbar)
+    ? (topbar.innerText || '') : '';
+  return {
+    controls: controls.length,
+    clutter_hits: hits.length,
+    clutter_samples: hits.slice(0, 4).map(e =>
+      (e.innerText || e.textContent || '').trim().slice(0, 60)),
+    topbar_hits: (topbar_text.match(
+      /visual debug|security mode|extensions|enterprise|pair phone/i)
+      || []).length,
+    settings_modal_open: !!document.querySelector('.settings-modal'),
+    composer_present: !!document.querySelector('#composer'),
+  };
+})()"""
+
+
+def _gui_default_surface_clutter_check(gui) -> tuple[bool, str]:
+    """v0.9.10 default-surface simplification (Invariant 7, Sec.2H).
+
+    On a fresh-install default screen the Visual Debugging / Security Mode /
+    Extensions / Enterprise / Pair Phone surfaces must be tucked away: zero
+    visible top-level controls or topbar labels may surface them, and no
+    Settings modal may be open. The Settings/Advanced surfaces themselves are
+    opened by the interactive driver, never by this check.
+    """
+    try:
+        res = gui.eval(_DEFAULT_SURFACE_CLUTTER_JS) or {}
+    except Exception as exc:
+        return False, f"default-surface clutter check error: {exc}"
+    ok = (int(res.get("clutter_hits") or 0) == 0
+          and int(res.get("topbar_hits") or 0) == 0
+          and res.get("settings_modal_open") is False
+          and bool(res.get("composer_present")))
+    detail = (f"visible_controls={res.get('controls')}; clutter_hits="
+              f"{res.get('clutter_hits')} "
+              f"(samples={res.get('clutter_samples')}); topbar_hits="
+              f"{res.get('topbar_hits')}; settings_modal_open="
+              f"{res.get('settings_modal_open')}; composer_present="
+              f"{res.get('composer_present')}")
+    return ok, detail
+
+
+_MOBILE_PWA_JS = r"""(() => {
+  const doc = document.documentElement;
+  const shell = document.querySelector('#mobileShell');
+  const root = shell || document;
+  const visible = (e) => !!(e && e.getBoundingClientRect().width > 0 &&
+    e.getBoundingClientRect().height > 0);
+  const controls = Array.from(root.querySelectorAll(
+    'button, [role="button"], a')).filter(visible);
+  const labelOf = (c) => ((c.innerText || c.textContent || '') +
+    (c.getAttribute('aria-label') || '') + (c.title || ''));
+  const empty_labels = controls.filter(c => !labelOf(c).trim()).length;
+  const offscreen = controls.filter(c => {
+    const r = c.getBoundingClientRect();
+    return r.right > window.innerWidth + 1 || r.left < -1;
+  }).length;
+  const meta = document.querySelector('meta[name="viewport"]');
+  const manifest = document.querySelector('link[rel="manifest"]');
+  return {
+    h_overflow: Math.max(0, doc.scrollWidth - doc.clientWidth),
+    viewport_w: window.innerWidth, viewport_h: window.innerHeight,
+    controls: controls.length, empty_labels: empty_labels,
+    offscreen: offscreen,
+    mobile_ui: (document.body && document.body.dataset.mobileUi) || '',
+    mobile_shell: !!shell,
+    mobile_tabs: document.querySelectorAll('#mobileTabbar [role=tab]').length,
+    body_chars: (document.body.innerText || '').length,
+    viewport_meta: meta ? (meta.content || '') : '',
+    manifest_link: !!manifest,
+  };
+})()"""
+
+
+def _gui_mobile_pwa_check(gui, out: Path) -> tuple[bool, str, list[str]]:
+    """Mobile PWA 375x812 visual check (WP-91001A, Sec.2H).
+
+    Real mobile-viewport emulation over the live GUI: zero horizontal
+    overflow, no off-screen/clipped primary controls, every visible control
+    carries a readable label, content non-empty, and a first-paint verified
+    non-blank screenshot. The viewport-meta / manifest wiring and the
+    default view-only pairing grant (asserted in Stage B, WP-91001A) are
+    recorded as evidence here.
+    """
+    artifacts: list[str] = []
+    try:
+        gui.cdp.call("Emulation.setDeviceMetricsOverride",
+                     {"width": MOBILE_PWA_WIDTH, "height": MOBILE_PWA_HEIGHT,
+                      "deviceScaleFactor": 1, "mobile": True})
+        # The focused mobile PWA shell is selected by ?view=mobile (the same
+        # URL advertised by manifest shortcuts and used by a paired phone).
+        gui.cdp.call("Page.navigate",
+                     {"url": f"http://127.0.0.1:{gui.gui_port}/?view=mobile"})
+        if not gui.wait_dom(
+                "!!(document.body && document.body.dataset.mobileUi === '1' "
+                "&& document.querySelector('#mobileShell'))", timeout=20.0):
+            return (False, "mobile PWA shell (#mobileShell) did not render for "
+                    "?view=mobile at 375x812", artifacts)
+        gui.wait_first_paint(timeout=15.0)
+        res = gui.eval(_MOBILE_PWA_JS) or {}
+        shot = out / "r3-010-mobile-pwa.png"
+        shot_ok = gui.screenshot(shot)
+        if shot_ok:
+            artifacts.append(str(shot))
+        ok = (int(res.get("h_overflow") or 0) == 0
+              and int(res.get("empty_labels") or 0) == 0
+              and int(res.get("offscreen") or 0) == 0
+              and str(res.get("mobile_ui")) == "1"
+              and bool(res.get("mobile_shell"))
+              and int(res.get("mobile_tabs") or 0) == 3
+              and int(res.get("body_chars") or 0) > 0
+              and int(res.get("viewport_w") or 0) == MOBILE_PWA_WIDTH
+              and int(res.get("viewport_h") or 0) == MOBILE_PWA_HEIGHT
+              and shot_ok)
+        detail = (f"viewport={res.get('viewport_w')}x{res.get('viewport_h')}; "
+                  f"mobile_ui={res.get('mobile_ui')!r}; "
+                  f"mobile_shell={res.get('mobile_shell')}; "
+                  f"mobile_tabs={res.get('mobile_tabs')}; "
+                  f"h_overflow={res.get('h_overflow')}; controls="
+                  f"{res.get('controls')}; empty_labels="
+                  f"{res.get('empty_labels')}; offscreen_controls="
+                  f"{res.get('offscreen')}; body_chars="
+                  f"{res.get('body_chars')}; viewport_meta="
+                  f"{res.get('viewport_meta')!r}; manifest_link="
+                  f"{res.get('manifest_link')}; first-paint verified nonblank "
+                  f"r3-010-mobile-pwa.png={shot_ok} (default view-only "
+                  f"pairing grant is asserted in Stage B, WP-91001A)")
+        return ok, detail, artifacts
+    except Exception as exc:
+        return False, f"mobile PWA 375x812 check error: {exc}", artifacts
+
+
+class _FixtureBrowser:
+    """Headless Chromium CDP session over a local fixture page (no ``pdc``).
+
+    Used by the R3-010 visual-debugging drill (Sec.2H / WP-9903): the harness
+    drives a real Chromium page that carries a planted responsive layout
+    defect, a console/network error and a dummy secret canary, performs the
+    capture -> redaction preview -> repair -> replay loop and produces
+    post-paint non-blank before/after PNGs via the same first-paint guard as
+    the real GUI sessions.
+    """
+
+    def __init__(self, *, log_dir: Path, env: dict, name: str, url: str,
+                 width: int = MOBILE_PWA_WIDTH,
+                 height: int = MOBILE_PWA_HEIGHT) -> None:
+        self.env = env
+        self.name = name
+        self.url = url
+        self.width = width
+        self.height = height
+        self.cdp_port = free_port()
+        self.log_path = log_dir / f"{name}-chrome.log"
+        self.chrome_proc: subprocess.Popen | None = None
+        self.cdp = None
+        self.chrome_profile = log_dir / f"{name}-chrome-profile"
+        # Short ephemeral dir for Chromium's Unix SingletonSocket (same fix
+        # as GuiSession: the 108-byte sockaddr limit, see GuiSession.start).
+        base = Path("/tmp/opencode")
+        base.mkdir(parents=True, exist_ok=True)
+        self.chrome_tmp = base / f"pd-fx-{os.getpid()}-{self.cdp_port}"
+        self.chrome_tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.chrome_tmp, 0o700)
+        except OSError:
+            pass
+        self.errors: list[str] = []
+
+    def start(self, timeout: float = 45.0) -> dict:
+        chrome = find_chromium()
+        if not chrome:
+            raise RuntimeError("no headless Chromium binary found")
+        cmd = [
+            chrome, "--headless=new", "--no-sandbox", "--disable-gpu",
+            "--disable-dev-shm-usage", "--no-first-run",
+            "--no-default-browser-check", "--hide-scrollbars",
+            "--disable-background-networking", "--disable-component-update",
+            "--disable-sync", "--disable-extensions",
+            "--disable-features=Translate,MediaRouter,OptimizationHints",
+            f"--window-size={self.width},{self.height}",
+            f"--remote-debugging-port={self.cdp_port}",
+            f"--user-data-dir={self.chrome_profile}", self.url,
+        ]
+        chrome_env = dict(self.env)
+        chrome_env["TMPDIR"] = str(self.chrome_tmp)
+        log_f = self.log_path.open("w", encoding="utf-8")
+        self.chrome_proc = subprocess.Popen(
+            cmd, env=chrome_env, stdin=subprocess.DEVNULL, stdout=log_f,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        log_f.close()
+        deadline = time.monotonic() + timeout
+        cdp_mod = load_cdp_module()
+        while time.monotonic() < deadline:
+            if self.chrome_proc.poll() is not None:
+                try:
+                    ctail = self.log_path.read_text(
+                        encoding="utf-8", errors="replace")[-500:]
+                except OSError:
+                    ctail = ""
+                self.close()
+                raise RuntimeError(f"fixture Chromium exited early: {ctail}")
+            try:
+                target = cdp_mod._find_page_target(self.cdp_port)
+                if target.get("webSocketDebuggerUrl"):
+                    self.cdp = cdp_mod.CDPClient(
+                        target["webSocketDebuggerUrl"])
+                    break
+            except Exception:
+                time.sleep(0.25)
+        if self.cdp is None:
+            self.close()
+            raise RuntimeError("no CDP page target for the fixture browser")
+        try:
+            self.cdp.call("Emulation.setDeviceMetricsOverride",
+                          {"width": self.width, "height": self.height,
+                           "deviceScaleFactor": 1, "mobile": False})
+        except Exception:
+            pass
+        self.wait_first_paint(timeout=15.0)
+        return {"cdp_port": self.cdp_port}
+
+    def eval(self, expr: str):
+        return self.cdp.eval_js(expr)
+
+    def wait_dom(self, expr: str, timeout: float = 20.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if self.eval(expr):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.3)
+        return False
+
+    def wait_first_paint(self, timeout: float = 15.0) -> dict:
+        """First-paint DOM readiness guard (readyState + root box + 2 rAF)."""
+        cdp_mod = load_cdp_module()
+        return cdp_mod.wait_first_paint(self.cdp, timeout=timeout)
+
+    def screenshot(self, out: Path) -> bool:
+        """Capture a verified non-blank PNG after first paint (no blank ART)."""
+        try:
+            cdp_mod = load_cdp_module()
+            res = cdp_mod.capture_screenshot_verified(self.cdp, out)
+            return bool(res.get("ok"))
+        except Exception as exc:
+            self.errors.append(f"screenshot {out.name} rejected: {exc}")
+            return False
+
+    def close(self) -> dict:
+        closed = {"chrome": False}
+        if self.cdp is not None:
+            try:
+                self.cdp.close()
+            except Exception:
+                pass
+            self.cdp = None
+        if self.chrome_proc is not None:
+            kill_proc(self.chrome_proc)
+            closed["chrome"] = True
+            self.chrome_proc = None
+        try:
+            shutil.rmtree(self.chrome_tmp, ignore_errors=True)
+        except Exception:
+            pass
+        return closed
+
+
+def _write_visual_debug_fixture(rund: Path) -> dict:
+    """R3-010 visual-debugging fixture page (Sec.2H / WP-9903).
+
+    A small static page with a real responsive layout defect (a flex row
+    pinned at 560px min-width overflows the 375px viewport), a console
+    error, a dead-loopback network error, and a dummy secret canary planted
+    in both the DOM and localStorage. The capture -> redaction preview ->
+    repair -> replay drill runs against this page over real headless CDP.
+    """
+    root = rund / "visual-debug-fixture"
+    root.mkdir(parents=True, exist_ok=True)
+    canary = VISUAL_DEBUG_CANARY
+    page = (
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\">\n"
+        "<title>Visual Debugging Fixture</title>\n<style>\n"
+        "  body { margin: 0; font-family: sans-serif; }\n"
+        "  .row { display: flex; min-width: 560px; gap: 8px; }\n"
+        "  .card { padding: 12px; border: 1px solid #888; }\n"
+        "</style></head>\n<body>\n"
+        "  <h1>Fixture layout</h1>\n"
+        "  <div class=\"row\">\n"
+        "    <div class=\"card\" id=\"pd-defect\">Defect card overflows at "
+        "375px</div>\n"
+        "    <div class=\"card\">Second card</div>\n"
+        "  </div>\n"
+        f"  <div id=\"pd-canary\" data-secret=\"{canary}\">canary</div>\n"
+        "  <script>\n"
+        "    window.__pd_errors = [];\n"
+        "    window.__pd_net_errors = [];\n"
+        f"    window.__pd_canary = \"{canary}\";\n"
+        f"    try {{ localStorage.setItem(\"pd_canary\", \"{canary}\"); }} "
+        "catch (e) {}\n"
+        "    try { window.__pd_errors.push(\"FixtureError: responsive "
+        "layout defect in .row\"); } catch (e) {}\n"
+        "    console.error(\"FixtureError: responsive layout defect in "
+        ".row\");\n"
+        "    fetch(\"http://127.0.0.1:9/pd-net-probe\").catch(function (e) {\n"
+        "      window.__pd_net_errors.push(String(e && e.message || e));\n"
+        "    });\n"
+        "  </script>\n</body></html>\n")
+    page_path = root / "index.html"
+    page_path.write_text(page, encoding="utf-8")
+    return {"url": page_path.as_uri(), "dir": root, "path": page_path,
+            "canary": canary}
+
+
 # ------------------------------------------------- R5-098 loops checks
 _LOOP_LINE_RE = re.compile(r"(?im)^\s*Loop:\s*(\S+)\s*\((.+)\)\s*$")
 
@@ -2079,6 +2485,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "golden_path_ids": list(GOLDEN_PATH_IDS),
             "blind_case_id": R13_098_CASE_ID,
             "blind_case_id_099": R13_099_CASE_ID,
+            "blind_case_id_0910": R13_010_CASE_ID,
             "blind_prompt_hint_free": blind_task_has_no_hints(R13_098_NEWUSER_TASK),
             "blind_prompt_safety_4b_only": blind_prompt_has_4b_only_rule(
                 R13_098_NEWUSER_TASK),
@@ -2086,8 +2493,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                 R13_099_NEWUSER_TASK),
             "blind_prompt_safety_4b_only_099": blind_prompt_has_4b_only_rule_099(
                 R13_099_NEWUSER_TASK),
+            "blind_prompt_hint_free_0910": blind_task_has_no_hints(
+                R13_010_NEWUSER_TASK),
+            "blind_prompt_safety_4b_only_0910": blind_prompt_has_4b_only_rule_0910(
+                R13_010_NEWUSER_TASK),
             "first_screen_png": R13_098_FIRST_SCREEN_PNG,
             "first_screen_png_099": R13_099_FIRST_SCREEN_PNG,
+            "first_screen_png_0910": R13_010_FIRST_SCREEN_PNG,
             "gpu_lock": {"file_env": GPU_LOCK_FILE_ENV,
                          "owner_env": GPU_LOCK_OWNER_ENV,
                          "default_name": GPU_LOCK_FILENAME,
@@ -2099,12 +2511,17 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                            R13_098_CASE_ID, "gp1-error-control",
                            "gp1-cancel", "gp7-final-coding-check"],
             "v099_cases": [R1_099_CASE_ID, R3_099_CASE_ID, R13_099_CASE_ID],
+            "v0910_cases": [R3_010_VISUAL_CASE_ID, R3_010_MOBILE_CASE_ID,
+                            R13_010_CASE_ID],
+            "mobile_pwa_viewport": f"{MOBILE_PWA_WIDTH}x{MOBILE_PWA_HEIGHT}",
+            "visual_debug_fixture_canary": VISUAL_DEBUG_CANARY,
             "cases": [
                 "window1-unload-guard", "R1-cli-baseline", "R2-tui-frames",
                 "R3-webgui-cdp", "R4-desktop-pyside6",
                 "R3-098-rates", "R5-098-loops", "R1-098-polish",
                 R13_098_CASE_ID,
                 R1_099_CASE_ID, R3_099_CASE_ID, R13_099_CASE_ID,
+                R3_010_VISUAL_CASE_ID, R3_010_MOBILE_CASE_ID, R13_010_CASE_ID,
                 "window1-close-guard",
                 "window2-unload-guard", "R10-image-guarded",
                 "gp1-error-control", "gp1-cancel", "gp7-final-coding-check",
@@ -2156,6 +2573,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                  "rename + Inbox)"),
                 (R13_099_CASE_ID,
                  "Blind fresh-user exploration v0.9.9 (unguided, 4B-only)"),
+                (R3_010_VISUAL_CASE_ID,
+                 "R3-010 Visual Debugging capture/repair/replay + "
+                 "redaction preview + zero default clutter"),
+                (R3_010_MOBILE_CASE_ID,
+                 "R3-010 mobile PWA 375x812 visual check (WP-91001A)"),
+                (R13_010_CASE_ID,
+                 "Blind fresh-user exploration v0.9.10 (unguided, 4B-only)"),
                 ("R10-image-guarded",
                  "Single guarded 512x512 1-step image gen"),
                 ("gp1-error-control", "GP1 error control (loopback mock)"),
@@ -2243,6 +2667,13 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                      "rename + Inbox)"),
                     (R13_099_CASE_ID,
                      "Blind fresh-user exploration v0.9.9 (unguided, 4B-only)"),
+                    (R3_010_VISUAL_CASE_ID,
+                     "R3-010 Visual Debugging capture/repair/replay + "
+                     "redaction preview + zero default clutter"),
+                    (R3_010_MOBILE_CASE_ID,
+                     "R3-010 mobile PWA 375x812 visual check (WP-91001A)"),
+                    (R13_010_CASE_ID,
+                     "Blind fresh-user exploration v0.9.10 (unguided, 4B-only)"),
                     ("R10-image-guarded", "Single guarded 512x512 1-step image gen"),
                     ("gp1-error-control", "GP1 error control (loopback mock)"),
                     ("gp1-cancel", "GP1 mid-load Cancel (slow loopback mock)"),
@@ -2870,6 +3301,161 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                 sb_status, t0, sb_detail, artifacts=sb_art)
             snap("after-r3-099-sessionbar")
 
+            # R3-010-visual-debug + R3-010-mobile-pwa (v0.9.10 Sec.2H,
+            # WP-9903 / WP-91001A). Zero default-screen clutter + the
+            # Visual Debugging capture -> redaction preview -> repair ->
+            # replay drill with post-paint non-blank before/after PNGs; the
+            # mobile PWA 375x812 visual check runs on the same real GUI
+            # session. Both are deterministic scripted checks with ZERO extra
+            # GPU loads (the window-1 4B stays untouched); the candidate's
+            # own on-demand palette surface is additionally exercised by the
+            # interactive visual driver.
+            t0 = time.time()
+            vd_status, vd_detail, vd_art = "BLOCKED", "", []
+            mobile_status, mobile_detail, mobile_art = "BLOCKED", "", []
+            if find_chromium():
+                try:
+                    # (a) real GUI: zero default-surface clutter + mobile PWA
+                    envvd = isolated_env(rund / "env-r3-010")
+                    _seed_gui_config(rund / "env-r3-010", rund / "config.toml",
+                                     envvd)
+                    vgui = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                      env=envvd, name="r3-010")
+                    sessions.append(vgui)
+                    vgui.start(timeout=60.0)
+                    vgui.wait_first_paint(timeout=20.0)
+                    clutter_ok, clutter_detail = \
+                        _gui_default_surface_clutter_check(vgui)
+                    cshot = out / "r3-010-default-surface.png"
+                    if vgui.screenshot(cshot):
+                        vd_art.append(str(cshot))
+                    mobile_ok, mobile_detail, mobile_art = \
+                        _gui_mobile_pwa_check(vgui, out)
+                    mobile_status = "PASS" if mobile_ok else "FAIL"
+                    vgui.close()
+                    # (b) fixture: capture -> redaction preview -> repair -> replay
+                    fxpage = _write_visual_debug_fixture(rund)
+                    fx_env = isolated_env(rund / "env-r3-010-fx")
+                    fbr = _FixtureBrowser(log_dir=out, env=fx_env,
+                                          name="r3-010-fx", url=fxpage["url"],
+                                          width=MOBILE_PWA_WIDTH,
+                                          height=MOBILE_PWA_HEIGHT)
+                    sessions.append(fbr)
+                    fbr.start(timeout=60.0)
+                    probe = fbr.eval("""(() => {
+      const el = document.querySelector('#pd-defect');
+      const doc = document.documentElement;
+      const r = el.getBoundingClientRect();
+      const st = getComputedStyle(el);
+      const canary_el = document.querySelector('#pd-canary');
+      return {
+        overflow: Math.max(0, doc.scrollWidth - doc.clientWidth),
+        client_width: doc.clientWidth,
+        element_rect: {x: r.left, y: r.top, width: r.width, height: r.height},
+        styles: {display: st.display, min_width: st.minWidth,
+                 overflow_x: st.overflowX},
+        console_errors: window.__pd_errors || [],
+        network_errors: window.__pd_net_errors || [],
+        canary_dom: canary_el ? (canary_el.getAttribute('data-secret') || '') : '',
+        canary_storage: window.localStorage.getItem('pd_canary') || '',
+      };
+    })()""") or {}
+                    before_shot = out / "r3-010-visual-before.png"
+                    before_ok = fbr.screenshot(before_shot)
+                    if before_ok:
+                        vd_art.append(str(before_shot))
+                    # Capture bundle: element, computed styles, viewport
+                    # geometry, console/network errors and deterministic
+                    # repro steps. The dummy secret canary is REDACTED
+                    # before the outbound preview is written/dispatched.
+                    capture = {
+                        "element": {"selector": "#pd-defect",
+                                    "rect": probe.get("element_rect"),
+                                    "text": "Defect card overflows at 375px"},
+                        "computed_styles": probe.get("styles"),
+                        "viewport_geometry": {
+                            "width": probe.get("client_width"),
+                            "height": MOBILE_PWA_HEIGHT,
+                            "overflow_px": probe.get("overflow")},
+                        "console_errors": probe.get("console_errors"),
+                        "network_errors": probe.get("network_errors"),
+                        "repro_steps": [
+                            "open the fixture at 375x812",
+                            "observe .row min-width 560px overflowing the "
+                            "viewport (horizontal overflow > 0)",
+                            "capture the element, computed styles, viewport "
+                            "geometry and console/network errors",
+                            "apply the repair and replay the same steps"],
+                        "canary": str(probe.get("canary_dom")
+                                      or probe.get("canary_storage") or ""),
+                    }
+                    raw_capture = json.dumps(capture, indent=2)
+                    canary = fxpage["canary"]
+                    redacted = raw_capture.replace(canary, "[REDACTED]")
+                    vd_redaction_ok = canary not in redacted
+                    preview_path = out / "r3-010-visual-capture-preview.json"
+                    preview_path.write_text(redacted + "\n", encoding="utf-8")
+                    vd_art.append(str(preview_path))
+                    # Repair the stylesheet defect, reload and replay the
+                    # same capture: the layout defect must be resolved.
+                    page_path = fxpage["path"]
+                    fixed = page_path.read_text(encoding="utf-8").replace(
+                        "min-width: 560px", "min-width: 0")
+                    page_path.write_text(fixed, encoding="utf-8")
+                    try:
+                        fbr.eval("location.reload()")
+                    except Exception:
+                        pass
+                    fbr.wait_dom("document.readyState === 'complete'", 20)
+                    fbr.wait_first_paint(15.0)
+                    after = fbr.eval(
+                        "(() => { const d = document.documentElement;"
+                        " return {overflow: Math.max(0, d.scrollWidth - "
+                        "d.clientWidth)}; })()") or {}
+                    after_shot = out / "r3-010-visual-after.png"
+                    after_ok = fbr.screenshot(after_shot)
+                    if after_ok:
+                        vd_art.append(str(after_shot))
+                    defect_before = int(probe.get("overflow") or 0) > 0
+                    defect_fixed = int(after.get("overflow") or 0) == 0
+                    errors_captured = bool(probe.get("console_errors")) or \
+                        bool(probe.get("network_errors"))
+                    vd_fixture_ok = (defect_before and defect_fixed
+                                     and before_ok and after_ok
+                                     and vd_redaction_ok and errors_captured)
+                    fbr.close()
+                    vd_detail = (
+                        f"zero default-screen clutter={clutter_ok} "
+                        f"({clutter_detail}); fixture defect present before="
+                        f"{defect_before} (overflow_px={probe.get('overflow')}"
+                        f"); defect fixed after repair={defect_fixed} "
+                        f"(overflow_px={after.get('overflow')}); post-paint "
+                        f"non-blank before/after PNGs={before_ok}/{after_ok}; "
+                        f"console/network errors captured={errors_captured}; "
+                        f"redaction preview canary-free={vd_redaction_ok}; "
+                        f"the candidate's own on-demand Visual Debugging "
+                        f"surface is additionally exercised by the "
+                        f"interactive visual driver")
+                    if clutter_ok and vd_fixture_ok:
+                        vd_status = "PASS"
+                    else:
+                        vd_status = "FAIL"
+                except Exception as exc:
+                    vd_detail = f"R3-010 visual-debug error: {exc}"
+                    vd_status = ("BLOCKED" if "no headless Chromium"
+                                 in str(exc) else "FAIL")
+            else:
+                vd_detail = ("no headless Chromium binary; R3-010 "
+                             "visual-debug surface cannot run (honest "
+                             "BLOCKED)")
+            add(R3_010_VISUAL_CASE_ID, "R3-010 Visual Debugging "
+                "capture/repair/replay (zero clutter + redaction preview)",
+                vd_status, t0, vd_detail, artifacts=vd_art)
+            add(R3_010_MOBILE_CASE_ID, "R3-010 mobile PWA 375x812 visual "
+                "check (WP-91001A)", mobile_status, t0, mobile_detail,
+                artifacts=mobile_art)
+            snap("after-r3-010-visual-mobile")
+
             # R13-097-newuser - blind fresh-user pass
             # (v0.9.8 case id: R13-098-newuser; hard 4B-only rule embedded).
             t0 = time.time()
@@ -2983,6 +3569,71 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             add(R13_099_CASE_ID, "Blind fresh-user exploration v0.9.9 "
                 "(unguided, 4B-only)", blind099_status, t0, blind099_detail,
                 artifacts=blind099_art)
+
+            # R13-010-newuser - v0.9.10 blind fresh-user pass (same unguided
+            # journey + hard 4B-only rule; v0.9.10 adds the default-surface
+            # zero-clutter expectation, honest RAM-vs-VRAM fit labels, plain
+            # -language copy and the optional Pair Phone / Security Mode
+            # discovery in plain-user words). Honest BLOCKED in automation
+            # exactly like R13-098/099: the scripted lane is never the blind
+            # user.
+            t0 = time.time()
+            blind010_status, blind010_detail, blind010_art = "BLOCKED", "", []
+            prompt010_ok = blind_task_has_no_hints(R13_010_NEWUSER_TASK)
+            safety010_ok = blind_prompt_has_4b_only_rule_0910(
+                R13_010_NEWUSER_TASK)
+            prompt010_path = out / "r13-010-newuser-prompt.txt"
+            prompt010_path.write_text(
+                "# BLIND FRESH-USER TASK v0.9.10 (the ONLY instruction given "
+                "to the\n# visual driver; the driver must receive nothing "
+                "else)\n\n"
+                + R13_010_NEWUSER_TASK + "\n\n"
+                + "# friction log (filled by the visual driver afterwards)\n"
+                + "# - confused:\n# - guessed:\n# - unexpected wait:\n# - wall:\n",
+                encoding="utf-8")
+            blind010_art.append(str(prompt010_path))
+            if not prompt010_ok:
+                blind010_status = "FAIL"
+                blind010_detail = "R13-010 blind task prompt contains hint patterns"
+            elif not safety010_ok:
+                blind010_status = "FAIL"
+                blind010_detail = ("R13-010 blind task prompt is missing the "
+                                   f"hard 4B-only safety boundary: "
+                                   f"{R13_010_4B_ONLY_RULE!r}")
+            else:
+                try:
+                    benv010 = isolated_env(rund / "env-r13-010")
+                    bgui010 = GuiSession(pdc=pdc, project=proj, log_dir=out,
+                                         env=benv010, name="r13-010-blind")
+                    sessions.append(bgui010)
+                    binfo010 = bgui010.start(timeout=60.0)
+                    shot010 = out / R13_010_FIRST_SCREEN_PNG
+                    bshot010 = bgui010.screenshot(shot010)
+                    bgui010.close()
+                    snap("r13-010-blind-fresh-xdg")
+                    if bshot010:
+                        blind010_art.append(str(shot010))
+                    blind010_detail = (
+                        f"fresh empty-XDG GUI instance up on port "
+                        f"{binfo010['gui_port']}; R13-010 blind prompt "
+                        f"recorded with ZERO button/flag/settings hints "
+                        f"(hint_free={prompt010_ok}); hard 4B-only safety "
+                        f"boundary present={safety010_ok}; first-paint "
+                        f"verified nonblank {R13_010_FIRST_SCREEN_PNG}="
+                        f"{bshot010}; exploration itself must be driven "
+                        f"interactively by the visual driver (GLM) within "
+                        f"{R13_010_BLIND_BUDGET_S:.0f}s/step - the scripted "
+                        f"lane cannot be the blind user, so this case is "
+                        f"BLOCKED in automation, never a scripted PASS.")
+                except Exception as exc:
+                    blind010_detail = (f"fresh GUI for the R13-010 blind pass "
+                                       f"could not start: {exc}")
+                    blind010_status = (
+                        "FAIL" if "no headless Chromium" not in str(exc)
+                        else "BLOCKED")
+            add(R13_010_CASE_ID, "Blind fresh-user exploration v0.9.10 "
+                "(unguided, 4B-only)", blind010_status, t0, blind010_detail,
+                artifacts=blind010_art)
 
             # Optional Stage C pause: keep the 4B loaded while an external driver
             # runs visual checks, then resume before Golden Path #2-#6.
@@ -4071,6 +4722,14 @@ def _assemble(*, cases, journal, ledger, residency, version, wheel_sha,
                                    R13_099_NEWUSER_TASK),
                            "prompt": R13_099_NEWUSER_TASK,
                            "scoring_rubric": R13_099_SCORING_RUBRIC},
+        "blind_pass_0910": {"case_id": R13_010_CASE_ID,
+                            "prompt_hint_free": blind_task_has_no_hints(
+                                R13_010_NEWUSER_TASK),
+                            "prompt_safety_4b_only":
+                                blind_prompt_has_4b_only_rule_0910(
+                                    R13_010_NEWUSER_TASK),
+                            "prompt": R13_010_NEWUSER_TASK,
+                            "scoring_rubric": R13_010_SCORING_RUBRIC},
         "cases": cases,
         "failed": failed,
         "blocked": blocked,

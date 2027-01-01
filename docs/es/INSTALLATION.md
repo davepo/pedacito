@@ -438,3 +438,11 @@ pedacito models scan        # lists the models the server reports and writes a p
 
 Luego ejecuta `pedacito calibrate` una vez por modelo. Guarda una tarjeta de modelo que ajusta los valores por defecto
 a lo que ese modelo hace en tu hardware.
+
+## Notas de instalación de v0.9.10
+
+- **Sin dependencias obligatorias nuevas:** el núcleo sigue siendo Python 3.11+ puro con cero Node.js y sin compiladores. El acompañante móvil, la depuración visual, el Modo de seguridad, las extensiones, los perfiles LoRA, la exportación de trayectorias, la detección de IDE y los adaptadores de transporte empresariales son opcionales/bajo demanda y no añaden descargas de arranque.
+- **Acompañante móvil:** el teléfono usa la PWA del navegador servida por `pdc serve --host DIR --allow-remote --tls-self-signed`; no se requiere app nativa, relé alojado ni cuenta en la nube. La vinculación de un clic y las concesiones de dispositivos se gestionan desde la GUI/CLI del host.
+- **Editores, MCP y runtimes opcionales:** `pdc ide` solo detecta VS Code, Zed, servidores MCP locales y runtimes opcionales Node/TypeScript; nunca los instala. Las extensiones de VS Code/Zed quedan fuera del wheel de Python, y desactivar todas las integraciones opcionales deja intacta la codificación con Python del núcleo.
+- **Depuración visual y Modo de seguridad:** ambos usan capacidades locales existentes (herramientas de navegador para captura visual; comprobaciones sin privilegios solo con la biblioteca estándar para Modo de seguridad) y permanecen bajo demanda. Modo de seguridad nunca eleva privilegios e informa las necesidades de elevación como omitidas.
+- **Extensiones, LoRA y empresa:** las extensiones se instalan sin conexión desde carpetas locales o ejemplos incluidos; los adaptadores LoRA locales viven junto a tu servidor de modelos y no requieren dependencias de entrenamiento en el núcleo. Azure OpenAI, Amazon Bedrock y Google Vertex AI usan adaptadores nativos con importación diferida y soporte opcional de firma con boto3; solo se verifican contratos offline/simulados, y la cualificación en la nube real queda diferida a 1.x.

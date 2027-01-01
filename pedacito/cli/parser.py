@@ -60,6 +60,22 @@ def _opt_text(key: str, fallback: str, lang: str | None = None) -> str:
     return fallback if text == key else text
 
 
+class _OptionalPositionalStore(argparse.Action):
+    """Store an optional positional only when it was actually supplied.
+
+    Some commands accept the same destination as both a positional and an
+    option (e.g. ``remote grant DEVICE PRESET`` / ``--preset PRESET``). An
+    omitted ``nargs='?'`` positional must not clobber a value already parsed
+    from the option on newer Python argparse versions, and using a plain
+    string sentinel as its default trips choice validation on Python 3.11.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if values is None:
+            return
+        setattr(namespace, self.dest, values)
+
+
 class _StoreFlagSource(argparse.Action):
     """Store True and remember the exact option spelling that was used.
 

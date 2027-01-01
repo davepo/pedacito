@@ -430,6 +430,36 @@ def validate_bind(host: str, *, allow_remote: bool = False,
     return True, ""
 
 
+_ADDR_LOOKUP_TIMEOUT_S = 0.75
+
+
+def _getaddrinfo_bounded(host: str, port, family: int = socket.AF_UNSPEC,
+                         timeout: float = _ADDR_LOOKUP_TIMEOUT_S) -> list:
+    """Resolve `host` without letting a slow resolver stall address discovery.
+
+    macOS mDNS / reverse-DNS lookups can block for tens of seconds (or longer
+    in CI). Address advertising is best-effort, so run the lookup in a daemon
+    thread and treat a timeout as no result instead of hanging the pairing
+    endpoint or the server startup path.
+    """
+    result: list = []
+
+    def _lookup() -> None:
+        nonlocal result
+        try:
+            result = socket.getaddrinfo(host, port, family)
+        except OSError:
+            result = []
+
+    worker = threading.Thread(target=_lookup, name="pedacito-addr-lookup",
+                              daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return []
+    return result
+
+
 def reachable_bind_host(bound_host: str) -> str:
     """The host to advertise for a wildcard bind (``0.0.0.0`` / ``::``).
 
@@ -444,7 +474,7 @@ def reachable_bind_host(bound_host: str) -> str:
         return bound
     try:
         hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+        for info in _getaddrinfo_bounded(hostname, None, socket.AF_INET):
             addr = info[4][0]
             try:
                 if not ipaddress.ip_address(addr).is_loopback:
@@ -606,7 +636,7 @@ def detect_lan_addresses(port: int = 8756, *, scheme: str = "http",
     # Hostname resolution catches the main interface without spawning tools.
     try:
         hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+        for info in _getaddrinfo_bounded(hostname, None, socket.AF_INET):
             addr = info[4][0]
             if _is_rfc1918(addr):
                 candidates.append(addr)
@@ -661,7 +691,10 @@ def detect_tailscale_addresses(port: int = 8756, *,
             hostname = socket.gethostname()
             if not dns_name and hostname.lower().endswith(".ts.net"):
                 dns_name = hostname
-            for info in socket.getaddrinfo(hostname, None):
+            # Prefer IPv4 and bound the lookup: an unbounded AF_UNSPEC
+            # getaddrinfo on macOS can block on IPv6/mDNS for minutes.
+            for info in _getaddrinfo_bounded(hostname, None,
+                                             socket.AF_INET):
                 addr = info[4][0]
                 if _is_tailscale_ip(addr):
                     ips.append(addr)

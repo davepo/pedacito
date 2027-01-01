@@ -77,9 +77,11 @@ def remote_ro(tmp_path, monkeypatch):
     rs.install_routes(manager)
     handler = rs.RemoteHandler.make(manager)
     srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+    port = srv.server_address[1]
+    manager.configure_network(host="127.0.0.1", port=port, scheme="http")
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    client = Client(srv.server_address[1])
+    client = Client(port)
     client.manager = manager
     try:
         yield client, manager, srv.server_address[1]
@@ -858,6 +860,7 @@ def test_tls_guidance_present_in_every_locale_and_pair_payload():
         text = i18n.t("gui.remote.tls_guidance", lang=code)
         assert text and text != "gui.remote.tls_guidance", code
     manager = rs.RemoteManager(read_only=True)
+    manager.configure_network(host="127.0.0.1", port=8756, scheme="http")
     _status, en_payload = manager.handle_pair_code({}, lang="en")
     _status, es_payload = manager.handle_pair_code({}, lang="es")
     assert en_payload["tls"]["guidance"]

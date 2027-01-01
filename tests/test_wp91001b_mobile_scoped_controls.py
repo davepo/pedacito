@@ -92,9 +92,11 @@ def remote(tmp_path, monkeypatch):
     rs.install_routes(manager)
     handler = rs.RemoteHandler.make(manager)
     srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+    port = srv.server_address[1]
+    manager.configure_network(host="127.0.0.1", port=port, scheme="http")
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    client = Client(srv.server_address[1])
+    client = Client(port)
     client.manager = manager
     try:
         yield client, manager, srv.server_address[1]

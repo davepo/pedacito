@@ -321,6 +321,11 @@ def test_cli_models_scan_forwards_metadata_and_writes_text(tmp_path, monkeypatch
     monkeypatch.setattr(discovery, "DEFAULT_PORTS", ())
     monkeypatch.setattr(cli, "USER_CONFIG", tmp_path / "missing-user.toml")
     monkeypatch.delenv("PEDACITO_DISCOVERY_URLS", raising=False)
+    # Pin the hardware budget so this metadata-forwarding regression does not
+    # depend on the CI runner's memory (macos-15 has ~7 GB unified RAM, which
+    # would honestly classify the 8B TEXT model as too large and skip it).
+    monkeypatch.setattr(discovery, "detected_hardware_memory",
+                        lambda: {"ram_gb": 64.0, "vram_gb": 24.0})
     with LemonadeFake() as fake:
         cfgfile = tmp_path / "config.toml"
         rc = cli.main(["models", "scan", "--yes", "--calibrate", "none",

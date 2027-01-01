@@ -203,6 +203,7 @@
       "symbols": {
         "pedacito/cli/cmd_ops.py::_audit_root": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_ops.py::_cmd_audit": "dynamic_cli_entrypoint / registered through the command dispatch table",
+        "pedacito/cli/parser.py::_OptionalPositionalStore": "dynamic_cli_entrypoint / argparse action resolved via ref_ marker in cli/specs.py",
         "pedacito/cli/cmd_ops.py::_print_audit_findings": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_campaign.py::_cmd_campaign": "dynamic_cli_entrypoint / registered through the command dispatch table",
         "pedacito/cli/cmd_state.py::_cmd_tree": "dynamic_cli_entrypoint / registered through the command dispatch table",

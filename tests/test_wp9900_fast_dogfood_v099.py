@@ -21,8 +21,9 @@ no live drivers).  Proves the v0.9.9 Stage 1.5 ``SH-Orchestrated`` contracts:
 * v0.9.9 case registration: ``lanes_nongpu`` R6-099-protect-bare /
   R8-099-supervise, ``gate0`` G0.1/G0.4 v0.9.9 markers, ``lane_gpu_visual``
   dry-run ``v099_cases`` with ``MODEL_LOAD_BUDGET == 2`` preserved and
-  ``sh_interactive`` prior wheel 0.9.8 + T01-T03 v0.9.9 assertions.
-* Release metadata 0.9.9 consistency and EN/ES docs parity.
+  ``sh_interactive`` prior wheel 0.9.9 (Plan 11 rolled the I05 prior wheel
+  forward) + T01-T03 v0.9.9 assertions.
+* Release metadata 0.9.10 consistency and EN/ES docs parity.
 
 ASCII-only and cp1252-safe by construction.
 """
@@ -1151,12 +1152,16 @@ def test_lane_gpu_visual_dry_run_plan_v099(tmp_path):
 
 
 # =========================================================================
-# 16. sh_interactive: I05 prior wheel 0.9.8 + T01-T03 v0.9.9 assertions
+# 16. sh_interactive: I05 prior wheel 0.9.9 + T01-T03 v0.9.9 assertions
 # =========================================================================
 def test_sh_interactive_prior_wheel_and_v099_assertions(tmp_path):
     sh = load_script("sh_interactive")
-    # I05 upgrades from the PUBLISHED v0.9.8 wheel (v0.9.9 candidate)
-    assert sh.PRIOR_WHEEL_VERSION == "0.9.8"
+    # I05 upgrades from the PUBLISHED v0.9.9 wheel (v0.9.10 candidate);
+    # Plan 11 rolled the prior-wheel contract forward from 0.9.8 to 0.9.9
+    # and pinned the published wheel SHA-256 prefix fail-closed.
+    assert sh.PRIOR_WHEEL_VERSION == "0.9.9"
+    assert sh.PRIOR_WHEEL_SHA256_PREFIX == (
+        "b38feb9ebd109bfe8026fe546e7a7f4e0571c0e304851ce362a07e6fed53abb0")
 
     plan = sh.run("", str(tmp_path), pdc="pdc", python=sys.executable,
                   out_dir=str(tmp_path / "stage-d"), dry_run=True)
@@ -1166,8 +1171,10 @@ def test_sh_interactive_prior_wheel_and_v099_assertions(tmp_path):
         assert cid in (plan.get("isolation_ids") or []), cid
     for cid in ("T01", "T02", "T03", "T04", "T05"):
         assert cid in (plan.get("case_ids") or []), cid
-    assert plan.get("prior_wheel_version") == "0.9.8"
-    assert "0.9.8" in str(plan.get("prior_wheel_note", ""))
+    assert plan.get("prior_wheel_version") == "0.9.9"
+    assert "0.9.9" in str(plan.get("prior_wheel_note", ""))
+    assert plan.get("prior_wheel_sha256_prefix") == \
+        sh.PRIOR_WHEEL_SHA256_PREFIX
 
     # v0.9.9 assertion map for T01-T03 advertised in the dry-run plan
     va = plan.get("v099_assertions") or {}
@@ -1189,51 +1196,96 @@ def test_sh_interactive_prior_wheel_and_v099_assertions(tmp_path):
     t03 = inspect.getsource(sh._case_t03)
     assert "v0.9.8" in t03 and '"--loop", "direct"' in t03
     assert "inbox" in t03 and "compare" in t03
-    # I05 references the prior wheel version constant (0.9.8 contract)
+    # I05 references the prior wheel version constant (0.9.9 contract)
     i05 = inspect.getsource(sh._case_i05)
     assert "PRIOR_WHEEL_VERSION" in i05
+    assert "PRIOR_WHEEL_SHA256_PREFIX" in i05
 
 
 # =========================================================================
-# 17. Release metadata 0.9.9 consistency + EN/ES docs parity
+# 17. Release metadata 0.9.10 consistency + EN/ES docs parity
 # =========================================================================
-def test_release_metadata_version_099_consistent():
+def test_release_metadata_version_0910_consistent():
     pyproject = _read("pyproject.toml")
-    assert re.search(r'^version = "0\.9\.9"$', pyproject, re.M), \
-        "pyproject.toml must declare version 0.9.9"
+    assert re.search(r'^version = "0\.9\.10"$', pyproject, re.M), \
+        "pyproject.toml must declare version 0.9.10"
     init_src = _read("pedacito/__init__.py")
-    assert re.search(r'__version__ = "0\.9\.9"', init_src, re.M)
+    assert re.search(r'__version__ = "0\.9\.10"', init_src, re.M)
     sw = _read("pedacito/gui/static/sw.js")
-    assert re.search(r"const PED_VERSION = '0\.9\.9';", sw), \
-        "offline-shell service worker cache must track 0.9.9"
+    assert re.search(r"const PED_VERSION = '0\.9\.10';", sw), \
+        "offline-shell service worker cache must track 0.9.10"
     # license untouched by the version bump
     assert 'license = "AGPL-3.0-only"' in pyproject
 
 
-def test_changelog_and_readme_v099_sections():
+def test_changelog_and_readme_v0910_sections():
     changelog = _read("CHANGELOG.md")
     # exact dated prerelease heading (em dash via escape: ASCII-safe source)
-    assert re.search(r"^## v0\.9\.9 \u2014 2026-12-28 \(Prerelease\)$",
-                     changelog, re.M), "missing v0.9.9 prerelease heading"
-    for wp in ("WP-9900", "WP-9901", "WP-9902", "WP-9904", "WP-9906"):
-        assert wp in changelog, f"CHANGELOG v0.9.9 missing {wp}"
+    assert re.search(r"^## v0\.9\.10 \u2014 2026-12-31 \(Prerelease\)$",
+                     changelog, re.M), "missing v0.9.10 prerelease heading"
+    for wp in ("WP-91000", "WP-91001A", "WP-91001B", "WP-9903",
+               "WP-9905A", "WP-9905B", "WP-91002A", "WP-91002B",
+               "WP-91003", "WP-91004"):
+        assert wp in changelog, f"CHANGELOG v0.9.10 missing {wp}"
     assert "prerelease candidate" in changelog
     assert "SH-Orchestrated" in changelog
     # no false final-release claim in the new section
-    section = changelog.split("## v0.9.8")[0]
+    section = changelog.split("## v0.9.9")[0]
     assert "pending" in section.lower()
+    # historical v0.9.9 release notes remain present
+    assert re.search(r"^## v0\.9\.9 \u2014 2026-12-28 \(Prerelease\)$",
+                     changelog, re.M), "missing historical v0.9.9 heading"
+    for wp in ("WP-9900", "WP-9901", "WP-9902", "WP-9904", "WP-9906"):
+        assert wp in changelog, f"CHANGELOG history missing {wp}"
 
     en = _read("README.md")
     es = _read("README.es.md")
-    assert "## What's new in 0.9.9" in en
-    assert "## Novedades en 0.9.9" in es
-    # previous-release details range rolled forward to v0.9.8 in both locales
-    assert "<summary>Previous releases (v0.3.0 \u2013 v0.9.8)</summary>" in en
-    assert "<summary>Versiones anteriores (v0.3.0 \u2013 v0.9.8)</summary>" \
+    assert "## What's new in 0.9.10" in en
+    assert "## Novedades en 0.9.10" in es
+    # previous-release details range rolled forward to v0.9.9 in both locales
+    assert "<summary>Previous releases (v0.3.0 \u2013 v0.9.9)</summary>" in en
+    assert "<summary>Versiones anteriores (v0.3.0 \u2013 v0.9.9)</summary>" \
         in es
-    # history sections preserved
+    # v0.9.9, v0.9.8 and v0.9.7 history sections preserved
+    assert "## What's new in 0.9.9" in en and "## Novedades en 0.9.9" in es
     assert "## What's new in 0.9.8" in en and "## Novedades en 0.9.8" in es
     assert "## What's new in 0.9.7" in en and "## Novedades en 0.9.7" in es
+
+    # current 0.9.10 docs sections and historical v0.9.9 sections remain
+    historical_docs = {
+        "docs/ARCHITECTURE.md": "## v0.9.9 architecture additions",
+        "docs/CONFIG.md": "## v0.9.9 settings and guardrails",
+        "docs/SECURITY.md": "## v0.9.9 trust boundaries",
+        "docs/SKILLS_AND_TOOLS.md": "## v0.9.9 project recipes, sensors "
+                                    "and imports",
+        "docs/USAGE.md": "## v0.9.9 daily workflows",
+        "docs/es/ARCHITECTURE.md": "## A\u00f1adidos de arquitectura "
+                                   "de v0.9.9",
+        "docs/es/CONFIG.md": "## Ajustes y guardias de v0.9.9",
+        "docs/es/SECURITY.md": "## L\u00edmites de confianza de v0.9.9",
+        "docs/es/SKILLS_AND_TOOLS.md": "## Recetas de proyecto, sensores "
+                                       "e importaciones de v0.9.9",
+        "docs/es/USAGE.md": "## Flujos diarios de v0.9.9",
+    }
+    for rel, heading in historical_docs.items():
+        assert heading in _read(rel), f"{rel} missing history {heading!r}"
+    current_docs = {
+        "docs/ARCHITECTURE.md": "## v0.9.10 architecture additions",
+        "docs/CONFIG.md": "## v0.9.10 settings and guardrails",
+        "docs/SECURITY.md": "## v0.9.10 trust boundaries",
+        "docs/SKILLS_AND_TOOLS.md": "## v0.9.10 extensions, LoRA adapters "
+                                    "and IDE/MCP parity",
+        "docs/USAGE.md": "## v0.9.10 daily workflows",
+        "docs/es/ARCHITECTURE.md": "## A\u00f1adidos de arquitectura "
+                                   "de v0.9.10",
+        "docs/es/CONFIG.md": "## Ajustes y guardias de v0.9.10",
+        "docs/es/SECURITY.md": "## L\u00edmites de confianza de v0.9.10",
+        "docs/es/SKILLS_AND_TOOLS.md": "## Extensiones, adaptadores LoRA "
+                                       "y paridad IDE/MCP de v0.9.10",
+        "docs/es/USAGE.md": "## Flujos diarios de v0.9.10",
+    }
+    for rel, heading in current_docs.items():
+        assert heading in _read(rel), f"{rel} missing {heading!r}"
 
 
 def test_docs_en_es_v099_parity():

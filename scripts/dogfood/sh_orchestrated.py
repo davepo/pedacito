@@ -2,7 +2,9 @@
 """Stage 1.5 - SH-Orchestrated self-hosting runner (WP-9900 / Plan 10).
 
 Automated driver for the Stage 1.5 ``SH-Orchestrated`` qualification from the
-Self-Hosting Dogfooding Test Plan (v0.9.9+):
+Self-Hosting Dogfooding Test Plan (v0.9.10+), including v0.9.10 regression
+assertions (default surface / onboarding fit / security ingress strip /
+extensions + enterprise tucked away / manifest.json consistency):
 
 * ``O01`` bare-env ``env -u TMPDIR -u TEMP -u TMP pdc --protect-config gui``
   (default Desktop and ``--browser``) clean launch and immutable protected
@@ -19,7 +21,11 @@ Self-Hosting Dogfooding Test Plan (v0.9.9+):
   attribution + zero ``[REDACTED]`` path corruptions in ``events/*.jsonl`` +
   zero duplicate ``subagent_*`` events;
 * ``O05`` empty-XDG zero-config 2-intent composer edit + test + Undo + real
-  mouse-wheel scroll and inline rename over 20 sessions.
+  mouse-wheel scroll and inline rename over 20 sessions + v0.9.10 default
+  surface / onboarding fit / Extensions + Enterprise tucked-away assertions;
+* ``O01`` additionally verifies v0.9.10 onboarding fit, honest RAM/VRAM fit
+  labels, security ingress OTP/magic-link stripping and manifest.json wheel
+  hash consistency when a release manifest is present.
 
 Total wall-clock budget <=10 minutes; ``$0`` spend via loopback mocks only;
 compact JSON with every O01-O05 case id; honest ``BLOCKED`` when a
@@ -78,6 +84,25 @@ STRICT_CAP_USD = MAX_SPEND_USD
 MIN_HOSTED_MAX_TOKENS = 8192
 MOCK_SERVER_COUNT = 3
 BARE_ENV_UNSET = ("TMPDIR", "TEMP", "TMP")
+REGRESSION_VERSION = "0.9.10"
+V0910_VERSION = REGRESSION_VERSION
+PRIOR_WHEEL_VERSION = "0.9.9"
+V0910_ASSERTIONS = {
+    "O01": ("v0.9.10 onboarding fit + honest RAM/VRAM labels + security "
+            "ingress OTP/magic-link strip + manifest.json consistency"),
+    "O05": ("v0.9.10 default surface zero Visual Debugging/Security Mode/"
+            "Extensions/Enterprise clutter + Extensions/Enterprise tucked "
+            "under Advanced/on-demand surfaces"),
+}
+V0910_REGRESSIONS = (
+    "default-surface", "onboarding-fit", "security-ingress-strip",
+    "extensions-enterprise-tucked", "manifest-consistency",
+)
+V0910_CASE_IDS = (
+    "R1-010-fit-onboard", "R3-010-mobile-pair", "R3-010-visual-debug",
+    "R6-010-security-mode", "R11-010-ext-lora", "R11-010-ide-mcp",
+    "R7-010-enterprise-mock", "R12-010-manifest-seal",
+)
 
 LOCAL_MODEL = "Qwen3.5-4B-Q8_0"
 COORD_MODEL = "orch-coordinator"
@@ -224,6 +249,452 @@ def _sha256_file(path: Path | str) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# ------------------------------------------- v0.9.10 regression validators
+def validate_v0910_default_surface(text: Any) -> tuple[bool, str]:
+    """Zero default-screen clutter from Visual Debugging/Security Mode/
+    Extensions/Enterprise (Invariant 7).
+
+    Accepts a visible-text string or a dict with ``visible_text``/``text``.
+    """
+    if isinstance(text, dict):
+        blob = " ".join(str(text.get(k) or "") for k in (
+            "visible_text", "text", "body", "dom"))
+        blob += " " + " ".join(str(x) for x in text.get("clutter") or [])
+    else:
+        blob = str(text or "")
+    low = blob.lower()
+    hits = [tok for tok in ("visual debugging", "security mode",
+                            "extensions", "enterprise")
+            if tok in low]
+    if hits:
+        return False, f"default surface clutter: {hits}"
+    return True, ("default surface: 0 Visual Debugging/Security Mode/"
+                  "Extensions/Enterprise clutter")
+
+
+def validate_v0910_onboarding_fit(payload: Any) -> tuple[bool, str]:
+    """Fail fast unless the onboarding default recommendation fits and a
+    RAM-basis fit label never claims VRAM."""
+    if not isinstance(payload, dict):
+        return False, "no onboarding payload supplied"
+    rec = payload.get("recommendation") or payload.get("recommended") or payload
+    if not isinstance(rec, dict):
+        return False, "onboarding recommendation must be an object"
+    model = str(rec.get("model_id") or rec.get("model") or "").strip()
+    if not model:
+        return False, "onboarding recommendation missing model id"
+    fit_info = rec.get("fit_info") if isinstance(rec.get("fit_info"),
+                                                 dict) else {}
+    try:
+        total_b = float(fit_info.get("total_params_b")
+                        or rec.get("total_params_b") or 0.0)
+    except (TypeError, ValueError):
+        total_b = 0.0
+    if total_b <= 0:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*b\b", model.lower())
+        if m:
+            total_b = float(m.group(1))
+    fits = rec.get("fits", fit_info.get("fits"))
+    if fits is False:
+        return False, f"onboarding default does not fit: {model}"
+    warnings = (payload.get("warnings") or rec.get("warnings") or [])
+    warn_text = " ".join(str(w) for w in warnings).lower()
+    if total_b > 20.0 and not any(tok in warn_text for tok in (
+            "warning", "large", "oversiz", "too large")):
+        return False, (f"onboarding default oversized ({total_b:.0f}B) "
+                       f"without warning: {model}")
+    basis = str(rec.get("fit_basis") or fit_info.get("fit_basis")
+                or "").lower()
+    label = str(rec.get("fit_label") or fit_info.get("fit_label") or "")
+    if basis == "ram" and "VRAM" in label:
+        return False, f"RAM-basis fit label claims VRAM: {label!r}"
+    return True, (f"onboarding default fits <=20B ({model}, "
+                  f"{total_b:.1f}B, warnings={len(warnings)})")
+
+
+def validate_v0910_security_ingress_strip(result: Any) -> tuple[bool, str]:
+    """Synthetic OTP/magic-link ingress tokens stripped before model context."""
+    if not isinstance(result, dict):
+        return False, "no security ingress payload supplied"
+    otp = str(result.get("otp") or "")
+    magic = str(result.get("magic") or "")
+    benign = str(result.get("benign") or "")
+    # Accept both the plain "[REDACTED]" marker and the real ingress marker
+    # "[REDACTED:INGRESS_AUTH_TOKEN]" (fail closed if neither is present).
+    if ("[REDACTED" not in otp or "123 456" in otp or "123456" in otp):
+        return False, f"OTP ingress not stripped: {otp!r}"
+    if ("[REDACTED" not in magic or "xyz789secret" in magic
+            or "/magic" in magic or "token=" in magic):
+        return False, f"magic-link ingress not stripped: {magic!r}"
+    if benign != "listener on port 8080, order 123456 shipped":
+        return False, f"benign ingress text altered: {benign!r}"
+    return True, "security ingress OTP/magic-link stripped; benign preserved"
+
+
+def validate_v0910_extensions_enterprise_tucked(snapshot: Any) -> tuple[bool, str]:
+    """Extensions live under Advanced Settings; Enterprise presets are tucked
+    apart from the personal picker and absent from the default surface."""
+    if not isinstance(snapshot, dict):
+        return False, "no extensions/enterprise snapshot supplied"
+    before = list(snapshot.get("tabs_before") or [])
+    after = list(snapshot.get("tabs_after") or [])
+    personal = set(str(x) for x in snapshot.get("personal_presets") or [])
+    enterprise = set(str(x) for x in snapshot.get("enterprise_presets") or [])
+    default_text = str(snapshot.get("default_text") or "")
+    if "extensions" in before:
+        return False, f"Extensions tab visible before Advanced: {before}"
+    if "extensions" not in after:
+        return False, f"Extensions tab missing after Advanced: {after}"
+    if "enterprise" in default_text.lower() or \
+            "extensions" in default_text.lower():
+        return False, "Extensions/Enterprise clutter on default surface"
+    if not {"azure-openai", "aws-bedrock", "google-vertex"} <= enterprise:
+        return False, f"enterprise presets missing: {sorted(enterprise)}"
+    if personal & enterprise or personal & {
+            "azure-openai", "aws-bedrock", "google-vertex"}:
+        return False, "enterprise providers leaked into personal picker"
+    return True, ("Extensions Advanced-only; Enterprise providers tucked "
+                  "under Advanced/Enterprise Providers")
+
+
+def _sha256_from_wheel_file(path: Path) -> tuple[str, str]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "", f"cannot read wheel.sha256 {path}: {exc}"
+    matches = sorted(set(re.findall(r"\b[0-9a-f]{64}\b", raw.lower())))
+    if len(matches) != 1:
+        return "", f"wheel.sha256 {path} must contain one SHA-256"
+    return matches[0], ""
+
+
+def _manifest_paths(*items: Any) -> list[Path]:
+    out: list[Path] = []
+    for item in items:
+        if not item:
+            continue
+        p = Path(item).expanduser()
+        cand = p if p.name == "manifest.json" else (
+            p / "manifest.json" if p.is_dir() or not p.suffix else
+            p.parent / "manifest.json")
+        if cand.is_file() and cand not in out:
+            out.append(cand)
+    return out
+
+
+def validate_manifest_consistency(
+    manifest_path: Path | str,
+    wheel_sha256: str | None = None,
+    *,
+    wheel_sha_files: tuple[Any, ...] = (),
+) -> tuple[bool, str]:
+    """Fail-closed manifest.json wheel-hash consistency check (v0.9.10)."""
+    try:
+        path = Path(manifest_path)
+        if not path.is_file() or path.is_symlink():
+            return False, f"manifest.json missing or linked: {path}"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False, "manifest.json must be a JSON object"
+        expected = ""
+        if wheel_sha256 is not None and str(wheel_sha256).strip():
+            expected = str(wheel_sha256).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                return False, f"invalid expected wheel SHA-256: {wheel_sha256!r}"
+        wheel = data.get("wheel")
+        if isinstance(wheel, dict):
+            mw = str(wheel.get("sha256") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", mw):
+                return False, "manifest.json wheel.sha256 missing/invalid"
+            if not expected:
+                expected = mw
+            if mw != expected:
+                return False, ("manifest.json wheel.sha256 mismatch: "
+                               f"manifest={mw} expected={expected} (stale)")
+        files = [path.parent / "wheel.sha256"]
+        files.extend(Path(p).expanduser() for p in wheel_sha_files if p)
+        for sha_file in files:
+            if not sha_file.is_file():
+                continue
+            file_sha, err = _sha256_from_wheel_file(sha_file)
+            if err:
+                return False, err
+            if not expected:
+                expected = file_sha
+            if file_sha != expected:
+                return False, (f"wheel.sha256 mismatch at {sha_file}: "
+                               f"{file_sha} != {expected} (stale)")
+        if not expected:
+            return False, "manifest.json check has no expected wheel SHA-256"
+        evidence = data.get("evidence")
+        if not isinstance(evidence, dict):
+            return False, "manifest.json evidence object missing (fail closed)"
+        final = str(evidence.get("final_wheel_sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", final):
+            return False, "manifest.json evidence.final_wheel_sha256 missing/invalid"
+        if final != expected:
+            return False, ("manifest.json evidence.final_wheel_sha256 mismatch: "
+                           f"manifest={final} expected={expected} (stale)")
+        shared = str(data.get("shared_venv") or "").strip()
+        if not shared:
+            return False, "manifest.json shared_venv missing/empty (fail closed)"
+        shared_path = Path(shared)
+        recorded = ""
+        if shared_path.is_dir():
+            for pattern in (
+                    "lib/python*/site-packages/pedacito-*.dist-info/direct_url.json",
+                    "Lib/site-packages/pedacito-*.dist-info/direct_url.json"):
+                for du in sorted(shared_path.glob(pattern)):
+                    try:
+                        obj = json.loads(du.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    rec = str((((obj.get("archive_info") or {}).get(
+                        "hashes") or {}).get("sha256") or "")).lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", rec):
+                        recorded = rec
+                        break
+        if recorded:
+            if recorded != expected:
+                return False, (f"manifest.json shared_venv {shared!r} installs "
+                               f"{recorded} != {expected} (stale)")
+        elif expected[:12] not in shared.lower():
+            return False, (f"manifest.json shared_venv {shared!r} does not "
+                           f"match wheel prefix {expected[:12]} (stale)")
+        return True, (f"manifest.json consistent: wheel={expected[:12]} "
+                      f"shared_venv={shared} final={final[:12]}")
+    except Exception as exc:
+        return False, f"manifest.json validation error: {type(exc).__name__}: {exc}"
+
+
+check_manifest_consistency = validate_manifest_consistency
+validate_manifest = validate_manifest_consistency
+find_manifest = lambda *paths: next(iter(_manifest_paths(*paths)), None)
+
+
+def _run_v0910_probe(pdc: str, python: str, env: dict[str, str],
+                     rund: Path, deadline: float) -> tuple[bool, str]:
+    """Installed-wheel v0.9.10 regression probe used by O01."""
+    if time.time() > deadline:
+        return False, "v0.9.10 probe skipped: budget exhausted"
+    probe_code = r'''
+import json, os
+from pathlib import Path
+import pedacito
+from pedacito import discovery, security, setup_wizard
+from pedacito.cli import cmd_models
+from pedacito.gui import settings_api
+from pedacito.tui import commands as tui_commands
+out = {}
+ram_fit = discovery.model_fit_classification(
+    model_id="qwen2.5-coder:3b", size_gb=2.0, vram_gb=0, ram_gb=16)
+vram_fit = discovery.model_fit_classification(
+    model_id="qwen2.5-coder:3b", size_gb=2.0, vram_gb=8, ram_gb=16)
+out["ram_fit"] = ram_fit
+out["vram_fit"] = vram_fit
+out["cli_labels"] = {
+    "ram": cmd_models._honest_fit_label(
+        {"fit_class": "fits", "fit_label": "Fits VRAM", "fit_basis": "ram"}),
+    "tight_ram": cmd_models._honest_fit_label(
+        {"fit_class": "tight", "fit_label": "Tight", "fit_basis": "ram"}),
+    "too_large_ram": cmd_models._honest_fit_label(
+        {"fit_class": "too_large", "fit_label": "Too large for VRAM",
+         "fit_basis": "ram"}),
+    "vram": cmd_models._honest_fit_label(
+        {"fit_class": "fits", "fit_label": "Fits VRAM", "fit_basis": "vram"}),
+}
+out["tui_labels"] = {
+    "ram": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "ram",
+         "fit_label": "Fits VRAM"}),
+    "ram_es": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "ram",
+         "fit_label": "Fits VRAM"}, lang="es"),
+    "tight_ram": tui_commands._honest_fit_label(
+        {"classification": "tight", "fit_basis": "ram",
+         "fit_label": "Tight"}),
+    "too_large_ram": tui_commands._honest_fit_label(
+        {"classification": "too_large", "fit_basis": "ram",
+         "fit_label": "Too large for VRAM"}),
+    "vram": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "vram",
+         "fit_label": "Fits VRAM"}),
+}
+hw = setup_wizard.HardwareProbe(
+    "linux", "x86_64", 8.0, None, "unknown", 100.0, ("ollama",), ())
+cfg = setup_wizard.recommend_configuration(hw, runtime="ollama")
+out["onboard"] = {
+    "recommendation": cfg.get("recommended") or {},
+    "warnings": cfg.get("warnings") or [],
+}
+out["security"] = {
+    "otp": security.filter_ingress_sensitive_tokens(
+        "Your verification code is 123 456"),
+    "magic": security.filter_ingress_sensitive_tokens(
+        "Sign in: https://login.example.com/magic?token=xyz789secret"),
+    "benign": security.filter_ingress_sensitive_tokens(
+        "listener on port 8080, order 123456 shipped"),
+}
+presets = settings_api.provider_presets()
+out["presets"] = {
+    "personal": [str(p.get("id") or "") for p in presets.get("presets") or []],
+    "enterprise": [str(p.get("id") or "")
+                   for p in presets.get("enterprise_presets") or []],
+}
+static = Path(pedacito.__file__).resolve().parent / "gui" / "static"
+js = (static / "views" / "settings_providers.js").read_text(
+    encoding="utf-8", errors="replace")
+default_clean = {}
+for rel in ("index.html", "app.js", "views/workspace.js"):
+    text = (static / rel).read_text(encoding="utf-8", errors="replace").lower()
+    default_clean[rel] = ("extension" not in text
+                          and "enterprise" not in text)
+out["gui_fit_js"] = {
+    "basis": "_fitBasisOf" in js and "fit_basis" in js,
+    "ram_keys": all(k in js for k in (
+        "settings.fit.fits_ram", "tight_ram", "too_large_ram",
+        "fits_ram", "Fits RAM")),
+    "enterprise_filter": (
+        "function presetIsEnterprise" in js
+        and ".filter((p) => !presetIsEnterprise(p))" in js),
+    "enterprise_advanced": (
+        "function enterpriseProvidersSection" in js
+        and "settings.enterprise.title" in js),
+}
+out["default_clean"] = default_clean
+settings_js = (static / "settings.js").read_text(
+    encoding="utf-8", errors="replace")
+palette_js = (static / "views" / "palette.js").read_text(
+    encoding="utf-8", errors="replace")
+out["tucked"] = {
+    "extensions_advanced": "extensions: 1" in settings_js,
+    "visual_on_demand": "openVisualDebugModal()" in palette_js,
+    "security_on_demand": "openSecurityModeModal()" in palette_js,
+}
+print("RESULT=" + json.dumps(out))
+'''
+    probe = _run_cmd([python, "-I", "-c", probe_code], env=env, cwd=rund,
+                     timeout=min(30.0, max(1.0, deadline - time.time())))
+    if probe.get("rc") != 0 or "RESULT=" not in (probe.get("stdout") or ""):
+        return False, ("v0.9.10 installed-wheel probe failed: "
+                       + _compact(probe.get("stderr") or probe.get("stdout"),
+                                  300))
+    try:
+        pr = json.loads(probe["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+    except Exception as exc:
+        return False, f"v0.9.10 probe JSON invalid: {exc}"
+    ram_fit = pr.get("ram_fit") or {}
+    vram_fit = pr.get("vram_fit") or {}
+    cli = pr.get("cli_labels") or {}
+    tui = pr.get("tui_labels") or {}
+    if (ram_fit.get("fit_basis") != "ram"
+            or ram_fit.get("fit_label") != "Fits RAM"
+            or "VRAM" in str(ram_fit.get("fit_label") or "")
+            or vram_fit.get("fit_label") != "Fits VRAM"):
+        return False, f"v0.9.10 fit classification dishonest: {pr}"
+    if (cli.get("ram") != "Fits RAM" or cli.get("tight_ram") != "Tight in RAM"
+            or cli.get("too_large_ram") != "Too large for RAM"
+            or cli.get("vram") != "Fits VRAM"):
+        return False, f"v0.9.10 CLI fit labels dishonest: {cli}"
+    if (tui.get("ram") != "Fits RAM" or "VRAM" in str(tui.get("ram"))
+            or "RAM" not in str(tui.get("ram_es"))
+            or "VRAM" in str(tui.get("ram_es"))
+            or tui.get("vram") != "Fits VRAM"):
+        return False, f"v0.9.10 TUI fit labels dishonest: {tui}"
+    onb_ok, onb_detail = validate_v0910_onboarding_fit(pr.get("onboard"))
+    if not onb_ok:
+        return False, onb_detail
+    sec_ok, sec_detail = validate_v0910_security_ingress_strip(pr.get("security"))
+    if not sec_ok:
+        return False, sec_detail
+    gui = pr.get("gui_fit_js") or {}
+    if not all(gui.get(k) for k in ("basis", "ram_keys",
+                                    "enterprise_filter",
+                                    "enterprise_advanced")):
+        return False, f"v0.9.10 GUI fit/enterprise contract missing: {gui}"
+    clean = pr.get("default_clean") or {}
+    if not clean or not all(clean.values()):
+        return False, f"v0.9.10 default screen source clutter: {clean}"
+    tucked = pr.get("tucked") or {}
+    if not all(tucked.get(k) for k in ("extensions_advanced",
+                                       "visual_on_demand",
+                                       "security_on_demand")):
+        return False, f"v0.9.10 features not tucked away: {tucked}"
+    presets = pr.get("presets") or {}
+    personal = set(presets.get("personal") or [])
+    enterprise = set(presets.get("enterprise") or [])
+    if not {"azure-openai", "aws-bedrock", "google-vertex"} <= enterprise:
+        return False, f"v0.9.10 enterprise presets missing: {presets}"
+    if personal & enterprise:
+        return False, f"v0.9.10 enterprise providers leaked: {presets}"
+    # Fresh CLI `pdc setup --dry-run` must recommend a fitting default.
+    fresh_root = rund / "o01-v0910-fresh"
+    if fresh_root.exists():
+        shutil.rmtree(fresh_root, ignore_errors=True)
+    fresh_env = isolated_env(fresh_root, pdc=pdc, python=python,
+                             bare_tmp=False)
+    setup = _run_cmd(
+        [pdc, "setup", "--dry-run", "--json", "--non-interactive",
+         "--skip-smoke", "--no-practice"],
+        env=fresh_env, cwd=fresh_root,
+        timeout=min(30.0, max(1.0, deadline - time.time())))
+    blob = (setup.get("stdout") or "") + "\n" + (setup.get("stderr") or "")
+    if setup.get("rc") != 0:
+        return False, f"v0.9.10 setup --dry-run failed: {_compact(blob, 300)}"
+    try:
+        lo = (setup.get("stdout") or "").find("{")
+        hi = (setup.get("stdout") or "").rfind("}")
+        payload = json.loads((setup.get("stdout") or "")[lo:hi + 1])
+    except Exception as exc:
+        return False, f"v0.9.10 setup --dry-run JSON invalid: {exc}"
+    if not payload.get("dry_run") or (payload.get("config") or {}).get(
+            "written") is not False:
+        return False, "v0.9.10 setup --dry-run wrote config or wrong contract"
+    ok_fit, fit_detail = validate_v0910_onboarding_fit(payload)
+    if not ok_fit:
+        return False, fit_detail
+    low = blob.lower()
+    for opaque in ("no-progress lease", "coverage clause"):
+        if opaque in low:
+            return False, f"v0.9.10 setup output leaked jargon {opaque!r}"
+    return True, (
+        f"v0.9.10: {onb_detail}; {sec_detail}; CLI/GUI/TUI fit labels honest; "
+        "default surface clean; Extensions/Enterprise tucked; setup dry-run ok")
+
+
+def _manifest_preflight(wheel_path: Path | None, scratch: Path, out: Path,
+                        rund: Path, explicit: str | None = None
+                        ) -> tuple[Path | None, bool, str]:
+    candidates = (
+        os.environ.get("PEDACITO_MANIFEST", "").strip(),
+        explicit,
+        wheel_path.parent if wheel_path is not None else "",
+        scratch, out, rund,
+    )
+    if explicit:
+        ep = Path(explicit).expanduser()
+        if not ep.is_file():
+            return ep, False, f"manifest.json not found: {ep}"
+    hits = _manifest_paths(*candidates)
+    if not hits:
+        return None, True, ""
+    wheel_sha = _sha256_file(wheel_path) if wheel_path is not None else ""
+    extra = []
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(item).expanduser()
+        extra.append((p if p.is_dir() else p.parent) / "wheel.sha256")
+    details = []
+    for found in hits:
+        ok, detail = validate_manifest_consistency(
+            found, wheel_sha, wheel_sha_files=tuple(extra))
+        if not ok:
+            return found, False, detail
+        details.append(detail)
+    return hits[0], True, "; ".join(details)
 
 
 # ------------------------------------------------------------ environment
@@ -1793,11 +2264,22 @@ def _case_o01(pdc: str, python: str, rund: Path, out: Path,
                     "falling back to browser" in ll
                     or "native desktop window unavailable" in ll):
                 bad.append("sigtrap:" + _compact(line, 100))
-        fallback_seen = ("protect-config" in low and "browser" in low)
+        protect_fallback = ("protect-config" in low and "browser" in low)
+        desktop_unavailable = (
+            ("browser" in low)
+            and any(tok in low for tok in (
+                "desktop shell unavailable",
+                "pyside6 is not installed",
+                "native desktop window unavailable",
+            ))
+        )
+        fallback_seen = protect_fallback or desktop_unavailable
         if not ok_port:
             bad.append("GUI server port never opened")
         if expect_fallback and not fallback_seen:
-            bad.append("missing explicit protect-config -> browser diagnostic")
+            bad.append(
+                "missing explicit protect-config or desktop-unavailable -> "
+                "browser diagnostic")
         if crashed and "protect-config" not in low:
             bad.append(f"process exited early rc={proc.returncode}")
         if not port_closed:
@@ -1885,6 +2367,9 @@ print("RESULT=" + json.dumps(out))
         probe_detail = (f"installed-wheel probe failed rc={probe['rc']}: "
                         f"{_compact(probe['stderr'] or probe['stdout'], 200)}")
     details.append(probe_detail)
+    v0910_ok, v0910_detail = _run_v0910_probe(
+        pdc, python, env, rund, deadline)
+    details.append(v0910_detail)
 
     cfg_after_sha = _sha256_file(cfg)
     cfg_unchanged = cfg_after_sha == before_sha
@@ -1909,7 +2394,7 @@ print("RESULT=" + json.dumps(out))
     # First launch may add commented default options to the protected config
     # file while leaving every parsed user setting intact; immutability means
     # user settings never change and child/direct writes fail closed.
-    ok = ok_browser and ok_desktop and cfg_semantics_kept and (
+    ok = ok_browser and ok_desktop and cfg_semantics_kept and v0910_ok and (
         probe_ok or not os_supported)
     status = "PASS" if ok else "FAIL"
     if not ok_browser and not ok_desktop and not os_supported:
@@ -2759,6 +3244,17 @@ def _case_o05(pdc: str, rund: Path, out: Path, deadline: float,
             return _case("O05", title, "FAIL", started,
                          f"default 2-intent composer missing: {intent}",
                          artifacts=artifacts)
+        # v0.9.10 Invariant 7: zero default-surface clutter from Visual
+        # Debugging / Security Mode / Extensions / Enterprise.
+        default_text = gui.eval("""(() => {
+          return ['#topbar', '#workspace', '#inputArea', '#composer']
+            .map(s => { const el = document.querySelector(s);
+              return el ? (el.innerText || '') : ''; }).join(' ');
+        })()""") or ""
+        surface_ok, surface_detail = validate_v0910_default_surface(default_text)
+        if not surface_ok:
+            return _case("O05", title, "FAIL", started, surface_detail,
+                         artifacts=artifacts)
         # Essential Settings layering + Show Advanced Settings toggle.
         gui.click("#settingsBtn")
         gui.wait("!!document.querySelector('#settingsEssential, #essentialModelsRates')",
@@ -2776,6 +3272,13 @@ def _case_o05(pdc: str, rund: Path, out: Path, deadline: float,
             return _case("O05", title, "FAIL", started,
                          f"essential settings layering wrong: {ess}",
                          artifacts=artifacts)
+        tabs_before_adv = gui.eval("""Array.from(document.querySelectorAll(
+          '.modal.settings-modal .stabs button')).map(b =>
+          b.getAttribute('data-stab'))""") or []
+        if "extensions" in tabs_before_adv:
+            return _case("O05", title, "FAIL", started,
+                         f"Extensions tab visible before Advanced: "
+                         f"{tabs_before_adv}", artifacts=artifacts)
         gui.click("#settingsShowAdvanced")
         gui.wait("(document.querySelector('#settingsShowAdvanced')||{})"
                  ".getAttribute('aria-checked') === 'true'", timeout=10.0,
@@ -2791,6 +3294,10 @@ def _case_o05(pdc: str, rund: Path, out: Path, deadline: float,
                                            "all", "autotune", "raw")):
             return _case("O05", title, "FAIL", started,
                          f"advanced tabs missing power-user controls: {adv_tabs}",
+                         artifacts=artifacts)
+        if "extensions" not in adv_tabs:
+            return _case("O05", title, "FAIL", started,
+                         f"Extensions tab missing after Advanced: {adv_tabs}",
                          artifacts=artifacts)
         try:
             gui.click(text="Close", scope="__topmodal__",
@@ -3060,6 +3567,7 @@ def _case_o05(pdc: str, rund: Path, out: Path, deadline: float,
         return _case(
             "O05", title, "PASS", started,
             "empty-XDG wizard created config; default 2-intent composer; "
+            f"v0.9.10 {surface_detail}; Extensions Advanced-only; "
             "Essential Settings + Show Advanced Settings round-trip; real edit "
             "+ targeted pytest green + GUI Undo restored calc.py; 20 tabs "
             "wheel-scrolled to last; inline rename persisted across reload",
@@ -3103,8 +3611,8 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         run_dir: str | None = None, dry_run: bool = False,
         timeout_s: float = TIME_BUDGET_S, keep_temp: bool = False,
         expected_version: str = "", expected_sha256: str = "",
-        **_extra) -> dict:
-    """Run Stage 1.5 (SH-Orchestrated O01-O05). Returns compact JSON dict."""
+        manifest: str | None = None, **_extra) -> dict:
+    """Run Stage 1.5 (SH-Orchestrated O01-O05 + v0.9.10 assertions)."""
     global _PYTHON_FOR_ENV
     started = time.time()
     wheel_path = Path(wheel) if wheel else None
@@ -3116,14 +3624,27 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
     _mkdir_700(rund)
     wheel_sha = _sha256_file(wheel_path) if wheel_path and wheel_path.is_file() \
         else ""
+    manifest_path, manifest_ok, manifest_detail = _manifest_preflight(
+        wheel_path if wheel_path and wheel_path.is_file() else None,
+        scratch, out, rund, manifest)
     if dry_run:
         return {
             "stage": "sh_orchestrated",
             "stage_label": "SH-Orchestrated",
             "dry_run": True,
             "version": "",
+            "regression_version": REGRESSION_VERSION,
             "wheel": str(wheel_path or ""),
             "wheel_sha256": wheel_sha or None,
+            "manifest": {
+                "path": str(manifest_path) if manifest_path else "",
+                "ok": manifest_ok,
+                "detail": manifest_detail,
+            } if manifest_path else None,
+            "v0910_assertions": dict(V0910_ASSERTIONS),
+            "v0910_cases": list(V0910_CASE_IDS),
+            "v0910_regressions": list(V0910_REGRESSIONS),
+            "prior_wheel_version": PRIOR_WHEEL_VERSION,
             "scratch_root": str(scratch),
             "case_ids": list(CASE_IDS),
             "orchestration_ids": list(CASE_IDS),
@@ -3158,6 +3679,9 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             version = (ver.get("stdout") or "").strip().splitlines()[-1] if \
                 (ver.get("stdout") or "").strip() else ""
     preflight_err = _preflight_problem(pdc, python, wheel or "")
+    manifest_failed = bool(manifest_path is not None and not manifest_ok)
+    if manifest_failed:
+        preflight_err = manifest_detail
     cases: list[dict] = []
     cleanup = {"killed": [], "ports_closed": True, "mocks_stopped": 0,
                "errors": []}
@@ -3167,8 +3691,11 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         if preflight_err:
             for cid in CASE_IDS:
                 cases.append(_case(
-                    cid, f"{cid} preflight", "BLOCKED", started,
-                    f"preflight blocked: {preflight_err}"))
+                    cid, f"{cid} preflight",
+                    "FAIL" if manifest_failed else "BLOCKED", started,
+                    ("manifest.json consistency failed: "
+                     if manifest_failed else "preflight blocked: ")
+                    + preflight_err))
         else:
             cases.append(_case_o01(pdc, python, rund, out, deadline, started))
             cases.append(_case_o02(pdc, rund, out, deadline, started))
@@ -3204,7 +3731,14 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
         "stage": "sh_orchestrated",
         "stage_label": "SH-Orchestrated",
         "version": version,
+        "regression_version": REGRESSION_VERSION,
         "wheel_sha256": wheel_sha,
+        "manifest": {
+            "path": str(manifest_path) if manifest_path else "",
+            "ok": manifest_ok,
+            "detail": manifest_detail,
+        } if manifest_path else None,
+        "v0910_assertions": dict(V0910_ASSERTIONS),
         "started_at": started,
         "duration_s": round(time.time() - started, 3),
         "time_budget_s": TIME_BUDGET_S,
@@ -3239,7 +3773,8 @@ def main(argv: list[str] | None = None) -> int:
     _force_utf8_streams()
     ap = argparse.ArgumentParser(
         description="Stage 1.5 - SH-Orchestrated self-hosting runner "
-                    "(O01-O05, <=10 min, $0 loopback hosted mocks)")
+                    "(O01-O05 + v0.9.10 regression assertions, <=10 min, "
+                    "$0 loopback hosted mocks)")
     ap.add_argument("--pdc", required=True, help="path to $SHARED_V/bin/pdc")
     ap.add_argument("--python", required=True, help="path to $SHARED_V/bin/python")
     ap.add_argument("--wheel", required=True, help="candidate wheel path")
@@ -3251,6 +3786,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="wall-clock budget seconds (default 600 = 10 min)")
     ap.add_argument("--expected-version", default="")
     ap.add_argument("--expected-sha256", default="")
+    ap.add_argument("--manifest", default=None,
+                    help="release manifest.json for wheel-hash consistency")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the execution plan as JSON and exit")
     ap.add_argument("--json", action="store_true", help="print results as JSON")
@@ -3261,7 +3798,7 @@ def main(argv: list[str] | None = None) -> int:
         shared_venv=args.shared_venv, out_dir=args.out or None,
         run_dir=args.run_dir or None, dry_run=args.dry_run,
         timeout_s=args.timeout, expected_version=args.expected_version,
-        expected_sha256=args.expected_sha256)
+        expected_sha256=args.expected_sha256, manifest=args.manifest)
     if args.json or args.dry_run:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -3292,7 +3829,14 @@ __all__ = [
     "O_CASE_IDS", "TIME_BUDGET_S", "MAX_SPEND_USD", "MAX_SPEND_CAP_USD",
     "STRICT_CAP_USD", "MIN_HOSTED_MAX_TOKENS",
     "MOCK_SERVER_COUNT", "BARE_ENV_UNSET", "SECRET_CANARY",
+    "REGRESSION_VERSION", "V0910_VERSION", "PRIOR_WHEEL_VERSION",
+    "V0910_ASSERTIONS", "V0910_REGRESSIONS", "V0910_CASE_IDS",
     "REFERENCE_PATH", "LoopbackHostedMock", "GuiHarness", "run", "main",
+    "validate_v0910_default_surface", "validate_v0910_onboarding_fit",
+    "validate_v0910_security_ingress_strip",
+    "validate_v0910_extensions_enterprise_tucked",
+    "validate_manifest_consistency", "check_manifest_consistency",
+    "validate_manifest", "find_manifest",
     "validate_hosted_max_tokens", "validate_max_tokens",
     "check_hosted_max_tokens", "validate_length_recovery",
     "validate_length_truncation_recovery", "validate_receipt_attribution",

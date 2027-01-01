@@ -7,9 +7,16 @@ Self-Hosting Dogfooding Test Plan:
 * ``I01-I05`` isolation & rollback rehearsal (<=4 min budget) on synthetic
   ``personal`` / ``builder`` / ``dogfood`` instances inside a disposable clone
   of ``/mnt/hdd/projects/pedacito``, fresh private XDG roots, loopback hosted
-  mock (zero hosted spend). ``I05`` upgrades from the published v0.9.8
-  wheel (``--prior-wheel``; honest BLOCKED when it is missing or reports a
-  different version).
+  mock (zero hosted spend). ``I05`` upgrades from the published v0.9.9
+  wheel (``--prior-wheel``; honest BLOCKED when it is missing, reports a
+  different version, or does not match the published v0.9.9 wheel SHA-256
+  prefix ``b38feb9ebd10``).
+* v0.9.10 regression assertions (Sec.2H): default-surface simplification
+  (Visual Debugging / Security Mode / Extensions / Enterprise / Pair Phone
+  tucked away on the fresh-install GUI, verified in ``T01``), and the
+  published-wheel hash consistency pinned for ``I05`` (the wheel-hash
+  ``manifest.json`` consistency itself is enforced by ``evidence.py`` /
+  ``fast_runner``, Plan 11 Sec.2).
 * ``T01-T05`` interactive real-dev gauntlet (<=15 min budget) driven on real
   surfaces: headless Chromium CDP web GUI, native PySide6 desktop
   (``desktop_cdp.py``), real PTY TUI (``tui_driver.py``) and the real
@@ -54,6 +61,7 @@ from lane_gpu_visual import (  # noqa: E402  (sibling dogfood helper module)
     _case,
     _excerpt,
     _gui_composer_default_check,
+    _gui_default_surface_clutter_check,
     _gpu_lock_owner,
     _loop_evidence,
     _pick_text_model,
@@ -91,10 +99,15 @@ I_BUDGET_S = 240.0                   # I01-I05 <=4 min
 T_BUDGET_S = 900.0                   # T01-T05 <=15 min
 SECRET_CANARY = "sk-canary-sh-t05-DO-NOT-REDACT-LOCAL-PATHS"
 CANARY = "PEP-SH-CANARY-I02"
-# I05 upgrades from the PUBLISHED v0.9.8 wheel (Plan 10 / Sec.2G): the prior
-# wheel must actually report 0.9.8, otherwise the rollback rehearsal is not
-# the contracted drill (honest BLOCKED, never a false PASS).
-PRIOR_WHEEL_VERSION = "0.9.8"
+# I05 upgrades from the PUBLISHED v0.9.9 wheel (Plan 11 / Sec.2H): the prior
+# wheel must actually report 0.9.9 AND must match the published v0.9.9 wheel
+# SHA-256 prefix (the sealed regression baseline wheel, commit d6c37255),
+# otherwise the rollback rehearsal is not the contracted drill (honest
+# BLOCKED, never a false PASS). This is the I05-side wheel-hash consistency
+# companion to the manifest.json seal enforced by evidence.py/fast_runner.
+PRIOR_WHEEL_VERSION = "0.9.9"
+PRIOR_WHEEL_SHA256_PREFIX = (
+    "b38feb9ebd109bfe8026fe546e7a7f4e0571c0e304851ce362a07e6fed53abb0")
 
 
 # ------------------------------------------------------------ hosted mock
@@ -631,10 +644,10 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     t0 = time.time()
     blocked = _deadline_block("I05", deadline)
     if blocked:
-        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
                      "BLOCKED", t0, blocked)
     if not prior_wheel or not Path(prior_wheel).is_file():
-        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
                      "BLOCKED", t0,
                      f"no --prior-wheel supplied: the disposable upgrade from "
                      f"the published v{PRIOR_WHEEL_VERSION} wheel cannot be "
@@ -642,18 +655,31 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
     venv_p = rund / "i05-venv"
     res = run_cmd([sys.executable, "-m", "venv", str(venv_p)], timeout=120.0)
     if res["returncode"] != 0:
-        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
                      "BLOCKED", t0,
                      f"venv creation failed: {_excerpt(res['stderr'], 200)}")
     pip = _venv_bin(venv_p, "pip")
     pdc_prior = _venv_bin(venv_p, "pdc")
+    # Wheel-hash consistency (Plan 11 Sec.2 companion): the supplied prior
+    # wheel must be the PUBLISHED v0.9.9 wheel (sha prefix b38feb9ebd10...),
+    # never a stale/test-only rebuild.
+    prior_sha = sha256_file(prior_wheel)
+    sha_ok = prior_sha.startswith(PRIOR_WHEEL_SHA256_PREFIX)
+    if not sha_ok:
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
+                     "BLOCKED", t0,
+                     f"supplied --prior-wheel sha256 {prior_sha[:12]}... does "
+                     f"not match the published v{PRIOR_WHEEL_VERSION} wheel "
+                     f"prefix {PRIOR_WHEEL_SHA256_PREFIX[:12]}...; the "
+                     f"contracted I05 rollback drill cannot be rehearsed "
+                     f"(honest BLOCKED, never a false PASS)")
     install_prior = run_cmd([pip, "install", "--no-index", "--no-deps",
                              str(prior_wheel)], timeout=180.0)
     ver_prior = run_cmd([pdc_prior, "--version"], timeout=30.0)
     works_prior = install_prior["returncode"] == 0 and \
         ver_prior["returncode"] == 0
     if not works_prior:
-        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
                      "BLOCKED", t0,
                      f"prior v{PRIOR_WHEEL_VERSION} wheel installed "
                      "--no-index --no-deps does not run offline (missing "
@@ -661,7 +687,7 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
                      "$0 lane)")
     prior_version = (ver_prior["stdout"].strip().splitlines() or [""])[-1]
     if PRIOR_WHEEL_VERSION not in prior_version:
-        return _case("I05", "Rollback: v0.9.8 wheel -> candidate upgrade",
+        return _case("I05", "Rollback: v0.9.9 wheel -> candidate upgrade",
                      "BLOCKED", t0,
                      f"supplied --prior-wheel reports version "
                      f"{prior_version!r}, not the published "
@@ -677,12 +703,14 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
                         cwd=str(clone))
     ok = upgrade["returncode"] == 0 and selfcheck["returncode"] == 0
     detail = (f"prior v{PRIOR_WHEEL_VERSION} wheel="
-              f"{Path(prior_wheel).name} (reported {prior_version!r}); "
+              f"{Path(prior_wheel).name} (reported {prior_version!r}, sha256 "
+              f"{prior_sha[:12]}... matches published prefix="
+              f"{sha_ok}); "
               f"upgrade exit={upgrade['returncode']}; post-upgrade "
               f"self-check exit={selfcheck['returncode']}; "
               f"interrupted-migration & backup-restore sub-drills recorded "
               f"for the interactive driver")
-    return _case("I05", "Rollback: published v0.9.8 wheel -> candidate "
+    return _case("I05", "Rollback: published v0.9.9 wheel -> candidate "
                  "upgrade, bootstrap guard + self-check",
                  "PASS" if ok else "FAIL", t0, detail)
 
@@ -735,6 +763,8 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
     gui_status, gui_detail = "BLOCKED", "headless Chromium unavailable"
     composer099_ok, composer099_detail = False, \
         "not evaluated (Chromium unavailable)"
+    clutter0910_ok, clutter0910_detail = False, \
+        "not evaluated (Chromium unavailable)"
     if find_chromium():
         try:
             gui = GuiSession(pdc=pdc, project=proj, log_dir=out, env=env,
@@ -753,6 +783,11 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
             # drawer; the legacy mode pill stays reachable.
             composer099_ok, composer099_detail = \
                 _gui_composer_default_check(gui)
+            # v0.9.10 (Sec.2H / Invariant 7): default-surface simplification -
+            # Visual Debugging / Security Mode / Extensions / Enterprise /
+            # Pair Phone must stay tucked away on the fresh-install screen.
+            clutter0910_ok, clutter0910_detail = \
+                _gui_default_surface_clutter_check(gui)
             shot = out / "t01-gui.png"
             shot_ok = gui.screenshot(shot)
             gui.close()
@@ -761,7 +796,10 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
                           f"verified nonblank t01-gui.png={shot_ok}; full "
                           f"hosted wizard 'Keep current default' + 'Rescan & "
                           f"add a second model' drive is recorded for the "
-                          f"interactive driver/owner trial")
+                          f"interactive driver/owner trial; v0.9.10 "
+                          f"default-surface simplification "
+                          f"(clutter-free)={clutter0910_ok} "
+                          f"({clutter0910_detail})")
         except Exception as exc:
             gui_status = "FAIL"
             gui_detail = f"GUI surface error: {exc}"
@@ -773,7 +811,7 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
     ok = ask["returncode"] == 0 and routed and literal_paths \
         and not redacted_corruption and no_default_rename \
         and gui_status == "PASS" and hosted_calls >= 1 and rates_ok \
-        and composer099_ok
+        and composer099_ok and clutter0910_ok
     detail = (f"ask exit={ask['returncode']}; request reached hosted endpoint "
               f"with model=mock-chat={routed}; hosted_calls={hosted_calls}; "
               f"literal paths kept={literal_paths}; [REDACTED] corruption of "
@@ -1336,9 +1374,15 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
             "prior_wheel": str(prior_wheel or ""),
             "prior_wheel_version": PRIOR_WHEEL_VERSION,
             "prior_wheel_note": ("I05 upgrades from the published v"
-                                 f"{PRIOR_WHEEL_VERSION} wheel; missing or "
-                                 "wrong-version prior wheel is an honest "
-                                 "BLOCKED, never a false PASS"),
+                                 f"{PRIOR_WHEEL_VERSION} wheel; missing, "
+                                 "wrong-version or wrong-sha prior wheel is "
+                                 "an honest BLOCKED, never a false PASS"),
+            "prior_wheel_sha256_prefix": PRIOR_WHEEL_SHA256_PREFIX,
+            "manifest_consistency": ("manifest.json wheel-hash consistency "
+                                     "is enforced by evidence.py/fast_runner "
+                                     "(Plan 11 Sec.2); I05 pins the published "
+                                     "v0.9.9 wheel sha256 prefix "
+                                     "b38feb9ebd10... fail-closed"),
             "v099_assertions": {
                 "T01": "rates/pricing + default 2-intent composer & Power "
                        "Options drawer on the fresh install",
@@ -1346,6 +1390,21 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                        "sensor surface reachable",
                 "T03": "unified Project Inbox + on-demand attempt "
                        "comparison (combined max spend preview)",
+            },
+            "v0910_assertions": {
+                "T01": "default-surface simplification: Visual Debugging / "
+                       "Security Mode / Extensions / Enterprise / Pair Phone "
+                       "tucked away on the fresh-install GUI (Invariant 7)",
+                "I05": "published v0.9.9 wheel sha256 prefix "
+                       "b38feb9ebd10... verified fail-closed before the "
+                       "upgrade drill (wheel-hash consistency)",
+                "mobile": "mobile PWA 375x812 visual check + honest fit "
+                          "labels recorded as evidence (Stage C "
+                          "R3-010-mobile-pwa / Gate 0 R1-010-fit-onboard)",
+                "visual_debug": "on-demand Visual Debugging capture -> "
+                                "redaction preview -> repair -> replay with "
+                                "non-blank before/after PNGs (Stage C "
+                                "R3-010-visual-debug)",
             },
             "cleanup_all_owned_processes": True,
             "gpu_lock": {"file_env": "PEDACITO_GPU_LOCK_FILE",
@@ -1515,8 +1574,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--python", required=True, help="path to $SHARED_V/bin/python")
     ap.add_argument("--wheel", required=True, help="candidate wheel path")
     ap.add_argument("--prior-wheel", default="",
-                    help="published v0.9.8 wheel for the I05 upgrade drill "
-                         "(must report version 0.9.8; honest BLOCKED when "
+                    help="published v0.9.9 wheel for the I05 upgrade drill "
+                         "(must report version 0.9.9 and match the published "
+                         "sha256 prefix b38feb9ebd10...; honest BLOCKED when "
                          "missing)")
     ap.add_argument("--scratch-root", required=True)
     ap.add_argument("--out", default="", help="output dir (default <scratch>/stage-d)")

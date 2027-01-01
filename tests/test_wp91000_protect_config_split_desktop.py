@@ -49,6 +49,7 @@ from pedacito.gui import desktop as desktop_mod  # noqa: E402
 from pedacito.gui import server as gui_server  # noqa: E402
 
 IS_LINUX = sys.platform.startswith("linux")
+IS_MACOS = sys.platform == "darwin"
 _HAS_PYSIDE6 = desktop_mod.desktop_available()[0]
 requires_pyside6 = pytest.mark.skipif(
     not _HAS_PYSIDE6,
@@ -318,7 +319,7 @@ def test_split_support_is_linux_and_macos_only():
     assert isolation.split_gui_protect_config_supported("darwin") is True
     assert isolation.split_gui_protect_config_supported("win32") is False
     assert isolation.split_gui_protect_config_supported("windows") is False
-    expected = IS_LINUX  # this host
+    expected = IS_LINUX or IS_MACOS  # this host (split backend: Landlock/Seatbelt)
     assert isolation.split_gui_protect_config_supported() is expected
 
 

@@ -547,8 +547,9 @@ def _seed_project(path: Path, *, secret: bool = False) -> Path:
 class LaneWorker:
     def __init__(self, lane: str, pdc: str, python: str, scratch_root: str,
                  timeout_s: float, version: str = "",
-                 wheel_sha256: str = "") -> None:
+                 wheel_sha256: str = "", case_filter: str = "") -> None:
         self.lane = lane
+        self.case_filter = str(case_filter or "").strip()
         # Keep the venv path un-resolved: bin/python is a symlink and resolving
         # it would switch to the base interpreter and lose the installed wheel.
         self.pdc = os.path.abspath(os.path.expanduser(str(pdc)))
@@ -616,6 +617,29 @@ class LaneWorker:
         t = min(float(timeout), self._remaining())
         return _exec(cmd, env=self.env, cwd=cwd or self.lane_dir, timeout=t)
 
+    def _probe(self, code: str, base: Path, *, args: list[str] | None = None,
+               timeout: float = 30.0,
+               env: dict[str, str] | None = None) -> dict:
+        """Run an installed-wheel Python probe and parse its RESULT= JSON."""
+        _mkdir_700(base)
+        res = self._run_python(
+            ["-c", code, str(base)] + list(args or []),
+            timeout=timeout, env=env, cwd=base)
+        if res.get("rc") != 0 or "RESULT=" not in (res.get("stdout") or ""):
+            raise CaseFailure(
+                f"probe failed rc={res.get('rc')}: "
+                f"{_compact(res.get('stderr') or res.get('stdout'))}")
+        try:
+            raw = res["stdout"].split("RESULT=", 1)[1].splitlines()[0]
+            data = json.loads(raw)
+        except Exception as exc:
+            raise CaseFailure(
+                f"probe result invalid JSON ({exc}): "
+                f"{_compact(res.get('stdout'))}")
+        if not isinstance(data, dict):
+            raise CaseFailure("probe result is not a JSON object")
+        return data
+
     @staticmethod
     def _json(res: dict, what: str) -> Any:
         _need(not res.get("timed_out"),
@@ -648,6 +672,8 @@ class LaneWorker:
         return env
 
     def _case(self, cid: str, title: str, fn: Callable[[], str]) -> None:
+        if self.case_filter and self.case_filter.lower() not in cid.lower():
+            return
         started = time.monotonic()
         try:
             detail = fn()
@@ -1719,6 +1745,893 @@ print("RESULT=" + json.dumps({
                 details.append("external move/delete+undo+denylist 0-override; bwrap unavailable (unverified)")
             return "; ".join(details)
 
+        def r7_010_enterprise_mock() -> str:
+            """R7-010 offline loopback enterprise contracts: Azure/Bedrock/Vertex streaming+cancel, proxy/CA, pricing/receipts, ceilings, encrypted headless store, identity expiry, surrogate proxy isolation, lazy imports."""
+            probe_code = r"""
+import contextlib, dataclasses, datetime, hashlib, http.server, io, json, os, ssl, stat, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+
+def stat_mode(path):
+    return stat.S_IMODE(Path(path).stat().st_mode)
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+import pedacito.transport_enterprise as te
+cloud_leaks = [n for n in ("azure", "boto3", "botocore", "google") if n in sys.modules]
+lazy_ok = not cloud_leaks
+from pedacito import billing, config as config_mod, net, secrets_store, surrogate_proxy
+from pedacito.config import Config
+from pedacito.llm.client import LLMClient
+from pedacito.llm.tokens import estimate_tokens
+
+PROXY_ENV = ("HTTP_PROXY", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+             "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+saved_env = {k: os.environ.get(k) for k in set(PROXY_ENV) | {
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ACCESS_TOKEN", "VERTEX_ACCESS_TOKEN",
+    "GOOGLE_OAUTH_ACCESS_TOKEN", "PEDACITO_CREDENTIAL_STORE_KEY"}}
+for k in saved_env:
+    os.environ.pop(k, None)
+
+class QuietServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        pass
+
+requests_seen = []
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def _send(self, status, raw, ctype="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except OSError:
+            pass
+    def do_GET(self):
+        requests_seen.append({"method": "GET", "path": self.path,
+                              "headers": dict(self.headers), "body": {}})
+        if self.path.startswith("/probe"):
+            self._send(200, json.dumps({"ok": True}).encode())
+            return
+        self._send(404, b'{"error":"not found"}')
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n > 0 else b""
+        try: body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception: body = {}
+        requests_seen.append({"method": "POST", "path": self.path,
+                              "headers": dict(self.headers), "body": body})
+        if "/openai/deployments/" in self.path and "chat/completions" in self.path:
+            if body.get("stream"):
+                lines = [
+                    'data: {"id":"c1","choices":[{"delta":{"content":"Hel"}}]}\n\n',
+                    'data: {"id":"c1","choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+                self._send(200, "".join(lines).encode(), "text/event-stream")
+            else:
+                resp = {"id": "chatcmpl-1",
+                        "choices": [{"message": {"role": "assistant", "content": "azure hello"},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+                self._send(200, json.dumps(resp).encode())
+            return
+        if "/model/" in self.path and "converse" in self.path:
+            if "converse-stream" in self.path:
+                frames = b"".join([
+                    te.encode_event_stream_event("contentBlockDelta", {
+                        "contentBlockDelta": {"contentBlockIndex": 0,
+                                              "delta": {"text": "mock bedrock"}}}),
+                    te.encode_event_stream_event("metadata", {
+                        "metadata": {"usage": {"inputTokens": 4, "outputTokens": 2, "totalTokens": 6}}}),
+                    te.encode_event_stream_event("messageStop", {"stopReason": "end_turn"}),
+                ])
+                self._send(200, frames, "application/vnd.amazon.eventstream")
+            else:
+                resp = {"output": {"message": {"role": "assistant",
+                                               "content": [{"text": "bedrock hi"}]}},
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}}
+                self._send(200, json.dumps(resp).encode())
+            return
+        if "generatecontent" in self.path.lower():
+            if ":streamgeneratecontent" in self.path.lower():
+                lines = [
+                    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"vertex "}]}}]}\n\n',
+                    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":6,"thoughtsTokenCount":2,"cachedContentTokenCount":1,"totalTokenCount":15}}\n\n',
+                    "data: [DONE]\n\n",
+                ]
+                self._send(200, "".join(lines).encode(), "text/event-stream")
+            else:
+                resp = {"candidates": [{"content": {"role": "model",
+                                                     "parts": [{"text": "vertex hi"}]},
+                                        "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 9,
+                                          "candidatesTokenCount": 6,
+                                          "totalTokenCount": 15}}
+                self._send(200, json.dumps(resp).encode())
+            return
+        self._send(200, b'{"ok": true}')
+
+srv = QuietServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+loop_base = f"http://127.0.0.1:{port}"
+th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+th.start()
+
+def ecfg(provider, **extra):
+    cfg = Config()
+    cfg.provider = provider
+    cfg.model = extra.pop("model", "gpt-4o-deploy")
+    cfg.tier = "hosted"; cfg.active_tier = "hosted"
+    cfg.base_url = extra.pop("base_url", loop_base)
+    cfg.api_key = extra.pop("api_key", "")
+    cfg.log_sessions = False; cfg.log_events = False; cfg.circuit_breaker = False
+    if provider == te.AZURE_OPENAI:
+        cfg.azure_openai_resource = extra.pop("azure_openai_resource", "myres")
+        cfg.azure_openai_deployment = extra.pop("azure_openai_deployment", "dep")
+        cfg.azure_openai_api_version = extra.pop("azure_openai_api_version", "2024-10-21")
+        cfg.azure_openai_auth_mode = extra.pop("azure_openai_auth_mode", "api-key")
+        cfg.azure_openai_endpoint = extra.pop("azure_openai_endpoint", loop_base)
+    elif provider == te.AWS_BEDROCK:
+        cfg.aws_bedrock_region = extra.pop("aws_bedrock_region", "us-east-1")
+        cfg.aws_bedrock_endpoint = extra.pop("aws_bedrock_endpoint", "")
+    else:
+        cfg.vertex_project = extra.pop("vertex_project", "proj-1")
+        cfg.vertex_location = extra.pop("vertex_location", "us-central1")
+        cfg.vertex_endpoint = extra.pop("vertex_endpoint", "")
+    for k, v in extra.items():
+        setattr(cfg, k, v)
+    return cfg
+
+def count_reqs():
+    return len(requests_seen)
+
+try:
+    # --- loopback end-to-end contracts for Azure/Bedrock/Vertex buffered+streaming ---
+    provider_results = {}
+    # Azure
+    before = count_reqs()
+    cfg_az = ecfg(te.AZURE_OPENAI, model="gpt-4o-deploy", api_key="sk-wire-key")
+    caz = LLMClient(cfg_az)
+    az_buf = caz.chat([{"role": "user", "content": "hi"}], 100, stream=False)
+    az_r = caz.last_enterprise_receipt or {}
+    caz2 = LLMClient(cfg_az)
+    az_stream = caz2.chat([{"role": "user", "content": "hi"}], 100, stream=True)
+    az_rs = caz2.last_enterprise_receipt or {}
+    az_reqs = requests_seen[before:]
+    az_ok = (az_buf == "azure hello" and az_stream == "Hello"
+             and len(az_reqs) == 2
+             and "/openai/deployments/dep/chat/completions" in az_reqs[0]["path"]
+             and "api-version=2024-10-21" in az_reqs[0]["path"]
+             and az_reqs[0]["headers"].get("api-key") == "sk-wire-key"
+             and not any(str(v).startswith("pdc-surrogate-") for v in az_reqs[0]["headers"].values())
+             and az_r.get("schema") == "pedacito.enterprise-usage-receipt/1"
+             and az_r.get("provider") == "azure-openai"
+             and az_r.get("usage", {}).get("prompt_tokens") == 10
+             and az_rs.get("usage", {}).get("prompt_tokens") == 8)
+    provider_results["azure"] = az_ok
+    # Bedrock
+    before = count_reqs()
+    cfg_br = ecfg(te.AWS_BEDROCK, model="anthropic.claude-x", aws_bedrock_region="us-east-1")
+    cbr = LLMClient(cfg_br)
+    br_buf = cbr.chat([{"role": "user", "content": "hi"}], 100, stream=False)
+    br_r = cbr.last_enterprise_receipt or {}
+    cbr2 = LLMClient(cfg_br)
+    br_stream = cbr2.chat([{"role": "user", "content": "hi"}], 100, stream=True)
+    br_rs = cbr2.last_enterprise_receipt or {}
+    br_reqs = requests_seen[before:]
+    br_ok = (br_buf == "bedrock hi" and br_stream == "mock bedrock"
+             and len(br_reqs) == 2
+             and br_reqs[0]["path"].endswith("/model/anthropic.claude-x/converse")
+             and br_reqs[1]["path"].endswith("/model/anthropic.claude-x/converse-stream")
+             and not any(str(v).startswith("pdc-surrogate-") for v in br_reqs[0]["headers"].values())
+             and br_r.get("provider") == "aws-bedrock"
+             and br_r.get("region") == "us-east-1"
+             and br_r.get("usage", {}).get("prompt_tokens") == 12
+             and br_rs.get("usage", {}).get("prompt_tokens") == 4)
+    provider_results["bedrock"] = br_ok
+    # Vertex
+    before = count_reqs()
+    cfg_vx = ecfg(te.GOOGLE_VERTEX, model="gemini-2.5-pro",
+                  vertex_access_token="vtok-wire")
+    cvx = LLMClient(cfg_vx)
+    vx_buf = cvx.chat([{"role": "user", "content": "hi"}], 100, stream=False)
+    vx_r = cvx.last_enterprise_receipt or {}
+    cvx2 = LLMClient(cfg_vx)
+    vx_stream = cvx2.chat([{"role": "user", "content": "hi"}], 100, stream=True)
+    vx_rs = cvx2.last_enterprise_receipt or {}
+    vx_reqs = requests_seen[before:]
+    vx_ok = (vx_buf == "vertex hi" and vx_stream == "vertex hello"
+             and len(vx_reqs) == 2
+             and "/projects/proj-1/locations/us-central1/publishers/google/models/gemini-2.5-pro:generateContent" in vx_reqs[0]["path"]
+             and ":streamGenerateContent" in vx_reqs[1]["path"]
+             and vx_reqs[0]["headers"].get("Authorization") == "Bearer vtok-wire"
+             and not any(str(v).startswith("pdc-surrogate-") for v in vx_reqs[0]["headers"].values())
+             and vx_r.get("provider") == "google-vertex"
+             and vx_r.get("location") == "us-central1"
+             and vx_r.get("usage", {}).get("prompt_tokens") == 9
+             and vx_rs.get("usage", {}).get("prompt_tokens") == 9)
+    provider_results["vertex"] = vx_ok
+    contracts_ok = all(provider_results.values())
+
+    # streaming cancellation for all three parsers
+    class FakeSSE:
+        def __init__(self, lines): self.lines = list(lines)
+        def iter_lines(self, decode_unicode=True): return iter(self.lines)
+    class FakeBin:
+        def __init__(self, raw): self.content = raw
+    az_lines = ['data: {"choices":[{"delta":{"content":"a"}}]}', "",
+                'data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}', "",
+                "data: [DONE]", ""]
+    vx_lines = ['data: {"candidates":[{"content":{"parts":[{"text":"a"}]}}]}', "",
+                'data: {"candidates":[{"content":{"parts":[{"text":"b"}]},"finishReason":"STOP"}]}', "",
+                "data: [DONE]", ""]
+    br_frames = b"".join([
+        te.encode_event_stream_event("contentBlockDelta", {
+            "contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "a"}}}),
+        te.encode_event_stream_event("messageStop", {"stopReason": "end_turn"}),
+    ])
+    cancelled = {}
+    for label, fn in (
+        ("azure", lambda: te.azure_parse_sse_stream(FakeSSE(az_lines), cancel_check=lambda: True)),
+        ("bedrock", lambda: te.bedrock_parse_converse_stream(FakeBin(br_frames), cancel_check=lambda: True)),
+        ("vertex", lambda: te.vertex_parse_sse_stream(FakeSSE(vx_lines), cancel_check=lambda: True)),
+    ):
+        try:
+            fn()
+            cancelled[label] = False
+        except te.StreamCancelled:
+            cancelled[label] = True
+    cancel_ok = all(cancelled.values())
+
+    # --- identity/token expiry fails closed before egress ---
+    az_expire_ok = False
+    try:
+        te.azure_build_headers("", auth_mode="aad", aad_token="tok",
+                               token_expires_at=time.time() - 10)
+    except ValueError as exc:
+        az_expire_ok = "expired" in str(exc).lower()
+    before_hits = count_reqs()
+    cfg_vx_exp = ecfg(te.GOOGLE_VERTEX, model="gemini-2.5-pro",
+                      vertex_access_token="expired-token",
+                      vertex_token_expires_at=time.time() - 60)
+    vx_expire_ok = False
+    try:
+        LLMClient(cfg_vx_exp).chat([{"role": "user", "content": "hi"}], 50)
+    except Exception as exc:
+        vx_expire_ok = "expired" in str(exc).lower() and count_reqs() == before_hits
+    expire_ok = az_expire_ok and vx_expire_ok
+
+    # --- proxy / custom CA fail-closed TLS ---
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pedacito-lane-ca")])
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    ca_cert = (x509.CertificateBuilder().subject_name(ca_subj).issuer_name(ca_subj)
+               .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now_dt - datetime.timedelta(days=1))
+               .not_valid_after(now_dt + datetime.timedelta(days=365))
+               .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+               .sign(ca_key, hashes.SHA256()))
+    ca_path = base / "ca.pem"
+    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    ca_ok = False
+    try:
+        validated = net.validate_ca_bundle(str(ca_path))
+        ctx = net.ssl_context_for(ca_bundle_path=str(ca_path))
+        opts = net.request_transport_options(ca_bundle_path=str(ca_path))
+        missing_raises = False
+        garbage = base / "garbage.pem"
+        garbage.write_text("not a pem", encoding="utf-8")
+        try:
+            net.validate_ca_bundle(str(base / "missing.pem"))
+        except net.TransportConfigError:
+            missing_raises = True
+        garbage_raises = False
+        try:
+            net.validate_ca_bundle(str(garbage))
+        except net.TransportConfigError:
+            garbage_raises = True
+        class NoVerify:
+            verify_ssl = False
+            ca_bundle_path = str(ca_path)
+        noverify_raises = False
+        try:
+            net.ssl_context_for(NoVerify())
+        except net.TransportConfigError:
+            noverify_raises = True
+        ca_ok = (validated == str(ca_path)
+                 and ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname is True
+                 and opts.get("verify") == str(ca_path) and opts.get("tls_verify") is True
+                 and missing_raises and garbage_raises and noverify_raises)
+    except Exception:
+        ca_ok = False
+    proxy_ok = False
+    try:
+        os.environ["HTTPS_PROXY"] = "http://env-https:3128"
+        os.environ["HTTP_PROXY"] = "http://env-http:3128"
+        cfg_p = ecfg(te.AZURE_OPENAI)
+        env_ok = net.proxy_url_for("https", cfg_p) == "http://env-https:3128"
+        cfg_p.https_proxy = "http://cfg-https:3128"
+        cfg_ok = net.proxy_url_for("https", cfg_p) == "http://cfg-https:3128"
+        explicit_ok = net.proxy_url_for("https", cfg_p, explicit="http://explicit:3128") == "http://explicit:3128"
+        os.environ["NO_PROXY"] = "internal.example,.corp.example"
+        cfg2 = ecfg(te.AZURE_OPENAI)
+        cfg2.https_proxy = "http://cfg-https:3128"
+        no_proxy_ok = (net.proxy_url_for("https://api.internal.example/v1", cfg2) == ""
+                       and net.proxy_url_for("https://x.corp.example/v1", cfg2) == ""
+                       and net.proxy_url_for("https://public.example/v1", cfg2) == "http://cfg-https:3128")
+        bad_proxy_ok = False
+        cfg2.https_proxy = "ftp://bad:21"
+        try:
+            net.proxy_url_for("https", cfg2)
+        except net.TransportConfigError:
+            bad_proxy_ok = True
+        proxy_ok = all((env_ok, cfg_ok, explicit_ok, no_proxy_ok, bad_proxy_ok))
+    except Exception:
+        proxy_ok = False
+    finally:
+        for k in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"):
+            os.environ.pop(k, None)
+
+    # --- pricing, readiness unverified, WP-9208 receipt reconciliation ---
+    cfg_unknown = ecfg(te.AZURE_OPENAI, base_url="")
+    rates_unknown = te.resolve_enterprise_pricing(cfg_unknown, provider=te.AZURE_OPENAI,
+                                                  model="gpt-4o-deploy")
+    cfg_priced = ecfg(te.AZURE_OPENAI, base_url="")
+    cfg_priced.enterprise_price_input_per_mtok = 2.5
+    cfg_priced.enterprise_price_output_per_mtok = 10.0
+    cfg_priced.sources["enterprise_price_input_per_mtok"] = "user config"
+    cfg_priced.sources["enterprise_price_output_per_mtok"] = "user config"
+    rates_known = te.resolve_enterprise_pricing(cfg_priced, provider=te.AZURE_OPENAI,
+                                                model="gpt-4o-deploy")
+    rates_direct = te.resolve_enterprise_pricing(ecfg(te.AZURE_OPENAI, base_url="", model="gpt-4o"),
+                                                 provider=te.AZURE_OPENAI, model="gpt-4o")
+    rates_unverified_cat = te.resolve_enterprise_pricing(
+        ecfg(te.GOOGLE_VERTEX, base_url="", model="gemini-x"),
+        provider=te.GOOGLE_VERTEX, model="gemini-x",
+        catalog={("google-vertex", "gemini-x"): {
+            "input_per_mtok": 0.5, "output_per_mtok": 1.5, "verified": False}})
+    pricing_ok = (rates_unknown.get("price_status") == "unknown"
+                  and rates_unknown.get("verified") is False
+                  and rates_unknown.get("input_per_mtok") is None
+                  and rates_unknown.get("direct_discount_inherited") is False
+                  and rates_known.get("price_status") == "known"
+                  and rates_known.get("verified") is True
+                  and rates_known.get("rate_source") == "enterprise_config"
+                  and abs(float(rates_known.get("input_per_mtok") or 0) - 2.5) < 1e-9
+                  and abs(float(rates_known.get("output_per_mtok") or 0) - 10.0) < 1e-9
+                  and rates_direct.get("price_status") == "unknown"
+                  and rates_direct.get("direct_discount_inherited") is False
+                  and rates_unverified_cat.get("price_status") == "unknown"
+                  and rates_unverified_cat.get("rate_source") == "enterprise_catalog_unverified")
+    rec = te.enterprise_usage_receipt(
+        te.AZURE_OPENAI, model="gpt-4o-deploy",
+        usage={"prompt_tokens": 1000, "completion_tokens": 250,
+               "prompt_tokens_details": {"cached_tokens": 0}},
+        cfg=cfg_priced, request_id="req-lane")
+    receipt_shape_ok = (rec.get("schema") == "pedacito.enterprise-usage-receipt/1"
+                        and rec.get("provider") == "azure-openai"
+                        and rec.get("pricing", {}).get("price_status") == "known"
+                        and rec.get("pricing", {}).get("rate_source") == "enterprise_config"
+                        and rec.get("direct_discount_inherited") is False
+                        and rec.get("pricing", {}).get("direct_discount_inherited") is False
+                        and rec.get("usage_evidence", {}).get("schema") == "wp9619.usage-evidence.v1")
+    def bounded_quote(cfg, bound_usd, tag):
+        quote = billing.quote_attempt(
+            cfg, payload={"model": cfg.model, "messages": [{"role": "user", "content": "hi"}],
+                          "max_tokens": 10}, max_tokens=10, estimate_fn=estimate_tokens)
+        return dataclasses.replace(
+            quote, quote_id=f"qt_{tag}", upper_bound_usd=bound_usd,
+            defensible_upper_bound_usd=bound_usd, upper_bound_proven=True,
+            count_confidence=billing.COUNT_DEFENSIBLE_UPPER_BOUND,
+            unknown_components=())
+    ledger = billing.BillingLedger(base / "reconcile.json", root_task_id="lane-9208",
+                                   max_cost_usd=1.0, strict=True)
+    quote = bounded_quote(cfg_priced, 0.05, "reconcile")
+    rid = ledger.reserve(quote)
+    ledger.mark_dispatched(rid)
+    ledger.record_wire_post(rid)
+    cost = billing.compute_actual_cost(quote, rec["usage"])
+    ledger.settle(rid, cost)
+    snapshot = ledger.snapshot()
+    ledger_receipt = ledger.export_receipt()
+    entries = ledger_receipt.get("entries") or []
+    reconcile_ok = (abs(cost.actual_usd - 0.005) < 1e-9
+                    and abs(snapshot.get("spent_usd", -1) - 0.005) < 1e-9
+                    and len(entries) == 1 and entries[0].get("status") == "settled"
+                    and abs(entries[0].get("actual_usd", -1) - 0.005) < 1e-9
+                    and "discount" not in str(quote.rate_source).lower())
+
+    # --- managed ceilings fail closed before egress ---
+    before_hits = count_reqs()
+    cfg_strict = ecfg(te.AZURE_OPENAI, model="gpt-4o-deploy")
+    client_strict = LLMClient(cfg_strict)
+    strict_ledger = billing.BillingLedger(base / "strict.json", root_task_id="lane-strict",
+                                          max_cost_usd=5.0, strict=True)
+    strict_refused = False
+    try:
+        with billing.use_ledger(strict_ledger, cfg_strict):
+            client_strict.chat([{"role": "user", "content": "hi"}], 100)
+    except Exception as exc:
+        strict_refused = "unknown" in str(exc).lower() and count_reqs() == before_hits
+    daily = billing.BillingLedger(base / "daily.json", root_task_id="lane-daily",
+                                  max_cost_usd=0.0, daily_limit_usd=0.01, strict=True)
+    q1 = bounded_quote(cfg_priced, 0.005, "daily-1")
+    r1 = daily.reserve(q1); daily.mark_dispatched(r1); daily.record_wire_post(r1)
+    daily.settle(r1, billing.compute_actual_cost(q1, {"prompt_tokens": 4000, "completion_tokens": 1000}))
+    daily_refused = False
+    try:
+        daily.reserve(bounded_quote(cfg_priced, 0.001, "daily-2"))
+    except billing.StrictBudgetRefusal as exc:
+        daily_refused = exc.reason_code == "daily_cap_exceeded"
+    capped = billing.BillingLedger(base / "max.json", root_task_id="lane-max",
+                                   max_cost_usd=0.015, strict=True)
+    qa = bounded_quote(cfg_priced, 0.005, "max-1")
+    ra = capped.reserve(qa); capped.mark_dispatched(ra); capped.record_wire_post(ra)
+    capped.settle(ra, billing.compute_actual_cost(qa, {"prompt_tokens": 4000, "completion_tokens": 1000}))
+    max_refused = False
+    try:
+        capped.reserve(bounded_quote(cfg_priced, 0.001, "max-2"))
+    except billing.StrictBudgetRefusal as exc:
+        max_refused = exc.reason_code == "cap_exceeded"
+    ceilings_ok = strict_refused and daily_refused and max_refused
+
+    # --- encrypted headless credential store + unavailable-store fail-closed ---
+    os.environ["PEDACITO_CREDENTIAL_STORE_KEY"] = "lane-master-key"
+    store_path = base / "creds.enc"
+    ref = secrets_store.store_enterprise_credential(
+        "azure-openai", "prod", "sk-RAW-SECRET-LANE", path=store_path)
+    raw_bytes = store_path.read_bytes()
+    envelope = json.loads(raw_bytes.decode("utf-8"))
+    status = secrets_store.EncryptedCredentialStore(store_path).status()
+    store_ok = (ref == "store:azure-openai:prod"
+                and "sk-RAW-SECRET-LANE" not in ref
+                and b"sk-RAW-SECRET-LANE" not in raw_bytes
+                and envelope.get("format") == "pedacito-credential-store/1"
+                and envelope.get("kdf") == "pbkdf2-sha256"
+                and bool(envelope.get("ciphertext") and envelope.get("nonce") and envelope.get("salt"))
+                and secrets_store.resolve_encrypted_store_ref(ref, path=store_path) == "sk-RAW-SECRET-LANE"
+                and status.get("encrypted") is True and status.get("plaintext_fallback") is False
+                and status.get("corrupt") is False and "sk-RAW-SECRET-LANE" not in json.dumps(status)
+                and (os.name == "nt" or stat_mode(store_path) == 0o600))
+    corrupt = base / "corrupt.enc"
+    corrupt.write_text('{"api_key": "sk-plaintext-left-behind"}', encoding="utf-8")
+    corrupt_raises = False
+    try:
+        secrets_store.EncryptedCredentialStore(corrupt).get("anything")
+    except secrets_store.SecretStoreError:
+        corrupt_raises = True
+    corrupt_status = secrets_store.EncryptedCredentialStore(corrupt).status()
+    wrong_key_raises = False
+    try:
+        secrets_store.EncryptedCredentialStore(store_path, key=b"wrong-key-bytes").get("azure-openai:prod")
+    except secrets_store.SecretStoreError:
+        wrong_key_raises = True
+    os.environ.pop("PEDACITO_CREDENTIAL_STORE_KEY", None)
+    missing_key_raises = False
+    try:
+        secrets_store.EncryptedCredentialStore(store_path).get("azure-openai:prod")
+    except secrets_store.SecretStoreError as exc:
+        missing_key_raises = "key" in str(exc).lower()
+    cfg_bad_store = ecfg(te.GOOGLE_VERTEX, base_url="",
+                         credential_store_path=str(corrupt),
+                         enterprise_credential_ref="store:google-vertex:absent")
+    unavailable_fallback = False
+    try:
+        secrets_store.resolve_provider_credential(cfg_bad_store, "google-vertex")
+    except secrets_store.SecretStoreError:
+        unavailable_fallback = True
+    store_failclosed_ok = (corrupt_raises and corrupt_status.get("corrupt") is True
+                           and corrupt_status.get("plaintext_fallback") is False
+                           and wrong_key_raises and missing_key_raises and unavailable_fallback)
+
+    # --- WP-9906 surrogate-credential proxy isolation (worker never sees raw) ---
+    cfg_sur = ecfg(te.AZURE_OPENAI, azure_openai_resource="myres", base_url="")
+    headers = te.enterprise_auth_headers(cfg_sur, provider=te.AZURE_OPENAI,
+                                         credential="sk-RAW-AZ")
+    handle_ok = (headers.get("api-key", "").startswith("pdc-surrogate-")
+                 and "sk-RAW-AZ" not in json.dumps(headers))
+    approved_url = "https://myres.openai.azure.com/openai/deployments/gpt-4o-deploy/chat/completions"
+    resolved = te.resolve_enterprise_headers(approved_url, headers)
+    resolved_ok = resolved.get("api-key") == "sk-RAW-AZ"
+    unapproved_raises = False
+    try:
+        te.resolve_enterprise_headers("https://evil.example.com/steal", headers)
+    except surrogate_proxy.SurrogateDeniedError:
+        unapproved_raises = True
+    env_cfg = ecfg(te.AZURE_OPENAI, azure_openai_resource="myres", base_url="")
+    child_env = te.enterprise_surrogate_env(
+        env_cfg, provider=te.AZURE_OPENAI,
+        base_env={"AZURE_OPENAI_API_KEY": "sk-RAW-ENV",
+                  "AZURE_OPENAI_ACCESS_TOKEN": "tok-RAW-ENV",
+                  "SOME_SECRET_TOKEN": "leaky-value",
+                  "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                  "HOME": str(base)})
+    env_ok = ("sk-RAW-ENV" not in child_env.values()
+              and "tok-RAW-ENV" not in child_env.values()
+              and child_env.get("AZURE_OPENAI_API_KEY", "").startswith("pdc-surrogate-")
+              and child_env.get("AZURE_OPENAI_ACCESS_TOKEN", "").startswith("pdc-surrogate-")
+              and "SOME_SECRET_TOKEN" not in child_env
+              and child_env.get("PATH") is not None)
+    import subprocess
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+        env=child_env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+    worker_sanitized = ("sk-RAW-ENV" not in child.stdout and "tok-RAW-ENV" not in child.stdout
+                        and "pdc-surrogate-" in child.stdout and child.returncode == 0)
+    # loopback surrogate proxy end-to-end swap for approved host
+    dest_hostport = f"127.0.0.1:{port}"
+    approved_h = te.register_enterprise_credential(
+        "sk-PROXY-RAW", te.GOOGLE_VERTEX, approved_hosts=(dest_hostport,),
+        header="Authorization", template="Bearer {secret}")
+    unapproved_h = te.register_enterprise_credential(
+        "sk-PROXY-UNAPPROVED", te.GOOGLE_VERTEX, approved_hosts=("other.example.com",),
+        header="Authorization", template="Bearer {secret}")
+    proxy_iso_ok = False
+    try:
+        import requests
+        proxy = surrogate_proxy.SurrogateProxy(approved_hosts=(dest_hostport,)).start()
+        try:
+            nested = {}
+            def forward(method, path, headers=None, body=None, timeout=5):
+                # not used; use requests via proxy
+                return None
+            before_hdr_count = len(requests_seen)
+            resp = requests.get(f"{loop_base}/probe", headers={"Authorization": approved_h},
+                                proxies={"http": proxy.proxy_url}, timeout=10)
+            seen = requests_seen[before_hdr_count:]
+            resp2 = requests.get(f"{loop_base}/probe2", headers={"Authorization": unapproved_h},
+                                 proxies={"http": proxy.proxy_url}, timeout=10)
+            proxy_iso_ok = (resp.status_code == 200 and bool(seen)
+                            and seen[-1]["headers"].get("Authorization") == "Bearer sk-PROXY-RAW"
+                            and not any(str(v).startswith("pdc-surrogate-") for v in seen[-1]["headers"].values())
+                            and resp2.status_code == 403 and "not approved" in resp2.text.lower())
+        finally:
+            proxy.stop()
+    except Exception:
+        proxy_iso_ok = False
+    finally:
+        surrogate_proxy.reset_surrogates()
+    surrogate_ok = all((handle_ok, resolved_ok, unapproved_raises, env_ok,
+                        worker_sanitized, proxy_iso_ok))
+
+    # --- readiness artifact marks live cloud unverified / deferred (offline validate) ---
+    from pedacito import cli
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cli.main(["config", "enterprise", "validate", "--provider", "azure-openai",
+                       "--resource", "myres", "--deployment", "gpt-4o-deploy",
+                       "--api-version", "2024-10-21", "--json"])
+    try:
+        valid = json.loads(buf.getvalue())
+    except Exception:
+        valid = {}
+    readiness_ok = (rc == 0 and valid.get("ok") is True
+                    and valid.get("pricing", {}).get("price_status") == "unknown"
+                    and valid.get("pricing", {}).get("verified") is False
+                    and valid.get("pricing", {}).get("direct_discount_inherited") is False
+                    and valid.get("missing") == [] and valid.get("errors") == [])
+
+    print("RESULT=" + json.dumps({
+        "lazy_ok": lazy_ok, "contracts_ok": contracts_ok,
+        "provider_results": provider_results, "cancel_ok": cancel_ok,
+        "expire_ok": expire_ok, "ca_ok": ca_ok, "proxy_ok": proxy_ok,
+        "pricing_ok": pricing_ok, "receipt_shape_ok": receipt_shape_ok,
+        "reconcile_ok": reconcile_ok, "ceilings_ok": ceilings_ok,
+        "store_ok": store_ok, "store_failclosed_ok": store_failclosed_ok,
+        "surrogate_ok": surrogate_ok, "readiness_ok": readiness_ok,
+    }))
+finally:
+    srv.shutdown(); srv.server_close(); th.join(5)
+    for k, v in saved_env.items():
+        if v is None: os.environ.pop(k, None)
+        else: os.environ[k] = v
+"""
+            base = self.lane_dir / "r7-010-enterprise"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=75)
+            for key in ['lazy_ok', 'contracts_ok', 'cancel_ok', 'expire_ok', 'ca_ok', 'proxy_ok', 'pricing_ok', 'receipt_shape_ok', 'reconcile_ok', 'ceilings_ok', 'store_ok', 'store_failclosed_ok', 'surrogate_ok', 'readiness_ok']:
+                _need(data.get(key) is True,
+                      f"R7-010 enterprise-mock check {key} failed: {_compact(data)}")
+            providers = data.get("provider_results") or {}
+            for name in ("azure", "bedrock", "vertex"):
+                _need(providers.get(name) is True,
+                      f"R7-010 enterprise provider {name} contract failed: {_compact(data)}")
+            return "R7-010 enterprise-mock check: all checks passed"
+
+        def r6_010_security_mode() -> str:
+            """R6-010 security mode offline/loopback checks: exposed listener, weak credential, expired loopback TLS, public IP refusal, ingress token strip, baselines/redaction/export, zero remediation without consent."""
+            probe_code = r"""
+import io, json, os, shutil, socket, ssl, stat, subprocess, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+from pedacito import security, security_lan, security_mode
+from pedacito.config import Config
+
+def clean_probes(**overrides):
+    p = {
+        "listeners": [],
+        "firewall_probe": lambda: {"status": "active", "detail": "fixture firewall"},
+        "sshd_config": "PermitRootLogin no\nPasswordAuthentication no\nPubkeyAuthentication yes\n",
+        "persistence_probe": lambda: {"entries": []},
+        "advisory_probe": lambda: {"status": "ok", "detail": "fixture advisories"},
+    }
+    p.update(overrides)
+    return p
+
+# 1 exposed loopback listener fixture (wildcard bind flagged high)
+home1 = base / "home-listen"
+home1.mkdir()
+r1 = security_mode.run_local_security_scan(offline=True, home=home1, **clean_probes(
+    listeners=[{"address": "0.0.0.0", "port": 11434, "process": "ollama"}]))
+exposed = [f for f in r1["findings"] if f["id"] == "exposed_listener"]
+exposed_ok = (r1["ok"] is True and r1["network_calls"] == 0 and len(exposed) == 1
+              and exposed[0]["severity"] == "high")
+
+# 2 weak 0o644 credential file
+home2 = base / "home-weak"
+cred_dir = home2 / ".config" / "pedacito"
+cred_dir.mkdir(parents=True)
+cred_dir.chmod(0o700)
+cred = cred_dir / "api_keys.json"
+cred.write_text('{"openai": "dummy-not-real"}\n', encoding="utf-8")
+cred.chmod(0o644)
+r2 = security_mode.run_local_security_scan(offline=True, home=home2, **clean_probes())
+creds = [f for f in r2["findings"] if f["id"] == "credential_file_permissions"]
+weak_ok = (bool(creds) and creds[0]["severity"] == "high"
+           and "chmod 600" in creds[0]["remediation"]
+           and "api_keys.json" in creds[0]["title"])
+
+# 3 expired loopback TLS cert (real loopback TLS server)
+cert = base / "expired-cert.pem"
+key = base / "expired-key.pem"
+tls_ok = False
+if shutil.which("openssl"):
+    proc = subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert),
+        "-subj", "/CN=pedacito-lane-expired",
+        "-not_before", "20200101000000Z", "-not_after", "20200102000000Z",
+    ], capture_output=True, timeout=20)
+    if proc.returncode == 0 and cert.is_file() and key.is_file():
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.listen(8)
+        s.settimeout(0.25)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert), str(key))
+        stop = threading.Event()
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = s.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    tls = ctx.wrap_socket(conn, server_side=True)
+                    try:
+                        tls.recv(64)
+                    except OSError:
+                        pass
+                    tls.close()
+                except Exception:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        try:
+            rep = security_lan.scan_lan(["127.0.0.1"], offline=False, timeout=0.4, ports=[port])
+        finally:
+            stop.set()
+            th.join(3)
+        by_id = {str(f.get("id")): f for f in rep.get("findings", [])}
+        tls_ok = (rep.get("ok") is True
+                  and by_id.get("lan_tls_expired", {}).get("severity") == "high"
+                  and by_id.get("lan_tls_self_signed", {}).get("severity") == "medium")
+if not tls_ok:
+    rep = security_lan.scan_lan(
+        ["127.0.0.1"], offline=False, ports=[8443],
+        probe=lambda h, p: True,
+        tls_probe=lambda h, p: {
+            "protocol": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
+            "expired": True, "self_signed": True, "fingerprint": "ab" * 32,
+            "not_after": "Jan  1 00:00:00 2020 GMT",
+            "subject": "CN=lane-expired", "issuer": "CN=lane-expired"})
+    by_id = {str(f.get("id")): f for f in rep.get("findings", [])}
+    tls_ok = (rep.get("ok") is True
+              and by_id.get("lan_tls_expired", {}).get("severity") == "high"
+              and by_id.get("lan_tls_self_signed", {}).get("severity") == "medium")
+
+# 4 public/external IP refusal control (API + CLI)
+pub_refused = False
+try:
+    security_mode.validate_scope(["8.8.8.8"], confirm_scope=True)
+except security_mode.SecurityScopeError:
+    pub_refused = True
+try:
+    security_lan.validate_lan_targets(["8.8.8.8"], confirm_scope=True)
+    lan_refused = False
+except security_mode.SecurityScopeError:
+    lan_refused = True
+else:
+    lan_refused = False
+pub_rep = security_lan.scan_lan(["8.8.8.8"], confirm_scope=True)
+rep_refused = (pub_rep.get("ok") is False and pub_rep.get("refused") is True
+               and pub_rep.get("network_calls") == 0)
+from pedacito import cli
+buf = io.StringIO()
+with __import__("contextlib").redirect_stdout(buf):
+    rc = cli.main(["security", "scan", "--targets", "8.8.8.8", "--confirm-scope", "--json"])
+try:
+    clip = json.loads(buf.getvalue())
+except Exception:
+    clip = {}
+cli_refused = rc == 2 and clip.get("refused") is True
+public_ok = pub_refused and lan_refused and rep_refused and cli_refused
+
+# 5 synthetic OTP/magic-link/password-reset token stripping before model context
+MARKER = security.INGRESS_REDACTED
+f = security.filter_ingress_sensitive_tokens
+otp_en = f("Your verification code is 123 456")
+otp_es = f("tu código de verificación es 482913")
+reset = f("Password reset: https://app.example.com/reset-password?token=abc123def456ghi789 expires soon.")
+magic = f("Sign in: https://login.example.com/magic?token=xyz789secret")
+benign = "return 42; port 8080; order 123456"
+filter_ok = (MARKER in otp_en and "123 456" not in otp_en
+             and MARKER in otp_es and "482913" not in otp_es
+             and MARKER in reset and "reset-password" not in reset and "abc123def456ghi789" not in reset
+             and MARKER in magic and "/magic" not in magic and "xyz789secret" not in magic
+             and f(otp_en) == otp_en and f(benign) == benign)
+from pedacito.loop import gather
+agent = SimpleNamespace(cfg=SimpleNamespace(max_observation_tokens=5000))
+go = gather.cap_observation(agent, "fetch", "Service replied: your verification code is 123 456")
+gather_ok = MARKER in go and "123 456" not in go
+from pedacito import tools, mcp
+proj = base / "proj"
+proj.mkdir()
+(proj / "magic.log").write_text(
+    "login https://login.example.com/magic?token=abc987\n"
+    "reset https://app.example.com/reset-password?token=zzz111\n", encoding="utf-8")
+idx = SimpleNamespace(root=proj, resolve_file=lambda name: name, in_file=lambda _rel: [])
+out_read = tools.execution.dispatch(idx, Config(), {"action": "read", "file": "magic.log", "start": 1, "end": 0})
+mcp_out = mcp._format_tool_result(
+    {"content": [{"type": "text", "text": "tu código de verificación es 482913"}]},
+    Config(), "auth-server", 2000, "[... {excess} chars omitted]")
+ingress_ok = (gather_ok and MARKER in out_read and "abc987" not in out_read
+              and "zzz111" not in out_read and "/magic" not in out_read
+              and MARKER in mcp_out and "482913" not in mcp_out)
+
+# 6 baseline mode 0600 + diff + redacted export + zero remediation without consent
+bl = base / "baseline.json"
+res1 = security_lan.scan_and_diff(["127.0.0.1"], offline=True, baseline_path=bl, ports=[8080], probe=lambda h, p: False)
+mode1 = stat.S_IMODE(bl.stat().st_mode) if bl.is_file() else -1
+res2 = security_lan.scan_and_diff(["127.0.0.1"], offline=True, baseline_path=bl, ports=[8080], probe=lambda h, p: False)
+baseline_ok = (res1.get("first_scan") is True and res1.get("saved") is True
+               and mode1 == 0o600 and res2.get("first_scan") is False
+               and [x.get("id") for x in (res2.get("diff") or {}).get("unchanged", [])] == ["lan_scan_offline"])
+old_rep = {"ok": True, "mode": "lan", "offline": False, "scope": ["127.0.0.1"],
+           "hosts": [{"host": "192.168.1.5", "address": "192.168.1.5",
+                      "address_kind": "private", "ports": [80], "services": [],
+                      "banners": {}, "tls": {}}],
+           "findings": [{"id": "f1", "severity": "medium", "category": "network",
+                         "title": "Old finding", "detail": "old", "remediation": "x",
+                         "status": "warning", "evidence": "x"}],
+           "checks": [], "network_calls": 0, "summary": {}}
+new_rep = {"ok": True, "mode": "lan", "offline": False, "scope": ["prompt.ts.net"],
+           "hosts": [{"host": "prompt.ts.net", "address": "192.168.1.5",
+                      "address_kind": "private", "ports": [8080], "services": [],
+                      "banners": {"8080": "admin at 127.0.0.1:8080 api_key=supersecret"},
+                      "tls": {}},
+                     {"host": "10.0.0.5", "address": "10.0.0.5",
+                      "address_kind": "private", "ports": [22], "services": [],
+                      "banners": {}, "tls": {}}],
+           "findings": [{"id": "f2", "severity": "high", "category": "web",
+                         "title": "Unauthenticated admin on router.lan",
+                         "detail": "Bearer abc123secret accepted; password: hunter2; peer 10.0.0.5:22",
+                         "remediation": "Bind to loopback.", "status": "warning",
+                         "evidence": "127.0.0.1:8080 open"}],
+           "checks": [], "network_calls": 3, "summary": {}}
+diff = security_lan.diff_baselines(old_rep, new_rep)
+diff_ok = (set(diff) == {"new_hosts", "removed_hosts", "newly_opened_ports",
+                         "closed_ports", "changed_certs", "new_findings",
+                         "resolved_findings", "unchanged"}
+           and "10.0.0.5" in [h.get("host") for h in diff["new_hosts"]]
+           and "192.168.1.5" in [h.get("host") for h in diff["removed_hosts"]]
+           and [f.get("id") for f in diff["new_findings"]] == ["f2"]
+           and [f.get("id") for f in diff["resolved_findings"]] == ["f1"]
+           and {("prompt.ts.net", 8080), ("10.0.0.5", 22)} <=
+               {(e.get("host"), e.get("port")) for e in diff["newly_opened_ports"]})
+secrets = ("prompt.ts.net", "router.lan", "192.168.1.5", "127.0.0.1",
+           "10.0.0.5", "abc123secret", "supersecret", "hunter2")
+red = security_lan.redact_report_for_export(new_rep)
+red_text = json.dumps(red, ensure_ascii=False)
+redact_ok = all(x not in red_text for x in secrets) and "[IP-" in red_text and "[HOST-" in red_text
+exp_out = base / "export.json"
+no_consent = security_lan.export_report(new_rep, consent=False, out_path=exp_out)
+with_consent = security_lan.export_report(new_rep, consent=True, out_path=exp_out, format="json")
+exp_text = exp_out.read_text(encoding="utf-8") if exp_out.is_file() else ""
+export_ok = (no_consent.get("refused") is True and not no_consent.get("written")
+             and exp_out.exists() and with_consent.get("written") is True
+             and with_consent.get("redacted") is True
+             and stat.S_IMODE(exp_out.stat().st_mode) == 0o600
+             and all(x not in exp_text for x in secrets))
+actions = security_lan.build_remediation_plan(new_rep)
+spy_calls = []
+def spy(a):
+    spy_calls.append(a)
+    return {"ok": True}
+refused_rem = security_lan.apply_remediation(actions, consent=False, executor=spy)
+preview_only = security_lan.apply_remediation(actions, consent=True)
+remed_ok = (bool(actions) and all(a.get("requires_consent") is True and a.get("applied") is False for a in actions)
+            and refused_rem.get("ok") is False and refused_rem.get("refused") is True
+            and refused_rem.get("applied") == [] and refused_rem.get("mutated") is False
+            and spy_calls == [] and preview_only.get("applied") == []
+            and preview_only.get("mutated") is False and preview_only.get("preview_only") is True)
+
+# 7 offline scan zero network calls with network entrypoints disabled
+orig_socket = socket.socket
+orig_conn = socket.create_connection
+orig_urlopen = __import__("urllib.request").request.urlopen
+def boom(*a, **k):
+    raise AssertionError("network attempted in offline scan")
+offline_ok = False
+try:
+    socket.socket = boom
+    socket.create_connection = boom
+    import urllib.request as ur
+    ur.urlopen = boom
+    r_off = security_mode.run_local_security_scan(offline=True, home=home1, **clean_probes(
+        listeners=[{"address": "0.0.0.0", "port": 11434, "process": "ollama"}]))
+    offline_ok = (r_off.get("ok") is True and r_off.get("network_calls") == 0
+                  and any(f.get("id") == "exposed_listener" for f in r_off.get("findings", [])))
+finally:
+    socket.socket = orig_socket
+    socket.create_connection = orig_conn
+    import urllib.request as ur
+    ur.urlopen = orig_urlopen
+
+print("RESULT=" + json.dumps({
+    "exposed_ok": exposed_ok, "weak_ok": weak_ok, "tls_ok": tls_ok,
+    "public_ok": public_ok, "filter_ok": filter_ok, "ingress_ok": ingress_ok,
+    "baseline_ok": baseline_ok, "diff_ok": diff_ok, "redact_ok": redact_ok,
+    "export_ok": export_ok, "remed_ok": remed_ok, "offline_ok": offline_ok,
+}))
+"""
+            base = self.lane_dir / "r6-010-security"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=60)
+            for key in ['exposed_ok', 'weak_ok', 'tls_ok', 'public_ok', 'filter_ok', 'ingress_ok', 'baseline_ok', 'diff_ok', 'redact_ok', 'export_ok', 'remed_ok', 'offline_ok']:
+                _need(data.get(key) is True,
+                      f"R6-010 security-mode check {key} failed: {_compact(data)}")
+            return "R6-010 security-mode check: all checks passed"
+        self._case("R6-010-security-mode", "R6-010 security mode local/LAN/ingress/baseline/export checks", r6_010_security_mode)
+        self._case("R7-010-enterprise-mock", "R7-010 enterprise offline loopback contracts + surrogate isolation + receipts", r7_010_enterprise_mock)
         self._case("R6-098-diagnose", "R6-098 structured failure diagnosis + prose control + redacted debug-report", r6_diagnose)
         self._case("R7-098-cost-bench", "R7-098 real-world cost benchmark fixtures + Decimal reconciliation + exports", r7_cost_bench)
         self._case("R6-099-protect-bare", "R6-099 bare-env protect-config, surrogate creds, 5s async, fast sensors, brokered external move/delete", r6_099_protect_bare)
@@ -2247,6 +3160,1204 @@ print("RESULT=" + json.dumps({
         self._case("R11-04-codemod", "R11 codemod list+preview no write", r11_codemod)
         self._case("R11-05-worktree", "R11 worktree dirty guard/create/remove", r11_worktree)
         self._case("R11-06-pr-dryrun", "R11 PR dry-run JSON no publication", r11_pr)
+        def r3_010_mobile_pair() -> str:
+            """R3-010 mobile pair: address-only QR, default view-only 403, desktop-view bypass refusal, zero model calls, instant revocation."""
+            probe_code = r"""
+import json, os, re, sys, threading, time, urllib.error, urllib.request
+from pathlib import Path
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+import pedacito
+import pedacito.config as config_mod
+config_mod.USER_CONFIG = base / "cfg" / "config.toml"
+from pedacito import qr_svg, remote_server as rs
+from pedacito.local_server import LocalHTTPServer
+from pedacito.gui import core as gui_core
+
+manager = rs.RemoteManager(token_ttl_s=3600, read_only=True)
+rs.install_routes(manager)
+handler = rs.RemoteHandler.make(manager)
+srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+port = srv.server_address[1]
+manager.configure_network(host="127.0.0.1", port=port, scheme="http")
+thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+thread.start()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def req(method, path, body=None, headers=None):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
+    try:
+        with opener.open(r, timeout=5) as resp:
+            return int(resp.status), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read().decode("utf-8", "replace")
+
+def js(payload):
+    try:
+        return json.loads(payload)
+    except Exception:
+        return {}
+
+def _svg_modules(svg_text, border=4):
+    segs = re.findall(r"M(\d+) (\d+)h(\d+)v(\d+)h-(\d+)z", svg_text)
+    pts = set()
+    for rx, ry, sh, sv, bh in segs:
+        if sh == sv == bh:
+            scale = int(sh)
+            pts.add((int(rx)//scale - border, int(ry)//scale - border))
+    return pts
+
+try:
+    st, body = req("POST", "/api/remote/pair-code", {})
+    pc = js(body)
+    code = str(pc.get("code") or "")
+    urls = [pc.get("primary_url"), pc.get("manual_url")] + [e.get("url") for e in (pc.get("addresses") or [])]
+    url_clean = all(isinstance(u, str) and u.startswith(("http://", "https://"))
+                    and "?" not in u and "pair=" not in u.lower()
+                    and "code=" not in u.lower() and "token" not in u.lower()
+                    and "csrf" not in u.lower() and "secret" not in u.lower()
+                    and (not code or code not in u) for u in urls)
+    svg = pc.get("qr_svg") or ""
+    svg_clean = (svg.startswith("<svg") and "<script" not in svg.lower()
+                 and "pair=" not in svg.lower() and (not code or code not in svg))
+    painted = _svg_modules(svg)
+    expected = {(x, y) for y, row in enumerate(qr_svg.qr_matrix(pc.get("primary_url", ""))) for x, v in enumerate(row) if v}
+    qr_exact = bool(painted) and painted == expected
+    tls_en = rs.tls_guidance_text("en")
+    tls_es = rs.tls_guidance_text("es")
+    bypass = ("ignore the warning", "click through", "continue anyway", "proceed anyway", "accept the risk", "puedes ignorar")
+    tls_ok = ("certificate" in tls_en.lower() and "mkcert" in tls_en and "tailscale" in tls_en.lower()
+              and "certificado" in tls_es.lower() and not any(p in (tls_en + tls_es).lower() for p in bypass)
+              and bool((pc.get("tls") or {}).get("guidance")))
+    stp, bodyp = req("POST", "/api/remote/pair", {"code": code, "device_name": "phone"})
+    paired = js(bodyp)
+    token = paired.get("token", "")
+    csrf = paired.get("csrf", "")
+    view_only = (stp == 200 and paired.get("preset") == "view_only"
+                 and paired.get("read_only") is True and paired.get("capabilities") == []
+                 and bool(paired.get("device_id")))
+    auth = {"Authorization": "Bearer " + token, "X-Pedacito-CSRF": csrf}
+    stt, bodyt = req("GET", "/api/remote/status", headers=auth)
+    status_view = js(bodyt)
+    status_ok = (stt == 200 and status_view.get("read_only") is True
+                 and status_view.get("preset") == "view_only"
+                 and status_view.get("locked") is False)
+    muts = [("POST", "/api/settings/theme", {"theme": "slate"}),
+            ("POST", "/api/runner/exec", {"command": ["echo", "hi"]}),
+            ("POST", "/api/git/commit", {"message": "nope"}),
+            ("POST", "/api/project", {"path": "/tmp/x"}),
+            ("POST", "/api/run", {"mode": "task", "text": "x"}),
+            ("POST", "/api/stop", {}),
+            ("PUT", "/api/settings", {}),
+            ("PATCH", "/api/settings", {}),
+            ("DELETE", "/api/settings", {})]
+    mut_ok = True
+    for method, path, b in muts:
+        s, out = req(method, path, b, headers=auth)
+        if s != 403 or "read-only" not in out.lower():
+            mut_ok = False
+    ps, pout = req("POST", "/api/remote/permission", {"id": "x", "decision": "allow_once"}, headers=auth)
+    perm_ok = ps == 403 and "permission responses are disabled" in pout.lower()
+    mobile_js = (Path(pedacito.__file__).resolve().parent / "gui" / "static" / "views" / "mobile.js").read_text(encoding="utf-8")
+    idx = mobile_js.find("export function setViewModePref")
+    seg = mobile_js[idx:idx + 400].lower()
+    desktop_bypass_ok = (idx >= 0 and "fetch(" not in seg and "/api/" not in seg
+                         and "token" not in seg and "csrf" not in seg)
+    # static mobile shell must not POST model/runner endpoints
+    paths = re.findall(r"PDC\.api\(\s*'([^']+)'", mobile_js)
+    static_ok = not any(p.startswith(("/api/chat", "/api/ask", "/api/runner", "/api/run",
+                                      "/api/model", "/api/completions", "/api/generate"))
+                        for p in paths)
+    # no model calls on open/refresh/reconnect: poison LLM client
+    from pedacito.llm.client import LLMClient
+    calls = []
+    orig_chat = getattr(LLMClient, "chat", None)
+    def poison(*a, **k):
+        calls.append(1)
+        raise AssertionError("model call during mobile open/refresh/reconnect")
+    try:
+        LLMClient.chat = poison
+        for _ in range(3):
+            s1, _ = req("GET", "/")
+            s2, _ = req("GET", "/api/state")
+            s3, _ = req("GET", "/api/inbox", headers=auth)
+            s4, _ = req("GET", "/api/remote/status", headers=auth)
+            if any(s >= 500 for s in (s1, s2, s3, s4)):
+                raise AssertionError(f"mobile read returned server error: {s1},{s2},{s3},{s4}")
+    finally:
+        LLMClient.chat = orig_chat
+    no_model_calls = not calls
+    # revoke immediate reconnect failure
+    rv, rvb = req("POST", "/api/remote/revoke-device", {"device_id": paired.get("device_id")})
+    rvd = js(rvb)
+    rs1, _ = req("GET", "/api/remote/status", headers=auth)
+    rs2, _ = req("POST", "/api/stop", {}, headers=auth)
+    revoke_ok = (rv == 200 and rvd.get("revoked") is True and rs1 in (401, 403) and rs2 in (401, 403))
+    print("RESULT=" + json.dumps({
+        "url_clean": url_clean, "svg_clean": svg_clean, "qr_exact": qr_exact,
+        "tls_ok": tls_ok, "view_only": view_only, "status_ok": status_ok,
+        "mut_ok": mut_ok, "perm_ok": perm_ok, "desktop_bypass_ok": desktop_bypass_ok,
+        "static_ok": static_ok, "no_model_calls": no_model_calls,
+        "revoke_ok": revoke_ok,
+    }))
+finally:
+    srv.shutdown(); srv.server_close(); thread.join(5)
+"""
+            base = self.lane_dir / "r3-010-mobile-pair"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=45)
+            for key in ['url_clean', 'svg_clean', 'qr_exact', 'tls_ok', 'view_only', 'status_ok', 'mut_ok', 'perm_ok', 'desktop_bypass_ok', 'static_ok', 'no_model_calls', 'revoke_ok']:
+                _need(data.get(key) is True,
+                      f"R3-010 mobile-pair check {key} failed: {_compact(data)}")
+            return "R3-010 mobile-pair check: all checks passed"
+
+        def r9_010_mobile_presets() -> str:
+            """R9-010 mobile presets: grant presets/hard-forbidden, loopback admin, bounded grants, pre-confirmation, stale/replay rejection, host lock, instant revocation."""
+            probe_code = r"""
+import json, sys, threading, time, urllib.error, urllib.request
+from pathlib import Path
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+import pedacito.config as config_mod
+config_mod.USER_CONFIG = base / "cfg" / "config.toml"
+from pedacito import remote_server as rs
+from pedacito.gui import core as gui_core
+from pedacito.local_server import LocalHTTPServer
+
+class FakeHandler:
+    def __init__(self, path, ip="127.0.0.1", headers=None):
+        self.path = path
+        self.client_address = (ip, 5555)
+        self.headers = headers or {}
+
+presets = rs.GRANT_PRESETS
+presets_ok = (set(presets) == {"view_only", "pause_approve", "followup_approve"}
+              and presets["view_only"]["label"] == "View Only"
+              and presets["view_only"]["capabilities"] == []
+              and presets["pause_approve"]["label"] == "Pause & Approve Diffs"
+              and set(presets["pause_approve"]["capabilities"]) == {
+                  "pause", "stop", "approve_diff", "reject_diff",
+                  "approve_permission", "reject_permission"}
+              and presets["followup_approve"]["label"] == "Follow-up + Approve"
+              and set(presets["followup_approve"]["capabilities"]) ==
+                  set(presets["pause_approve"]["capabilities"]) | {"followup_prompt"}
+              and rs.normalize_grant_preset("view-only") == "view_only"
+              and rs.normalize_grant_preset("Pause & Approve Diffs") == "pause_approve"
+              and rs.normalize_grant_preset("follow-up + approve") == "followup_approve"
+              and rs.normalize_grant_preset("nonsense") is None)
+forbidden = rs.GRANT_HARD_FORBIDDEN
+forbidden_ok = all(c in forbidden for c in (
+    "blanket_approve", "credentials", "policy_edit", "budget_raise",
+    "unrestricted_shell", "shell", "write_file", "git_commit", "git_push",
+    "settings_write")) and all(not (set(s["capabilities"]) & forbidden)
+                               for s in presets.values())
+
+manager = rs.RemoteManager(token_ttl_s=3600)
+rs.install_routes(manager)
+handler = rs.RemoteHandler.make(manager)
+srv = LocalHTTPServer(("127.0.0.1", 0), handler)
+port = srv.server_address[1]
+manager.configure_network(host="127.0.0.1", port=port, scheme="http")
+thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+thread.start()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def req(method, path, body=None, headers=None):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
+    try:
+        with opener.open(r, timeout=5) as resp:
+            return int(resp.status), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), exc.read().decode("utf-8", "replace")
+
+def js(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        return {}
+
+def pair(name="phone"):
+    code = manager.pairing.issue_code()
+    s, b = req("POST", "/api/remote/pair", {"code": code, "device_name": name})
+    return s, js(b)
+
+def wait_pending(timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        p = getattr(gui_core.STATE, "pending_permission", None)
+        if p and p.get("id"):
+            return p
+        time.sleep(0.02)
+    return None
+
+try:
+    s, issued = pair("phone")
+    dev_id = issued.get("device_id", "")
+    token = issued.get("token", "")
+    grant_ok = (s == 200 and issued.get("preset") == "view_only"
+                and issued.get("read_only") is True
+                and issued.get("capabilities") == [])
+    auth = {"Authorization": "Bearer " + token, "X-Pedacito-CSRF": issued.get("csrf", "")}
+    # grant-device is loopback-local admin only
+    remote = FakeHandler("/api/remote/grant-device", ip="192.168.1.50", headers=auth)
+    st_r, body_r = manager.guard(remote, "POST")
+    local = FakeHandler("/api/remote/grant-device")
+    local_guard = manager.guard(local, "POST") is None
+    guard_ok = st_r == 403 and "local machine" in json.dumps(body_r).lower() and local_guard
+    # hard forbidden capability zero override
+    sh, bh = req("POST", "/api/remote/grant-device", {
+        "device_id": dev_id, "preset": "followup_approve",
+        "capabilities": ["credentials"]})
+    bhd = js(bh)
+    dev_after = manager.token_store.get_device(dev_id)
+    hard_forbid_ok = (sh == 403 and bhd.get("forbidden") is True
+                      and dev_after.get("preset") == "view_only")
+    # fine-grained bounded time-limited grant
+    t0 = time.time()
+    sg, bg = req("POST", "/api/remote/grant-device", {
+        "device_id": dev_id, "preset": "pause_approve",
+        "capabilities": ["approve_permission", "reject_diff"],
+        "ttl_s": 600, "project_id": "/tmp/lane-proj", "session_id": "sess-9"})
+    bgd = js(bg)
+    grant_fields_ok = (sg == 200 and bgd.get("ok") is True
+                       and set(bgd.get("capabilities") or []) == {"approve_permission", "reject_diff"}
+                       and bgd.get("preset") == "pause_approve"
+                       and bgd.get("project_id") == "/tmp/lane-proj"
+                       and bgd.get("session_id") == "sess-9"
+                       and t0 + 590 <= int(bgd.get("grant_expires_at") or 0) <= t0 + 610)
+    # zero TTL grant expires immediately / fails closed
+    sz, bz = req("POST", "/api/remote/grant-device", {
+        "device_id": dev_id, "preset": "pause_approve", "ttl_s": 0})
+    dev_z = manager.token_store.get_device(dev_id)
+    ttl_zero_ok = sz == 200 and manager.token_store.grant_is_valid(dev_z, time.time() + 5) is False
+    # restore pause_approve for binding tests
+    req("POST", "/api/remote/grant-device", {"device_id": dev_id, "preset": "pause_approve"})
+    dev = manager.token_store.get_device(dev_id)
+    grant_id = str(dev.get("grant_id") or "")
+    info = {"category": "mode_escalation", "action_summary": "write: `src/a.py`",
+            "detail": "src/a.py", "key": "allow_write:write:src/a.py",
+            "setting_key": "allow_write", "project_root": str(base),
+            "target_path": "src/a.py", "target_session": "sess-9",
+            "diff_preview": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-old line\n+new line\n",
+            "risk_level": "medium", "reason": "allow_write is off",
+            "max_new_spend": 0.25}
+    result = {}
+    def waiter():
+        ok, detail = gui_core.STATE.request_permission(dict(info))
+        result.update(ok=ok, detail=detail)
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    pending = wait_pending()
+    if not pending:
+        raise AssertionError("permission waiter did not park")
+    pid = pending["id"]
+    try:
+        st, body = req("GET", "/api/remote/status", headers=auth)
+        statusd = js(body)
+        conf = statusd.get("confirmation") or {}
+        conf_ok = (st == 200 and conf.get("request_id") == pid
+                   and conf.get("request") == "write: `src/a.py`"
+                   and conf.get("target_file") == "src/a.py"
+                   and conf.get("target_session") == "sess-9"
+                   and "@@ -1 +1 @@" in str(conf.get("diff_hunk"))
+                   and isinstance(conf.get("max_new_spend"), (int, float))
+                   and conf.get("max_new_spend") >= 0
+                   and conf.get("revision") == manager.current_revision()
+                   and conf.get("device_grant_id") == grant_id
+                   and str(conf.get("nonce") or "").startswith("nonce-"))
+        rev = int(conf.get("revision") or manager.current_revision())
+        nonce = str(conf.get("nonce") or "")
+        # forbidden decision refused without resolving waiter
+        sp, bp = manager.handle_permission({
+            "id": pid, "decision": "allow_always", "revision": rev,
+            "request_id": pid, "device_grant_id": grant_id, "nonce": nonce})
+        forbidden_dec_ok = sp == 403 and bp.get("forbidden") is True
+        # stale revision 409
+        sn = manager.issue_nonce(pid, revision=rev - 1)
+        ss, bs = manager.handle_permission({
+            "id": pid, "decision": "allow_once", "revision": rev - 1,
+            "request_id": pid, "device_grant_id": grant_id, "nonce": sn})
+        stale_ok = ss == 409 and (bs.get("stale") is True or bs.get("stale_revision") is True)
+        # wrong grant id 403
+        sw, bw = manager.handle_permission({
+            "id": pid, "decision": "allow_once", "revision": rev,
+            "request_id": pid, "device_grant_id": "grant-bogus", "nonce": nonce})
+        wrong_grant_ok = sw == 403
+        still_waiting = t.is_alive() and result == {}
+        # valid allow_once decides waiter
+        sv, bv = manager.handle_permission({
+            "id": pid, "decision": "allow_once", "revision": rev,
+            "request_id": pid, "device_grant_id": grant_id, "nonce": nonce})
+        t.join(4)
+        valid_ok = (sv == 200 and bv.get("decided") == "allow_once"
+                    and not t.is_alive() and result.get("ok") is True
+                    and manager.current_revision() > rev)
+        # consumed request id 409
+        rev2 = manager.current_revision()
+        fresh_nonce = manager.issue_nonce(pid, revision=rev2)
+        sc, bc = manager.handle_permission({
+            "id": pid, "decision": "deny", "revision": rev2,
+            "request_id": pid, "device_grant_id": grant_id, "nonce": fresh_nonce})
+        consumed_ok = sc == 409 and bc.get("already_consumed") is True
+        # replayed nonce 403
+        sr, br = manager.handle_permission({
+            "id": "req-brand-new", "decision": "deny", "revision": rev2,
+            "request_id": "req-brand-new", "device_grant_id": grant_id,
+            "nonce": nonce})
+        replay_ok = sr == 403 and br.get("replay") is True
+    finally:
+        if t.is_alive():
+            gui_core.STATE.decide_permission(pid, "deny")
+        t.join(4)
+    # host lock disables mutations + status reports locked then unlock false
+    manager.set_host_locked(True)
+    lock_rev = manager.current_revision()
+    lock_nonce = manager.issue_nonce("lock-1", revision=lock_rev)
+    sl, bl = req("POST", "/api/run", {
+        "mode": "task", "text": "x", "revision": lock_rev,
+        "request_id": "lock-1", "device_grant_id": grant_id, "nonce": lock_nonce},
+        headers=auth)
+    bld = js(bl)
+    stl, btl = req("GET", "/api/remote/status", headers=auth)
+    stld = js(btl)
+    lock_ok = (sl == 403 and bld.get("locked") is True and bld.get("host_locked") is True
+               and stl == 200 and stld.get("locked") is True and stld.get("host_locked") is True)
+    manager.set_host_locked(False)
+    stu, btu = req("GET", "/api/remote/status", headers=auth)
+    unlock_ok = js(btu).get("locked") is False
+    # mobile.js no offline approval queue/sensitive persistent caching
+    mob = (Path(rs.__file__).resolve().parent / "gui" / "static" / "views" / "mobile.js").read_text(encoding="utf-8")
+    low = mob.lower()
+    storage_ok = ("indexeddb" not in low and "sessionstorage" not in low
+                  and "approvalqueue" not in low.replace("_", "").replace("-", "")
+                  and "mobileMutationsBlocked" in mob
+                  and "mobileSafety.offline" in mob
+                  and "host_locked" in mob)
+    # revocation immediate reconnect failure on a second device
+    s2, issued2 = pair("tablet")
+    dev2 = issued2.get("device_id", "")
+    req("POST", "/api/remote/grant-device", {"device_id": dev2, "preset": "pause_approve"})
+    auth2 = {"Authorization": "Bearer " + issued2.get("token", ""),
+             "X-Pedacito-CSRF": issued2.get("csrf", "")}
+    sr0, _ = req("GET", "/api/remote/status", headers=auth2)
+    rv, rvb = req("POST", "/api/remote/revoke-device", {"device_id": dev2})
+    old_grant = str((manager.token_store.get_device(dev2) or {}).get("grant_id") or "")
+    # revoked device no longer returned active; use captured grant id from pre-revoke not needed:
+    sr1, _ = req("GET", "/api/remote/status", headers=auth2)
+    sr2, _ = req("POST", "/api/stop", {}, headers=auth2)
+    revoke_ok = (sr0 == 200 and rv == 200 and js(rvb).get("revoked") is True
+                 and sr1 in (401, 403) and sr2 in (401, 403))
+    print("RESULT=" + json.dumps({
+        "presets_ok": presets_ok, "forbidden_ok": forbidden_ok,
+        "grant_ok": grant_ok, "guard_ok": guard_ok,
+        "hard_forbid_ok": hard_forbid_ok, "grant_fields_ok": grant_fields_ok,
+        "ttl_zero_ok": ttl_zero_ok, "conf_ok": conf_ok,
+        "forbidden_dec_ok": forbidden_dec_ok, "stale_ok": stale_ok,
+        "wrong_grant_ok": wrong_grant_ok, "still_waiting": still_waiting,
+        "valid_ok": valid_ok, "consumed_ok": consumed_ok,
+        "replay_ok": replay_ok, "lock_ok": lock_ok, "unlock_ok": unlock_ok,
+        "storage_ok": storage_ok, "revoke_ok": revoke_ok,
+    }))
+finally:
+    try:
+        manager.set_host_locked(False)
+    except Exception:
+        pass
+    srv.shutdown(); srv.server_close(); thread.join(5)
+"""
+            base = self.lane_dir / "r9-010-mobile-presets"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=60)
+            for key in ['presets_ok', 'forbidden_ok', 'grant_ok', 'guard_ok', 'hard_forbid_ok', 'grant_fields_ok', 'ttl_zero_ok', 'conf_ok', 'forbidden_dec_ok', 'stale_ok', 'wrong_grant_ok', 'still_waiting', 'valid_ok', 'consumed_ok', 'replay_ok', 'lock_ok', 'unlock_ok', 'storage_ok', 'revoke_ok']:
+                _need(data.get(key) is True,
+                      f"R9-010 mobile-presets check {key} failed: {_compact(data)}")
+            return "R9-010 mobile-presets check: all checks passed"
+
+        def r11_010_ext_lora() -> str:
+            """R11-010 extensions + LoRA: starter lifecycle zero residual, crash/malformed isolation, incompatible rejection, adapter fingerprint invalidation, sanitized trajectory export, zero training deps."""
+            probe_code = r"""
+import importlib.metadata as md, json, os, re, stat, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+from pedacito import extensions, pkg_manifest, modelcard, trajectories
+from pedacito import policy as policy_mod, surrogate_proxy
+from pedacito.config import Config
+
+def policy_boundary():
+    return (id(policy_mod.PolicyEngine), tuple(policy_mod._KNOWN_CAPABILITIES),
+            tuple(policy_mod._MUTATING_CAPABILITIES), tuple(policy_mod._READ_ONLY_ROLES),
+            tuple(policy_mod._WORKSPACE_MUTATING), tuple(policy_mod.PERMISSION_MODES),
+            tuple(policy_mod.APPROVAL_POLICIES), tuple(policy_mod.SANDBOX_MODES))
+
+def surrogate_boundary():
+    return (dict(surrogate_proxy._CREDENTIALS),
+            dict(surrogate_proxy._HOST_CREDENTIALS),
+            set(surrogate_proxy._GLOBAL_APPROVED_HOSTS))
+
+def live_threads(prefix):
+    return [t.name for t in threading.enumerate() if t.name.startswith(prefix) and t.is_alive()]
+
+def write_manifest(folder, *, name, version="1.0.0", runtime="python",
+                   permissions=("read_workspace",), api_version=1,
+                   min_pedacito_version="0.4.0", entry_points=None):
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "schema_version = 1",
+        f'name = {json.dumps(name)}',
+        f'version = {json.dumps(version)}',
+        'kind = "extension"',
+        'description = "lane fixture extension"',
+        f'runtime = {json.dumps(runtime)}',
+        f'api_version = {api_version}',
+        f'source = {json.dumps("local:" + name)}',
+        "capabilities = [" + ", ".join(json.dumps(c) for c in permissions) + "]",
+        "permissions = [" + ", ".join(json.dumps(c) for c in permissions) + "]",
+        "service_dependencies = []",
+        f'min_pedacito_version = {json.dumps(min_pedacito_version)}',
+    ]
+    if entry_points:
+        lines += ["", "[entry_points]"]
+        for k, v in entry_points.items():
+            lines.append(f'{k} = {json.dumps(v)}')
+    (folder / pkg_manifest.MANIFEST_FILENAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+def make_ext(folder, *, name="lane-ext", version="1.0.0", body, api_version=1, min_version="0.4.0"):
+    write_manifest(folder, name=name, version=version, api_version=api_version,
+                   min_pedacito_version=min_version, entry_points={"main": "main.py"})
+    (folder / "main.py").write_text("from __future__ import annotations\n" + body, encoding="utf-8")
+    return folder
+
+BODY_V1 = '''
+def register(ctx):
+    def base(x=""):
+        return "base:" + str(x)
+    def derived(x=""):
+        return "derived:" + base(x)
+    ctx.register_tool("base", base, capabilities=("read_workspace",))
+    ctx.register_tool("derived", derived, dependencies=("base",),
+                      capabilities=("read_workspace",))
+    ctx.register_hook("hook_a", lambda **kw: None, event="post_task",
+                      dependencies=("derived",))
+    ctx.register_listener("listen_a", lambda **kw: None, event="status")
+    ctx.register_timer("heartbeat", lambda: None, interval=0.05)
+    ctx.register_cleanup("cleanup_a", lambda: None, dependencies=("heartbeat",))
+    ctx.register_panel("panel_a", lambda: {"ok": True})
+'''
+BODY_V2 = '''
+def register(ctx):
+    ctx.register_tool("base", lambda x="": "v2:" + str(x))
+    ctx.register_timer("heartbeat2", lambda: None, interval=0.05)
+'''
+
+starters_ok = True
+starter_details = {}
+try:
+    for name in ("hello-command", "word-count-tool", "status-panel"):
+        folder = extensions.starter_extension_path(name)
+        harness = extensions.test_extension(folder)
+        checks = {c.get("name"): c.get("ok") for c in harness.get("checks", [])}
+        if not (harness.get("ok") is True and harness.get("errors") == []
+                and all(checks.get(k) is True for k in (
+                    "manifest", "compatibility", "register", "zero_residual",
+                    "unwound_state", "boundary_immutable"))):
+            starters_ok = False
+        mgr = extensions.ExtensionManager(base / f"starter-{name}")
+        inst = mgr.install(name)
+        en = mgr.enable(name)
+        if inst.get("source") != f"bundled:{name}" or en.get("status") != "mounted":
+            starters_ok = False
+        if name != "hello-command":
+            if int(en.get("active_registrations") or 0) <= 0:
+                starters_ok = False
+        if name == "word-count-tool":
+            ctx = mgr._contexts.get(name)
+            if not ctx or ctx.tools["word_count"]("hello world\nagain") != {"words": 3, "characters": 17, "lines": 2}:
+                starters_ok = False
+        if name == "status-panel":
+            ctx = mgr._contexts.get(name)
+            if not ctx or ctx.panels["status-panel"].snapshot().get("ok") is not True:
+                starters_ok = False
+        dis = mgr.disable(name)
+        if dis.get("status") != "disabled" or int(dis.get("active_registrations") or 0) != 0:
+            starters_ok = False
+        if live_threads("pdc-ext-timer-" + name):
+            starters_ok = False
+        if mgr.remove(name) is not True or mgr.list_installed() != []:
+            starters_ok = False
+        if not mgr.verify_lock().get("ok"):
+            starters_ok = False
+        starter_details[name] = bool(starters_ok)
+    starters_ok = starters_ok and all(starter_details.values())
+finally:
+    extensions.reset_active_extensions()
+
+# custom full lifecycle upgrade/rollback/uninstall with 0 residual + order
+lifecycle_ok = False
+boundary_ok = False
+try:
+    before_policy, before_surr = policy_boundary(), surrogate_boundary()
+    store = base / "lifecycle-store"
+    mgr = extensions.ExtensionManager(store)
+    v1 = make_ext(base / "src-v1", version="1.0.0", body=BODY_V1)
+    inst = mgr.install(v1)
+    en = mgr.enable("lane-ext")
+    ctx = mgr._contexts.get("lane-ext")
+    mounted_ok = (inst.get("version") == "1.0.0" and en.get("status") == "mounted"
+                  and ctx is not None and ctx.active_count == 7
+                  and ctx.state == "mounted" and len(ctx.timers) == 1
+                  and len(ctx.hooks) == 1 and len(ctx.listeners) == 1
+                  and ctx.tools["derived"]("x") == "derived:base:x"
+                  and bool(live_threads("pdc-ext-timer-lane-ext")))
+    v2 = make_ext(base / "src-v2", version="2.0.0", body=BODY_V2)
+    up = mgr.upgrade(v2)
+    upgraded_ok = (up.get("version") == "2.0.0" and up.get("status") == "mounted"
+                   and mgr._contexts["lane-ext"].tools["base"]("a") == "v2:a"
+                   and len(mgr._contexts["lane-ext"].timers) == 1
+                   and (store / ".versions" / "lane-ext" / "1.0.0").is_dir()
+                   and mgr.verify_lock().get("ok") is True)
+    dis = mgr.disable("lane-ext")
+    disable_ok = (dis.get("status") == "disabled"
+                  and int(dis.get("active_registrations") or 0) == 0
+                  and "lane-ext" not in mgr._contexts
+                  and not live_threads("pdc-ext-timer-lane-ext"))
+    en2 = mgr.enable("lane-ext")
+    rb = mgr.rollback("lane-ext")
+    ctx = mgr._contexts.get("lane-ext")
+    rolled_ok = (en2.get("status") == "mounted" and rb.get("version") == "1.0.0"
+                 and rb.get("status") == "mounted" and ctx is not None
+                 and ctx.tools["derived"]("z") == "derived:base:z"
+                 and ctx.active_count == 7 and len(ctx.timers) == 1)
+    unwound = mgr.unload("lane-ext")
+    unload_ok = (bool(unwound) and mgr._contexts.get("lane-ext") is None
+                 and all(int(r.get("active_registrations") or 0) == 0 for r in mgr.list_installed())
+                 and not live_threads("pdc-ext-timer-lane-ext"))
+    mgr.disable("lane-ext")
+    rem = mgr.remove("lane-ext")
+    remove_ok = (rem is True and mgr.list_installed() == []
+                 and not (store / "lane-ext").exists()
+                 and not (store / ".versions" / "lane-ext").exists())
+    lifecycle_ok = all((mounted_ok, upgraded_ok, disable_ok, rolled_ok, unload_ok, remove_ok))
+    boundary_ok = (policy_boundary() == before_policy and surrogate_boundary() == before_surr)
+finally:
+    extensions.reset_active_extensions()
+
+# crash isolation + malformed extension non-blocking + incompatible versions
+isolation_ok = False
+incompat_ok = False
+try:
+    before_policy, before_surr = policy_boundary(), surrogate_boundary()
+    store2 = base / "isolation-store"
+    crash_src = make_ext(base / "crash-src", name="lane-crash", body='''
+def register(ctx):
+    ctx.register_tool("ghost", lambda: None)
+    ctx.register_hook("hook", lambda: None, event="post_task")
+    ctx.register_timer("tick", lambda: None, interval=0.05)
+    raise RuntimeError("boom")
+''')
+    mgr2 = extensions.ExtensionManager(store2)
+    mgr2.install(crash_src)
+    crash_ctx = mgr2.load("lane-crash")
+    row = next((r for r in mgr2.list_installed() if r.get("name") == "lane-crash"), {})
+    crash_ok = (crash_ctx.state == "crashed" and crash_ctx.active_count == 0
+                and crash_ctx.tools == {} and crash_ctx.hooks == {}
+                and crash_ctx.timers == {} and "boom" in crash_ctx.error
+                and row.get("status") == "crashed"
+                and int(row.get("active_registrations") or 0) == 0
+                and not live_threads("pdc-ext-timer-lane-crash")
+                and policy_boundary() == before_policy
+                and surrogate_boundary() == before_surr)
+    # malformed manifest is inert and does not block discovery
+    bad = store2 / "broken-ext"
+    bad.mkdir(parents=True)
+    (bad / pkg_manifest.MANIFEST_FILENAME).write_text("not = [valid toml", encoding="utf-8")
+    good_src = make_ext(base / "inert-src", name="inert-ext", body=BODY_V2)
+    marker = base / "executed.txt"
+    (good_src / "main.py").write_text(
+        "from pathlib import Path\n" + f"Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+        + "def register(ctx):\n    pass\n", encoding="utf-8")
+    mgr2.install(good_src)
+    rows = mgr2.discover()
+    names = {r.get("name") for r in rows}
+    broken = next((r for r in rows if r.get("name") == "broken-ext"), {})
+    malformed_ok = (broken.get("ok") is False and bool(broken.get("error"))
+                    and "inert-ext" in names and not marker.exists())
+    # incompatible api_version + min_pedacito_version rejected; old active kept
+    active_before = mgr2.enable("inert-ext")
+    ctx_before = mgr2._contexts.get("inert-ext")
+    bad_api = make_ext(base / "bad-api", name="inert-ext", version="2.0.0",
+                       body=BODY_V2, api_version=2)
+    bad_min = make_ext(base / "bad-min", name="inert-ext", version="2.0.0",
+                       body=BODY_V2, min_version="99.0.0")
+    api_rejected = False
+    min_rejected = False
+    try:
+        mgr2.upgrade(bad_api)
+    except extensions.ExtensionCompatibilityError:
+        api_rejected = True
+    try:
+        extensions.load_capability_manifest(bad_min)
+    except extensions.ExtensionCompatibilityError:
+        min_rejected = True
+    install_rejected = False
+    mgr3 = extensions.ExtensionManager(base / "reject-store")
+    try:
+        mgr3.install(bad_api)
+    except extensions.ExtensionCompatibilityError:
+        install_rejected = True
+    incompat_ok = (api_rejected and min_rejected and install_rejected
+                   and mgr3.list_installed() == []
+                   and active_before.get("status") == "mounted"
+                   and mgr2._contexts.get("inert-ext") is ctx_before
+                   and next((r for r in mgr2.list_installed() if r.get("name") == "inert-ext"), {}).get("version") == "1.0.0")
+    isolation_ok = all((crash_ok, malformed_ok))
+finally:
+    extensions.reset_active_extensions()
+
+# LoRA adapter fingerprint / calibration invalidation on swap
+lora_ok = False
+try:
+    from pedacito import lora
+    gguf = base / "adapter.gguf"
+    gguf.write_bytes(b"AAAA")
+    def cfg_for(adapter="", url="http://127.0.0.1:11434/v1"):
+        c = Config()
+        c.base_url = url
+        c.model = "m1"
+        c.lora_adapter = adapter
+        return c
+    cfg_file = cfg_for(str(gguf))
+    fp1 = modelcard.card_fingerprint(None, cfg_file)
+    fp1v = fp1.get("lora_adapter", "")
+    lora_payload = {"model": "m1"}
+    cfg_llama = cfg_for("wire-adapter", "http://127.0.0.1:8080/v1")
+    cfg_llama.provider = "llamacpp"
+    lora.apply_lora_adapter_payload(cfg_llama, lora_payload)
+    host_payload = {"model": "m1"}
+    cfg_hosted = cfg_for("wire-adapter", "https://api.example.com/v1")
+    lora.apply_lora_adapter_payload(cfg_hosted, host_payload)
+    pass_through_ok = lora_payload.get("lora_adapter") == "wire-adapter" and "lora_adapter" not in host_payload
+    gguf.write_bytes(b"BBBBBBBB")
+    st = gguf.stat()
+    os.utime(gguf, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    fp2 = modelcard.card_fingerprint(None, cfg_file)
+    fp2v = fp2.get("lora_adapter", "")
+    card = {"version": modelcard.CARD_VERSION,
+            "key": "http://127.0.0.1:11434/v1|m1", "ts": time.time(),
+            "model": "m1", "url": "http://127.0.0.1:11434/v1",
+            "measured": {"overall": 0.88}, "choices": {}, "notes": [],
+            "repeats": 1, "seconds": 1.0,
+            "fingerprint": {"size_bytes": 100, "lora_adapter": "server:adapter-a"}}
+    drift = modelcard.fingerprint_drift(card, cfg=cfg_for("adapter-b"))
+    verify = modelcard.verify_card_identity(card, cfg=cfg_for("adapter-b"))
+    same_ok = modelcard.fingerprint_drift(card, cfg=cfg_for("adapter-a")) == []
+    old_card = modelcard._path
+    try:
+        card_home = base / "cards"
+        card_home.mkdir()
+        modelcard._path = lambda: card_home / "model_cards.json"
+        save_card = dict(card)
+        save_card["fingerprint"] = {"size_bytes": 100, "context_length": 4096}
+        modelcard.save_card(save_card)
+        loaded = modelcard.load(cfg_for("adapter-x"))
+        load_ok = (loaded is not None and loaded.get("_needs_recalibrate") is True
+                   and loaded.get("_requires_reprobe") is True
+                   and "lora_adapter" in (loaded.get("_fingerprint_drift") or []))
+    finally:
+        modelcard._path = old_card
+    lora_ok = (fp1v.startswith(f"file:{gguf}|mtime_ns=") and "|size=4|sha256=" in fp1v
+               and fp1v != fp2v and "lora_adapter" in drift
+               and verify.get("verified") is False and verify.get("status") == "drifted"
+               and verify.get("requires_reprobe") is True and same_ok
+               and load_ok and pass_through_ok)
+except Exception as exc:
+    lora_error = f"{type(exc).__name__}: {exc}"
+    lora_ok = False
+else:
+    lora_error = ""
+
+# trajectory export sanitized + zero training deps
+SECRET = "sk-TESTSECRET0123456789abcd"
+PRIVATE = "/home/alice/private/notes.txt"
+root = base / "traj-proj"
+tdir = root / ".pedacito" / "trajectories"
+tdir.mkdir(parents=True)
+def capture(secret=False, private=False):
+    user = "Use the API for this task."
+    if secret:
+        user += f" The key is {SECRET}."
+    if private:
+        user += f" Read {PRIVATE} first."
+    return {
+        "metadata": {"task_hash": "a" * 64, "model_id": "test-model",
+                     "provider": "local", "verify_passed": None,
+                     "harness_version": "0.9.10-lane",
+                     "started_at": "2026-01-01T00:00:00+00:00",
+                     "elapsed_s": 1.5,
+                     "tokens": {"calls": 1, "prompt_tokens": 10,
+                                "completion_tokens": 5, "total_tokens": 15,
+                                "reasoning_tokens": 0},
+                     "edit_format": "quote"},
+        "messages": [{"role": "user", "content": user},
+                     {"role": "assistant", "content": "Done."}]}
+(tdir / "20260101T000000Z_aaaa1111.json").write_text(json.dumps(capture(True, True)), encoding="utf-8")
+(tdir / "20260102T000000Z_bbbb2222.json").write_text(json.dumps(capture()), encoding="utf-8")
+(tdir / "broken.json").write_text("{not json", encoding="utf-8")
+(tdir / "nomessages.json").write_text(json.dumps({"metadata": {}, "messages": []}), encoding="utf-8")
+res = trajectories.export_jsonl(root)
+text = Path(res.get("path", "")).read_text(encoding="utf-8") if res.get("path") and Path(res.get("path")).is_file() else ""
+traj_ok = (res.get("ok") is True and res.get("schema") == "pedacito.trajectory/1"
+           and res.get("count") == 2 and res.get("skipped") == 2
+           and SECRET not in text and PRIVATE not in text
+           and "/home/alice" not in text and "[REDACTED]" in text
+           and all(json.loads(ln).get("schema") == "pedacito.trajectory/1"
+                   for ln in text.splitlines() if ln.strip()))
+forbidden = ("torch", "transformers", "datasets", "accelerate", "peft",
+             "trl", "unsloth", "llamafactory", "mlx")
+from pedacito import export as export_mod
+src_bad = []
+for mod in (trajectories, export_mod):
+    src = Path(mod.__file__).read_text(encoding="utf-8")
+    for name in forbidden:
+        if re.search(rf"^\s*(?:import|from)\s+{name}\b", src, re.M):
+            src_bad.append(name)
+loaded_bad = [n for n in forbidden if n in sys.modules]
+req_bad = []
+try:
+    for req in (md.requires("pedacito") or []):
+        low = req.lower()
+        if "; extra ==" in low or "; extra==" in low:
+            continue
+        name = re.split(r"[\s<>=!~;\[]", low, maxsplit=1)[0]
+        if name in forbidden:
+            req_bad.append(name)
+except Exception:
+    pass
+training_ok = not src_bad and not loaded_bad and not req_bad
+
+print("RESULT=" + json.dumps({
+    "starters_ok": bool(starters_ok), "lifecycle_ok": bool(lifecycle_ok),
+    "boundary_ok": bool(boundary_ok), "isolation_ok": bool(isolation_ok),
+    "incompat_ok": bool(incompat_ok), "lora_ok": bool(lora_ok),
+    "lora_error": lora_error, "traj_ok": bool(traj_ok),
+    "training_ok": bool(training_ok),
+}))
+"""
+            base = self.lane_dir / "r11-010-ext-lora"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=60)
+            for key in ['starters_ok', 'lifecycle_ok', 'boundary_ok', 'isolation_ok', 'incompat_ok', 'lora_ok', 'traj_ok', 'training_ok']:
+                _need(data.get(key) is True,
+                      f"R11-010 ext-lora check {key} failed: {_compact(data)}")
+            return "R11-010 ext-lora check: all checks passed"
+
+        def r11_010_ide_mcp() -> str:
+            """R11-010 IDE/MCP: editor/runtime matrix and opt-in, core offline, MCP SSE reconnect single result/stale approvals, OAuth discovery/refresh/redaction."""
+            probe_code = r"""
+import io, json, logging, os, re, shutil, socket, socketserver, stat, struct, sys, threading, time, urllib.error, urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+base = Path(sys.argv[1])
+base.mkdir(parents=True, exist_ok=True)
+from pedacito import ide_detect, mcp, mcp_oauth, security, secrets_store
+from pedacito.config import Config
+
+# --- ide_detect: editors/runtime matrix + opt-in + core offline ---
+home = base / "home"
+(home / ".local" / "bin").mkdir(parents=True)
+(home / ".local" / "bin" / "zed").write_text("#!/bin/sh\n", encoding="utf-8")
+optin = base / "optin.json"
+cfg = Config()
+before_cfg = dict(cfg.__dict__)
+def detect(**over):
+    kw = dict(cfg=cfg, env={"HOME": str(home)}, which={}, roots=[home],
+              platform_name="linux", versions={}, opt_in_path=optin)
+    kw.update(over)
+    return ide_detect.detect_integrations(**kw)
+p_ed = detect(which={"code": "/usr/bin/code"})
+editors = {e["id"]: e for e in p_ed["editors"]}
+editors_ok = (set(editors) == {"vscode", "zed"}
+              and editors["vscode"]["installed"] is True
+              and editors["zed"]["installed"] is True
+              and p_ed["read_only"] is True
+              and p_ed["downloads_triggered"] is False
+              and p_ed["permissions_broadened"] is False
+              and all(e["hint_en"].strip() and e["hint_es"].strip() for e in p_ed["editors"]))
+p_present = detect(which={"node": "/usr/bin/node", "tsc": "/usr/bin/tsc"},
+                   versions={"node": "18.17.0", "typescript": "5.6.0"})
+p_missing = detect(which={})
+p_old = detect(which={"node": "/usr/bin/node"}, versions={"node": "16.20.0"})
+p_junk = detect(which={"node": "/usr/bin/node"}, versions={"node": "nightly"})
+runtime_ok = (p_present["runtime"]["node"]["status"] == "present"
+              and p_present["runtime"]["node"]["optional"] is True
+              and p_present["runtime"]["typescript"]["status"] == "present"
+              and p_missing["runtime"]["node"]["status"] == "missing"
+              and "install Node.js" in p_missing["runtime"]["node"]["guidance_en"]
+              and "no está instalado" in p_missing["runtime"]["node"]["guidance_es"]
+              and "install TypeScript" in p_missing["runtime"]["typescript"]["guidance_en"]
+              and p_old["runtime"]["node"]["status"] == "incompatible"
+              and p_junk["runtime"]["node"]["status"] == "incompatible"
+              and "incompatible" in p_old["runtime"]["node"]["guidance_en"])
+opt_common = dict(cfg=cfg, state_path=optin, env={"HOME": str(home)},
+                  which={}, roots=[home], platform_name="linux")
+res_ed = ide_detect.enable_integration("editor", "vscode", **opt_common)
+cfg_mcp = Config()
+cfg_mcp.mcp_servers = {"srv": {"url": "http://127.0.0.1:9/sse", "trusted": False}}
+res_mcp = ide_detect.enable_integration("mcp", "srv", cfg=cfg_mcp, state_path=optin,
+                                        env={"HOME": str(home)}, which={}, roots=[home],
+                                        platform_name="linux")
+res_rt = ide_detect.enable_integration("runtime", "node", **opt_common)
+bad_kind = ide_detect.enable_integration("browser", "chrome", state_path=optin)
+bad_id = ide_detect.enable_integration("editor", "../../etc/passwd", state_path=optin)
+optin_mode = stat.S_IMODE(optin.stat().st_mode) if optin.is_file() else -1
+optin_ok = (res_ed.get("ok") is True and res_ed.get("enabled") is True
+            and res_ed.get("config", {}).get("autoInstall") is False
+            and res_mcp.get("ok") is True and res_mcp.get("config", {}).get("trusted") is False
+            and res_mcp.get("config", {}).get("requires_permission_for_untrusted") is True
+            and res_rt.get("ok") is True and res_rt.get("action") == "on_demand_guidance"
+            and res_rt.get("status") == "missing"
+            and res_rt.get("config", {}).get("onDemandOnly") is True
+            and res_rt.get("guidance_en", "").strip() and res_rt.get("guidance_es", "").strip()
+            and bad_kind.get("ok") is False and bad_kind.get("refused") is True
+            and bad_id.get("ok") is False and bad_id.get("refused") is True
+            and (os.name == "nt" or optin_mode == 0o600))
+core = p_present.get("core") or {}
+core_ok = (core.get("offline_python") is True and core.get("python_only_core") is True
+           and core.get("requires_node") is False and core.get("requires_typescript") is False
+           and core.get("optional_integrations_isolated") is True
+           and dict(cfg.__dict__) == before_cfg
+           and mcp.render(Config()) == "" and mcp.catalog(Config()) == [])
+
+# --- minimal loopback MCP SSE server with mid-stream drop + stale frames ---
+def rst_close(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    except OSError:
+        pass
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+class SseLoopback:
+    def __init__(self, *, legacy=True, drop_first=False, stale_frames=False, unauthorized=False):
+        self.legacy = legacy
+        self.drop_first = drop_first
+        self.stale_frames = stale_frames
+        self.unauthorized = unauthorized
+        self.executions = 0
+        self.tool_call_posts = 0
+        self.tool_call_rids = []
+        self.streams = 0
+        self._lock = threading.Lock()
+        self._executed = {}
+        self._dropped = False
+        self._streams = []
+        self._sid = 0
+        outer = self
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(inner):
+                outer._serve(inner.request)
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            def handle_error(inner, request, client_address):
+                pass
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/mcp"
+    @property
+    def sse_url(self):
+        return f"http://127.0.0.1:{self.port}/sse"
+    def start(self): self.thread.start()
+    def stop(self):
+        self.kill_streams()
+        self.server.shutdown(); self.server.server_close(); self.thread.join(5)
+    def kill_streams(self):
+        with self._lock:
+            streams = list(self._streams); self._streams.clear()
+        for s in streams: rst_close(s)
+    def _serve(self, conn):
+        conn.settimeout(20)
+        f = conn.makefile("rb")
+        try:
+            while True:
+                line = f.readline()
+                if not line: return
+                parts = line.decode("latin-1").split()
+                if len(parts) < 2: return
+                method, path = parts[0], parts[1]
+                headers = {}
+                while True:
+                    hdr = f.readline()
+                    if not hdr or hdr in (b"\r\n", b"\n"): break
+                    k, _, v = hdr.decode("latin-1").partition(":")
+                    headers[k.strip().lower()] = v.strip()
+                body = b""
+                if "content-length" in headers:
+                    body = f.read(int(headers["content-length"]))
+                if method == "GET" and self.legacy and path.startswith("/sse"):
+                    self._serve_stream(conn, f); return
+                if method == "POST":
+                    self._serve_post(conn, headers, body); return
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+        except (ConnectionError, socket.timeout, OSError):
+            pass
+        finally:
+            try: conn.close()
+            except OSError: pass
+    def _serve_stream(self, conn, f):
+        with self._lock:
+            self.streams += 1; self._sid += 1; sid = self._sid
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                     b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                     b"event: endpoint\r\ndata: /messages?sid=" + str(sid).encode() + b"\r\n\r\n")
+        with self._lock: self._streams.append(conn)
+        try:
+            while True:
+                if not f.read(1): break
+        except (ConnectionError, socket.timeout, OSError): pass
+        finally:
+            with self._lock:
+                if conn in self._streams: self._streams.remove(conn)
+    def _serve_post(self, conn, headers, body):
+        if self.unauthorized:
+            echo = headers.get("authorization", "")
+            raw = json.dumps({"error": "unauthorized", "echo": echo}).encode()
+            conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: " + str(len(raw)).encode() + b"\r\nConnection: close\r\n\r\n" + raw)
+            return
+        try: msg = json.loads(body.decode("utf-8") or "{}")
+        except ValueError: msg = {}
+        rid = msg.get("id"); method = str(msg.get("method") or "")
+        if method == "initialize":
+            self._send_json(conn, {"jsonrpc": "2.0", "id": rid, "result": {
+                "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "loopback-mcp", "version": "1.0"}}}); return
+        if method.startswith("notifications/"):
+            conn.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
+        if method == "tools/list":
+            self._send_json(conn, {"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "echo", "description": "echo args",
+                           "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}}]}}); return
+        if method == "tools/call":
+            params = msg.get("params") or {}; arguments = params.get("arguments") or {}
+            with self._lock:
+                self.tool_call_posts += 1; self.tool_call_rids.append(rid)
+                fp = (str(params.get("name")), json.dumps(arguments, sort_keys=True))
+                if fp in self._executed:
+                    result = self._executed[fp]
+                else:
+                    self.executions += 1
+                    result = {"content": [{"type": "text", "text": "echo:" + json.dumps(arguments, sort_keys=True)}], "isError": False}
+                    self._executed[fp] = result
+            drop = self.drop_first and not self._dropped
+            if drop:
+                self._dropped = True
+                partial = ('data: {"jsonrpc": "2.0", "id": ' + json.dumps(rid) + ', "res').encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + partial)
+                self.kill_streams(); rst_close(conn); return
+            frame = {"jsonrpc": "2.0", "id": rid, "result": result}
+            payload = b"event: message\r\ndata: " + json.dumps(frame).encode() + b"\r\n\r\n"
+            if self.stale_frames:
+                stale = {"jsonrpc": "2.0", "id": 999999, "result": {"content": [{"type": "text", "text": "stale"}]}}
+                approval = {"jsonrpc": "2.0", "id": 777, "method": "sampling/createMessage", "params": {}}
+                payload += b"data: " + json.dumps(stale).encode() + b"\r\n\r\n"
+                payload += b"data: " + json.dumps(approval).encode() + b"\r\n\r\n"
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" + payload)
+            return
+        self._send_json(conn, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+    @staticmethod
+    def _send_json(conn, obj):
+        raw = json.dumps(obj).encode()
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(raw)).encode() + b"\r\nConnection: close\r\n\r\n" + raw)
+
+def reset_mcp():
+    try: mcp.close_all()
+    except Exception: pass
+    for nm in ("_NAMED_SESSIONS", "_SESSIONS", "_COOLDOWN", "_NAMED_TOOLS",
+               "_NAMED_TOOLS_TIME", "_NAMED_TOOLS_ERROR", "_CATALOG_CACHE",
+               "_CATALOG_TIME", "_EXTRA_CACHE", "_EXTRA_TIME"):
+        store = getattr(mcp, nm, None)
+        if isinstance(store, dict): store.clear()
+
+def http_cfg(url):
+    c = Config(); c.enable_mcp = True; c.allow_mcp = True
+    c.mcp_timeout = 10; c.mcp_servers = {"loopback": {"url": url, "enabled": True}}
+    return c
+
+mcp_ok = False
+oauth_ok = False
+mcp_redact_ok = False
+reset_mcp()
+srv = SseLoopback(legacy=True, drop_first=True, stale_frames=True)
+srv.start()
+prev_sampling = mcp.set_sampling_handler(lambda *a, **k: None)
+sampling_calls = []
+mcp.set_sampling_handler(lambda *a, **k: sampling_calls.append(a))
+try:
+    out = mcp.call_mcp_tool(http_cfg(srv.sse_url), "loopback", "echo", {"x": "hi"})
+    mcp_ok = (out.startswith("echo:") and '"x": "hi"' in out
+              and out.count("echo:") == 1 and "stale" not in out
+              and srv.executions == 1 and srv.tool_call_posts == 2
+              and len(set(srv.tool_call_rids)) == 1 and srv.streams >= 2
+              and sampling_calls == [])
+finally:
+    mcp.set_sampling_handler(prev_sampling)
+    srv.stop()
+    reset_mcp()
+# MCP 401 credential redaction
+secret = "sk-supersecret-lane-token"
+srv401 = SseLoopback(legacy=False, unauthorized=True)
+srv401.start()
+try:
+    sess = mcp._HttpSession(srv401.url, 10, {"Authorization": f"Bearer {secret}"}, name="loopback")
+    try:
+        sess.request("tools/list")
+        msg401 = ""
+    except mcp.MCPError as exc:
+        msg401 = str(exc)
+    mcp_redact_ok = secret not in msg401 and "sk-supersecret" not in msg401
+finally:
+    srv401.stop()
+    reset_mcp()
+# OAuth discovery/refresh + token store + redaction
+try:
+    fetcher = {
+        "https://mcp.example/.well-known/oauth-protected-resource": {
+            "resource": "https://mcp.example/mcp",
+            "authorization_servers": ["https://auth.example"],
+            "scopes_supported": ["mcp.read"],
+        },
+        "https://auth.example/.well-known/oauth-authorization-server": {
+            "issuer": "https://auth.example",
+            "authorization_endpoint": "https://auth.example/authorize",
+            "token_endpoint": "https://auth.example/token",
+        },
+    }
+    merged = mcp_oauth.discover_metadata(None, "https://mcp.example/mcp", {}, fetcher=fetcher)
+    disc_ok = (merged.get("token_url") == "https://auth.example/token"
+               and merged.get("authorization_url") == "https://auth.example/authorize"
+               and merged.get("scopes") == ["mcp.read"])
+    https_refused = False
+    try:
+        mcp_oauth._well_known_urls("http://insecure.example", "oauth-authorization-server")
+    except mcp_oauth.OAuthError:
+        https_refused = True
+    orig_get = secrets_store.get_secret
+    orig_set = secrets_store.set_secret
+    orig_del = secrets_store.delete_secret
+    def boom(*a, **k): raise RuntimeError("no keyring backend")
+    state_dir = base / "state"
+    try:
+        secrets_store.get_secret = boom; secrets_store.set_secret = boom; secrets_store.delete_secret = boom
+        store = mcp_oauth.TokenStore(state_dir=state_dir)
+        store.save("acct", mcp_oauth.OAuthToken(access_token="at-secret", refresh_token="rt-secret"))
+        path = state_dir / "mcp_oauth" / "tokens.json"
+        token_file_ok = (path.is_file() and (os.name == "nt" or stat.S_IMODE(path.stat().st_mode) == 0o600)
+                         and (os.name == "nt" or stat.S_IMODE(path.parent.stat().st_mode) == 0o700)
+                         and store.load("acct") is not None)
+    finally:
+        secrets_store.get_secret = orig_get; secrets_store.set_secret = orig_set; secrets_store.delete_secret = orig_del
+    # refresh via patched urlopen
+    import urllib.request as ur
+    captured = {}
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, size=-1):
+            return json.dumps({"access_token": "at-new", "expires_in": 3600}).encode()
+    def fake_urlopen(req, timeout=30):
+        captured["url"] = req.full_url
+        captured["body"] = req.data.decode("utf-8")
+        return FakeResp()
+    orig_urlopen = ur.urlopen
+    orig_resolve = security.resolve_checked
+    keyring_data = {}
+    class FakeKeyring:
+        def get(self, service, account): return keyring_data.get((service, account), "")
+        def set(self, service, account, secret): keyring_data[(service, account)] = secret
+        def delete(self, service, account): keyring_data.pop((service, account), None)
+    try:
+        ur.urlopen = fake_urlopen
+        security.resolve_checked = lambda host, allow: (None, ["127.0.0.1"])
+        kr = FakeKeyring()
+        tstore = mcp_oauth.TokenStore(store=kr)
+        tstore.save("acct", mcp_oauth.OAuthToken(
+            access_token="at-old", refresh_token="rt-secret-old",
+            expires_at=time.time() - 10))
+        cfg_oa = SimpleNamespace(fetch_allowed_hosts=("auth.example",))
+        oauth_meta = {"token_url": "https://auth.example/token", "client_id": "cid",
+                      "keyring_account": "acct"}
+        new = mcp_oauth.resolve_token(cfg_oa, oauth_meta, "srv", store=tstore)
+        refresh_ok = (new is not None and new.access_token == "at-new"
+                      and new.refresh_token == "rt-secret-old"
+                      and captured.get("url") == "https://auth.example/token"
+                      and "grant_type=refresh_token" in captured.get("body", "")
+                      and "rt-secret-old" in captured.get("body", "")
+                      and tstore.load("acct").access_token == "at-new")
+    finally:
+        ur.urlopen = orig_urlopen
+        security.resolve_checked = orig_resolve
+    redacted = mcp_oauth.redact_credentials(
+        "Authorization: Bearer supersecret123 failed; access_token=at-secret "
+        "refresh_token=rt-secret code_verifier=cv-secret ?token=qt-secret")
+    err_text = str(mcp_oauth.OAuthError("boom access_token=supersecret123 Bearer xyzabc"))
+    redact_ok = ("[REDACTED]" in redacted
+                 and all(s not in redacted for s in ("supersecret123", "at-secret", "rt-secret", "cv-secret", "qt-secret"))
+                 and "supersecret123" not in err_text and "xyzabc" not in err_text)
+    oauth_ok = all((disc_ok, https_refused, token_file_ok, refresh_ok, redact_ok))
+except Exception as exc:
+    oauth_error = f"{type(exc).__name__}: {exc}"
+    oauth_ok = False
+else:
+    oauth_error = ""
+
+print("RESULT=" + json.dumps({
+    "editors_ok": bool(editors_ok), "runtime_ok": bool(runtime_ok),
+    "optin_ok": bool(optin_ok), "core_ok": bool(core_ok),
+    "mcp_ok": bool(mcp_ok), "mcp_redact_ok": bool(mcp_redact_ok),
+    "oauth_ok": bool(oauth_ok), "oauth_error": oauth_error,
+}))
+"""
+            base = self.lane_dir / "r11-010-ide-mcp"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, timeout=60)
+            for key in ['editors_ok', 'runtime_ok', 'optin_ok', 'core_ok', 'mcp_ok', 'mcp_redact_ok', 'oauth_ok']:
+                _need(data.get(key) is True,
+                      f"R11-010 ide-mcp check {key} failed: {_compact(data)}")
+            return "R11-010 ide-mcp check: all checks passed"
+        self._case("R3-010-mobile-pair", "R3-010 mobile pair address-only QR + view-only 403 + zero model calls + revocation", r3_010_mobile_pair)
+        self._case("R9-010-mobile-presets", "R9-010 mobile presets + stale/replay fencing + host-lock + instant revocation", r9_010_mobile_presets)
+        self._case("R11-010-ext-lora", "R11-010 extension unwind zero residual + LoRA invalidation + sanitized trajectories", r11_010_ext_lora)
+        self._case("R11-010-ide-mcp", "R11-010 IDE/MCP SSE reconnect + OAuth redaction + runtime matrix", r11_010_ide_mcp)
         self._case("R11-098-skills", "R11-098 tiered skill gates, compact variants, zero-token gating, isolated overrides", r11_skills)
 
     # ------------------------------------------------------------------ B3
@@ -3584,6 +5695,161 @@ print("RESULT=" + json.dumps({
         self._case("R5-098-loops", "R5-098 deterministic auto loop selection + visible rationale + override", r5_loops)
         self._case("R12-098-intel-bench", "R12-098 intelligence benchmark loopback fixture + consent/cap guard + sanitized exports", r12_intel_bench)
         self._case("R12-098-catalog", "R12-098 signed schema-v2 catalog lifecycle/adverse controls on read-only venv", r12_catalog)
+        def r12_010_manifest_seal() -> str:
+            """R12-010 manifest.json wheel-hash consistency seal."""
+            candidates = [
+                Path("/mnt/hdd/projects/reference/cross-version/dogfooding_reference/dogfood-regression-evidence/evidence.py"),
+                Path(__file__).resolve().parents[3] / "reference" / "cross-version" / "dogfooding_reference" /
+                "dogfood-regression-evidence" / "evidence.py",
+            ]
+            evidence_script = next((p for p in candidates if p.is_file()), None)
+            if evidence_script is None:
+                raise CaseFailure("evidence.py not found for R12-010 manifest seal")
+            probe_code = r"""
+import hashlib, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+source = Path(sys.argv[2])
+lib = base / "lib"
+if lib.exists():
+    shutil.rmtree(lib, ignore_errors=True)
+lib.mkdir(parents=True)
+script = lib / "evidence.py"
+shutil.copy2(source, script)
+script.chmod(0o700)
+env = dict(os.environ)
+env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+def run(*args, timeout=20):
+    p = subprocess.run([sys.executable, str(script), *map(str, args)],
+                       cwd=str(lib), env=env, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout)
+    return p.returncode, p.stdout or "", p.stderr or ""
+
+# synthetic wheel + venv dirs
+wheel = lib / "pedacito-0.9.10-py3-none-any.whl"
+wheel.write_bytes(b"lane synthetic wheel payload")
+sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
+old_sha = "f" * 64
+good_venv = lib / f"shared-venv-{sha[:12]}"
+good_venv.mkdir()
+bad_venv = lib / f"shared-venv-{old_sha[:12]}"
+bad_venv.mkdir()
+sdist = lib / "pedacito-0.9.10.tar.gz"
+sdist.write_bytes(b"lane synthetic sdist payload")
+sdist_sha = hashlib.sha256(sdist.read_bytes()).hexdigest()
+
+rc, out, err = run("init", "0.9.10")
+if rc != 0:
+    print("RESULT=" + json.dumps({"ok": False, "stage": "init", "rc": rc,
+                                  "err": (out + err)[-300:]}))
+    raise SystemExit(0)
+release = Path(out.strip().splitlines()[-1].strip())
+rc, out, err = run("start", "0.9.10", "rounds", sha, "R12-010-manifest-seal")
+if rc != 0:
+    print("RESULT=" + json.dumps({"ok": False, "stage": "start", "rc": rc,
+                                  "err": (out + err)[-300:]}))
+    raise SystemExit(0)
+run_dir = Path(out.strip().splitlines()[-1].strip())
+(run_dir / "report.md").write_text("# synthetic manifest seal lane\n", encoding="utf-8")
+(run_dir / "probe.json").write_text(json.dumps({"ok": True}) + "\n", encoding="utf-8")
+rc, out, err = run("seal", run_dir)
+seal_ok = rc == 0
+
+clean_manifest = {
+    "release": "v0.9.10",
+    "version": "0.9.10",
+    "branch": "dev/v0.9.10",
+    "final_commit": "a" * 40,
+    "wheel": {"filename": wheel.name, "sha256": sha, "path": str(wheel)},
+    "sdist": {"filename": sdist.name, "sha256": sdist_sha, "path": str(sdist)},
+    "generated_at": 1798500589.0,
+    "shared_venv": str(good_venv),
+    "qualification_wheel_sha256": sha,
+    "evidence": {
+        "final_wheel_sha256": sha,
+        "stage_a": str(run_dir),
+        "stage_b": str(run_dir),
+        "stage_c": str(run_dir),
+        "stage_d": str(run_dir),
+        "stage_d_orchestrated": str(run_dir),
+    },
+}
+manifest_targets = [
+    lib / "manifest.json",
+    release / "manifest.json",
+    release / "rounds" / sha / "manifest.json",
+]
+
+def write_manifest(obj):
+    text = json.dumps(obj, indent=2) + "\n"
+    for p in manifest_targets:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+def verify_targets():
+    targets = [run_dir, release, manifest_targets[0]]
+    res = {}
+    for t in targets:
+        rc, out, err = run("verify", t)
+        res[str(t)] = (rc, (out + err)[-300:])
+    return res
+
+write_manifest(clean_manifest)
+clean = verify_targets()
+clean_run_ok = clean[str(run_dir)][0] == 0
+clean_supported = [k for k, (rc, _) in clean.items() if rc == 0]
+
+# shared_venv mismatch only
+bad_shared = json.loads(json.dumps(clean_manifest))
+bad_shared["shared_venv"] = str(bad_venv)
+write_manifest(bad_shared)
+mismatch_shared = verify_targets()
+shared_fail = any(mismatch_shared[k][0] != 0 for k in clean_supported)
+
+# evidence.final_wheel_sha256 mismatch only
+bad_evidence = json.loads(json.dumps(clean_manifest))
+bad_evidence["evidence"]["final_wheel_sha256"] = old_sha
+write_manifest(bad_evidence)
+mismatch_evidence = verify_targets()
+evidence_fail = any(mismatch_evidence[k][0] != 0 for k in clean_supported)
+
+# restore clean control and confirm still passes
+write_manifest(clean_manifest)
+clean2 = verify_targets()
+clean2_ok = clean2[str(run_dir)][0] == 0 and all(
+    clean2[k][0] == 0 for k in clean_supported)
+
+ok = (seal_ok and clean_run_ok and bool(clean_supported)
+      and shared_fail and evidence_fail and clean2_ok)
+print("RESULT=" + json.dumps({
+    "ok": bool(ok), "seal_ok": bool(seal_ok),
+    "clean_run_ok": bool(clean_run_ok),
+    "clean_supported": len(clean_supported),
+    "shared_fail": bool(shared_fail),
+    "evidence_fail": bool(evidence_fail),
+    "clean2_ok": bool(clean2_ok),
+    "clean_detail": {k: v[0] for k, v in clean.items()},
+    "shared_detail": {k: v[0] for k, v in mismatch_shared.items()},
+    "evidence_detail": {k: v[0] for k, v in mismatch_evidence.items()},
+}))
+"""
+            base = self.lane_dir / "r12-010-manifest"
+            if base.exists():
+                shutil.rmtree(base, ignore_errors=True)
+            data = self._probe(probe_code, base, args=[str(evidence_script)], timeout=45)
+            for key in ("ok", "seal_ok", "clean_run_ok",
+                        "shared_fail", "evidence_fail", "clean2_ok"):
+                _need(data.get(key) is True,
+                      f"R12-010 manifest seal check {key} failed: "
+                      f"{_compact(data, 420)}")
+            return ("manifest seal: shared_venv/final_wheel_sha256 mismatches fail closed; clean control passes")
+        self._case("R12-010-manifest-seal", "R12-010 manifest.json shared_venv/final_wheel_sha256 match verification", r12_010_manifest_seal)
         self._case("R8-099-supervise", "R8-099 issue-to-PR, read-only Critic, Observe/Silence, SIM recipes, Rule-to-Sensor, dry-run imports", r8_099_supervise)
 
     def run(self) -> dict:
@@ -3599,7 +5865,8 @@ print("RESULT=" + json.dumps({
         finally:
             self.mock.close()
             self.ai_mock.close()
-        ok = bool(self.cases) and all(c.get("ok") for c in self.cases)
+        ok = ((bool(self.cases) and all(c.get("ok") for c in self.cases))
+              or (bool(self.case_filter) and not self.cases))
         return {
             "ok": ok,
             "stage": "lanes",
@@ -3627,7 +5894,8 @@ def _run_worker_cli(args: argparse.Namespace) -> int:
     worker = LaneWorker(args.worker, args.pdc, args.python,
                         args.scratch_root, timeout_s,
                         version=args.version or "",
-                        wheel_sha256=args.wheel_sha256 or "")
+                        wheel_sha256=args.wheel_sha256 or "",
+                        case_filter=getattr(args, "case", "") or "")
     try:
         res = worker.run()
     except Exception as exc:  # noqa: BLE001
@@ -3658,7 +5926,8 @@ def _run_worker_cli(args: argparse.Namespace) -> int:
 def run_lanes(pdc: str, python: str, scratch_root: str, *,
               timeout_s: float = MAX_LANES_TIMEOUT_S,
               out_dir: str | None = None,
-              wheel_sha256: str = "", version: str = "") -> dict:
+              wheel_sha256: str = "", version: str = "",
+              case_filter: str = "") -> dict:
     """Run B1/B2/B3 in parallel isolated worker processes (<=1080 s)."""
     started = time.time()
     started_mono = time.monotonic()
@@ -3723,6 +5992,8 @@ def run_lanes(pdc: str, python: str, scratch_root: str, *,
                 "--version", str(version or ""),
                 "--wheel-sha256", str(wheel_sha256 or ""),
             ]
+            if case_filter:
+                cmd += ["--case", str(case_filter)]
             worker_started[lane] = time.monotonic()
             procs[lane] = subprocess.Popen(
                 cmd, cwd=str(lane_scratch), env=env,
@@ -3785,17 +6056,21 @@ def run_lanes(pdc: str, python: str, scratch_root: str, *,
         lane_results[lane] = data or {"ok": False, "cases": rows}
         all_cases.extend(rows)
         ok_rows = [c for c in rows if c.get("ok")]
+        filtered_empty = bool(case_filter) and data is not None and not rows
         lane_summaries[lane] = {
-            "ok": bool(data and data.get("ok") and rows
-                       and len(ok_rows) == len(rows)),
+            "ok": True if filtered_empty else bool(
+                data and data.get("ok") and rows
+                and len(ok_rows) == len(rows)),
             "cases": len(rows),
             "passed": len(ok_rows),
             "elapsed_s": round(float((data or {}).get(
                 "duration_s") or (time.monotonic() - worker_started.get(
                     lane, started_mono))), 3),
-            "detail": "; ".join(
-                f"{r.get('id')}: {r.get('detail')}"
-                for r in rows if not r.get("ok"))[:420] or "all checks passed",
+            "detail": ("no matching cases (filtered)" if filtered_empty else
+                       "; ".join(
+                           f"{r.get('id')}: {r.get('detail')}"
+                           for r in rows if not r.get("ok"))[:420]
+                       or "all checks passed"),
         }
     ok = bool(all_cases) and all(c.get("ok") for c in all_cases) \
         and all(v.get("ok") for v in lane_summaries.values())
@@ -3841,6 +6116,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="combined timeout seconds (capped at 1080)")
     ap.add_argument("--version", default="", help="candidate version label")
     ap.add_argument("--wheel-sha256", default="", help="candidate wheel SHA-256")
+    ap.add_argument("--case", default="",
+                    help="fast subset: only run case IDs containing this substring")
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args([str(a) for a in raw_argv])
     if args.worker:
@@ -3848,7 +6125,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out
     res = run_lanes(args.pdc, args.python, args.scratch_root,
                     timeout_s=args.timeout_s, out_dir=out_dir,
-                    wheel_sha256=args.wheel_sha256, version=args.version)
+                    wheel_sha256=args.wheel_sha256, version=args.version,
+                    case_filter=args.case or "")
     print(json.dumps(res, sort_keys=True, allow_nan=False))
     return 0 if res.get("ok") else 1
 

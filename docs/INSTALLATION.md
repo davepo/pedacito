@@ -438,3 +438,11 @@ pedacito models scan        # lists the models the server reports and writes a p
 
 Then run `pedacito calibrate` once per model. It saves a model card that tunes defaults
 to what that model does on your hardware.
+
+## v0.9.10 installation notes
+
+- **No new mandatory dependencies:** the core remains pure Python 3.11+ with zero Node.js and no compilers. Mobile companion, visual debugging, Security Mode, extensions, LoRA profiles, trajectory export, IDE detection and enterprise transport adapters are optional/on-demand and add no startup downloads.
+- **Mobile companion:** the phone uses the browser PWA served by `pdc serve --host ADDR --allow-remote --tls-self-signed`; no native app, hosted relay or cloud account is required. One-click pairing and device grants are managed from the host GUI/CLI.
+- **Optional editors, MCP and runtimes:** `pdc ide` only detects VS Code, Zed, local MCP servers and optional Node/TypeScript runtimes; it never installs them. VS Code/Zed extensions stay outside the Python wheel, and disabling every optional integration leaves core Python coding intact.
+- **Visual debugging and Security Mode:** both use existing local capabilities (browser tooling for visual capture; stdlib-only unprivileged checks for Security Mode) and stay on-demand. Security Mode never escalates privileges and reports elevation needs as skipped.
+- **Extensions, LoRA and enterprise:** extensions install offline from local folders or bundled starters; local LoRA adapters live beside your model server and require no training dependencies in core. Azure OpenAI, Amazon Bedrock and Google Vertex AI use lazy-importer native adapters with optional boto3 signing support; only offline/mocked contracts are verified, and live cloud qualification is deferred to 1.x.

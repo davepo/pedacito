@@ -8,8 +8,9 @@ Drives the real installed-wheel surfaces on completely empty XDG state:
   * real PTY TUI via scripts/dogfood/tui_driver.py
   * loopback-only mock model/image/hosted provider servers (zero spend)
 
-Gate cases G0.1-G0.5 follow the shared WP-9707 contract.  Any P0 failure stops
-the gate immediately and returns a compact results dict.
+Gate cases G0.1-G0.5 plus R1-010-fit-onboard follow the shared WP-9707
+contract.  Any P0 failure stops the gate immediately and returns a compact
+results dict.
 """
 from __future__ import annotations
 
@@ -66,6 +67,19 @@ DEEPSEEK_PRO_RATES = {
     "price_cached_per_mtok": 0.022,
 }
 IMAGE_FAIL_MARKER = "FULL-BACKEND-DETAIL-MARKER-9876543210"
+# v0.9.10 R1-010-fit-onboard fixture: one fitting 4B model and one guaranteed
+# oversized model that `models scan --yes` must skip (never select/calibrate).
+R1_TOO_LARGE_MODEL = "Oversized-405B-GGUF-Q4_K_M"
+R1_SCAN_MODELS = [
+    {"id": TEXT_MODEL_1, "object": "model", "owned_by": "lemonade",
+     "labels": ["chat", "tool-calling"], "recipe": "llamacpp",
+     "size_bytes": 4_800_000_000, "context_length": 32768},
+    {"id": R1_TOO_LARGE_MODEL, "object": "model", "owned_by": "lemonade",
+     "labels": ["chat"], "recipe": "llamacpp",
+     "size_bytes": 300 * 1024 ** 3, "context_length": 32768},
+]
+GATE0_CASE_IDS = ("G0.1", "G0.2", "G0.3", "G0.4", "G0.5",
+                  "R1-010-fit-onboard")
 
 LOCAL_MODELS = [
     {"id": TEXT_MODEL_1, "object": "model", "owned_by": "lemonade",
@@ -613,12 +627,14 @@ class LoopbackMock:
     All traffic is on 127.0.0.1 and recorded for black-box wire assertions.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, models: list[dict] | None = None) -> None:
         self.lock = threading.RLock()
         self.chat: list[dict] = []
         self.image: list[dict] = []
         self.gets: list[dict] = []
         self.hosted_models_hits: list[dict] = []
+        self.models = [dict(m) for m in (models if models is not None
+                                         else LOCAL_MODELS)]
         self.fail_next_image = False
         self.fail_image_marker = IMAGE_FAIL_MARKER
         self.schema_seen: dict[str, bool] = {}
@@ -924,7 +940,7 @@ class LoopbackMock:
                     if path.startswith("/hosted/") and not self._auth_ok():
                         self._json(401, {"error": "unauthorized"})
                         return
-                    self._json(200, {"object": "list", "data": LOCAL_MODELS})
+                    self._json(200, {"object": "list", "data": parent.models})
                     return
                 if path.endswith("/health") or path.endswith("/api/v1/health"):
                     self._json(200, {"status": "ok",
@@ -4501,6 +4517,564 @@ class Gate0Runner:
             f"tier1_skills(compact={len(compact)},gated={len(gated)},"
             "gated_tokens=0)=True")
 
+    # ---- R1-010-fit-onboard (v0.9.10 WP-91000 onboarding/fit hardening)
+    def case_r1010_fit_onboard(self) -> str:
+        b = self.browser
+        fresh = self.work_dir / "r1010-fresh"
+        if fresh.exists():
+            shutil.rmtree(fresh, ignore_errors=True)
+        dirs = {
+            "home": fresh / "home",
+            "xdg_config": fresh / "xdg-config",
+            "xdg_state": fresh / "xdg-state",
+            "xdg_data": fresh / "xdg-data",
+            "xdg_cache": fresh / "xdg-cache",
+            "tmp": fresh / "tmp",
+            "round": fresh / "round",
+        }
+        for path in dirs.values():
+            path.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        fresh_env = _clean_env(dirs, self.pdc, self.python)
+
+        # 1) `pdc setup --dry-run` on brand-new empty XDG: fitting default
+        # recommendation, never an oversized 30B+ default without warning.
+        setup_res = _run_cmd(
+            [self.pdc, "setup", "--dry-run", "--json", "--non-interactive",
+             "--skip-smoke", "--no-practice"],
+            env=fresh_env, cwd=fresh,
+            timeout=min(35.0, self._remaining()))
+        setup_blob = ((setup_res.get("stdout") or "") + "\n"
+                      + (setup_res.get("stderr") or ""))
+        if setup_res.get("timed_out"):
+            raise GateFailure("R1-010 pdc setup --dry-run timed out")
+        if setup_res.get("rc") != 0:
+            raise GateFailure(
+                f"R1-010 pdc setup --dry-run failed rc={setup_res.get('rc')}: "
+                f"{setup_blob[-700:]}")
+        try:
+            lo = setup_res["stdout"].find("{")
+            hi = setup_res["stdout"].rfind("}")
+            setup_payload = json.loads(setup_res["stdout"][lo:hi + 1])
+        except Exception as exc:
+            raise GateFailure(
+                f"R1-010 pdc setup --dry-run --json unparsable: {exc}: "
+                f"{setup_blob[-500:]}")
+        if not setup_payload.get("ok") or not setup_payload.get("dry_run"):
+            raise GateFailure(
+                f"R1-010 setup dry-run contract wrong: "
+                f"{str(setup_payload)[:400]}")
+        if (setup_payload.get("config") or {}).get("written") is not False:
+            raise GateFailure("R1-010 setup --dry-run wrote config")
+        rec = setup_payload.get("recommendation") or {}
+        chosen = str(rec.get("model_id") or rec.get("model")
+                     or (setup_payload.get("selected") or {}).get("model")
+                     or "")
+        if not chosen:
+            raise GateFailure(
+                f"R1-010 setup dry-run returned no recommendation: "
+                f"{str(setup_payload)[:400]}")
+        fit_rec = rec.get("fit_info") if isinstance(rec.get("fit_info"),
+                                                    dict) else {}
+        try:
+            total_b = float(fit_rec.get("total_params_b") or 0.0)
+        except (TypeError, ValueError):
+            total_b = 0.0
+        if total_b <= 0:
+            m_params = re.search(r"(\d+(?:\.\d+)?)\s*b\b", chosen.lower())
+            if m_params:
+                total_b = float(m_params.group(1))
+        warnings = setup_payload.get("warnings") or []
+        warn_text = " ".join(str(w) for w in warnings).lower()
+        if fit_rec.get("fits") is False:
+            raise GateFailure(
+                f"R1-010 setup default recommendation does not fit: "
+                f"{chosen} fit={fit_rec}")
+        if total_b > 20.0 and not any(
+                tok in warn_text for tok in ("warning", "large", "oversiz",
+                                             "too large")):
+            raise GateFailure(
+                f"R1-010 setup default recommendation is oversized "
+                f"({total_b:.0f}B) without a warning: {chosen}")
+        low_setup = setup_blob.lower()
+        for opaque in ("no-progress lease", "coverage clause"):
+            if opaque in low_setup:
+                raise GateFailure(
+                    f"R1-010 setup output leaked opaque jargon {opaque!r}")
+        # Docs/help must explain the .pedacito/ and .git/info/exclude effects.
+        help_res = _run_cmd([self.pdc, "setup", "--help"], env=fresh_env,
+                            cwd=fresh, timeout=min(15.0, self._remaining()))
+        help_blob = ((help_res.get("stdout") or "") + "\n"
+                     + (help_res.get("stderr") or ""))
+        if help_res.get("rc") != 0:
+            raise GateFailure(
+                f"R1-010 pdc setup --help failed: {help_blob[-400:]}")
+        for token in (".pedacito/", ".git/info/exclude"):
+            if token not in help_blob:
+                raise GateFailure(
+                    f"R1-010 setup --help docs lack workspace side-effect "
+                    f"{token!r}")
+
+        # 2) Installed-wheel deterministic probe: CLI/GUI/TUI honest RAM vs
+        # VRAM fit labels, security ingress OTP/magic-link strip, default
+        # surface cleanliness and no opaque edit/calibration copy.
+        probe_code = r'''
+import contextlib, io, json, re
+from pathlib import Path
+import pedacito
+from pedacito import discovery, modelcard, security, setup_wizard
+from pedacito.cli import cmd_models
+from pedacito.edits import Result
+from pedacito.gui import settings_api
+from pedacito.loop.phases import execute_step
+from pedacito.tui import commands as tui_commands
+out = {}
+ram_fit = discovery.model_fit_classification(
+    model_id="qwen2.5-coder:3b", size_gb=2.0, vram_gb=0, ram_gb=16)
+vram_fit = discovery.model_fit_classification(
+    model_id="qwen2.5-coder:3b", size_gb=2.0, vram_gb=8, ram_gb=16)
+out["ram_fit"] = ram_fit
+out["vram_fit"] = vram_fit
+out["cli_labels"] = {
+    "ram": cmd_models._honest_fit_label(
+        {"fit_class": "fits", "fit_label": "Fits VRAM", "fit_basis": "ram"}),
+    "tight_ram": cmd_models._honest_fit_label(
+        {"fit_class": "tight", "fit_label": "Tight", "fit_basis": "ram"}),
+    "too_large_ram": cmd_models._honest_fit_label(
+        {"fit_class": "too_large", "fit_label": "Too large for VRAM",
+         "fit_basis": "ram"}),
+    "vram": cmd_models._honest_fit_label(
+        {"fit_class": "fits", "fit_label": "Fits VRAM", "fit_basis": "vram"}),
+}
+out["tui_labels"] = {
+    "ram": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "ram",
+         "fit_label": "Fits VRAM"}),
+    "ram_es": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "ram",
+         "fit_label": "Fits VRAM"}, lang="es"),
+    "tight_ram": tui_commands._honest_fit_label(
+        {"classification": "tight", "fit_basis": "ram",
+         "fit_label": "Tight"}),
+    "too_large_ram": tui_commands._honest_fit_label(
+        {"classification": "too_large", "fit_basis": "ram",
+         "fit_label": "Too large for VRAM"}),
+    "vram": tui_commands._honest_fit_label(
+        {"classification": "fits", "fit_basis": "vram",
+         "fit_label": "Fits VRAM"}),
+}
+hw = setup_wizard.HardwareProbe(
+    "linux", "x86_64", 8.0, None, "unknown", 100.0, ("ollama",), ())
+cfg = setup_wizard.recommend_configuration(hw, runtime="ollama")
+rec = cfg.get("recommended") or {}
+out["onboard"] = {
+    "model": rec.get("model_id") or rec.get("model") or "",
+    "tier": rec.get("tier") or "",
+    "fits": rec.get("fits"),
+    "fit_label": rec.get("fit_label") or "",
+    "fit_info": rec.get("fit_info") or {},
+    "warnings": cfg.get("warnings") or [],
+}
+otp = security.filter_ingress_sensitive_tokens(
+    "Your verification code is 123 456")
+magic = security.filter_ingress_sensitive_tokens(
+    "Sign in: https://login.example.com/magic?token=xyz789secret")
+benign = security.filter_ingress_sensitive_tokens(
+    "listener on port 8080, order 123456 shipped")
+out["security"] = {"otp": otp, "magic": magic, "benign": benign}
+presets = settings_api.provider_presets()
+out["presets"] = {
+    "personal": [str(p.get("id") or "") for p in presets.get("presets") or []],
+    "enterprise": [str(p.get("id") or "")
+                   for p in presets.get("enterprise_presets") or []],
+}
+static = Path(pedacito.__file__).resolve().parent / "gui" / "static"
+js = (static / "views" / "settings_providers.js").read_text(
+    encoding="utf-8", errors="replace")
+out["gui_fit_js"] = {
+    "basis": "_fitBasisOf" in js and "fit_basis" in js,
+    "ram_keys": all(k in js for k in (
+        "settings.fit.fits_ram", "tight_ram", "too_large_ram",
+        "fits_ram", "Fits RAM")),
+    "enterprise_filter": (
+        "function presetIsEnterprise" in js
+        and ".filter((p) => !presetIsEnterprise(p))" in js),
+    "enterprise_advanced": (
+        "function enterpriseProvidersSection" in js
+        and "settings.enterprise.title" in js),
+}
+default_clean = {}
+for rel in ("index.html", "app.js", "views/workspace.js"):
+    text = (static / rel).read_text(encoding="utf-8", errors="replace").lower()
+    default_clean[rel] = ("extension" not in text
+                          and "enterprise" not in text)
+out["default_clean"] = default_clean
+settings_js = (static / "settings.js").read_text(
+    encoding="utf-8", errors="replace")
+palette_js = (static / "views" / "palette.js").read_text(
+    encoding="utf-8", errors="replace")
+out["tucked"] = {
+    "extensions_advanced": "extensions: 1" in settings_js,
+    "visual_on_demand": "openVisualDebugModal()" in palette_js,
+    "security_on_demand": "openSecurityModeModal()" in palette_js,
+}
+# too_large models are filtered and never calibrated/loaded.
+too_big = {"id": "some-27b-model", "base_url": "http://127.0.0.1:9/v1",
+           "fit_class": "too_large", "fits": False}
+safe = {"id": "qwen2.5-coder:3b", "fit_class": "fits"}
+filter_err = io.StringIO()
+with contextlib.redirect_stderr(filter_err):
+    kept, skipped = cmd_models._filter_too_large(
+        [safe, too_big], context="Ollama")
+loaded = []
+orig_load = modelcard.load
+modelcard.load = lambda cfg: loaded.append(cfg.model) or None
+cal_out, cal_err = io.StringIO(), io.StringIO()
+try:
+    with contextlib.redirect_stdout(cal_out), \
+            contextlib.redirect_stderr(cal_err):
+        cmd_models._scan_calibrate([too_big], quick=True)
+finally:
+    modelcard.load = orig_load
+out["too_large_filter"] = {
+    "kept": [m.get("id") for m in kept],
+    "skipped": [m.get("id") for m in skipped],
+    "stderr": filter_err.getvalue(),
+    "calibrated_loads": loaded,
+    "calibrate_out": cal_out.getvalue(),
+    "calibrate_err": cal_err.getvalue(),
+}
+# Failed edit report: [FAIL], never "[ok] ... reconciled".
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf), contextlib.redirect_stdout(io.StringIO()):
+    execute_step._report(
+        [Result(False, "m.py", "anchor not found", after="")], dry_run=False)
+out["failed_report"] = buf.getvalue()
+progress_buf = io.StringIO()
+with contextlib.redirect_stdout(progress_buf):
+    cb = cmd_models._cli_calibration_progress("demo-model")
+    cb({"phase": "warmup", "message": "loading weights", "step": 1,
+        "total": 3, "percent": 33.3})
+out["calibration_progress"] = progress_buf.getvalue()
+bad_jargon = []
+locales = Path(pedacito.__file__).resolve().parent / "locales"
+for path in sorted(locales.glob("*.json")):
+    low = path.read_text(encoding="utf-8", errors="replace").lower()
+    for bad in ("no-progress lease", "coverage clause"):
+        if bad in low:
+            bad_jargon.append(f"{path.name}:{bad}")
+out["jargon"] = bad_jargon
+print("RESULT=" + json.dumps(out))
+'''
+        probe = _run_cmd(
+            [self.python, "-I", "-c", probe_code],
+            env=self.env, cwd=fresh, timeout=min(30.0, self._remaining()))
+        if probe["rc"] != 0 or "RESULT=" not in probe["stdout"]:
+            raise GateFailure(
+                f"R1-010 installed-wheel probe failed rc={probe['rc']}: "
+                f"{(probe['stderr'] or probe['stdout'])[-700:]}")
+        try:
+            pr = json.loads(
+                probe["stdout"].split("RESULT=", 1)[1].splitlines()[0])
+        except Exception as exc:
+            raise GateFailure(f"R1-010 probe JSON invalid: {exc}")
+
+        ram_fit = pr.get("ram_fit") or {}
+        vram_fit = pr.get("vram_fit") or {}
+        if (ram_fit.get("fit_basis") != "ram"
+                or ram_fit.get("fit_label") != "Fits RAM"
+                or "VRAM" in str(ram_fit.get("fit_label") or "")):
+            raise GateFailure(f"R1-010 RAM fit classification dishonest: {ram_fit}")
+        if (vram_fit.get("fit_basis") != "vram"
+                or vram_fit.get("fit_label") != "Fits VRAM"):
+            raise GateFailure(f"R1-010 VRAM fit classification wrong: {vram_fit}")
+        cli_labels = pr.get("cli_labels") or {}
+        if (cli_labels.get("ram") != "Fits RAM"
+                or cli_labels.get("tight_ram") != "Tight in RAM"
+                or cli_labels.get("too_large_ram") != "Too large for RAM"
+                or cli_labels.get("vram") != "Fits VRAM"
+                or any("VRAM" in str(cli_labels.get(k))
+                       for k in ("ram", "tight_ram", "too_large_ram"))):
+            raise GateFailure(f"R1-010 CLI fit labels dishonest: {cli_labels}")
+        tui_labels = pr.get("tui_labels") or {}
+        tui_ram = str(tui_labels.get("ram") or "")
+        tui_ram_es = str(tui_labels.get("ram_es") or "")
+        if (tui_ram != "Fits RAM"
+                or "VRAM" in tui_ram
+                or "RAM" not in tui_ram_es or "VRAM" in tui_ram_es
+                or tui_labels.get("tight_ram") != "Tight in RAM"
+                or tui_labels.get("too_large_ram") != "Too large for RAM"
+                or tui_labels.get("vram") != "Fits VRAM"):
+            raise GateFailure(f"R1-010 TUI fit labels dishonest: {tui_labels}")
+        ob = pr.get("onboard") or {}
+        ob_info = ob.get("fit_info") if isinstance(ob.get("fit_info"),
+                                                   dict) else {}
+        try:
+            ob_total = float(ob_info.get("total_params_b") or 0.0)
+        except (TypeError, ValueError):
+            ob_total = 0.0
+        if not ob.get("model") or ob.get("fits") is False \
+                or ob_total > 20.0:
+            raise GateFailure(f"R1-010 RAM-only onboarding default oversized: {ob}")
+        sec = pr.get("security") or {}
+        otp_out = str(sec.get("otp") or "")
+        magic_out = str(sec.get("magic") or "")
+        if ("[REDACTED" not in otp_out
+                or "123 456" in otp_out or "123456" in otp_out):
+            raise GateFailure(f"R1-010 security OTP ingress not stripped: {otp_out!r}")
+        if ("[REDACTED" not in magic_out or "xyz789secret" in magic_out
+                or "/magic" in magic_out or "token=" in magic_out):
+            raise GateFailure(
+                f"R1-010 security magic-link ingress not stripped: {magic_out!r}")
+        if sec.get("benign") != "listener on port 8080, order 123456 shipped":
+            raise GateFailure(
+                f"R1-010 benign text altered by ingress filter: {sec.get('benign')!r}")
+        gui_js = pr.get("gui_fit_js") or {}
+        if not all(gui_js.get(k) for k in
+                   ("basis", "ram_keys", "enterprise_filter",
+                    "enterprise_advanced")):
+            raise GateFailure(f"R1-010 GUI fit/enterprise contract missing: {gui_js}")
+        default_clean = pr.get("default_clean") or {}
+        if not default_clean or not all(default_clean.values()):
+            raise GateFailure(
+                f"R1-010 default screen source references extensions/enterprise: "
+                f"{default_clean}")
+        tucked = pr.get("tucked") or {}
+        if not all(tucked.get(k) for k in
+                   ("extensions_advanced", "visual_on_demand",
+                    "security_on_demand")):
+            raise GateFailure(f"R1-010 features not tucked on-demand/advanced: {tucked}")
+        presets = pr.get("presets") or {}
+        personal = set(presets.get("personal") or [])
+        enterprise = set(presets.get("enterprise") or [])
+        if not {"azure-openai", "aws-bedrock", "google-vertex"} <= enterprise:
+            raise GateFailure(f"R1-010 enterprise presets missing: {presets}")
+        if personal & enterprise or personal & {
+                "azure-openai", "aws-bedrock", "google-vertex"}:
+            raise GateFailure(f"R1-010 enterprise providers leaked into personal picker: {presets}")
+        too = pr.get("too_large_filter") or {}
+        if (too.get("kept") != ["qwen2.5-coder:3b"]
+                or too.get("skipped") != ["some-27b-model"]
+                or "too large" not in str(too.get("stderr") or "").lower()
+                or too.get("calibrated_loads")
+                or "skipping calibration/load" not in str(
+                    too.get("calibrate_err") or "").lower()):
+            raise GateFailure(
+                f"R1-010 too_large filter/calibration skip wrong: {too}")
+        failed_report = str(pr.get("failed_report") or "")
+        if ("[FAIL]" not in failed_report or "[ok " in failed_report.lower()
+                or "reconciled" in failed_report.lower()):
+            raise GateFailure(
+                f"R1-010 failed edit report regressed: {failed_report!r}")
+        progress_out = str(pr.get("calibration_progress") or "")
+        if "calibrate" not in progress_out.lower() or "%" not in progress_out:
+            raise GateFailure(
+                f"R1-010 calibration progress not visible: {progress_out!r}")
+        if pr.get("jargon"):
+            raise GateFailure(f"R1-010 opaque jargon present: {pr.get('jargon')}")
+
+        # 3) `pdc models scan --yes` with an oversized model present: the
+        # too_large model is skipped (never written, selected or calibrated).
+        scan_mock = LoopbackMock(models=R1_SCAN_MODELS)
+        try:
+            scan_cfg = fresh / "r1010-scan-config.toml"
+            scan_res = _run_cmd(
+                [self.pdc, "models", "scan", "--yes", "--all",
+                 "--calibrate", "none", "--vram-gb", "0",
+                 "--url", scan_mock.local_v1, "--config", str(scan_cfg)],
+                env=fresh_env, cwd=fresh,
+                timeout=min(30.0, self._remaining()))
+            scan_blob = ((scan_res.get("stdout") or "") + "\n"
+                         + (scan_res.get("stderr") or ""))
+            if scan_res.get("timed_out") or scan_res.get("rc") != 0:
+                raise GateFailure(
+                    f"R1-010 pdc models scan --yes failed rc={scan_res.get('rc')}: "
+                    f"{scan_blob[-700:]}")
+            if not scan_cfg.is_file():
+                raise GateFailure("R1-010 models scan wrote no config file")
+            scan_text = scan_cfg.read_text(encoding="utf-8",
+                                           errors="replace")
+            if R1_TOO_LARGE_MODEL in scan_text:
+                raise GateFailure(
+                    f"R1-010 models scan --yes selected/wrote too_large model "
+                    f"{R1_TOO_LARGE_MODEL}")
+            if TEXT_MODEL_1 not in scan_text:
+                raise GateFailure(
+                    "R1-010 models scan --yes dropped the fitting safe model")
+            low_scan = scan_blob.lower()
+            if ("skipping" not in low_scan
+                    or R1_TOO_LARGE_MODEL.lower() not in low_scan
+                    or "too large" not in low_scan):
+                raise GateFailure(
+                    f"R1-010 models scan did not report skipping too_large: "
+                    f"{scan_blob[-700:]}")
+            try:
+                scan_data = tomllib.loads(scan_text)
+            except Exception as exc:
+                raise GateFailure(f"R1-010 scan config invalid TOML: {exc}")
+            scan_profiles = scan_data.get("profiles") or {}
+            if any(str((p or {}).get("model") or "") == R1_TOO_LARGE_MODEL
+                   for p in scan_profiles.values()):
+                raise GateFailure(
+                    "R1-010 scan config contains a too_large profile")
+            default_name = str(scan_data.get("default_profile") or "")
+            default_model = str(
+                (scan_profiles.get(default_name) or {}).get("model") or "")
+            if not default_model or default_model == R1_TOO_LARGE_MODEL:
+                raise GateFailure(
+                    f"R1-010 scan default_profile is not a safe model: "
+                    f"{default_name!r} -> {default_model!r}")
+            for opaque in ("no-progress lease", "coverage clause"):
+                if opaque in low_scan:
+                    raise GateFailure(
+                        f"R1-010 models scan output leaked jargon {opaque!r}")
+        finally:
+            scan_mock.close()
+
+        # 4) Current GUI: Settings -> Extensions lives under Advanced only,
+        # never on the Essential/default surface; model discovery JS is the
+        # honest fit-label implementation.
+        try:
+            self._open_essential_settings()
+            tabs_before = b.eval("""Array.from(document.querySelectorAll(
+              '.modal.settings-modal .stabs button'))
+              .map(x => x.getAttribute('data-stab'))""") or []
+            if "extensions" in tabs_before:
+                raise GateFailure(
+                    f"R1-010 Extensions tab visible before Show Advanced: {tabs_before}")
+            b.click("#settingsShowAdvanced")
+            b.wait("(document.querySelector('#settingsShowAdvanced')||{})"
+                   ".getAttribute('aria-checked') === 'true'", timeout=8,
+                   desc="R1-010 advanced settings shown")
+            tabs_after = b.eval("""Array.from(document.querySelectorAll(
+              '.modal.settings-modal .stabs button'))
+              .map(x => x.getAttribute('data-stab'))""") or []
+            if "extensions" not in tabs_after:
+                raise GateFailure(
+                    f"R1-010 Extensions tab missing under Advanced: {tabs_after}")
+            # Let the async settings refresh settle before toggling back;
+            # retry once if a concurrent re-render swallows the mouse click.
+            time.sleep(0.25)
+            for _toggle_attempt in range(2):
+                b.click("#settingsShowAdvanced")
+                try:
+                    b.wait("(document.querySelector('#settingsShowAdvanced')||{})"
+                           ".getAttribute('aria-checked') === 'false'",
+                           timeout=4,
+                           desc="R1-010 advanced settings hidden")
+                    break
+                except GateFailure:
+                    if _toggle_attempt == 1:
+                        raise
+                    time.sleep(0.3)
+            self._close_settings()
+        except GateFailure:
+            raise
+        except Exception as exc:
+            raise GateFailure(
+                f"R1-010 GUI settings tucked check failed: "
+                f"{type(exc).__name__}: {exc}")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(
+                    self.gui.base_url + "/static/views/settings_providers.js",
+                    timeout=5.0) as resp:
+                served_js = resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:
+            raise GateFailure(
+                f"R1-010 GUI served settings_providers.js unavailable: {exc}")
+        for token in ("_fitBasisOf", "fit_basis", "settings.fit.fits_ram",
+                      "Fits RAM"):
+            if token not in served_js:
+                raise GateFailure(
+                    f"R1-010 served GUI settings_providers.js missing {token!r}")
+
+        # 5) Brand-new empty-XDG GUI default screen: zero Visual Debugging /
+        # Security Mode / Extensions / Enterprise clutter.
+        fresh_gui: _Gui | None = None
+        try:
+            fresh_work = self.work_dir / "r1010-gui-work"
+            fresh_work.mkdir(parents=True, exist_ok=True)
+            fresh_gui = _Gui(self.pdc, fresh_env, fresh_work,
+                             self.work_dir / "r1010-gui.log")
+            fresh_gui.start(timeout=min(25.0, self._remaining()))
+            b.navigate(fresh_gui.base_url + "/")
+            b.wait("window.PDC && PDC.S && PDC.S.statusLoaded === true",
+                   timeout=min(20.0, self._remaining()),
+                   desc="R1-010 fresh GUI loaded")
+            if b.eval("!!document.querySelector('.settings-modal')"):
+                try:
+                    b.click(text="Close", scope="__topmodal__",
+                            tags=".modal-foot button, .settings-modal button",
+                            exact=False, timeout=4)
+                    b.wait("!document.querySelector('.settings-modal')",
+                           timeout=5, desc="R1-010 first-run modal closed")
+                except GateFailure:
+                    b.key("Escape")
+            surface = b.eval("""(() => {
+              const hiddenParent = (el) => {
+                let n = el;
+                while (n && n !== document.body) {
+                  const st = getComputedStyle(n);
+                  if (st.display === 'none' || st.visibility === 'hidden'
+                      || Number(st.opacity || 1) === 0) return true;
+                  n = n.parentElement;
+                }
+                return false;
+              };
+              const visible = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && !hiddenParent(el);
+              };
+              const inModal = (el) => !!(el.closest
+                && (el.closest('.settings-modal') || el.closest('.overlay')));
+              const re = /visual\\s+debugging|security\\s+mode|\\bextensions\\b|\\benterprise\\b/i;
+              const clutter = [];
+              for (const el of document.querySelectorAll(
+                  'button,a,label,[role=button],[role=menuitem],.tab,.chip,h1,h2,h3,h4')) {
+                if (!visible(el) || inModal(el)) continue;
+                const t = (el.innerText || el.textContent || '')
+                  .replace(/\\s+/g, ' ').trim();
+                if (t && t.length < 140 && re.test(t)) clutter.push(t);
+              }
+              let bodyText = '';
+              for (const el of document.querySelectorAll(
+                  '#topbar,#workspace,#inputArea,.composer,main')) {
+                if (visible(el) && !inModal(el)) {
+                  bodyText += ' ' + (el.innerText || '');
+                }
+              }
+              if (re.test(bodyText)) clutter.push('body:' + bodyText.slice(0, 120));
+              return {
+                clutter: Array.from(new Set(clutter)),
+                intent: !!document.querySelector('#intentBar'),
+                build: !!document.querySelector('#intentBuild'),
+                plan: !!document.querySelector('#intentPlan'),
+                modalOpen: !!document.querySelector('.settings-modal'),
+              };
+            })()""") or {}
+            if surface.get("clutter"):
+                raise GateFailure(
+                    f"R1-010 default fresh-install screen clutter: "
+                    f"{surface.get('clutter')}")
+            if not surface.get("intent"):
+                raise GateFailure(
+                    f"R1-010 default fresh-install composer missing: {surface}")
+        finally:
+            if fresh_gui is not None:
+                fresh_gui.close()
+
+        return (
+            f"setup_dry_run_default={chosen} total={total_b:.1f}B "
+            f"warnings={len(warnings)} fit_labels(CLI/GUI/TUI)=honest "
+            "scan_yes_skipped_too_large=True "
+            "default_screen_clutter=0 Extensions_Advanced_only=True "
+            "security_ingress_otp_magic_strip=True jargon=0 "
+            "failed_edit_report=FAIL")
+
     # ---- orchestration
     def run(self) -> dict:
         cases_spec = [
@@ -4509,6 +5083,7 @@ class Gate0Runner:
             ("G0.3", "Hosted provider setup, keep-default, rescan & explicit switch", self.case_g03),
             ("G0.4", "Permission wait 60s, watchdog, event pairing, transcript/debug-report redaction", self.case_g04),
             ("G0.5", "Organized workspace & real disposable Pedacito dev task", self.case_g05),
+            ("R1-010-fit-onboard", "v0.9.10 onboarding fit labels, scan too_large skip & zero default-screen clutter", self.case_r1010_fit_onboard),
         ]
         try:
             self._start_gui_browser()
@@ -4550,7 +5125,8 @@ class Gate0Runner:
         finally:
             self._cleanup()
         ok = bool(self.cases) and all(c.get("ok") for c in self.cases) \
-            and len(self.cases) == 5 and self.first_failure is None
+            and len(self.cases) == len(GATE0_CASE_IDS) \
+            and self.first_failure is None
         return {
             "ok": ok,
             "stage": "gate0",

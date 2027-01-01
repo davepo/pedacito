@@ -18,8 +18,10 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -762,6 +764,65 @@ def _remove_tree(path: Path) -> None:
     packages_mod._remove_tree(path)
 
 
+def _make_owner_writable(root: Path) -> None:
+    """Give the owner write access to a staged/snapshot tree (no symlinks).
+
+    Installed-wheel starter extensions are unpacked read-only (0555/0444).
+    Copying such a source with ``shutil.copytree`` preserves those modes, so
+    later directory replacement/removal/cleanup can fail with PermissionError.
+    Only owner bits are added (rwx for dirs, rw for files); group/other bits
+    are preserved and symlinks/reparse points are never followed or chmodded.
+    """
+    root = Path(root)
+    try:
+        root_lstat = root.lstat()
+    except OSError:
+        return
+    if stat.S_ISLNK(root_lstat.st_mode):
+        return
+    paths: list[Path] = [root]
+    for dirpath, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        for name in list(dirnames):
+            child = base / name
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                dirnames.remove(name)
+                continue
+            paths.append(child)
+        for name in filenames:
+            child = base / name
+            if child.is_symlink() or security.is_junction_or_reparse(child):
+                continue
+            paths.append(child)
+    for path in sorted(set(paths), key=lambda p: (len(p.parts), p.as_posix())):
+        try:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISDIR(info.st_mode):
+                wanted = mode | stat.S_IRWXU
+            elif stat.S_ISREG(info.st_mode):
+                wanted = mode | stat.S_IRUSR | stat.S_IWUSR
+            else:
+                continue
+            if wanted != mode:
+                os.chmod(path, wanted)
+        except OSError:
+            continue
+
+
+def _copy_tree_writable(source: str | Path, target: str | Path, *,
+                        ignore: Callable[[str, list[str]], set[str]] | None = None
+                        ) -> Path:
+    """Copy a tree and ensure the copied tree is owner-writable."""
+    dst = Path(target)
+    shutil.copytree(source, dst, ignore=ignore)
+    _make_owner_writable(dst)
+    return dst
+
+
 def _stage_local_source(source: str | Path, temp_root: Path
                         ) -> tuple[Path, str, bool]:
     """Copy a local/bundled extension source into ``temp_root`` safely.
@@ -799,9 +860,9 @@ def _stage_local_source(source: str | Path, temp_root: Path
     # Bytecode caches are build artifacts, not source: excluding them keeps
     # the lockfile sha256 reproducible across machines/checkouts even when a
     # local source tree carries a stale __pycache__.
-    shutil.copytree(source_path, staged,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__",
-                                                  "*.pyc"))
+    _copy_tree_writable(
+        source_path, staged,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
     normalized = (f"bundled:{source_path.name}" if bundled
                   else source_path.as_posix())
     return staged, normalized, bundled
@@ -1357,7 +1418,7 @@ class ExtensionManager:
                 with tempfile.TemporaryDirectory(
                         prefix=".pdc-ext-stage-", dir=self.store_root) as stage:
                     install_stage = Path(stage) / manifest.name
-                    shutil.copytree(staged, install_stage)
+                    _copy_tree_writable(staged, install_stage)
                     fileio._os_replace(install_stage, target)
                 if trust:
                     try:
@@ -1402,8 +1463,9 @@ class ExtensionManager:
             versions_name = self.store_root / ".versions" / manifest.name
             versions_name.mkdir(parents=True, exist_ok=True)
             if snapshot.exists():
+                _make_owner_writable(snapshot)
                 _remove_tree(snapshot)
-            shutil.copytree(target, snapshot)
+            _copy_tree_writable(target, snapshot)
             try:
                 (versions_name / f"{old_version}.entry.json").write_text(
                     json.dumps(old_entry, indent=2, sort_keys=True),
@@ -1413,12 +1475,13 @@ class ExtensionManager:
             if self._get_ctx(manifest.name) is not None:
                 self.unload(manifest.name)
             backup = Path(temp) / "old-backup"
-            shutil.copytree(target, backup)
+            _copy_tree_writable(target, backup)
             try:
                 with tempfile.TemporaryDirectory(
                         prefix=".pdc-ext-stage-", dir=self.store_root) as stage:
                     install_stage = Path(stage) / manifest.name
-                    shutil.copytree(staged, install_stage)
+                    _copy_tree_writable(staged, install_stage)
+                    _make_owner_writable(target)
                     _remove_tree(target)
                     fileio._os_replace(install_stage, target)
                 new_entry = _lock_entry(manifest, normalized, digest,
@@ -1435,8 +1498,9 @@ class ExtensionManager:
                 try:
                     if self._get_ctx(manifest.name) is not None:
                         self.unload(manifest.name)
+                    _make_owner_writable(target)
                     _remove_tree(target)
-                    shutil.copytree(backup, target)
+                    _copy_tree_writable(backup, target)
                     lock = self.read_lock()
                     lock["extensions"][manifest.name] = dict(old_entry)
                     self.write_lock(lock)
@@ -1503,12 +1567,13 @@ class ExtensionManager:
         with tempfile.TemporaryDirectory(
                 prefix=".pdc-ext-rollback-", dir=self.store_root) as stage:
             restored = Path(stage) / key
-            shutil.copytree(snapshot, restored)
+            _copy_tree_writable(snapshot, restored)
             backup = None
             if target.is_dir():
                 backup = Path(stage) / "current-backup"
-                shutil.copytree(target, backup)
+                _copy_tree_writable(target, backup)
             try:
+                _make_owner_writable(target)
                 _remove_tree(target)
                 fileio._os_replace(restored, target)
                 new_entry = _lock_entry(
@@ -1521,8 +1586,9 @@ class ExtensionManager:
             except BaseException as exc:
                 try:
                     if backup is not None and backup.is_dir():
+                        _make_owner_writable(target)
                         _remove_tree(target)
-                        shutil.copytree(backup, target)
+                        _copy_tree_writable(backup, target)
                     lock = self.read_lock()
                     lock["extensions"][key] = dict(entry)
                     self.write_lock(lock)
@@ -1559,12 +1625,14 @@ class ExtensionManager:
             raise ExtensionError(reason)
         if target.exists():
             self._pin_trust(target)
+            _make_owner_writable(target)
             _remove_tree(target)
         versions_name = self.store_root / ".versions" / key
         if versions_name.exists():
             try:
                 safe_versions = security.resolve_safe_path(
                     self.store_root, Path(".versions") / key)
+                _make_owner_writable(safe_versions)
                 _remove_tree(safe_versions)
             except Exception:
                 pass

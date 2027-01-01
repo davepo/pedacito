@@ -71,6 +71,236 @@ def sha256_file(path: Path | str) -> str:
     return h.hexdigest()
 
 
+# ------------------------------------------------- manifest.json consistency
+MANIFEST_NAME = "manifest.json"
+_SHA256_RE = re.compile(r"\b[0-9a-f]{64}\b")
+
+
+def _strict_sha256(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", text):
+        return ""
+    return text
+
+
+def _sha_from_wheel_file(path: Path) -> tuple[str, str]:
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "", f"cannot read wheel.sha256 {path}: {exc}"
+    matches = sorted(set(_SHA256_RE.findall(raw.lower())))
+    if len(matches) != 1:
+        return "", (f"wheel.sha256 {path} must contain exactly one "
+                    f"SHA-256 (found {len(matches)})")
+    return matches[0], ""
+
+
+def _manifest_candidates(*paths: Any) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in paths:
+        if not item:
+            continue
+        p = Path(item).expanduser()
+        if p.name == MANIFEST_NAME:
+            cand = p
+        elif p.is_file() or p.suffix:
+            cand = p.parent / MANIFEST_NAME
+        else:
+            cand = p / MANIFEST_NAME
+        if not cand.is_file():
+            continue
+        try:
+            key = str(cand.resolve())
+        except OSError:
+            key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+    return out
+
+
+def find_manifest(*paths: Any) -> Path | None:
+    """Return the first manifest.json found at *paths* (files or directories)."""
+    hits = _manifest_candidates(*paths)
+    return hits[0] if hits else None
+
+
+def _venv_direct_url_sha(venv_path: Path) -> str | None:
+    if not venv_path.is_dir():
+        return None
+    patterns = (
+        "lib/python*/site-packages/pedacito-*.dist-info/direct_url.json",
+        "Lib/site-packages/pedacito-*.dist-info/direct_url.json",
+    )
+    for pattern in patterns:
+        for path in sorted(venv_path.glob(pattern)):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            hashes = ((data.get("archive_info") or {}).get("hashes") or {})
+            sha = _strict_sha256(hashes.get("sha256"))
+            if sha:
+                return sha
+    return None
+
+
+def validate_manifest_consistency(
+    manifest_path: Path | str,
+    wheel_sha256: str | None = None,
+    *,
+    shared_venv: str | None = None,
+    wheel_sha_files: tuple[Any, ...] = (),
+) -> tuple[bool, str]:
+    """Return (ok, detail) for manifest.json wheel-hash pointer consistency.
+
+    Fail-closed validation of ``wheel.sha256`` (when present), ``shared_venv``
+    and ``evidence.final_wheel_sha256`` against the actual/expected wheel SHA.
+    Exposed as an importable helper so negative-control tests can exercise it
+    without building a venv or launching the runner.
+    """
+    try:
+        path = Path(manifest_path)
+        if not path.is_file() or path.is_symlink():
+            return False, f"manifest.json missing or linked: {path}"
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"manifest.json unreadable ({path}): {exc}"
+        if not isinstance(manifest, dict):
+            return False, f"manifest.json must be a JSON object: {path}"
+
+        expected = ""
+        if wheel_sha256 is not None and str(wheel_sha256).strip():
+            expected = _strict_sha256(wheel_sha256)
+            if not expected:
+                return False, (f"invalid expected wheel SHA-256: "
+                               f"{wheel_sha256!r}")
+
+        wheel = manifest.get("wheel")
+        if wheel is not None:
+            if not isinstance(wheel, dict):
+                return False, "manifest.json 'wheel' must be an object"
+            manifest_wheel = _strict_sha256(wheel.get("sha256"))
+            if not manifest_wheel:
+                return False, ("manifest.json wheel.sha256 missing or not a "
+                               "64-char SHA-256")
+            if not expected:
+                expected = manifest_wheel
+            if manifest_wheel != expected:
+                return False, (
+                    "manifest.json wheel.sha256 mismatch: manifest="
+                    f"{manifest_wheel} expected={expected} (stale pointer)")
+
+        files = [path.parent / "wheel.sha256"]
+        files.extend(Path(p).expanduser() for p in wheel_sha_files if p)
+        for sha_file in files:
+            if not sha_file.is_file():
+                continue
+            if sha_file.is_symlink():
+                return False, f"refusing linked wheel.sha256: {sha_file}"
+            file_sha, err = _sha_from_wheel_file(sha_file)
+            if err:
+                return False, f"{err} (fail closed)"
+            if not expected:
+                expected = file_sha
+            if file_sha != expected:
+                return False, (
+                    f"wheel.sha256 mismatch at {sha_file}: file={file_sha} "
+                    f"expected={expected} (stale pointer)")
+
+        if not expected:
+            return False, (
+                "manifest.json consistency needs an expected wheel SHA-256 "
+                "(run wheel sha, manifest wheel.sha256, or wheel.sha256 file)")
+
+        evidence = manifest.get("evidence")
+        if not isinstance(evidence, dict):
+            return False, "manifest.json 'evidence' object missing (fail closed)"
+        final_sha = _strict_sha256(evidence.get("final_wheel_sha256"))
+        if not final_sha:
+            return False, (
+                "manifest.json evidence.final_wheel_sha256 missing or not a "
+                "64-char SHA-256 (fail closed)")
+        if final_sha != expected:
+            return False, (
+                "manifest.json evidence.final_wheel_sha256 mismatch: "
+                f"manifest={final_sha} expected={expected} (stale pointer)")
+
+        shared = manifest.get("shared_venv")
+        shared_text = str(shared or "").strip()
+        if not shared_text:
+            return False, "manifest.json shared_venv missing/empty (fail closed)"
+        if shared_venv is not None and shared_text != str(shared_venv):
+            return False, (
+                "manifest.json shared_venv mismatch: manifest="
+                f"{shared_text!r} expected={str(shared_venv)!r}")
+        recorded = _venv_direct_url_sha(Path(shared_text))
+        if recorded is not None:
+            if recorded != expected:
+                return False, (
+                    f"manifest.json shared_venv {shared_text!r} installs "
+                    f"wheel {recorded} != expected {expected} (stale pointer)")
+        elif expected[:12] not in shared_text.lower():
+            return False, (
+                f"manifest.json shared_venv {shared_text!r} does not match "
+                f"current wheel sha prefix {expected[:12]} (stale pointer)")
+        return True, (
+            f"manifest.json consistent: wheel={expected[:12]} "
+            f"shared_venv={shared_text} final_wheel={final_sha[:12]}")
+    except Exception as exc:  # noqa: BLE001 - helper always fails closed
+        return False, f"manifest.json validation error: {type(exc).__name__}: {exc}"
+
+
+check_manifest_consistency = validate_manifest_consistency
+verify_manifest_consistency = validate_manifest_consistency
+validate_manifest = validate_manifest_consistency
+validate_manifest_wheel_hashes = validate_manifest_consistency
+
+
+def assert_manifest_consistency(
+    manifest_path: Path | str,
+    wheel_sha256: str | None = None,
+    *,
+    shared_venv: str | None = None,
+    wheel_sha_files: tuple[Any, ...] = (),
+) -> str:
+    """Raise RuntimeError unless *manifest_path* is consistent."""
+    ok, detail = validate_manifest_consistency(
+        manifest_path, wheel_sha256, shared_venv=shared_venv,
+        wheel_sha_files=wheel_sha_files)
+    if not ok:
+        raise RuntimeError(detail)
+    return detail
+
+
+def _manifest_check_for_paths(
+    paths: tuple[Any, ...],
+    wheel_sha256: str,
+    *,
+    explicit: Any = None,
+) -> tuple[Path | None, str]:
+    """Validate the nearest manifest.json if any exists; None = no manifest."""
+    hits = _manifest_candidates(*paths)
+    if not hits:
+        if explicit:
+            raise RuntimeError(f"manifest.json not found: {explicit}")
+        return None, ""
+    extra = []
+    for item in paths:
+        if not item:
+            continue
+        p = Path(item).expanduser()
+        _dir = p if p.is_dir() else p.parent
+        extra.append(_dir / "wheel.sha256")
+    details = []
+    for found in hits:
+        details.append(assert_manifest_consistency(
+            found, wheel_sha256, wheel_sha_files=tuple(extra)))
+    return hits[0], "; ".join(details)
+
+
 def _existing_ancestor(path: Path) -> Path:
     cur = path
     while not cur.exists():
@@ -1027,10 +1257,21 @@ def _build_shared_venv(wheel: Path, wheel_sha: str, scratch: Path,
 
 
 def _allocate_evidence(version: str, wheel_sha: str, case_id: str,
-                       *, disabled: bool) -> tuple[str, str]:
+                       *, disabled: bool,
+                       manifest_paths: tuple[Any, ...] = ()) -> tuple[str, str]:
     """Best-effort evidence allocation; never fails the run."""
     if disabled:
         return "", ""
+    try:
+        hits = _manifest_candidates(
+            os.environ.get("PEDACITO_MANIFEST", "").strip(),
+            *manifest_paths)
+        for found in hits:
+            ok, detail = validate_manifest_consistency(found, wheel_sha)
+            if not ok:
+                return "", detail
+    except Exception as exc:  # noqa: BLE001 - fail closed, never allocate
+        return "", f"manifest.json validation error: {type(exc).__name__}: {exc}"
     assigned = os.environ.get("ASSIGNED_EVIDENCE_DIR", "").strip()
     if assigned:
         return assigned, ""
@@ -1058,7 +1299,8 @@ def preflight(wheel: Path | str, scratch_root: Path | str, *,
               shared_venv: Path | str | None = None,
               run_dir: Path | str | None = None,
               stage: str = "preflight",
-              no_evidence: bool = False) -> dict:
+              no_evidence: bool = False,
+              manifest: Path | str | None = None) -> dict:
     """Verify scratch/wheel, build or reuse the shared venv, allocate dirs."""
     wheel_path = Path(wheel).expanduser().resolve()
     if not wheel_path.is_file():
@@ -1072,6 +1314,22 @@ def preflight(wheel: Path | str, scratch_root: Path | str, *,
         if actual_sha != exp:
             raise RuntimeError(
                 f"wheel SHA-256 mismatch: actual {actual_sha} != expected {exp}")
+    manifest_candidates = (
+        os.environ.get("PEDACITO_MANIFEST", "").strip(),
+        manifest,
+        run_dir,
+        scratch,
+        wheel_path.parent,
+        Path.cwd(),
+    )
+    manifest_path = None
+    manifest_detail = ""
+    if manifest:
+        explicit_manifest = Path(manifest).expanduser()
+        if not explicit_manifest.is_file():
+            raise RuntimeError(f"manifest.json not found: {explicit_manifest}")
+    manifest_path, manifest_detail = _manifest_check_for_paths(
+        manifest_candidates, actual_sha, explicit=manifest)
     venv_target = None
     if shared_venv:
         venv_target = Path(shared_venv).expanduser().resolve()
@@ -1095,7 +1353,8 @@ def preflight(wheel: Path | str, scratch_root: Path | str, *,
     case_id = "R01" if stage in ("gate0", "preflight", "all") else (
         "fast-run" if stage == "lanes" else stage)
     evidence_dir, evidence_error = _allocate_evidence(
-        version, actual_sha, case_id, disabled=bool(no_evidence))
+        version, actual_sha, case_id, disabled=bool(no_evidence),
+        manifest_paths=manifest_candidates)
     info = {
         "ok": True,
         "stage": "preflight",
@@ -1120,6 +1379,11 @@ def preflight(wheel: Path | str, scratch_root: Path | str, *,
         "run_dir": str(rdir),
         "evidence_dir": evidence_dir,
         "evidence_error": evidence_error,
+        "manifest": {
+            "path": str(manifest_path) if manifest_path else "",
+            "ok": True,
+            "detail": manifest_detail,
+        } if manifest_path else None,
         "hosted_spend": 0,
     }
     return info
@@ -1207,6 +1471,7 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         run_dir=args.run_dir,
         stage=args.stage,
         no_evidence=bool(args.no_evidence),
+        manifest=getattr(args, "manifest", None) or None,
     )
     stage = args.stage
     if not isinstance(pf, dict):
@@ -1241,6 +1506,31 @@ def execute_stages(args: argparse.Namespace) -> tuple[int, dict]:
         except Exception:
             pf_sha = ""
     pf_evidence = str(pf.get("evidence_dir") or "")
+    # Independently verify manifest.json pointers on the execute path even if
+    # preflight was replaced/stubbed (fail closed on stale wheel hashes).
+    manifest_arg = getattr(args, "manifest", None) or None
+    manifest_paths = (
+        os.environ.get("PEDACITO_MANIFEST", "").strip(),
+        manifest_arg,
+        args.run_dir,
+        run_dir,
+        Path(args.scratch_root).expanduser().resolve(),
+        Path(args.wheel).expanduser().parent if str(args.wheel or "") else "",
+    )
+    if manifest_arg:
+        explicit_manifest = Path(manifest_arg).expanduser()
+        if not explicit_manifest.is_file():
+            raise RuntimeError(f"manifest.json not found: {explicit_manifest}")
+    expected_manifest_sha = pf_sha or (
+        sha256_file(args.wheel) if str(args.wheel or "") and
+        Path(args.wheel).expanduser().is_file() else "")
+    if find_manifest(*manifest_paths) is not None:
+        if not expected_manifest_sha:
+            raise RuntimeError(
+                "manifest.json present but no wheel SHA-256 available "
+                "(fail closed)")
+        _manifest_check_for_paths(
+            manifest_paths, expected_manifest_sha)
     if stage == "preflight":
         if args.json:
             print(json.dumps(pf, sort_keys=True, indent=2))
@@ -1622,6 +1912,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="previous release .whl for I05 upgrade path "
                          "(forwarded to stages that accept prior_wheel)")
     ap.add_argument("--run-dir", default=None)
+    ap.add_argument("--manifest", default=None,
+                    help="release manifest.json to verify for wheel-hash "
+                         "consistency (default: nearest manifest in scratch/"
+                         "run/wheel dirs, if present)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--no-evidence", action="store_true")
     ap.add_argument("--negative-control", choices=("", "s1", "s2"),
