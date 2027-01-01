@@ -803,6 +803,18 @@ def test_protect_config_child_loopback_keeps_config_protected(
         tmp_path, iso_home):
     if sandbox_linux.landlock_abi_version() < 1:
         pytest.skip("Landlock is unavailable on this kernel")
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "from pedacito import sandbox_linux; "
+         "raise SystemExit("
+         "0 if sandbox_linux._enter_loopback_netns() else 1)"],
+        cwd=str(repo_root), env=env, capture_output=True, timeout=15)
+    if probe.returncode != 0:
+        pytest.skip("unprivileged user+net namespaces are unavailable here; "
+                    "Landlock keeps full TCP denial (fail-closed)")
     case = tmp_path / "case"
     proj = case / "proj"
     proj.mkdir(parents=True)
@@ -810,7 +822,6 @@ def test_protect_config_child_loopback_keeps_config_protected(
     protected.mkdir()
     cfg_file = protected / "config.toml"
     cfg_file.write_text("secret = 'protected'\n", encoding="utf-8")
-    repo_root = Path(__file__).resolve().parents[1]
     inner_code = (
         "import json, os\n"
         "out = {}\n"
@@ -859,8 +870,6 @@ def test_protect_config_child_loopback_keeps_config_protected(
         "finally:\n"
         "    isolation.reset_protect_config()\n"
     )
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
     done = subprocess.run(
         [sys.executable, "-c", script], cwd=str(repo_root), env=env,
         capture_output=True, text=True, encoding="utf-8", timeout=30)

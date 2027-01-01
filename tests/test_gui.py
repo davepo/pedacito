@@ -970,6 +970,9 @@ def project(gui, fake_port):
     status, body = gui.post("/api/project", {"path": str(root), "profile": ""})
     assert status == 202
     assert gui.wait_idle(30)
+    # The background open worker probes the model after the interactive job
+    # returns; wait for that probe result so slow runners do not race it.
+    assert gui.wait_for(lambda s: s.get("model_ok") is not None, timeout=30)
     state = gui.get("/api/state")[1]
     assert state["root"] == str(root.resolve()), core.STATE.messages
     assert state["model_ok"] is True and state["has_index"] is False
