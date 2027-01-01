@@ -831,23 +831,31 @@ class _OpenAICompatMixin:
                 except Exception:
                     continue
                 sse_data_seen += 1
-                if isinstance(obj, dict) and obj.get("usage"):
-                    usage = obj["usage"]
+                if not isinstance(obj, dict):
+                    continue
+                # Final usage-only SSE frames (OpenAi-compatible / OpenRouter
+                # with stream_options.include_usage) carry `choices: []` or
+                # omit `choices` entirely. Always consume their usage/timings
+                # BEFORE deciding whether there is a content delta to parse.
+                frame_usage = obj.get("usage")
+                if isinstance(frame_usage, dict) and frame_usage:
+                    usage = frame_usage
                     # A usage frame can land before the last deltas; switch
                     # the live counter to the reported count immediately.
-                    if isinstance(usage, dict) and \
-                            _positive_int(usage.get("completion_tokens")):
+                    if _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
                     # WP-9619 F13: usage frames observed mid-stream are
                     # provisional until the stream completes. Keep every
                     # frame so incremental delta usage can be merged once.
-                    if isinstance(usage, dict):
-                        usage_frames.append(dict(usage))
-                        usage_tracker.observe(dict(usage), provisional=True)
-                if isinstance(obj, dict) and obj.get("timings"):
+                    usage_frames.append(dict(usage))
+                    usage_tracker.observe(dict(usage), provisional=True)
+                if obj.get("timings"):
                     timings = obj["timings"]
+                choices = obj.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
                 try:
-                    chunk = obj["choices"][0]
+                    chunk = choices[0]
                     d = chunk.get("delta") or {}
                     fr = chunk.get("finish_reason") or ""
                 except Exception:
@@ -1271,23 +1279,27 @@ class _OpenAICompatMixin:
                     obj = json.loads(body)
                 except Exception:
                     continue
-                if isinstance(obj, dict) and obj.get("usage"):
-                    usage = obj["usage"]
+                if not isinstance(obj, dict):
+                    continue
+                frame_usage = obj.get("usage")
+                if isinstance(frame_usage, dict) and frame_usage:
+                    usage = frame_usage
                     # A usage frame can land before the last deltas; switch
                     # the live counter to the reported count immediately.
-                    if isinstance(usage, dict) and \
-                            _positive_int(usage.get("completion_tokens")):
+                    if _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
                     # WP-9619 F13: usage frames observed mid-stream are
                     # provisional until the stream completes. Keep every
                     # frame so incremental delta usage can be merged once.
-                    if isinstance(usage, dict):
-                        usage_frames.append(dict(usage))
-                        usage_tracker.observe(dict(usage), provisional=True)
-                if isinstance(obj, dict) and obj.get("timings"):
+                    usage_frames.append(dict(usage))
+                    usage_tracker.observe(dict(usage), provisional=True)
+                if obj.get("timings"):
                     timings = obj["timings"]
+                choices = obj.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
                 try:
-                    chunk = obj["choices"][0]
+                    chunk = choices[0]
                     d = chunk.get("delta") or {}
                     fr = chunk.get("finish_reason") or ""
                 except Exception:

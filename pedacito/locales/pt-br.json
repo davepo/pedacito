@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} à frente",
   "gui.git.bar.behind": "{n} atrás",
   "gui.git.bar.detached": "HEAD destacado",
-  "gui.git.bar.commit": "Commit mais recente"
+  "gui.git.bar.commit": "Commit mais recente",
+  "gui.browse_unavailable": "Seletor de pastas indisponível — digite o caminho do projeto e pressione Enter.",
+  "settings.profiles.placeholder.tag": "marcador inicial",
+  "settings.profiles.placeholder.body": "Este perfil é o marcador de modelo inicial não editado — ainda não é um modelo utilizável. Execute \"pedacito config --setup\" para detectar seu modelo ou edite este perfil com um id de modelo real. O perfil foi mantido na sua configuração de propósito; nada foi excluído.",
+  "settings.profiles.placeholder.pill": "marcador",
+  "settings.profiles.placeholder.pill_title": "Marcador de modelo inicial não editado (\"{model}\") — execute \"pedacito config --setup\" para detectar um modelo.",
+  "settings.profiles.placeholder.calibrate_toast": "O perfil \"{name}\" é o marcador inicial não editado (modelo \"{model}\"). Execute \"pedacito config --setup\" para detectar um modelo primeiro."
 }

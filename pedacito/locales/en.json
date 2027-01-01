@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} ahead",
   "gui.git.bar.behind": "{n} behind",
   "gui.git.bar.detached": "detached HEAD",
-  "gui.git.bar.commit": "Latest commit"
+  "gui.git.bar.commit": "Latest commit",
+  "gui.browse_unavailable": "Folder picker unavailable — type the project path and press Enter.",
+  "settings.profiles.placeholder.tag": "starter placeholder",
+  "settings.profiles.placeholder.body": "This profile is the unedited starter template placeholder — it is not a usable model yet. Run \"pedacito config --setup\" to detect your model, or edit this profile with a real model id. The profile was left in your config on purpose; nothing was deleted.",
+  "settings.profiles.placeholder.pill": "placeholder",
+  "settings.profiles.placeholder.pill_title": "Unedited starter template placeholder (\"{model}\") — run \"pedacito config --setup\" to detect a model.",
+  "settings.profiles.placeholder.calibrate_toast": "Profile \"{name}\" is the unedited starter placeholder (model \"{model}\"). Run \"pedacito config --setup\" to detect a model first."
 }

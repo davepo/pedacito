@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} en avance",
   "gui.git.bar.behind": "{n} en retard",
   "gui.git.bar.detached": "HEAD détaché",
-  "gui.git.bar.commit": "Dernier commit"
+  "gui.git.bar.commit": "Dernier commit",
+  "gui.browse_unavailable": "Sélecteur de dossier indisponible — saisissez le chemin du projet et appuyez sur Entrée.",
+  "settings.profiles.placeholder.tag": "marqueur de départ",
+  "settings.profiles.placeholder.body": "Ce profil est le marqueur de modèle initial non modifié — ce n'est pas encore un modèle utilisable. Exécutez \"pedacito config --setup\" pour détecter votre modèle, ou modifiez ce profil avec un véritable identifiant de modèle. Le profil a été conservé volontairement dans votre configuration ; rien n'a été supprimé.",
+  "settings.profiles.placeholder.pill": "marqueur",
+  "settings.profiles.placeholder.pill_title": "Marqueur de modèle initial non modifié (\"{model}\") — exécutez \"pedacito config --setup\" pour détecter un modèle.",
+  "settings.profiles.placeholder.calibrate_toast": "Le profil \"{name}\" est le marqueur initial non modifié (modèle \"{model}\"). Exécutez d'abord \"pedacito config --setup\" pour détecter un modèle."
 }

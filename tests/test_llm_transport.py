@@ -497,6 +497,33 @@ def test_stream_callback_replaces_stdout_and_usage_is_captured(monkeypatch, caps
     assert records[0]["site"] == "answer" and records[0]["cached_tokens"] == 80
 
 
+def test_openrouter_stream_options_and_usage_only_final_chunk(monkeypatch):
+    posts = []
+    lines = [
+        _chunk("Hel"), _chunk("lo"), _chunk(finish="stop"),
+        # Final usage-only chunk WITHOUT a `choices` key at all.
+        _sse({"id": "x", "object": "chat.completion.chunk",
+              "usage": {"prompt_tokens": 20, "completion_tokens": 5,
+                        "completion_tokens_details": {"reasoning_tokens": 9}}}),
+        "data: [DONE]",
+    ]
+    _patch_post(monkeypatch, lambda *a, **k: posts.append(k["json"]) or Resp(
+        200, lines=lines))
+    cfg = _cfg(base_url="https://openrouter.ai/api/v1",
+               model="z-ai/glm-5.3-flash",
+               price_input_per_mtok=1.0, price_output_per_mtok=2.0)
+    client = LLMClient(cfg)
+    records = []
+    client.on_call = records.append
+    assert client.chat(
+        [{"role": "user", "content": "x"}], 50, stream=True) == "Hello"
+    assert posts[0].get("stream_options") == {"include_usage": True}
+    assert (client.stats["prompt_tokens"],
+            client.stats["completion_tokens"]) == (20, 5)
+    assert records and records[0]["prompt_tokens"] == 20
+    assert records[0]["stream_usage_tracking"]["settled"] is True
+
+
 def test_cached_token_fields_of_other_providers(monkeypatch):
     for usage, want in (({"prompt_tokens": 50, "completion_tokens": 1,
                           "prompt_cache_hit_tokens": 30}, 30),):

@@ -24,7 +24,7 @@ import { CommandPalette, closePalette, openPalette, openVisualDebugModal } from 
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, focusThemePill, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
-import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, syncModalChrome, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
+import { Term, _needRoot, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, clearTerm, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, memoryDialog, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, pruneDialog, renameThread, resetDialog, restoreDialog, securityPreflight, setTitleAttention, skillsDialog, stopGuiServer, syncModalChrome, termFeed, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, toggleDrawer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
 import { GitStatusBar, PanelHeadButtons, handleDrawerChord, handleMaxPanelEscape, initLayoutSync, initViewState, initVvhSync, restorePanelMax, syncAppLayout } from './views/workspace.js';
 import { openDiagnostics } from './views/diagnostics.js';
@@ -60,6 +60,9 @@ function add(el, kid) {
 const clear = (el) => { while (el.firstChild) el.removeChild(el.firstChild); return el; };
 
 PDC.h = h; PDC.$ = $; PDC.clear = clear;
+PDC.skillsDialog = skillsDialog;
+PDC.consolidateSession = consolidateSession;
+PDC.organizeProfiles = organizeProfiles;
 
 PDC.api = (path, body, method) => {
   const m = String(method || (body === undefined ? 'GET' : 'POST')).toUpperCase();
@@ -627,6 +630,7 @@ const RT = {
   bindCoreSseHandlers: null,
 };
 PDC.RT = RT;
+RT.termFeed = termFeed;
 const BASE_DOC_TITLE = document.title || 'pedacito';
 let lastAlertPermId = '';
 
@@ -667,15 +671,6 @@ PDC.setBusy = setBusy;
 
 PDC.setMemory = (mem) => { if (mem) { S.memory = mem; emit(); } };
 PDC.getMemory = () => S.memory;
-
-// ----------------------------------------------------------- ANSI terminal ----
-function termFeed(text) {
-  RT.termBuf += text;
-  if (!RT.term || RT.termQueued) return;
-  RT.termQueued = true;
-  requestAnimationFrame(() => { RT.termQueued = false; if (RT.term && RT.termBuf) { RT.term.write(RT.termBuf); RT.termBuf = ''; } });
-}
-RT.termFeed = termFeed;
 
 // ------------------------------------------------------------- run modes ------
 const PLAN_HINT = 'Generates or updates PLAN.md without editing code yet.';
@@ -2121,7 +2116,6 @@ function showThemeManager(initial) {
 }
 PDC.openThemes = openThemeManager;
 
-function clearTerm() { PDC.api('/api/term_clear', {}); }
 
 // Deterministic symbol rename
 function renameSymbolDialog() {
@@ -2466,16 +2460,6 @@ function imageGenDialog() {
   return modal;
 }
 // ------------------------------------------------------------------ project dialogs ---
-function _needRoot() {
-  if (!S.status.root) { PDC.toast('Open a project first.', true); return false; }
-  return true;
-}
-
-function memoryDialog() { return openMemoryDialog(); }
-function skillsDialog() { return openSkillsDialog(); }
-PDC.skillsDialog = skillsDialog;
-PDC.consolidateSession = consolidateSession;
-
 function autopsyDialog() {
   if (!_needRoot()) return;
   const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
@@ -2557,11 +2541,7 @@ function debugReportDialog() {
 PDC.openDebugReport = debugReportDialog;
 
 // On-demand project checks
-function pruneDialog() { return openPruneDialog(); }
-function resetDialog() { return openResetDialog(); }
-
 PDC.handleTablistKeyDown = handleTablistKeyDown;
-PDC.organizeProfiles = organizeProfiles;
 
 // =============================================================== components ===
 function ProfileSelect(props) {
@@ -2720,11 +2700,14 @@ function TopBar() {
   // path input whenever the open-project UI appears (no project open, idle).
   useEffect(() => {
     const el = pathRef.current;
-    if (el && !s.root && !j && document.activeElement !== el) {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) el.focus();
+    if (el && S.statusLoaded && !s.root && !j && document.activeElement !== el) {
+      const ae = document.activeElement, idle = !ae || ae === document.body || ae === document.documentElement;
+      if (idle && !document.querySelector('.overlay, #btwOverlay')) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) el.focus();
+      }
     }
-  }, [s.root, j]);
+  }, [s.root, j, S.statusLoaded]);
   const peekOn = S.peek && pathRef.current && pathRef.current.value.trim() &&
     pathRef.current.value.trim() !== s.root && !j;
   const indexed = s.indexed || s.has_index;
@@ -2787,7 +2770,7 @@ function TopBar() {
                       // WP-91102B: no native picker bridge (headless/Desktop) —
                       // keep manual entry smooth: focus the input and guide the user.
                       if (pathRef.current) pathRef.current.focus();
-                      PDC.toast('Folder picker unavailable — type the project path and press Enter.', true);
+                      PDC.toast(PDC.t('gui.browse_unavailable', null, 'Folder picker unavailable — type the project path and press Enter.'), true);
                     }
                   }}>${PDC.t('gui.browse', null, 'Browse\u2026')}</button>
           <${Menu} button=${html`<button id="recent" title=${PDC.t('gui.recent_title', null, 'projects you opened here before')}>${PDC.t('gui.recent', null, 'Recent')} \u25BE</button>`}>

@@ -2605,7 +2605,7 @@ def _build_preflight_payload(cfg, root, body: dict, *, lang: str = "en") -> tupl
         "max_tokens": plan.cost_contract.max_tokens,
         "strict_dollar_cap": plan.cost_contract.strict_dollar_cap,
         "unpriced_hosted_profiles": list(plan.cost_contract.unpriced_hosted_profiles),
-        "max_task_seconds": int(getattr(cfg, "max_task_seconds", 900) or 900),
+        "max_task_seconds": int(getattr(cfg, "max_task_seconds", 5400) or 5400),
         "max_wait_seconds": int(
             getattr(cfg, "max_rate_limit_wait_s", 0)
             or getattr(cfg, "rate_limit_max_wait_s", 0)

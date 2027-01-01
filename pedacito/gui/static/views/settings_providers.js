@@ -1223,18 +1223,19 @@ function isPlaceholderProfile(p) {
 
 // Clearly labelled, non-actionable guard row for an unedited starter
 // placeholder (no select/save/delete/calibrate actions; the profile is never
-// deleted from config here). Plain English on purpose \u2014 no locale keys.
+// deleted from config here). All copy resolves through the 7-locale catalogs.
 function placeholderProfileRow(name) {
   const label = String(name || 'default');
   return h('div', { class: 'note-box', style: 'margin:6px 0' },
     h('div', { class: 'row small-text', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
       h('b', { class: 'prow-name ellip', text: label, title: label }),
-      h('span', { class: 'tag', text: 'starter placeholder' }),
+      h('span', { class: 'tag', text: t('settings.profiles.placeholder.tag', null, 'starter placeholder') }),
       h('span', { class: 'mono muted small-text', text: PLACEHOLDER_MODEL_ID })),
     h('div', { class: 'muted small-text', style: 'margin-top:4px',
-      text: 'This profile is the unedited starter template placeholder \u2014 it is not a usable model yet. '
+      text: t('settings.profiles.placeholder.body', null,
+        'This profile is the unedited starter template placeholder \u2014 it is not a usable model yet. '
         + 'Run "pedacito config --setup" to detect your model, or edit this profile with a real model id. '
-        + 'The profile was left in your config on purpose; nothing was deleted.' }));
+        + 'The profile was left in your config on purpose; nothing was deleted.') }));
 }
 
 function getProfileRates(ctx, name) {
@@ -1259,9 +1260,11 @@ function ratePillCtx(ctx, name, extraClass) {
     // as if it were a usable, rate-resolved profile.
     return h('span', {
       class: 'rate-pill unknown' + (extraClass ? ' ' + extraClass : ''),
-      text: 'placeholder',
-      title: 'Unedited starter template placeholder ("' + PLACEHOLDER_MODEL_ID
-        + '") \u2014 run "pedacito config --setup" to detect a model.',
+      text: t('settings.profiles.placeholder.pill', null, 'placeholder'),
+      title: t('settings.profiles.placeholder.pill_title',
+        { model: PLACEHOLDER_MODEL_ID },
+        'Unedited starter template placeholder ("' + PLACEHOLDER_MODEL_ID
+        + '") \u2014 run "pedacito config --setup" to detect a model.'),
     });
   }
   const summary = rateSummary(getProfileRates(ctx, name), !profileIsHosted(ctx, name));
@@ -1624,8 +1627,10 @@ function calibrateModal(name, mode, ctx) {
   if (isPlaceholderProfile(calBody)) {
     // WP-91102B Slice 3B-1: an unedited starter placeholder has no real model
     // to calibrate; point the user at setup instead of starting a job.
-    PDC.toast('Profile "' + name + '" is the unedited starter placeholder (model "'
-      + PLACEHOLDER_MODEL_ID + '"). Run "pedacito config --setup" to detect a model first.', true);
+    PDC.toast(t('settings.profiles.placeholder.calibrate_toast',
+      { name, model: PLACEHOLDER_MODEL_ID },
+      'Profile "' + name + '" is the unedited starter placeholder (model "'
+      + PLACEHOLDER_MODEL_ID + '"). Run "pedacito config --setup" to detect a model first.'), true);
     return;
   }
   if (cal.is_hosted) {

@@ -49,7 +49,7 @@ def _last_user(messages) -> str:
 # ------------------------------------------------------------------ defaults
 def test_new_global_bounds_have_defaults():
     cfg = Config()
-    assert cfg.max_total_model_calls == 30
+    assert cfg.max_total_model_calls == 600
     assert cfg.max_no_progress_steps == 4
     assert cfg.max_read_tokens == 1200
 

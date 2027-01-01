@@ -610,7 +610,7 @@ AST restringido en `pedacito/mcp_codemode.py`:
 
 | Ruta de ejecución | En sandbox | Entorno | Tiempo límite |
 |---|---|---|---|
-| Acción `run` (comando elegido por el modelo) | Sí | Lista permitida depurada | `shell_timeout` (120 s), `shell_idle_seconds` (10 s) |
+| Acción `run` (comando elegido por el modelo) | Sí | Lista permitida depurada | `shell_timeout` (600 s), `shell_idle_seconds` (10 s) |
 | Comandos de prueba de `run_test` | Sí | Depurado | Techo de 15 s por ejecución |
 | `mcp_code` (fragmento de Codemode MCP) | **No** (intérprete AST en proceso, no es un sandbox del SO; véase [la frontera](#frontera-ast-de-mcp-codemode)) | Sin entorno; solo `mcp.call` / `mcp.search` llegan al exterior, a través de las puertas de MCP | `mcp_codemode_timeout` (20 s por defecto), `mcp_codemode_max_calls` (8 por defecto) |
 | `verify_tests` tras una edición | Sí | Depurado | Tiempo límite de las pruebas |

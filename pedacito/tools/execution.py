@@ -735,7 +735,7 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
                 "registers under .pedacito/procs, stays alive across steps, "
                 "and is listed/stopped via `pedacito procs`.")
 
-    timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 120), 120))
+    timeout = max(1, _as_int(getattr(cfg, "shell_timeout", 600), 600))
     idle = max(0, _as_int(getattr(cfg, "shell_idle_seconds", 10), 10))
     if _is_bounded_verification_command(cmd, argv):
         # Bounded test/lint/prepush runners may be silent during collection
@@ -784,7 +784,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
             run_argv, box = sandbox.wrap(
                 argv, cfg, index.root,
                 extra_rw_paths=cmd_rw_paths,
-                allowed_loopback_ports=cmd_loopback_ports)
+                allowed_loopback_ports=cmd_loopback_ports,
+                allow_loopback=True)
         except sandbox.SandboxRefused as e:
             return f"ERROR: {e}"
         resolved, env = _resolved_execution_env(cfg, index.root)
@@ -1227,7 +1228,8 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
         box = f"strict confinement ({res.backend})"
     else:
         try:
-            run_argv, box = sandbox.wrap(argv, cfg, root)
+            run_argv, box = sandbox.wrap(
+                argv, cfg, root, allow_loopback=True)
         except sandbox.SandboxRefused as e:
             return f"ERROR: {e}"
         resolved, env = _resolved_execution_env(cfg, root)
@@ -1426,7 +1428,8 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
         box = f"strict confinement ({res.backend})"
     else:
         try:
-            run_argv, box = sandbox.wrap(argv, cfg, root)
+            run_argv, box = sandbox.wrap(
+                argv, cfg, root, allow_loopback=True)
         except sandbox.SandboxRefused as e:
             return f"ERROR: {e}"
         resolved, env = _resolved_execution_env(cfg, root)
@@ -1870,7 +1873,8 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
         box = f"strict confinement ({res.backend})"
     else:
         try:
-            run_argv, box = sandbox.wrap(argv, cfg, root)
+            run_argv, box = sandbox.wrap(
+                argv, cfg, root, allow_loopback=True)
         except sandbox.SandboxRefused as e:
             return f"ERROR: {e}"
         resolved, env = _resolved_execution_env(cfg, root)

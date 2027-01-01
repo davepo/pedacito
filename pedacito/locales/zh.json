@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "领先 {n} 个提交",
   "gui.git.bar.behind": "落后 {n} 个提交",
   "gui.git.bar.detached": "分离的 HEAD",
-  "gui.git.bar.commit": "最近的提交"
+  "gui.git.bar.commit": "最近的提交",
+  "gui.browse_unavailable": "文件夹选择器不可用 — 请输入项目路径并按 Enter。",
+  "settings.profiles.placeholder.tag": "起始占位符",
+  "settings.profiles.placeholder.body": "此配置文件是未编辑的起始模板占位符 — 尚不是可用模型。运行 \"pedacito config --setup\" 检测您的模型，或用真实的模型 ID 编辑此配置文件。该配置文件是有意保留在配置中的；未删除任何内容。",
+  "settings.profiles.placeholder.pill": "占位符",
+  "settings.profiles.placeholder.pill_title": "未编辑的起始模板占位符（\"{model}\"）— 运行 \"pedacito config --setup\" 检测模型。",
+  "settings.profiles.placeholder.calibrate_toast": "配置文件 \"{name}\" 是未编辑的起始占位符（模型 \"{model}\"）。请先运行 \"pedacito config --setup\" 检测模型。"
 }

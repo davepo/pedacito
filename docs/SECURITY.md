@@ -599,7 +599,7 @@ interpreter on the snippet at all. The boundary is a restricted AST interpreter 
 
 | Execution path | Sandboxed | Environment | Timeout |
 |---|---|---|---|
-| `run` action (model-chosen command) | Yes | Scrubbed allow-list | `shell_timeout` (120 s), `shell_idle_seconds` (10 s) |
+| `run` action (model-chosen command) | Yes | Scrubbed allow-list | `shell_timeout` (600 s), `shell_idle_seconds` (10 s) |
 | Test commands from `run_test` | Yes | Scrubbed | 15 s ceiling per run |
 | `verify_tests` after an edit | Yes | Scrubbed | Test timeout |
 | `pedacito serve` (background dev servers) | **No** | Scrubbed | Kept running until stopped |

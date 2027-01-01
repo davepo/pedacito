@@ -324,8 +324,17 @@ def test_dedupe_findings_empty_and_none():
 
 def test_config_defaults_for_task_budget():
     c = Config()
-    assert c.max_task_completion_tokens == 60000
-    assert c.max_task_seconds == 900
+    assert c.max_total_model_calls == 600
+    assert c.max_task_completion_tokens == 250000
+    assert c.max_task_seconds == 5400
+    assert c.shell_timeout == 600
+    # Explicit user overrides stay strict (never silently raised to defaults).
+    explicit = Config(max_task_seconds=900, max_task_completion_tokens=60000,
+                      max_total_model_calls=30, shell_timeout=120)
+    assert explicit.max_task_seconds == 900
+    assert explicit.max_task_completion_tokens == 60000
+    assert explicit.max_total_model_calls == 30
+    assert explicit.shell_timeout == 120
 
 
 # ------------------------------------------- BUG-210: const reassignment ---

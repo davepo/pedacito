@@ -1668,10 +1668,10 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_tokens_summary` | `220` | Output-token budget for one indexing summary call. |
 | `max_tokens_step` | `700` | One tool call plus a short note; the schema puts the action first so a truncated reply loses only the explanation. |
 | `max_tokens_answer` | `3000` | Output-token budget for the answer phase. |
-| `max_total_model_calls` | `30` | Action-independent global safety bounds that still apply when `max_steps = 0` removes the lookup cap: a hard ceiling on total LLM invocations per task, paired with `max_no_progress_steps` for consecutive gather steps that show no progress (add no new unread line span to the read ledger and resolve no new symbol). Either ceiling ends gather cleanly with a harness note; `0` = off. |
+| `max_total_model_calls` | `600` | Action-independent global safety bounds that still apply when `max_steps = 0` removes the lookup cap: a hard ceiling on total LLM invocations per task, paired with `max_no_progress_steps` for consecutive gather steps that show no progress (add no new unread line span to the read ledger and resolve no new symbol). Either ceiling ends gather cleanly with a harness note; `0` = off. |
 | `max_no_progress_steps` | `4` | Consecutive gather steps that add no new code or symbol before gather ends cleanly. |
-| `max_task_completion_tokens` | `60000` | Task-level budget guard (BUG-218): ceilings on ONE task's total completion tokens and wall-clock seconds, gather + answer + repair together. |
-| `max_task_seconds` | `900` | Wall-clock ceiling for one task; 0 disables it. |
+| `max_task_completion_tokens` | `250000` | Task-level budget guard (BUG-218): ceilings on ONE task's total completion tokens and wall-clock seconds, gather + answer + repair together. |
+| `max_task_seconds` | `5400` | Wall-clock ceiling for one task; 0 disables it. |
 | `max_output_tokens` | `0` | Per-message OUTPUT ceiling the provider honours (hosted APIs cap one reply far below their context window, e.g. ~8k tokens). |
 | `reserve_tokens` | `2048` | Tokens held back from context_tokens for the reply itself; auto_fit lowers it when the window is too small. |
 | `request_max_tokens_cap` | `32768` | max_tokens sent on generation calls; auto_fit clamps it to the window. |
@@ -1870,7 +1870,7 @@ Native Azure OpenAI, Amazon Bedrock and Google Vertex AI transports stay strictl
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `shell_timeout` | `120` | Seconds before a `run` command is killed. |
+| `shell_timeout` | `600` | Seconds before a `run` command is killed. |
 | `shell_idle_seconds` | `10` | Kill a `run` command after this many seconds with NO output (keeps GUI apps and servers from blocking the agent); 0 disables the idle rule. |
 | `shell_allowlist` | `[]` | Optional executable allowlist for `run`, e.g. ["pytest", "python"]; empty = any executable once allow_shell is on. |
 | `shell_allowlist_by_project` | `{}` | Per-project shell allow-rules for `run`: a table mapping absolute project roots to pattern lists, e.g. { "/home/me/proj" = ["pytest *", "cargo test *"] }. A matching command skips the permission prompt in that project only. Rules never cover package installs, shells, or commands carrying chaining metacharacters (semicolons, ampersands, pipes, backticks, command substitution). The GUI/TUI "allow in this project" answer writes them here. Trust-gated like `shell_allowlist`: a project config's rules apply only after `pedacito trust`. |

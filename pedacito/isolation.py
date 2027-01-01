@@ -1757,6 +1757,7 @@ def _apply_landlock_isolated(iso: IsolatedEnvironment) -> None:
             f"protected path {original}")
     if not iso.keep:
         _start_cleanup_guardian(iso)
+    _start_userns_map_helper()
     try:
         sandbox_linux.apply_landlock(
             write_roots[0], "workspace-write",
@@ -1894,6 +1895,7 @@ def wrap_child_argv(argv: list[str], *, root: Path | str | None = None,
                     protected_paths=None, network: bool = False,
                     extra_rw=(),
                     allowed_ports=(),
+                    allow_loopback: bool = False,
                     cwd: Path | str | None = None) -> tuple[list[str], str]:
     """Wrap a child command so it cannot access protected paths.
 
@@ -1951,6 +1953,9 @@ def wrap_child_argv(argv: list[str], *, root: Path | str | None = None,
             extra_rw=[root_path, *[_real(p) for p in extra_rw if _real(p).exists()]],
             guarded=(), network=network,
             allowed_loopback_ports=tuple(allowed_ports),
+            loopback_only=bool(allow_loopback and not network),
+            userns_helper=(_userns_map_helper_name()
+                           if (allow_loopback and not network) else ""),
             private_tmp=private_tmp, read_roots=read_roots,
             shared_tmp=False)
         return prefix, (
@@ -1959,7 +1964,8 @@ def wrap_child_argv(argv: list[str], *, root: Path | str | None = None,
         exe = shutil.which("sandbox-exec")
         if not exe:
             raise IsolationUnsupportedError("sandbox-exec is not available")
-        profile = _seatbelt_child_profile(root_path, paths, network)
+        profile = _seatbelt_child_profile(
+            root_path, paths, network, allow_loopback=allow_loopback)
         return [exe, "-p", profile, "--", *argv], (
             "Seatbelt profile denying protected configuration")
     raise IsolationUnsupportedError(
@@ -2014,12 +2020,16 @@ def _private_child_tmp(root: Path | None = None,
 
 
 def _seatbelt_child_profile(root: Path, paths: tuple[Path, ...],
-                            network: bool) -> str:
+                            network: bool, *, allow_loopback: bool = False) -> str:
     def q(p: Path) -> str:
         return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
     lines = ["(version 1)", "(allow default)"]
     if not network:
         lines.append("(deny network*)")
+        if allow_loopback:
+            lines.append('(allow network-outbound (remote tcp "localhost:*"))')
+            lines.append('(allow network-bind (local ip "localhost:*"))')
+            lines.append('(allow network-inbound (local ip "localhost:*"))')
     lines.append("(deny file-write*)")
     lines.append("(allow file-write* "
                  f"(subpath {q(root)}) (subpath \"/private/tmp\") "
@@ -2148,6 +2158,48 @@ _PROTECT_STATE = _ProtectionState()
 _PROTECT_LOCK = threading.RLock()
 _OWNER_LOCAL = threading.local()
 _OWNER_BROKER = None
+_USERNS_HELPER_PROC = None
+_USERNS_HELPER_NAME = ""
+_USERNS_HELPER_LOCK = threading.Lock()
+_USERNS_HELPER_CODE = r'''
+import os, socket, sys
+fd = int(sys.argv[1]); parent_pid = int(sys.argv[2])
+uid = int(sys.argv[3]); gid = int(sys.argv[4])
+srv = socket.socket(fileno=fd)
+srv.settimeout(0.5)
+while os.getppid() == parent_pid:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    try:
+        raw = conn.recv(128).decode("ascii").strip()
+        cpid = int(raw)
+        if cpid <= 0:
+            raise ValueError("bad pid")
+        try:
+            with open(f"/proc/{cpid}/setgroups", "w", encoding="utf-8") as fh:
+                fh.write("deny\n")
+        except OSError:
+            pass
+        with open(f"/proc/{cpid}/uid_map", "w", encoding="utf-8") as fh:
+            fh.write(f"0 {uid} 1\n")
+        with open(f"/proc/{cpid}/gid_map", "w", encoding="utf-8") as fh:
+            fh.write(f"0 {gid} 1\n")
+        conn.sendall(b"OK")
+    except Exception:
+        try:
+            conn.sendall(b"ERR")
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+'''
 _ACTIVE_ISO: IsolatedEnvironment | None = None
 _ACTIVE_BACKEND: str = ""
 _ISOLATED_ENFORCED = False
@@ -2228,6 +2280,7 @@ def reset_protect_config() -> None:
         except Exception:
             pass
         _OWNER_BROKER = None
+    _stop_userns_map_helper()
 
 
 def protected_config_paths() -> tuple[Path, ...]:
@@ -2718,6 +2771,81 @@ def _filter_write_roots(roots, protected_paths: tuple[Path, ...]
     return tuple(out)
 
 
+def _start_userns_map_helper() -> None:
+    """Start a tiny pre-Landlock helper for nested loopback netns maps.
+
+    Once the parent process applies Landlock (--protect-config), its children
+    inherit the write allowlist and can no longer write their own
+    /proc/self/uid_map. A helper spawned just BEFORE the parent restriction
+    can write the 1:1 uid/gid map for a child after the child unshares its
+    user+network namespace, enabling loopback-only sockets without weakening
+    the protection boundary.
+    """
+    global _USERNS_HELPER_PROC, _USERNS_HELPER_NAME
+    if not _is_linux():
+        return
+    with _USERNS_HELPER_LOCK:
+        proc = _USERNS_HELPER_PROC
+        if proc is not None and proc.poll() is None:
+            return
+        _USERNS_HELPER_PROC = None
+        _USERNS_HELPER_NAME = ""
+        srv = None
+        try:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            name = (f"pedacito-userns-{os.getpid()}-{secrets.token_hex(6)}")
+            srv.bind("\0" + name)
+            srv.listen(16)
+            srv.set_inheritable(True)
+            child = subprocess.Popen(
+                [sys.executable, "-c", _USERNS_HELPER_CODE,
+                 str(srv.fileno()), str(os.getpid()),
+                 str(os.getuid()), str(os.getgid())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(srv.fileno(),), close_fds=True,
+                start_new_session=True)
+        except Exception:
+            if srv is not None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+            return
+        finally:
+            if srv is not None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+        _USERNS_HELPER_PROC = child
+        _USERNS_HELPER_NAME = name
+
+
+def _userns_map_helper_name() -> str:
+    proc = _USERNS_HELPER_PROC
+    if proc is None or proc.poll() is not None:
+        return ""
+    return str(_USERNS_HELPER_NAME or "")
+
+
+def _stop_userns_map_helper() -> None:
+    global _USERNS_HELPER_PROC, _USERNS_HELPER_NAME
+    with _USERNS_HELPER_LOCK:
+        proc = _USERNS_HELPER_PROC
+        _USERNS_HELPER_PROC = None
+        _USERNS_HELPER_NAME = ""
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def _apply_landlock_protect_config(protected_paths: tuple[Path, ...],
                                    write_roots: tuple[Path, ...]) -> None:
     from . import sandbox_linux
@@ -2733,6 +2861,7 @@ def _apply_landlock_protect_config(protected_paths: tuple[Path, ...],
                 raise IsolationUnsupportedError(
                     f"protected configuration {blocked} overlaps writable root "
                     f"{root}; Landlock cannot deny a subpath of a writable root")
+    _start_userns_map_helper()
     try:
         sandbox_linux.apply_landlock(
             write_roots[0], "workspace-write",

@@ -93,7 +93,7 @@ def test_reset_backs_up_wipes_profiles_and_restores_defaults(gui):
     # the recommended small-model defaults are what a fresh setup should get
     for line in ('step_reasoning_first = true', 'edit_plan_brief = true',
                  'incremental_edit_loop = true', 'max_read_tokens = 1200',
-                 'max_total_model_calls = 30', 'max_no_progress_steps = 4',
+                 'max_total_model_calls = 600', 'max_no_progress_steps = 4',
                  'temperature_answer = 0.3'):
         assert line in new, line
     from pedacito.gui import settings_api as _sa

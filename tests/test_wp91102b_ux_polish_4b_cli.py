@@ -382,3 +382,48 @@ def test_topbar_path_input_autofocus_enter_and_enabled():
     # open-project UI appears with no project and no job running.
     assert "!s.root && !j && document.activeElement !== el" in text
     assert "el.focus()" in text
+
+# ===========================================================================
+# F. WP-91102B closeout: 7-locale parity + localized placeholder/toasts
+# ===========================================================================
+
+_WP91102B_CLOSEOUT_KEYS = (
+    "gui.browse_unavailable",
+    "settings.profiles.placeholder.tag",
+    "settings.profiles.placeholder.body",
+    "settings.profiles.placeholder.pill",
+    "settings.profiles.placeholder.pill_title",
+    "settings.profiles.placeholder.calibrate_toast",
+)
+
+
+def test_wp91102b_closeout_locale_parity_and_js_wiring():
+    import re as _re
+    placeholders = lambda v: sorted(_re.findall(r"\{([A-Za-z0-9_]+)\}", v))
+    catalogs = {}
+    for code in ("en", "es", "fr", "de", "pt-br", "ja", "zh"):
+        data = json.loads(
+            (LOCALES / f"{code}.json").read_text(encoding="utf-8"))
+        catalogs[code] = data
+        for key in _WP91102B_CLOSEOUT_KEYS:
+            val = data.get(key)
+            assert isinstance(val, str) and val.strip(), (code, key)
+            assert placeholders(val) == placeholders(catalogs["en"][key]),                 (code, key, val)
+    # German typo fix preserved and localized copy is non-English.
+    de = catalogs["de"]
+    assert "Modellempfehlungen" in de["cli.setup.max_size_gb"]
+    assert "Modempfehlungen" not in de["cli.setup.max_size_gb"]
+    es = catalogs["es"]
+    assert es["gui.browse_unavailable"] != catalogs["en"]["gui.browse_unavailable"]
+    assert es["settings.profiles.placeholder.body"] !=         catalogs["en"]["settings.profiles.placeholder.body"]
+    # JS surfaces resolve the new keys instead of raw English literals.
+    app = APP_JS.read_text(encoding="utf-8")
+    assert "PDC.t('gui.browse_unavailable'" in app
+    sp = SETTINGS_PROVIDERS_JS.read_text(encoding="utf-8")
+    for key in ("settings.profiles.placeholder.tag",
+                "settings.profiles.placeholder.body",
+                "settings.profiles.placeholder.pill",
+                "settings.profiles.placeholder.pill_title",
+                "settings.profiles.placeholder.calibrate_toast"):
+        assert key in sp, key
+

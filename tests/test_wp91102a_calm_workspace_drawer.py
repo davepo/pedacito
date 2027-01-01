@@ -711,6 +711,84 @@ def test_playwright_es_locale_renders_calm_workspace_surfaces(gui, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# C8. WP-91102B real-surface welcome / path / placeholder guard              #
+# --------------------------------------------------------------------------- #
+
+@requires_pw
+@requires_server
+def test_playwright_wp91102b_welcome_path_and_placeholder_guard(gui, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    st, body = gui.post("/api/settings/setup", {
+        "base_url": "http://127.0.0.1:8080/v1",
+        "model": "demo-model", "vram_gb": "8",
+    })
+    assert st == 200 and body["ok"], body
+    base = f"http://127.0.0.1:{gui.port}/"
+    errors: list[str] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = _open_page(browser, base, errors, width=420, height=800)
+            # Unclipped .hello welcome copy at a phone-width viewport.
+            page.wait_for_selector(".hello", state="visible", timeout=15000)
+            metrics = page.evaluate("""() => {
+              const h = document.querySelector('.hello');
+              const r = h.getBoundingClientRect();
+              const de = document.documentElement;
+              const st = getComputedStyle(h);
+              return {sw: h.scrollWidth, cw: h.clientWidth,
+                      left: r.left, right: r.right,
+                      docSW: de.scrollWidth, docCW: de.clientWidth,
+                      overflow: st.overflow, textOverflow: st.textOverflow};
+            }""")
+            assert metrics["sw"] <= metrics["cw"] + 1, metrics
+            assert metrics["left"] >= -1, metrics
+            assert metrics["right"] <= metrics["docCW"] + 1, metrics
+            assert metrics["docSW"] <= metrics["docCW"] + 1, metrics
+            assert metrics["overflow"] != "hidden", metrics
+            assert not metrics["textOverflow"] or metrics["textOverflow"] == "clip" \
+                and metrics["sw"] <= metrics["cw"] + 1, metrics
+
+            # #path autofocuses and Enter opens the typed project.
+            page.set_viewport_size({"width": 1280, "height": 900})
+            page.wait_for_function(
+                "() => document.activeElement && document.activeElement.id === 'path'",
+                timeout=15000)
+            proj = tmp_path / "welcomed-proj"
+            proj.mkdir()
+            page.locator("#path").fill(str(proj))
+            with page.expect_response(
+                    lambda r: r.url.rstrip("/").endswith("/api/project")
+                    and r.request.method == "POST") as resp_info:
+                page.locator("#path").press("Enter")
+            assert resp_info.value.status in (200, 202)
+            assert gui.wait_for(
+                lambda s: bool(s.get("root")), timeout=20)
+
+            # Guarded REPLACE_WITH_MODEL_ID placeholder row in Settings.
+            gui.cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            gui.cfg_path.write_text(
+                "[universal]\nvram_gb = 8\n\n[profiles.default]\n"
+                'model = "REPLACE_WITH_MODEL_ID"\n', encoding="utf-8")
+            page.evaluate("() => window.PDC.openSettings()")
+            page.wait_for_selector("#settingsEssential", state="visible",
+                                   timeout=15000)
+            guard = page.locator(
+                ".settings-modal .note-box",
+                has_text="REPLACE_WITH_MODEL_ID")
+            guard.first.wait_for(state="visible", timeout=15000)
+            text = guard.first.text_content() or ""
+            assert "REPLACE_WITH_MODEL_ID" in text
+            assert "starter placeholder" in text
+            assert guard.first.locator("button").count() == 0
+            assert "gui." not in text, "raw i18n key leaked into the UI"
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+# --------------------------------------------------------------------------- #
 # D. 7-locale parity of the 22 WP-91102A keys                                 #
 # --------------------------------------------------------------------------- #
 

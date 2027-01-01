@@ -2608,7 +2608,7 @@ function RunPreflightCard() {
           ${' · '}<b>${es ? 'Presupuestos:' : 'Budgets:'}</b>
           ${budgets.max_cost_usd > 0 ? '$' + Number(budgets.max_cost_usd).toFixed(2) + ' cap · ' : ''}
           ${budgets.max_tokens > 0 ? budgets.max_tokens + ' tok · ' : ''}
-          ${budgets.max_task_seconds || 900}s ${es ? 'activo' : 'active'} / ${budgets.max_wait_seconds || 1800}s ${es ? 'espera' : 'wait'}
+          ${budgets.max_task_seconds || 5400}s ${es ? 'activo' : 'active'} / ${budgets.max_wait_seconds || 1800}s ${es ? 'espera' : 'wait'}
           ${budgets.max_steps ? ' · ' + budgets.max_steps + ' steps' : ''}
         </div>
       </div>

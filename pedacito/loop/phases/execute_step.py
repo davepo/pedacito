@@ -915,7 +915,7 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
               file=sys.stderr)
     return _stamp_attempt(tr, cfg)
 
-_INTERLEAVED_CALL_FLOOR = 300
+_INTERLEAVED_CALL_FLOOR = 600
 
 _INTERLEAVED_LIVE_TOOLS = ("run", "run_test", "browser", "screenshot")
 

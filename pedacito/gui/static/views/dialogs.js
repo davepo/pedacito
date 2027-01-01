@@ -1,7 +1,7 @@
 // pedacito gui view -- Project & helper modals: Browse, Security preflight,
 // BTW, Thread rename/delete, Restore, Rename Symbol, Memory, Consolidate,
 // Checks, Prune & Reset (extracted from app.js).
-import { $, BASE_DOC_TITLE, PDC, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
+import { $, BASE_DOC_TITLE, PDC, RT, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
 import { helpClose, swapTranscript } from './workspace.js';
 import { downloadText } from './diagnostics.js';
 
@@ -1918,8 +1918,29 @@ function onModalKeyDown(e) {
   }
 }
 
+// Thin app-facing wrappers / shared helpers (kept here to keep app.js slim).
+function memoryDialog() { return openMemoryDialog(); }
+function skillsDialog() { return openSkillsDialog(); }
+function pruneDialog() { return openPruneDialog(); }
+function resetDialog() { return openResetDialog(); }
+
+function termFeed(text) {
+  RT.termBuf += text;
+  if (!RT.term || RT.termQueued) return;
+  RT.termQueued = true;
+  requestAnimationFrame(() => { RT.termQueued = false; if (RT.term && RT.termBuf) { RT.term.write(RT.termBuf); RT.termBuf = ''; } });
+}
+function clearTerm() { PDC.api('/api/term_clear', {}); }
+
 export {
   Term,
+  _needRoot,
+  clearTerm,
+  memoryDialog,
+  pruneDialog,
+  resetDialog,
+  skillsDialog,
+  termFeed,
   askBtw,
   askSecurityChoice,
   browseDialog,

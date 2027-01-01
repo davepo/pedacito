@@ -53,7 +53,16 @@ def _reattach_existing_paths(groups: dict[str, list[Edit]],
     """
     remapped: dict[str, list[Edit]] = {}
     for rel, group in groups.items():
-        key = existing_path_alias(root_resolved, rel) or rel
+        # Never reattach an empty-SEARCH (whole-file create/rewrite) group:
+        # a documented rename into a subdirectory such as
+        # `graveyard/dead.py` is a NEW file even when `dead.py` exists at the
+        # root, and folding it onto the old file would merge a create with
+        # the source deletion block. Targeted edits (non-empty SEARCH) are
+        # the R13-010 project-prefixed path case.
+        is_targeted = any(
+            str(getattr(e, "search", "") or "").strip() for e in group)
+        key = (existing_path_alias(root_resolved, rel) or rel) \
+            if is_targeted else rel
         remapped.setdefault(key, []).extend(group)
     return remapped
 

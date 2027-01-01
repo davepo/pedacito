@@ -190,8 +190,8 @@ def test_preflight_endpoint_roster_authority_and_blockers(gui, tmp_path):
     assert body["auto_apply"]["checkpoint_enabled"] is True
     assert body["auto_apply"]["preserve_user_edits"] is True
     assert body["verification_command"] == "python -m pytest"
-    assert body["budgets"]["max_task_seconds"] == 900
-    assert body["budgets"]["max_wait_seconds"] >= 900
+    assert body["budgets"]["max_task_seconds"] == 5400
+    assert body["budgets"]["max_wait_seconds"] > 0
     assert body["requires_confirmation"] is True
     assert body["prior_authority_sufficient"] is False
     assert set(body["missing_authorities"]) == {

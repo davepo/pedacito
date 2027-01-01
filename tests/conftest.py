@@ -35,7 +35,13 @@ for _key in list(os.environ):
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import config as config_mod
+from pedacito import instances as instances_mod
 from pedacito import llm as llm_mod
+
+# Belt-and-braces: if any pytest plugin imported instances before this
+# conftest ran, clear the frozen host/instance identity so config paths can
+# never resolve to the host builder config.toml during collection or tests.
+instances_mod.reset_instance_identity()
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -313,7 +319,14 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
     # nothing" or a folder listing count every entry there.
     iso = tmp_path_factory.mktemp("isolation")
     user_config = iso / "config.toml"
+    user_themes = iso / "themes.json"
     monkeypatch.setattr(config_mod, "USER_CONFIG", user_config)
+    if hasattr(config_mod, "USER_THEMES"):
+        monkeypatch.setattr(config_mod, "USER_THEMES", user_themes)
+    paths_mod = sys.modules.get("pedacito.config.paths")
+    if paths_mod is not None:
+        monkeypatch.setattr(paths_mod, "USER_CONFIG", user_config)
+        monkeypatch.setattr(paths_mod, "USER_THEMES", user_themes)
     # These modules retain import-time aliases rather than looking up the
     # config package's USER_CONFIG on each call. Redirect every writer so
     # tests never touch the developer's real config, even outside GUI tests'
@@ -337,7 +350,7 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
     # to the isolated per-test config directory.
     themes = sys.modules.get("pedacito.themes")
     if themes is not None:
-        monkeypatch.setattr(themes, "THEMES_FILE", iso / "themes.json")
+        monkeypatch.setattr(themes, "THEMES_FILE", user_themes)
     # Project-less chat threads and session logs go to the per-user state
     # folder: keep every test away from the developer's real conversations.
     monkeypatch.setattr(config_mod, "USER_STATE_DIR", iso / "state" / "pedacito")

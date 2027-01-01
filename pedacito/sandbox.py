@@ -622,6 +622,7 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
                      mode: str = "workspace-write",
                      allowed_loopback_ports: tuple[int, ...] = (),
                      allow_loopback_bind: bool = False,
+                     allow_loopback: bool = False,
                      protected_paths: tuple[Path, ...] = ()) -> str:
     """The Seatbelt profile (last matching rule wins)."""
     # `/private/tmp` and `/private/var/folders` are always writable; in
@@ -645,6 +646,14 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
         # bind and accept on localhost while outbound network stays denied
         # (matching Linux `bwrap --unshare-net` loopback parity).
         if allow_loopback_bind and mode != "read-only":
+            lines.append('(allow network-bind (local ip "localhost:*"))')
+            lines.append('(allow network-inbound (local ip "localhost:*"))')
+        # Default workspace-write test/run loopback: localhost bind, accept and
+        # connect only; every non-loopback destination stays covered by
+        # `(deny network*)` above (Seatbelt is last-match-wins). read-only
+        # never opens loopback.
+        if allow_loopback and mode != "read-only":
+            lines.append('(allow network-outbound (remote tcp "localhost:*"))')
             lines.append('(allow network-bind (local ip "localhost:*"))')
             lines.append('(allow network-inbound (local ip "localhost:*"))')
     lines.append("(deny file-write*)")
@@ -680,6 +689,7 @@ def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
             mode: str = "workspace-write",
             allowed_loopback_ports: tuple[int, ...] = (),
             allow_loopback_bind: bool = False,
+            allow_loopback: bool = False,
             protected_paths: tuple[Path, ...] = ()) -> list[str]:
     if backend == "bwrap":
         return _bwrap_args(root, network, extra_rw, mode=mode,
@@ -690,6 +700,7 @@ def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
             seatbelt_profile(root, network, extra_rw, mode=mode,
                              allowed_loopback_ports=allowed_loopback_ports,
                              allow_loopback_bind=allow_loopback_bind,
+                             allow_loopback=allow_loopback,
                              protected_paths=protected_paths),
             "--"]
 
@@ -827,6 +838,7 @@ def wrap(
     extra_rw_paths: tuple[Path | str, ...] | list[Path | str] = (),
     allowed_loopback_ports: tuple[int, ...] | list[int] = (),
     allow_loopback_bind: bool = False,
+    allow_loopback: bool = False,
 ) -> tuple[list[str], str]:
     """(argv to run, note). The note is '' when unsandboxed, else a short
     description the caller can show the model on failure.
@@ -869,6 +881,8 @@ def wrap(
                     network=bool(getattr(cfg, "sandbox_network", False)),
                     extra_rw=extra_rw,
                     allowed_ports=allowed_loopback_ports,
+                    allow_loopback=bool(allow_loopback and not getattr(
+                        cfg, "sandbox_network", False)),
                     cwd=root_path)
             except _isolation.IsolationError as exc:
                 raise SandboxRefused(str(exc)) from exc
@@ -900,6 +914,8 @@ def wrap(
     if mode == "read-only":
         dynamic_rw = []
         allowed_ports = ()
+        allow_loopback = False
+        allow_loopback_bind = False
     scope = DynamicSandboxScope(
         extra_rw_paths=tuple(dynamic_rw),
         allowed_loopback_ports=allowed_ports,
@@ -937,7 +953,8 @@ def wrap(
             extra_rw=extra + list(scope.extra_rw_paths),
             guarded=GUARDED, network=net,
             allowed_loopback_ports=(scope.allowed_loopback_ports
-                                    if not net else ()))
+                                    if not net else ()),
+            loopback_only=bool(allow_loopback and not net))
         if scope.allowed_loopback_ports and not net:
             note += _loopback_note(scope.allowed_loopback_ports)
         return prefix, note
@@ -974,5 +991,6 @@ def wrap(
     return (_prefix(backend, root, net, extra + list(scope.extra_rw_paths),
                     mode=mode,
                     allowed_loopback_ports=scope.allowed_loopback_ports,
-                    allow_loopback_bind=allow_loopback_bind)
+                    allow_loopback_bind=allow_loopback_bind,
+                    allow_loopback=allow_loopback)
             + argv, note)

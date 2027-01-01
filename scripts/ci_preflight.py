@@ -192,6 +192,7 @@ OS_MATRIX_TESTS: tuple[str, ...] = (
     "tests/test_wp9109_lh2_cross_process_leases.py",
     "tests/test_wp91101_fast_open_liveness.py",
     "tests/test_wp91102a_calm_workspace_drawer.py",
+    "tests/test_wp91102b_ux_polish_4b_cli.py",
     "tests/test_wp9200f_tui_cleanliness.py",
     "tests/test_wp9201a1_edits_review_pathkey.py",
     "tests/test_wp9202c_acp_mcp_sdk_daemon.py",

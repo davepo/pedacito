@@ -311,7 +311,7 @@ class Config:
     # show no progress (add no new unread line span to the read ledger and
     # resolve no new symbol). Either ceiling ends gather cleanly with a
     # harness note and the run moves on to the answer phase. 0 = off.
-    max_total_model_calls: int = 30
+    max_total_model_calls: int = 600
     max_no_progress_steps: int = 4
     # Task-level budget guard (BUG-218): ceilings on ONE task's total
     # completion tokens and wall-clock seconds, gather + answer + repair
@@ -320,8 +320,8 @@ class Config:
     # budget is spent many times over (one 4B run: 74k output tokens, 836 s,
     # zero edits). When a ceiling is hit the task stops re-asking and reports
     # what landed. 0 = off. `ask --max-minutes N` sets max_task_seconds.
-    max_task_completion_tokens: int = 60000
-    max_task_seconds: int = 900
+    max_task_completion_tokens: int = 250000
+    max_task_seconds: int = 5400
     # Dynamic tool schema pruning: keep the core navigation actions always
     # available, but omit an enabled optional/specialized action from the
     # prompt schema once the repository's tool-use stats show it has gone
@@ -509,7 +509,7 @@ class Config:
     allow_serve: bool = False
     serve_wait: float = 3.0
     # Seconds before a `run` command is killed.
-    shell_timeout: int = 120
+    shell_timeout: int = 600
     # Kill a `run` command after this many seconds with NO output (keeps GUI
     # apps and servers from blocking the agent); 0 disables the idle rule.
     shell_idle_seconds: int = 10

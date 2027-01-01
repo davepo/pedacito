@@ -9,8 +9,11 @@ collaborators so they never need a real kernel.
 from __future__ import annotations
 
 import ctypes
+import errno
+import json
 import os
 import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -668,4 +671,209 @@ def test_seatbelt_loopback_bind_for_dev_servers_keeps_outbound_denied(tmp_path):
         root, False, [], mode="read-only", allow_loopback_bind=True)
     assert "network-bind" not in ro
     assert "network-inbound" not in ro
+
+def test_seatbelt_allow_loopback_grants_only_localhost(tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    ww = sandbox.seatbelt_profile(
+        root, False, [], mode="workspace-write", allow_loopback=True)
+    assert "(deny network*)" in ww
+    assert '(allow network-outbound (remote tcp "localhost:*"))' in ww
+    assert '(allow network-bind (local ip "localhost:*"))' in ww
+    assert '(allow network-inbound (local ip "localhost:*"))' in ww
+    assert "(allow network*)" not in ww
+    # read-only still denies all loopback access
+    ro = sandbox.seatbelt_profile(
+        root, False, [], mode="read-only", allow_loopback=True)
+    assert "(deny network*)" in ro
+    assert "network-bind" not in ro
+    assert "network-inbound" not in ro
+    assert "network-outbound" not in ro
+    # sandbox_network=True removes the deny entirely (explicit opt-in)
+    net_on = sandbox.seatbelt_profile(
+        root, True, [], mode="workspace-write", allow_loopback=True)
+    assert "(deny network*)" not in net_on
+
+
+def test_wrap_landlock_loopback_only_flag_respects_mode_and_network(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "backend_name", lambda: "landlock")
+    monkeypatch.setattr(sandbox, "_probe", lambda b, n: (True, ""))
+    cfg = Config()
+    cfg.sandbox_mode = "workspace-write"
+    cfg.sandbox_network = False
+    wrapped, _note = sandbox.wrap(
+        ["echo", "hi"], cfg, tmp_path, allow_loopback=True)
+    assert "--loopback-only" in wrapped
+    # Explicit sandbox_network=true is already unrestricted; no loopback flag.
+    cfg.sandbox_network = True
+    wrapped_net, _note = sandbox.wrap(
+        ["echo", "hi"], cfg, tmp_path, allow_loopback=True)
+    assert "--loopback-only" not in wrapped_net
+    assert "--network" in wrapped_net
+    # read-only never grants loopback even when the caller asks for it.
+    cfg.sandbox_network = False
+    cfg.sandbox_mode = "read-only"
+    ro, _note = sandbox.wrap(
+        ["echo", "hi"], cfg, tmp_path, allow_loopback=True)
+    assert "--loopback-only" not in ro
+
+
+def test_loopback_only_netns_helper_is_fail_closed_on_non_linux(monkeypatch):
+    monkeypatch.setattr(sandbox_linux.sys, "platform", "darwin")
+    assert sandbox_linux._enter_loopback_netns() is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="Linux kernel sandbox loopback integration")
+def test_workspace_write_loopback_bind_succeeds_and_external_stays_denied(
+        tmp_path, iso_home):
+    sandbox.reset_linux_probe()
+    sandbox._probe_cache.clear()
+    backend = sandbox.backend_name()
+    if not backend:
+        pytest.skip("no Linux sandbox backend is available here")
+    root = tmp_path / "proj"
+    root.mkdir()
+    code = r"""
+import errno, json, socket
+out = {}
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+out["bound"] = True
+port = srv.getsockname()[1]
+cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+cli.settimeout(3)
+cli.connect(("127.0.0.1", port))
+conn, _ = srv.accept()
+cli.sendall(b"x")
+out["loopback_ok"] = conn.recv(1) == b"x"
+cli.close(); conn.close(); srv.close()
+try:
+    ext = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ext.settimeout(1)
+    ext.connect(("192.0.2.1", 9))
+    out["external_errno"] = 0
+except OSError as exc:
+    out["external_errno"] = int(exc.errno or 0)
+finally:
+    try:
+        ext.close()
+    except Exception:
+        pass
+print(json.dumps(out))
+"""
+    cfg = Config()
+    cfg.sandbox = True
+    cfg.sandbox_mode = "workspace-write"
+    cfg.sandbox_network = False
+    argv, _note = sandbox.wrap(
+        [sys.executable, "-c", code], cfg, root, allow_loopback=True)
+    done = subprocess.run(
+        argv, cwd=str(root), capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert done.returncode == 0, (done.stderr, argv[:8])
+    data = json.loads(done.stdout.strip().splitlines()[-1])
+    assert data["bound"] is True and data["loopback_ok"] is True
+    assert data["external_errno"] in (
+        errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM), data
+
+
+def test_strict_confinement_remains_fail_closed_with_loopback_defaults():
+    from pedacito import confinement
+    cfg = Config()
+    cfg.sandbox_network = True
+    assert "sandbox_network=true" in confinement.strict_config_refusal(cfg)
+    cfg.sandbox_network = False
+    assert confinement.strict_config_refusal(cfg) == ""
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(sandbox, "backend_name", lambda: "bwrap")
+        ro = sandbox._prefix(
+            "bwrap", Path("/proj"), False, [], mode="read-only",
+            allow_loopback=True)
+        assert "--unshare-net" in ro
+    finally:
+        monkeypatch.undo()
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="Linux Landlock/protect-config integration")
+def test_protect_config_child_loopback_keeps_config_protected(
+        tmp_path, iso_home):
+    if sandbox_linux.landlock_abi_version() < 1:
+        pytest.skip("Landlock is unavailable on this kernel")
+    case = tmp_path / "case"
+    proj = case / "proj"
+    proj.mkdir(parents=True)
+    protected = case / "protected"
+    protected.mkdir()
+    cfg_file = protected / "config.toml"
+    cfg_file.write_text("secret = 'protected'\n", encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    inner_code = (
+        "import json, os\n"
+        "out = {}\n"
+        "try:\n"
+        f"    open({str(cfg_file)!r}).read()\n"
+        "    out['config_blocked'] = False\n"
+        "except OSError:\n"
+        "    out['config_blocked'] = True\n"
+        "import socket\n"
+        "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n"
+        "c = socket.socket(); c.settimeout(2); c.connect(s.getsockname())\n"
+        "out['loopback_ok'] = True\n"
+        "try:\n"
+        "    o = socket.socket(); o.settimeout(1); o.connect(('192.0.2.1', 9))\n"
+        "    out['external_ok'] = True\n"
+        "except OSError:\n"
+        "    out['external_ok'] = False\n"
+        "print(json.dumps(out))\n"
+    )
+    inner_literal = repr(inner_code)
+    protected_literal = repr(str(protected))
+    proj_literal = repr(str(proj))
+    script = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "from pedacito import isolation, sandbox\n"
+        "from pedacito.config import Config\n"
+        f"isolation.activate_protect_config([{protected_literal}], "
+        f"apply_os=True, write_roots=({proj_literal},), backend='landlock')\n"
+        "try:\n"
+        "    cfg = Config()\n"
+        "    cfg.sandbox = True\n"
+        "    cfg.sandbox_mode = 'workspace-write'\n"
+        "    cfg.sandbox_network = False\n"
+        f"    inner = {inner_literal}\n"
+        "    argv, _note = sandbox.wrap(\n"
+        "        [sys.executable, '-c', inner], cfg, "
+        f"Path({proj_literal}), allow_loopback=True)\n"
+        "    done = subprocess.run(\n"
+        "        argv, capture_output=True, text=True, "
+        "encoding='utf-8', timeout=20)\n"
+        "    print(done.stdout.strip())\n"
+        "    if done.returncode != 0:\n"
+        "        print(done.stderr, file=sys.stderr)\n"
+        "        sys.exit(done.returncode)\n"
+        "finally:\n"
+        "    isolation.reset_protect_config()\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
+    done = subprocess.run(
+        [sys.executable, "-c", script], cwd=str(repo_root), env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    data = json.loads(done.stdout.strip().splitlines()[-1])
+    assert data["config_blocked"] is True
+    assert data["loopback_ok"] is True
+    assert data["external_ok"] is False
+
+
+def test_protect_config_userns_helper_noop_off_linux(monkeypatch):
+    from pedacito import isolation
+    monkeypatch.setattr(isolation, "_is_linux", lambda: False)
+    isolation._start_userns_map_helper()
+    assert isolation._userns_map_helper_name() == ""
 

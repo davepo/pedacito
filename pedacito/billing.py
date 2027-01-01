@@ -4003,10 +4003,27 @@ def compute_actual_cost(
         _overlap
         and _checks.get("overlap_cause") == "cached_subset_exceeds_prompt")
     _conflicts = list(_checks.get("conflicting_aliases") or [])
-    _malformed = list(_checks.get("malformed_components") or [])
+    _malformed = list(_checks.get("malformed_components") or ())
     _total_conflict = _checks.get("total_consistent") is False
+    # OpenRouter (and some OpenAI-compatible gateways it fronts) can report
+    # completion_tokens_details.reasoning_tokens above completion_tokens when
+    # an upstream bills reasoning separately from visible output. The overlap
+    # check still rejects the optional reasoning component and flags the
+    # anomaly, but prompt/completion themselves remain exact and billable
+    # (reasoning is informational and never priced separately here); treating
+    # this single benign overlap as "no usage" falsely poisons strict ledgers
+    # and kills every sibling call. All other overlaps/malformed fields stay
+    # fail-closed.
+    _provider_text = f"{quote.provider or ''} {quote.endpoint or ''}".lower()
+    _openrouter_reasoning_overlap = bool(
+        _overlap
+        and _checks.get("overlap_cause") == "reasoning_exceeds_output"
+        and "openrouter" in _provider_text)
+    if _openrouter_reasoning_overlap:
+        _malformed = [x for x in _malformed if x != "reasoning"]
     evidence_invalid = bool(
-        _overlap or _conflicts or _malformed or _total_conflict)
+        (_overlap and not _openrouter_reasoning_overlap)
+        or _conflicts or _malformed or _total_conflict)
 
     usage_complete = not missing_components and not evidence_invalid
     # Complete provider-reported prompt+completion (including explicit zeros)

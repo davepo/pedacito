@@ -1684,10 +1684,10 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_tokens_summary` | `220` | Presupuesto de tokens de salida para una llamada de resumen de indexación. |
 | `max_tokens_step` | `700` | Una llamada a herramienta más una nota breve; el esquema pone la acción primero, de modo que una respuesta truncada pierde solo la explicación. |
 | `max_tokens_answer` | `3000` | Presupuesto de tokens de salida para la fase de respuesta. |
-| `max_total_model_calls` | `30` | Límites de seguridad globales independientes de la acción que siguen aplicando cuando `max_steps = 0` elimina el tope de búsquedas: un techo duro de invocaciones totales al LLM por tarea, combinado con `max_no_progress_steps` para los pasos consecutivos de recolección que no muestran progreso (no agregan ningún rango de líneas sin leer al registro de lectura ni resuelven ningún símbolo nuevo). Cualquiera de los dos techos termina la recolección limpiamente con una nota del arnés; `0` = desactivado. |
+| `max_total_model_calls` | `600` | Límites de seguridad globales independientes de la acción que siguen aplicando cuando `max_steps = 0` elimina el tope de búsquedas: un techo duro de invocaciones totales al LLM por tarea, combinado con `max_no_progress_steps` para los pasos consecutivos de recolección que no muestran progreso (no agregan ningún rango de líneas sin leer al registro de lectura ni resuelven ningún símbolo nuevo). Cualquiera de los dos techos termina la recolección limpiamente con una nota del arnés; `0` = desactivado. |
 | `max_no_progress_steps` | `4` | Pasos consecutivos de recolección que no agregan código ni símbolos nuevos antes de que la recolección termine limpiamente. |
-| `max_task_completion_tokens` | `60000` | Protección de presupuesto a nivel de tarea (BUG-218): techos de tokens de completado totales y segundos de reloj de UNA tarea, recolección + respuesta + reparación juntas. |
-| `max_task_seconds` | `900` | Techo de reloj de una tarea; 0 lo desactiva. |
+| `max_task_completion_tokens` | `250000` | Protección de presupuesto a nivel de tarea (BUG-218): techos de tokens de completado totales y segundos de reloj de UNA tarea, recolección + respuesta + reparación juntas. |
+| `max_task_seconds` | `5400` | Techo de reloj de una tarea; 0 lo desactiva. |
 | `max_output_tokens` | `0` | Techo de SALIDA por mensaje que respeta el proveedor (las APIs alojadas limitan una respuesta muy por debajo de su ventana de contexto, p. ej. ~8k tokens). |
 | `reserve_tokens` | `2048` | Tokens que se reservan de context_tokens para la respuesta misma; auto_fit lo reduce cuando la ventana es demasiado pequeña. |
 | `request_max_tokens_cap` | `32768` | max_tokens enviado en las llamadas de generación; auto_fit lo ajusta a la ventana. |
@@ -1886,7 +1886,7 @@ Los transportes nativos de Azure OpenAI, Amazon Bedrock y Google Vertex AI son e
 
 | Ajuste | Por defecto | Significado |
 |---|---|---|
-| `shell_timeout` | `120` | Segundos antes de que se mate un comando `run`. |
+| `shell_timeout` | `600` | Segundos antes de que se mate un comando `run`. |
 | `shell_idle_seconds` | `10` | Mata un comando `run` tras esta cantidad de segundos SIN salida (evita que las aplicaciones GUI y los servidores bloqueen al agente); 0 desactiva la regla de inactividad. |
 | `shell_allowlist` | `[]` | Lista permitida opcional de ejecutables para `run`, p. ej. ["pytest", "python"]; vacío = cualquier ejecutable una vez que allow_shell está activado. |
 | `shell_allowlist_by_project` | `{}` | Reglas de permiso de shell por proyecto para `run`: una tabla que asigna raíces absolutas de proyecto a listas de patrones, p. ej. { "/home/me/proj" = ["pytest *", "cargo test *"] }. Un comando que coincide omite la solicitud de permiso solo en ese proyecto. Las reglas nunca cubren instalaciones de paquetes, shells ni comandos con metacaracteres de encadenamiento (punto y coma, ampersands, tuberías, comillas invertidas, sustitución de comandos). La respuesta «permitir en este proyecto» de la GUI/TUI las escribe aquí. Sujeta a confianza como `shell_allowlist`: las reglas de una configuración de proyecto solo se aplican tras `pedacito trust`. |

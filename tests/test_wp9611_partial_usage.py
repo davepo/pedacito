@@ -65,7 +65,7 @@ def _sse_body(usage):
 
 
 @contextlib.contextmanager
-def _loopback(responses: dict):
+def _loopback(responses: dict, seen: list | None = None):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -73,6 +73,8 @@ def _loopback(responses: dict):
         def do_POST(self):
             n = int(self.headers.get("content-length") or 0)
             req = json.loads(self.rfile.read(n) or b"{}")
+            if seen is not None:
+                seen.append(req)
             entry = responses.get(req.get("model", ""), responses["complete"])
             if isinstance(entry, dict) and entry.get("_sse"):
                 data = "".join(line + "\n\n" for line in entry["lines"]).encode()
@@ -472,3 +474,106 @@ def test_compute_actual_cost_direct_partial_provenance():
     assert cost.completion_tokens == 20
     assert cost.completion_tokens_estimated is True
     assert cost.estimated_usd > 0.0
+
+def test_openrouter_stream_usage_only_chunk_settles_strict_without_poison(
+        tmp_path):
+    """Positive control: OpenRouter sends stream_options.include_usage, the
+    final usage-only SSE frame lands with choices=[] (and reasoning_tokens can
+    exceed completion_tokens on some upstreams). A strict ledger settles the
+    exact prompt+completion cost and stays unpoisoned."""
+    usage = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 200,
+        "prompt_tokens_details": {"cached_tokens": 400},
+        "completion_tokens_details": {"reasoning_tokens": 250},
+    }
+    seen: list[dict] = []
+    with _loopback({"complete": _sse_body(usage),
+                    "glm-openrouter": _sse_body(usage)}, seen) as base:
+        ledger = billing.BillingLedger(
+            tmp_path / "or_strict_ok.json", root_task_id="root",
+            max_cost_usd=10.0, strict=True)
+        cfg = _cfg(base, "glm-openrouter")
+        cfg.provider = "openrouter"
+        cfg.price_cached_per_mtok = 0.5
+        cfg.sources["price_cached_per_mtok"] = "profile 'mock' (explicit)"
+        with billing.use_ledger(ledger, cfg):
+            client = LLMClient(cfg)
+            client.echo_stream = False
+            assert client.chat(
+                [{"role": "user", "content": "hi"}], 100, stream=True) == "ok"
+        assert seen and seen[0].get("stream_options") == {
+            "include_usage": True}
+        entry = _last_reservation_entry(ledger)
+        assert entry["status"] == "settled"
+        assert entry.get("reason", "") == ""
+        assert entry["usage_reported"] is True
+        assert entry["usage_complete"] is True
+        assert entry["usage_status"] == "complete"
+        assert entry["prompt_tokens"] == 1000
+        assert entry["completion_tokens"] == 200
+        # 600 fresh*$2 + 400 cached*$0.5 + 200 out*$8 = $0.0030
+        assert entry["actual_usd"] == pytest.approx(0.0030)
+        snap = ledger.snapshot()
+        assert snap["poisoned"] is False
+        assert snap["unknown_usd"] == 0.0
+
+
+def test_openrouter_missing_usage_and_unknown_pricing_strict_still_refuse(
+        tmp_path):
+    """Negative controls: a genuinely usage-less billable stream and unknown
+    pricing must both stay fail-closed under strict_cost_budget."""
+    missing = {
+        "_sse": True,
+        "lines": [
+            "data: " + json.dumps({
+                "id": "x", "object": "chat.completion.chunk",
+                "choices": [{"index": 0,
+                             "delta": {"content": "ok"},
+                             "finish_reason": None}]}),
+            "data: " + json.dumps({
+                "id": "x", "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {},
+                             "finish_reason": "stop"}]}),
+            "data: [DONE]",
+        ],
+    }
+    with _loopback({"complete": missing, "glm-missing": missing}) as base:
+        ledger = billing.BillingLedger(
+            tmp_path / "or_strict_missing.json", root_task_id="root",
+            max_cost_usd=10.0, strict=True)
+        cfg = _cfg(base, "glm-missing")
+        cfg.provider = "openrouter"
+        with billing.use_ledger(ledger, cfg):
+            client = LLMClient(cfg)
+            client.echo_stream = False
+            with pytest.raises(BudgetExceeded):
+                client.chat(
+                    [{"role": "user", "content": "hi"}], 100, stream=True)
+        entry = _last_reservation_entry(ledger)
+        assert entry["status"] == "ambiguous_retained"
+        assert entry["reason"] == "missing_usage_strict"
+        snap = ledger.snapshot()
+        assert snap["poisoned"] is True
+
+        # Unknown pricing also refuses before dispatch (no poisoned zero cost).
+        unpriced = billing.BillingLedger(
+            tmp_path / "or_strict_unpriced.json", root_task_id="root",
+            max_cost_usd=10.0, strict=True)
+        cfg_unknown = _cfg(base, "glm-missing")
+        cfg_unknown.provider = "openrouter"
+        cfg_unknown.price_input_per_mtok = None
+        cfg_unknown.price_output_per_mtok = None
+        cfg_unknown.sources.pop("price_input_per_mtok", None)
+        cfg_unknown.sources.pop("price_output_per_mtok", None)
+        quote = billing.quote_attempt(
+            cfg_unknown,
+            payload={"model": "glm-missing",
+                     "messages": [{"role": "user", "content": "hi"}]},
+            max_tokens=100, wire_model="glm-missing",
+            endpoint=cfg_unknown.base_url)
+        assert quote.price_status == billing.PRICE_STATUS_UNKNOWN
+        with pytest.raises(billing.StrictBudgetRefusal) as exc:
+            unpriced.reserve(quote)
+        assert exc.value.reason_code == "unknown_pricing"
+

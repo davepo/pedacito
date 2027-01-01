@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} adelante",
   "gui.git.bar.behind": "{n} atrás",
   "gui.git.bar.detached": "HEAD separado",
-  "gui.git.bar.commit": "Último commit"
+  "gui.git.bar.commit": "Último commit",
+  "gui.browse_unavailable": "Selector de carpetas no disponible: escribe la ruta del proyecto y pulsa Intro.",
+  "settings.profiles.placeholder.tag": "marcador inicial",
+  "settings.profiles.placeholder.body": "Este perfil es el marcador de plantilla inicial sin editar: aún no es un modelo utilizable. Ejecuta \"pedacito config --setup\" para detectar tu modelo o edita este perfil con un id de modelo real. El perfil se dejó en tu configuración a propósito; no se eliminó nada.",
+  "settings.profiles.placeholder.pill": "marcador",
+  "settings.profiles.placeholder.pill_title": "Marcador de plantilla inicial sin editar (\"{model}\"); ejecuta \"pedacito config --setup\" para detectar un modelo.",
+  "settings.profiles.placeholder.calibrate_toast": "El perfil \"{name}\" es el marcador inicial sin editar (modelo \"{model}\"). Ejecuta \"pedacito config --setup\" para detectar primero un modelo."
 }

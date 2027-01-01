@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} コミット先行",
   "gui.git.bar.behind": "{n} コミット遅れ",
   "gui.git.bar.detached": "HEAD が分離されています",
-  "gui.git.bar.commit": "最新のコミット"
+  "gui.git.bar.commit": "最新のコミット",
+  "gui.browse_unavailable": "フォルダー選択を利用できません — プロジェクトのパスを入力して Enter を押してください。",
+  "settings.profiles.placeholder.tag": "スタータープレースホルダー",
+  "settings.profiles.placeholder.body": "このプロファイルは未編集のスターターテンプレートのプレースホルダーであり、まだ使用可能なモデルではありません。\"pedacito config --setup\" を実行してモデルを検出するか、実際のモデル ID でこのプロファイルを編集してください。プロファイルは意図的に設定に残されています。何も削除されていません。",
+  "settings.profiles.placeholder.pill": "プレースホルダー",
+  "settings.profiles.placeholder.pill_title": "未編集のスターターテンプレートのプレースホルダー（\"{model}\"）— \"pedacito config --setup\" を実行してモデルを検出してください。",
+  "settings.profiles.placeholder.calibrate_toast": "プロファイル \"{name}\" は未編集のスタータープレースホルダーです（モデル \"{model}\"）。先に \"pedacito config --setup\" を実行してモデルを検出してください。"
 }

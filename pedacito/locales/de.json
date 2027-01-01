@@ -502,7 +502,7 @@
   "cli.setup.offline": "ein Air-Gapped-Bundle prüfen und ein Profil ohne Netzwerkzugriff einrichten (keine Update- oder Katalogaufrufe)",
   "cli.setup.prefer_4b": "bevorzugt die Empfehlung eines kleinen 4B-Klassenmodells (geringer Speicherbedarf, passt auf schwacher Hardware)",
   "cli.setup.prefer_4b_prompt": "Kleines 4B-Klassenmodell bevorzugen?",
-  "cli.setup.max_size_gb": "beschränkt Modempfehlungen auf Modelle bis zu N GB (ganze Gigabyte)",
+  "cli.setup.max_size_gb": "beschränkt Modellempfehlungen auf Modelle bis zu N GB (ganze Gigabyte)",
   "cli.cmd.bundle": "ein Air-Gapped-Offline-Bundle mit SHA-256-Integrität erstellen oder prüfen",
   "cli.bundle.create": "Dokumentation, Locales, Parser-Metadaten, optionale Pakete und Wheels in OUT_DIR packen",
   "cli.bundle.verify": "jeden Manifestpfad, den Symlink-Schutz und den SHA-256-Digest prüfen",
@@ -3980,5 +3980,11 @@
   "gui.git.bar.ahead": "{n} voraus",
   "gui.git.bar.behind": "{n} zurück",
   "gui.git.bar.detached": "Getrennter HEAD",
-  "gui.git.bar.commit": "Letzter Commit"
+  "gui.git.bar.commit": "Letzter Commit",
+  "gui.browse_unavailable": "Ordnerauswahl nicht verfügbar – gib den Projektpfad ein und drücke Eingabe.",
+  "settings.profiles.placeholder.tag": "Startvorlage",
+  "settings.profiles.placeholder.body": "Dieses Profil ist der unveränderte Platzhalter der Startvorlage – es ist noch kein nutzbares Modell. Führe \"pedacito config --setup\" aus, um dein Modell zu erkennen, oder bearbeite dieses Profil mit einer echten Modell-ID. Das Profil wurde absichtlich in deiner Konfiguration belassen; nichts wurde gelöscht.",
+  "settings.profiles.placeholder.pill": "Platzhalter",
+  "settings.profiles.placeholder.pill_title": "Unveränderter Platzhalter der Startvorlage (\"{model}\") – führe \"pedacito config --setup\" aus, um ein Modell zu erkennen.",
+  "settings.profiles.placeholder.calibrate_toast": "Profil \"{name}\" ist der unveränderte Start-Platzhalter (Modell \"{model}\"). Führe zuerst \"pedacito config --setup\" aus, um ein Modell zu erkennen."
 }

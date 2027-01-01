@@ -73,6 +73,16 @@ LANDLOCK_RULE_NET_PORT = 2
 
 PR_SET_NO_NEW_PRIVS = 38
 
+# Linux unshare(2) flags for the loopback-only network namespace fallback
+# used when Landlock (which filters TCP by port, not address) is the active
+# backend: a private user+net namespace has only `lo`, and bringing it up
+# permits localhost bind/connect while every non-loopback route is absent.
+_CLONE_NEWUSER = 0x10000000
+_CLONE_NEWNET = 0x40000000
+_SIOCGIFFLAGS = 0x8913
+_SIOCSIFFLAGS = 0x8914
+_IFF_UP = 0x1
+
 # Read / execute are the only rights left on `/` and any read-only path.
 _ACCESS_FS_READ = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
 _ACCESS_FS_WRITE = (
@@ -346,6 +356,8 @@ def build_wrapper_argv(
     network: bool = False,
     allowed_loopback_ports: tuple[int, ...] = (),
     net_only: bool = False,
+    loopback_only: bool = False,
+    userns_helper: str = "",
     private_tmp: str | Path | None = None,
     read_roots: list[Path] | tuple[Path, ...] | None = None,
     shared_tmp: bool = True,
@@ -379,6 +391,10 @@ def build_wrapper_argv(
         args.append("--no-shared-tmp")
     if network:
         args.append("--network")
+    if loopback_only and not network:
+        args.append("--loopback-only")
+    if userns_helper:
+        args += ["--userns-helper", str(userns_helper)]
     for port in allowed_loopback_ports:
         args += ["--allow-tcp-port", str(port)]
     if private_tmp is not None:
@@ -459,6 +475,8 @@ class _Parsed(NamedTuple):
     private_tmp: str | None
     read_roots: list[str] = []
     shared_tmp: bool = True
+    loopback_only: bool = False
+    userns_helper: str = ""
 
 
 def _parse_argv(argv: list[str]) -> _Parsed:
@@ -470,6 +488,8 @@ def _parse_argv(argv: list[str]) -> _Parsed:
     guarded: list[str] = []
     allowed_ports: list[int] = []
     net_only = False
+    loopback_only = False
+    userns_helper = ""
     network = False
     private_tmp: str | None = None
     read_roots: list[str] = []
@@ -513,6 +533,13 @@ def _parse_argv(argv: list[str]) -> _Parsed:
             net_only = True
             i += 1
             continue
+        if a == "--loopback-only":
+            loopback_only = True
+            i += 1
+            continue
+        if a == "--userns-helper":
+            userns_helper = _value("--userns-helper")
+            continue
         if a == "--private-tmp":
             private_tmp = _value("--private-tmp")
             continue
@@ -537,7 +564,8 @@ def _parse_argv(argv: list[str]) -> _Parsed:
             _fail(f"unknown flag {a!r}")
         _fail(f"unexpected argument {a!r}")
     return _Parsed(mode, root, extra_rw, guarded, network, target,
-                   allowed_ports, net_only, private_tmp, read_roots, shared_tmp)
+                   allowed_ports, net_only, private_tmp, read_roots, shared_tmp,
+                   loopback_only, userns_helper)
 
 
 def _private_tmp_path(private_tmp: str | Path | None) -> Path:
@@ -553,6 +581,95 @@ def _private_tmp_path(private_tmp: str | Path | None) -> Path:
         return Path("/")  # pragma: no cover - _fail exits
 
 
+def _enter_loopback_netns(userns_helper: str = "") -> bool:
+    """Enter a private user+net namespace with only loopback up, or False.
+
+    Landlock ABI v4+ can allow/deny TCP only by PORT, so it cannot safely
+    grant localhost while denying arbitrary remote hosts. A fresh network
+    namespace gives exactly the desired loopback-only boundary: the process
+    keeps its host uid/gid through a 1:1 uid/gid map, loopback is brought up,
+    and no external route exists. When the parent process is already
+    Landlock-confined (--protect-config), /proc/self/uid_map writes are denied
+    by design; a pre-Landlock helper (userns_helper name) writes the 1:1 map
+    on our behalf after we connect over an abstract Unix socket. Returns
+    False when unprivileged namespaces are unavailable; callers then keep
+    Landlock's full TCP denial (fail-closed, never widening to the host
+    network).
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    helper_conn = None
+    try:
+        uid = os.getuid()
+        gid = os.getgid()
+        libc = _libc()
+        libc.unshare.restype = ctypes.c_int
+        libc.unshare.argtypes = [ctypes.c_int]
+        if userns_helper:
+            import socket
+            helper_conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            helper_conn.settimeout(5.0)
+            # Abstract Unix sockets are network-namespace scoped, so connect
+            # BEFORE unsharing the new network namespace; the established
+            # connection remains usable afterwards.
+            helper_conn.connect("\0" + str(userns_helper))
+        if int(libc.unshare(_CLONE_NEWUSER | _CLONE_NEWNET)) != 0:
+            if helper_conn is not None:
+                helper_conn.close()
+            return False
+        if helper_conn is not None:
+            helper_conn.sendall(str(os.getpid()).encode("ascii"))
+            reply = helper_conn.recv(64)
+            helper_conn.close()
+            helper_conn = None
+            if reply != b"OK":
+                return False
+        else:
+            try:
+                with open("/proc/self/setgroups", "w", encoding="utf-8") as fh:
+                    fh.write("deny\n")
+            except OSError:
+                pass
+            try:
+                with open("/proc/self/uid_map", "w", encoding="utf-8") as fh:
+                    fh.write(f"0 {uid} 1\n")
+                with open("/proc/self/gid_map", "w", encoding="utf-8") as fh:
+                    fh.write(f"0 {gid} 1\n")
+            except OSError:
+                return False
+        for fn, names in (
+            ("setresgid", (ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)),
+            ("setresuid", (ctypes.c_uint, ctypes.c_uint, ctypes.c_uint)),
+        ):
+            call = getattr(libc, fn, None)
+            if call is not None:
+                call.argtypes = list(names)
+                call.restype = ctypes.c_int
+                call(0, 0, 0)
+        # Bring `lo` up via a datagram socket ioctl (no external `ip` tool).
+        import fcntl
+        import socket
+        import struct
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            req = struct.pack("16sh", b"lo\0", 0)
+            res = fcntl.ioctl(sock.fileno(), _SIOCGIFFLAGS, req)
+            flags = struct.unpack("16sh", res)[1]
+            fcntl.ioctl(
+                sock.fileno(), _SIOCSIFFLAGS,
+                struct.pack("16sh", b"lo\0", int(flags) | _IFF_UP))
+        finally:
+            sock.close()
+        return True
+    except Exception:
+        if helper_conn is not None:
+            try:
+                helper_conn.close()
+            except Exception:
+                pass
+        return False
+
+
 def apply_landlock(
     root: Path,
     mode: str,
@@ -561,6 +678,8 @@ def apply_landlock(
     allowed_loopback_ports: tuple[int, ...] = (),
     *,
     net_only: bool = False,
+    loopback_only: bool = False,
+    userns_helper: str = "",
     private_tmp: str | Path | None = None,
     read_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
     shared_tmp: bool = True,
@@ -581,6 +700,11 @@ def apply_landlock(
     if abi < 1:
         _fail("Landlock is unavailable on this kernel (ABI 0)")
 
+    loopback_netns = False
+    if loopback_only and not network and not net_only:
+        loopback_netns = _enter_loopback_netns(userns_helper)
+    effective_network = bool(network or loopback_netns)
+
     if _prctl() != 0:
         _fail(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})")
 
@@ -590,7 +714,7 @@ def apply_landlock(
         handled_fs, handled_net = 0, (
             LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP)
     else:
-        handled_fs, handled_net = _handled_access(abi, network)
+        handled_fs, handled_net = _handled_access(abi, effective_network)
 
     ruleset = _create_ruleset(abi, handled_fs, handled_net)
     if ruleset < 0:
@@ -660,7 +784,7 @@ def apply_landlock(
         # DENIES it; each approved port adds a CONNECT rule for that exact
         # port. (Landlock TCP rules filter by port, not loopback vs non-
         # loopback IP.)
-        if abi >= 4 and not network:
+        if abi >= 4 and not effective_network:
             for port in allowed_loopback_ports:
                 if _add_net_port_rule(ruleset, port,
                                       LANDLOCK_ACCESS_NET_CONNECT_TCP) < 0:
@@ -727,6 +851,8 @@ def main(argv: list[str] | None = None) -> None:
             # parent's cleanup path.
             try:
                 apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
+                               loopback_only=parsed.loopback_only,
+                               userns_helper=parsed.userns_helper,
                                private_tmp=private_tmp,
                                read_roots=(parsed.read_roots or None),
                                shared_tmp=parsed.shared_tmp)
@@ -745,6 +871,8 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(code if code >= 0 else 128 - code)
 
     apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
+                   loopback_only=parsed.loopback_only,
+                   userns_helper=parsed.userns_helper,
                    private_tmp=parsed.private_tmp,
                    read_roots=(parsed.read_roots or None),
                    shared_tmp=parsed.shared_tmp)
