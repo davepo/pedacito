@@ -5,7 +5,7 @@
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
 import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isInternalBootJob, isNewerVersion, isReminderDismissed, job, jobActive, liveTelemetryOf, liveTokenText, liveCostText, lsSet, md, opt, projectOpenInfo, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { scopeKey } from './sessions.js';
-import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
+import { AGENT_ACTIVE, CHILD_ACTIVE, SUBAGENT_TERMINAL, SubagentCard, agentsDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
 import { composerControl, loopPill, RunControls } from './controls.js';
 import { decide, reloadReview } from './review.js';
@@ -941,8 +941,20 @@ function _foldLiveSubagentSse(kind, ev) {
   if (!cid) return;
   const prev = map[cid] || { child_id: cid, session_id: cid, steps: [], files_touched: [], checks: [] };
   const next = { ...prev, ...ev, child_id: cid, session_id: cid };
+  // WP-91103A Slice 4B: terminal subagent statuses are exactly
+  // done | failed | interrupted | cancelled; anything else stays non-running
+  // and can never carry a stale Cancel action or a running badge.
+  if (String(next.status || '').toLowerCase() === 'canceled') next.status = 'cancelled';
   if (kind === 'subagent_start') {
+    // A retry only becomes live again when the daemon confirms a fresh start.
+    if (S.ui.subagentRetrying) delete S.ui.subagentRetrying[cid];
+    if (S.ui.subagentCancelReq) delete S.ui.subagentCancelReq[cid];
+    if (next.retry_pending) delete next.retry_pending;
     next.status = String(ev.status || 'running');
+    if (!Number(next.started_at || next.started_ts || 0)) {
+      next.started_at = next.started_at || (Date.now() / 1000);
+    }
+    next.updated_at = Number(ev.updated_at || 0) || (Date.now() / 1000);
   } else if (kind === 'subagent_step') {
     const steps = Array.isArray(prev.steps) ? prev.steps.slice(-39) : [];
     steps.push({
@@ -957,6 +969,10 @@ function _foldLiveSubagentSse(kind, ev) {
     next.steps = steps;
     if (ev.status) next.status = ev.status;
     if (ev.cost_usd != null) next.cost_usd = Math.max(Number(prev.cost_usd || 0), Number(ev.cost_usd || 0));
+    if (!Number(next.started_at || next.started_ts || 0)) {
+      next.started_at = Date.now() / 1000;   // elapsed ticks from first sight
+    }
+    next.updated_at = Number(ev.updated_at || 0) || (Date.now() / 1000);
   } else if (kind === 'subagent_conflict') {
     next.conflict = { ...ev };
     next.status = 'review';
@@ -965,16 +981,40 @@ function _foldLiveSubagentSse(kind, ev) {
     next.files_touched = curFiles;
   } else if (kind === 'subagent_finished') {
     next.status = String(ev.status || (ev.ok === false ? 'failed' : 'done'));
+    if (next.status === 'canceled' || next.status === 'stopped') next.status = 'cancelled';
+    else if (next.status !== 'done' && next.status !== 'failed'
+             && next.status !== 'interrupted' && next.status !== 'cancelled') {
+      next.status = ev.ok === false ? 'failed' : 'done';
+    }
+    if (S.ui.subagentRetrying) delete S.ui.subagentRetrying[cid];
+    if (S.ui.subagentCancelReq) delete S.ui.subagentCancelReq[cid];
+    delete next.retry_pending;
+    next.cancel_requested = false;
+    next.updated_at = Number(ev.updated_at || 0) || (Date.now() / 1000);
   }
   map[cid] = next;
   emit();
 }
 
-function SubagentTree({ items, liveAgents }) {
+// WP-91103A Slice 4B: the parent chat run is live only while its job is
+// running and no terminal status has settled. After the parent ends, every
+// surviving child card must read terminal (done/failed/interrupted/cancelled)
+// and drop its Cancel action.
+function parentJobLive() {
+  const j = job();
+  if (!j || j.cancelled) return false;
+  const s = S.status || {};
+  if (s.terminal_status) return false;
+  if (RT.lastEndedJob) return false;
+  return true;
+}
+
+function SubagentTree({ items, liveAgents, parentLive: parentLiveProp }) {
   const es = PDC.lang === 'es';
   const jobSubs = Array.isArray(items) ? items : [];
   const sseMap = (S.ui && S.ui.liveSubagentEvents) || {};
   const bgRows = Array.isArray(liveAgents) ? liveAgents : [];
+  const parentLive = (parentLiveProp === undefined) ? parentJobLive() : !!parentLiveProp;
   const childRows = [];
   const byId = Object.create(null);
   const mergeChild = (raw) => {
@@ -996,12 +1036,29 @@ function SubagentTree({ items, liveAgents }) {
     else if (ag) bgDaemons.push(ag);
   });
   const swapInfo = S.ui && S.ui.lastSubagentSwap;
-  if (!childRows.length && !bgDaemons.length && !swapInfo) return null;
+  // WP-91103A Slice 4B: while the parent run is live the tree shows an honest
+  // "no subagents yet" line instead of popping in only at the first start.
+  const showEmpty = parentLive && !childRows.length && !bgDaemons.length && !swapInfo;
+  if (!childRows.length && !bgDaemons.length && !swapInfo && !showEmpty) return null;
 
-  const hasActiveChild = childRows.some((sub) => {
-    const st = String(sub.status || sub.state || 'running').toLowerCase();
-    return CHILD_ACTIVE.indexOf(st) >= 0;
-  });
+  // Effective status: retries read as queued (never running until
+  // subagent_start) and a ended parent forces every surviving card terminal.
+  const effStatus = (sub) => {
+    let st = String((sub && (sub.status || sub.state)) || 'running').toLowerCase();
+    if (st === 'canceled') st = 'cancelled';
+    const cid = String((sub && (sub.child_id || sub.session_id)) || '');
+    if (S.ui.subagentRetrying && S.ui.subagentRetrying[cid]) st = 'queued';
+    if (!parentLive && SUBAGENT_TERMINAL.indexOf(st) < 0 && st !== 'review') st = 'interrupted';
+    return st;
+  };
+  // A retrying card is not live yet: no running badge and no Cancel until the
+  // daemon confirms the fresh subagent_start.
+  const isActiveChild = (sub) => {
+    const cid = String((sub && (sub.child_id || sub.session_id)) || '');
+    if (S.ui.subagentRetrying && S.ui.subagentRetrying[cid]) return false;
+    return CHILD_ACTIVE.indexOf(effStatus(sub)) >= 0;
+  };
+  const hasActiveChild = childRows.some(isActiveChild);
   const cancelDaemon = (sid) => {
     PDC.api('/api/agents/' + encodeURIComponent(sid) + '/cancel', {}).then((j) => {
       if (j && j.ok) PDC.toast(PDC.t('gui.agents.cancelled', null, 'Cancel requested.'));
@@ -1014,14 +1071,6 @@ function SubagentTree({ items, liveAgents }) {
     PDC.api('/api/agents/cancel-all', {}).then((j) => {
       if (j && j.ok) PDC.toast(es ? 'Hijos activos cancelados.' : 'Active children cancelled.');
       else PDC.toast((j && j.detail) || (es ? 'No se pudo cancelar.' : 'Could not cancel children.'), true);
-      refreshLiveAgents();
-      refreshState();
-    });
-  };
-  const retryChild = (cid) => {
-    PDC.api('/api/agents/' + encodeURIComponent(cid) + '/retry', {}).then((j) => {
-      if (j && j.ok) PDC.toast(es ? 'Reintentando hijo.' : 'Retrying child.');
-      else PDC.toast((j && j.detail) || (es ? 'No se pudo reintentar.' : 'Could not retry child.'), true);
       refreshLiveAgents();
       refreshState();
     });
@@ -1063,33 +1112,13 @@ function SubagentTree({ items, liveAgents }) {
           + (swapInfo.loaded_model ? ' (' + swapInfo.loaded_model + ')' : '')}
       </div>` : null}
       <div class="ist-list">
+        ${showEmpty ? html`
+          <div class="subagent-none muted small-text" data-subagent-none="1">${
+            PDC.t('gui.subagent.none_yet', null, 'No subagents yet.')}</div>` : null}
         ${childRows.map((sub, i) => {
           const cid = sub.child_id || sub.session_id || ('sub-' + i);
-          const st = String(sub.status || sub.state || 'running').toLowerCase();
-          const active = CHILD_ACTIVE.indexOf(st) >= 0;
-          const retryable = st === 'failed' || st === 'cancelled';
-          const pillCls = 'itc-pill st-' + (st === 'done' ? 'ok' : (st === 'failed' || st === 'cancelled' || st === 'review') ? 'error' : 'running');
-          const files = sub.files_touched || sub.changed_files || [];
-          const checks = Array.isArray(sub.checks) ? sub.checks : [];
-          const costText = sub.cost_display || (sub.cost_usd != null
-            ? '$' + Number(sub.cost_usd).toFixed(6) + ' [provisional]'
-            : 'unknown');
-          const lastStep = (Array.isArray(sub.steps) && sub.steps.length) ? sub.steps[sub.steps.length - 1] : null;
-          return html`<div key=${'sub:' + cid} class=${'ist-node st-' + st} data-child-id=${cid} data-status=${st} style="flex-wrap:wrap">
-            <span class="ist-branch" aria-hidden="true">\u251C\u2500</span>
-            <span class="mono small-text">${cid}</span>
-            <span class="tag">${sub.role || 'subagent'}</span>
-            ${sub.model ? html`<span class="tag">${sub.model}</span>` : null}
-            <span class="small-text ellip grow">${sub.brief || sub.task || cid}</span>
-            ${files.length ? html`<span class="muted small-text">${files.length} ${es ? 'arch.' : 'file(s)'}</span>` : null}
-            ${checks.length ? html`<span class="muted small-text">${checks.filter((c) => c && c.ok).length}/${checks.length} ${es ? 'pruebas' : 'checks'}</span>` : null}
-            <span class="muted small-text">${costText}</span>
-            <span class=${pillCls}>${childStatusLabel(st)}</span>
-            <button type="button" class="ghost small" onClick=${() => inspectChildDialog(sub)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
-            ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(cid)}>${es ? 'Cancelar' : 'Cancel'}</button>` : null}
-            ${retryable ? html`<button type="button" class="small" onClick=${() => retryChild(cid)}>${es ? 'Reintentar' : 'Retry'}</button>` : null}
-            ${lastStep && active ? html`<div class="muted small-text" style="flex-basis:100%;padding-left:20px">${lastStep.action}: ${lastStep.summary}</div>` : null}
-            ${sub.conflict ? html`<div class="note-box err small-text" style="flex-basis:100%;margin-top:2px" data-conflict-preview=${cid}>
+          const conflictSlot = sub.conflict ? html`
+            <div class="note-box err small-text" data-conflict-preview=${cid}>
               <b>${PDC.t('conflict.preview_title', null,
                 'Conflict preview (needs your decision before merge)')}</b>
               <div>
@@ -1104,9 +1133,10 @@ function SubagentTree({ items, liveAgents }) {
               ${sub.conflict.recoverable_patch_path ? html`<button type="button" class="ghost small"
                 onClick=${() => previewConflictPatch(cid, sub.conflict.recoverable_patch_path)}>
                 ${es ? 'Ver parche' : 'Preview patch'}</button>` : null}
-            </div>` : null}
-            ${sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.error}</div>` : null}
-            ${sub.digest_preview && !sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.digest_preview}</div>` : null}
+            </div>` : null;
+          return html`<div key=${'sub:' + cid} class="ist-node ist-node-card"
+              data-child-id=${cid} data-status=${effStatus(sub)}>
+            <${SubagentCard} sub=${sub} scope="chat" conflictSlot=${conflictSlot} />
           </div>`;
         })}
         ${bgDaemons.map((ag) => {
@@ -1177,19 +1207,25 @@ function LiveInlineActivity() {
     };
   }, [RT.es]);
   const hasSseSubs = !!(S.ui && S.ui.liveSubagentEvents && Object.keys(S.ui.liveSubagentEvents).length);
+  // WP-91103A Slice 4B: the parent chat run is live while its job runs and no
+  // terminal status has settled; boot jobs are never chat runs (WP-91101).
+  const parentLive = !!(j && !j.cancelled
+    && !(S.status && S.status.terminal_status) && !RT.lastEndedJob);
   if (!j && !liveAgents.length && !hasSseSubs) return null;
   const rText = (j && (j.reasoning_text || j.live_reasoning)) || '';
   const rMs = (j && j.reasoning_ms) || 0;
   const tl = (j && j.tool_timeline) || [];
   const subs = (j && j.subagents) || [];
-  if (!rText && !tl.length && !subs.length && !liveAgents.length && !hasSseSubs) return null;
+  if (!rText && !tl.length && !subs.length && !liveAgents.length && !hasSseSubs && !parentLive) {
+    return null;
+  }
   return html`
     <div class="msg assistant live-inline-card" id="liveInlineCard" aria-live="off" aria-busy="true">
       <div class="bubble">
         <${LiveUsageLine} />
         <${ReasoningBlock} text=${rText} ms=${rMs} live=${!!(j && j.stream_phase === 'reasoning')} />
         <${ToolTimelineList} items=${tl} />
-        <${SubagentTree} items=${subs} liveAgents=${liveAgents} />
+        <${SubagentTree} items=${subs} liveAgents=${liveAgents} parentLive=${parentLive} />
       </div>
     </div>`;
 }

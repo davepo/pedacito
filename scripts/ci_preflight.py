@@ -112,6 +112,7 @@ BROWSER_HEAVY_TESTS: tuple[str, ...] = (
     "tests/test_wp9106_desktop_pyside6.py",
     "tests/test_wp9109_delegation_ux.py",
     "tests/test_wp91102a_calm_workspace_drawer.py",
+    "tests/test_wp91103a_tabs_nested_subagents.py",
     "tests/test_wp9112_session_naming_and_nesting.py",
     "tests/test_wp9113_session_status_indicators.py",
     "tests/test_wp9200c_settings_exit_confirm.py",

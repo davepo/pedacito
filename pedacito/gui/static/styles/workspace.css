@@ -747,3 +747,23 @@
 @media (max-height: 540px) {
   .git-status-bar { display: none; }
 }
+
+/* ------------------------------------------------ WP-91103A Slice 4B GUI ---
+   Session tabs & panel redesign polish: draggable/reorderable tabs keep the
+   bar on one scrollable line, and the redesigned session rows never push the
+   panel wider than its column (min-width:0 everywhere). */
+.session-tabs { overscroll-behavior-x: contain; }
+.sess-tab .sess-tab-title { flex: 1 1 auto; }
+.sess-tab-rename-input { flex: 1 1 8ch; }
+@media (max-width: 980px) {
+  .sess-tab { max-width: 190px; }
+  .sess-tab-move-left, .sess-tab-move-right { display: none; }
+}
+@media (max-width: 720px) {
+  .sess-tab { max-width: 160px; }
+  .subagent-card-actions { flex-basis: 100%; justify-content: flex-end; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sess-tab.dragging, .sess-tab.drag-over { transition: none; }
+  .subagent-card-chevron { transition: none; }
+}

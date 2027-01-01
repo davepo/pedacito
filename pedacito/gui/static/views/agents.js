@@ -2,8 +2,8 @@
 // Shared state and actions live in ../app.js (one store, one PDC surface).
 // Background agents, daemon sessions, servers and models drawers.
 
-import { html, render, useEffect } from '../vendor.js';
-import { PDC, S, clear, emit, h, stop } from '../app.js';
+import { html, render, useEffect, useState } from '../vendor.js';
+import { PDC, RT, S, clear, emit, h, stop } from '../app.js';
 import { RunControls } from './controls.js';
 import { usageDom } from './usage.js';
 
@@ -341,7 +341,11 @@ function procsDialog() {
 const AGENT_ACTIVE = ['running', 'waiting_permission'];
 const CHILD_ACTIVE = ['queued', 'loading', 'running', 'waiting'];
 const CHILD_RETRYABLE = ['failed', 'cancelled'];
-const CHILD_TERMINAL = ['review', 'done', 'failed', 'cancelled'];
+// WP-91103A Slice 4B: `interrupted` joins the terminal set — a parent that
+// ends (finish/error/cancel) leaves any surviving child card honest about it.
+const CHILD_TERMINAL = ['review', 'done', 'failed', 'cancelled', 'interrupted'];
+// Subagent cards only ever end in these four (WP-91103A Slice 4B contract).
+const SUBAGENT_TERMINAL = ['done', 'failed', 'interrupted', 'cancelled'];
 
 function isChildAgent(a) {
   return !!(a && (a.kind === 'subagent' || a.child_id));
@@ -359,6 +363,7 @@ function childStatusLabel(st) {
     done: 'terminada',
     failed: 'fallida',
     cancelled: 'cancelada',
+    interrupted: 'interrumpida',
   } : {
     queued: 'queued',
     loading: 'loading',
@@ -368,6 +373,7 @@ function childStatusLabel(st) {
     done: 'done',
     failed: 'failed',
     cancelled: 'cancelled',
+    interrupted: 'interrupted',
   };
   return map[s] || s;
 }
@@ -376,7 +382,7 @@ function childStatusTagClass(st) {
   const s = String(st || 'running').toLowerCase();
   if (s === 'running' || s === 'done') return 'tag agent-' + s + (s === 'running' ? ' act' : '');
   if (s === 'waiting' || s === 'loading' || s === 'review') return 'tag warn agent-' + s;
-  if (s === 'failed' || s === 'cancelled') return 'tag err agent-' + s;
+  if (s === 'failed' || s === 'cancelled' || s === 'interrupted') return 'tag err agent-' + s;
   return 'tag agent-' + s;
 }
 
@@ -514,6 +520,254 @@ function inspectChildDialog(a, onRefresh) {
     buttons.push({ label: es ? 'Cerrar' : 'Close' });
     PDC.modal((es ? 'Subagente ' : 'Child ') + cid, body, buttons, { wide: true });
   }, () => PDC.toast(fallback, true));
+}
+
+
+// ---------------------------------------------------------------------------
+// WP-91103A Slice 4B: nested subagent cards.
+// A compact expandable card per subagent under its parent: role, profile,
+// model, branch, live activity label, turns, a ticking elapsed clock,
+// tokens and cost, plus Inspect / Pop-out / Retry / Cancel. Rendered by the
+// chat's live inline tree (scope 'chat', bound to the parent run) and by the
+// agents pop-out (scope 'registry', the daemon list is authoritative there).
+// ---------------------------------------------------------------------------
+
+function subagentParentLive() {
+  const s = S.status || {};
+  const j = s.job;
+  if (!j || j.cancelled) return false;
+  if (s.terminal_status) return false;
+  if (RT.lastEndedJob) return false;
+  return true;
+}
+
+function subagentStatusLabel(st) {
+  const s = String(st || '').toLowerCase();
+  if (s === 'running') return PDC.t('gui.subagent.status_running', null, 'Running');
+  if (s === 'done') return PDC.t('gui.subagent.status_done', null, 'Done');
+  if (s === 'failed') return PDC.t('gui.subagent.status_failed', null, 'Failed');
+  if (s === 'interrupted') return PDC.t('gui.subagent.status_interrupted', null, 'Interrupted');
+  return childStatusLabel(s);
+}
+
+function subagentStatusClass(st) {
+  const s = String(st || '').toLowerCase();
+  if (s === 'done') return 'subagent-pill st-ok';
+  if (s === 'failed' || s === 'cancelled' || s === 'canceled' || s === 'interrupted') {
+    return 'subagent-pill st-err';
+  }
+  if (s === 'review') return 'subagent-pill st-review';
+  return 'subagent-pill st-running';
+}
+
+function fmtElapsedSec(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n < 0) return '';
+  const total = Math.floor(n);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (v) => (v < 10 ? '0' + v : String(v));
+  return h ? h + ':' + pad(m) + ':' + pad(s) : m + ':' + pad(s);
+}
+
+// Ticks once a second while a card is live so the elapsed clock moves without
+// touching the global store (no emit storms from one card).
+function useSubagentTick(active) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!active) return undefined;
+    const t = setInterval(() => setTick((x) => x + 1), 1000);
+    return () => clearInterval(t);
+  }, [active]);
+}
+
+function openSubagentPopout(cid) {
+  // PDC.popout('agent') is the sanctioned agents pop-out (native window on
+  // desktop, /?view=agent&popout=1 in a browser).
+  try {
+    PDC.popout('agent', PDC.t('gui.subagent.card_title', { id: cid }, 'Subagent ' + cid));
+  } catch (e) {
+    if (cid) inspectChildDialog({ child_id: cid });
+  }
+}
+
+// Optimistic Retry: the card drops its `running` badge and its Cancel action
+// immediately; only a fresh subagent_start event makes it live again.
+function markSubagentRetrying(cid) {
+  const id = String(cid || '');
+  if (!id) return;
+  if (!S.ui.subagentRetrying || typeof S.ui.subagentRetrying !== 'object') {
+    S.ui.subagentRetrying = {};
+  }
+  S.ui.subagentRetrying[id] = true;
+  if (S.ui.subagentCancelReq && S.ui.subagentCancelReq[id]) delete S.ui.subagentCancelReq[id];
+  const live = (S.ui.liveSubagentEvents && S.ui.liveSubagentEvents[id]) || null;
+  if (live && typeof live === 'object') {
+    live.status = 'queued';
+    live.retry_pending = true;
+    live.cancel_requested = false;
+  }
+  emit();
+}
+
+// Optimistic Cancel: hide the Cancel action at once; the status pill stays
+// honest (still running) until the daemon answers.
+function markSubagentCancel(cid) {
+  const id = String(cid || '');
+  if (!id) return;
+  if (!S.ui.subagentCancelReq || typeof S.ui.subagentCancelReq !== 'object') {
+    S.ui.subagentCancelReq = {};
+  }
+  S.ui.subagentCancelReq[id] = true;
+  const live = (S.ui.liveSubagentEvents && S.ui.liveSubagentEvents[id]) || null;
+  if (live && typeof live === 'object') live.cancel_requested = true;
+  emit();
+}
+
+function retryChildAgent(cid) {
+  const id = String(cid || '');
+  if (!id) return;
+  markSubagentRetrying(id);
+  PDC.api('/api/agents/' + encodeURIComponent(id) + '/retry', {}).then((res) => {
+    if (res && res.ok) {
+      PDC.toast(PDC.t('gui.subagent.retry', null, 'Retry') + ': ' + id);
+    } else {
+      if (S.ui.subagentRetrying) delete S.ui.subagentRetrying[id];
+      const live = (S.ui.liveSubagentEvents && S.ui.liveSubagentEvents[id]) || null;
+      if (live && typeof live === 'object') {
+        delete live.retry_pending;
+        live.status = 'failed';
+      }
+      emit();
+      PDC.toast((res && res.detail) || 'Could not retry that subagent.', true);
+    }
+  }, () => {
+    if (S.ui.subagentRetrying) delete S.ui.subagentRetrying[id];
+    emit();
+    PDC.toast(PDC.t('gui.agents.action_failed', null,
+      'Could not reach the daemon for that action.'), true);
+  });
+}
+
+function cancelChildAgent(cid) {
+  const id = String(cid || '');
+  if (!id) return;
+  markSubagentCancel(id);
+  PDC.api('/api/agents/' + encodeURIComponent(id) + '/cancel', {}).then((res) => {
+    if (res && res.ok) PDC.toast(PDC.t('gui.agents.cancelled', null, 'Cancel requested.'));
+    else PDC.toast((res && res.detail) || PDC.t('gui.agents.action_failed', null,
+      'Could not reach the daemon for that action.'), true);
+  }, () => PDC.toast(PDC.t('gui.agents.action_failed', null,
+    'Could not reach the daemon for that action.'), true));
+}
+
+function subagentCardState(sub, scope) {
+  const cid = String((sub && (sub.child_id || sub.session_id)) || '');
+  let st = String((sub && (sub.status || sub.state)) || 'running').toLowerCase();
+  if (st === 'canceled') st = 'cancelled';
+  const retrying = !!(S.ui.subagentRetrying && S.ui.subagentRetrying[cid]);
+  // A retry never shows a `running` badge until the daemon confirms a start.
+  if (retrying) st = 'queued';
+  const cancelReq = !!(S.ui.subagentCancelReq && S.ui.subagentCancelReq[cid])
+    || !!(sub && sub.cancel_requested);
+  if (scope !== 'registry' && !subagentParentLive()
+      && SUBAGENT_TERMINAL.indexOf(st) < 0 && st !== 'review') {
+    st = 'interrupted';   // parent ended: no card keeps `running` or a Cancel
+  }
+  return { cid, st, retrying, cancelReq };
+}
+
+function SubagentCard(props) {
+  const sub = (props && props.sub) || {};
+  const scope = String((props && props.scope) || 'chat');
+  const state = subagentCardState(sub, scope);
+  const cid = state.cid;
+  if (!cid) return null;
+  if (!S.ui.subagentCardsOpen || typeof S.ui.subagentCardsOpen !== 'object') {
+    S.ui.subagentCardsOpen = {};
+  }
+  const open = !!S.ui.subagentCardsOpen[cid];
+  const st = state.st;
+  // A retrying card is not live yet: no running badge and no Cancel action
+  // until the daemon confirms the fresh subagent_start.
+  const active = !state.retrying && CHILD_ACTIVE.indexOf(st) >= 0;
+  const terminal = SUBAGENT_TERMINAL.indexOf(st) >= 0;
+  useSubagentTick(active && !state.cancelReq);
+  const steps = Array.isArray(sub.steps) ? sub.steps : [];
+  const lastStep = steps.length ? steps[steps.length - 1] : null;
+  const activity = String(sub.activity || sub.tool || '').trim()
+    || (lastStep ? (String(lastStep.action || 'step')
+      + (lastStep && lastStep.summary ? ': ' + lastStep.summary : '')) : '');
+  const turns = Array.isArray(sub.turns) ? sub.turns.length
+    : Number(sub.turns || sub.turn_count || 0);
+  const startedAt = Number(sub.started_at || sub.started_ts || 0);
+  const updatedAt = Number(sub.updated_at || sub.updated_ts || 0)
+    || (active ? Date.now() / 1000 : 0);
+  const elapsed = (startedAt && updatedAt > startedAt)
+    ? fmtElapsedSec(updatedAt - startedAt) : '';
+  const tokens = (sub.tokens && sub.tokens.total) || Number((sub.tokens_in || 0) + (sub.tokens_out || 0));
+  const costText = sub.cost_display || (sub.cost_usd != null
+    ? '$' + Number(sub.cost_usd).toFixed(4) : '\u2014');
+  const title = PDC.t('gui.subagent.card_title', { id: cid }, 'Subagent ' + cid);
+  const toggle = () => {
+    S.ui.subagentCardsOpen[cid] = !open;
+    emit();
+  };
+  const fields = [
+    sub.profile ? [PDC.t('gui.subagent.profile', null, 'Profile'), sub.profile] : null,
+    sub.model ? [PDC.t('gui.subagent.model', null, 'Model'), sub.model] : null,
+    sub.worktree_branch ? [PDC.t('gui.subagent.branch', null, 'Branch'), sub.worktree_branch] : null,
+    activity ? [PDC.t('gui.subagent.activity', null, 'Activity'), activity] : null,
+    [PDC.t('gui.subagent.turns', null, 'Turns'), String(turns)],
+    [PDC.t('gui.subagent.tokens', null, 'Tokens'), PDC.fmtInt(tokens)],
+    [PDC.t('gui.subagent.cost', null, 'Cost'), costText],
+  ].filter(Boolean);
+  return html`
+    <div class=${'subagent-card st-' + st + (state.cancelReq ? ' cancelling' : '')}
+         data-child-id=${cid} data-status=${st} aria-label=${title}>
+      <div class="subagent-card-head">
+        <button type="button" class="subagent-card-toggle" aria-expanded=${open ? 'true' : 'false'}
+                title=${title} onClick=${toggle}>
+          <span class="subagent-card-chevron" aria-hidden="true">\u25B8</span>
+          <span class="tag">${sub.role || 'subagent'}</span>
+          <span class="subagent-card-title">${sub.brief || sub.task || cid}</span>
+          <span class=${subagentStatusClass(st)}>${subagentStatusLabel(st)}</span>
+          ${elapsed ? html`<span class="subagent-card-elapsed"
+              title=${PDC.t('gui.subagent.elapsed', null, 'Elapsed')}>${elapsed}</span>` : null}
+        </button>
+        <span class="subagent-card-actions">
+          <button type="button" class="ghost small"
+                  title=${PDC.t('gui.subagent.inspect', null, 'Inspect')}
+                  onClick=${() => inspectChildDialog(sub)}>${PDC.t('gui.subagent.inspect', null, 'Inspect')}</button>
+          <button type="button" class="ghost small"
+                  title=${PDC.t('gui.subagent.popout', null, 'Pop out')}
+                  onClick=${() => openSubagentPopout(cid)}>${PDC.t('gui.subagent.popout', null, 'Pop out')}</button>
+          ${terminal && !state.retrying ? html`
+            <button type="button" class="small subagent-retry-btn" data-child-id=${cid}
+                    title=${PDC.t('gui.subagent.retry', null, 'Retry')}
+                    onClick=${() => retryChildAgent(cid)}>${PDC.t('gui.subagent.retry', null, 'Retry')}</button>` : null}
+          ${active && !state.cancelReq ? html`
+            <button type="button" class="small danger subagent-cancel-btn" data-child-id=${cid}
+                    title=${PDC.t('gui.subagent.cancel', null, 'Cancel')}
+                    onClick=${() => cancelChildAgent(cid)}>${PDC.t('gui.subagent.cancel', null, 'Cancel')}</button>` : null}
+        </span>
+      </div>
+      ${open ? html`
+        <div class="subagent-card-body">
+          <div class="subagent-card-meta">
+            ${fields.map((f) => html`
+              <span class="subagent-field" key=${f[0]}>
+                <span class="subagent-field-label">${f[0]}</span>
+                <span class="subagent-field-value">${f[1]}</span>
+              </span>`)}
+          </div>
+          ${(props && props.conflictSlot) ? html`
+            <div class="subagent-card-conflict">${props.conflictSlot}</div>` : null}
+          ${sub.error ? html`<div class="note-box err small-text">${sub.error}</div>` : null}
+          ${sub.digest_preview && !sub.error ? html`<div class="muted small-text">${sub.digest_preview}</div>` : null}
+        </div>` : null}
+    </div>`;
 }
 
 
@@ -718,42 +972,7 @@ function PopoutAgents() {
     <div class="popout-body">
       ${!rows.length ? html`<div class="tip">${PDC.t('gui.agents.empty', null, 'No live sessions. Background runs appear here while they run; start one with --background.')}</div>` : rows.map((a) => {
         if (isChildAgent(a)) {
-          const cid = a.child_id || a.session_id || '';
-          const st = String(a.status || a.state || 'running').toLowerCase();
-          const cActive = CHILD_ACTIVE.indexOf(st) >= 0;
-          const cRetry = CHILD_RETRYABLE.indexOf(st) >= 0;
-          const cTerm = CHILD_TERMINAL.indexOf(st) >= 0;
-          const files = a.files_touched || a.changed_files || [];
-          const checks = Array.isArray(a.checks) ? a.checks : [];
-          const costText = a.cost_display || (a.cost_usd != null
-            ? '$' + Number(a.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
-          return html`
-            <div key=${cid} class="note-box agent-card child-agent-card" data-child-id=${cid} data-status=${st}>
-              <div class="row">
-                <b class="ellip">${a.brief || a.task || PDC.t('gui.agents.no_task', null, '(no task yet)')}</b>
-                <span class="tag">${a.role || 'explore'}</span>
-                ${a.model ? html`<span class="tag">${a.model}</span>` : null}
-                <span class=${childStatusTagClass(st)}>${childStatusLabel(st)}</span>
-                <span class="grow"></span>
-              </div>
-              <div class="muted small-text">
-                <span class="mono">${cid}</span>
-                ${a.profile ? ' \u00b7 ' + a.profile : ''}
-                ${' \u00b7 ' + (a.is_hosted ? (es ? 'alojado' : 'hosted') : 'local')}
-                ${' \u00b7 ' + costText}
-                ${checks.length ? ' \u00b7 ' + checks.filter((c) => c && c.ok).length + '/' + checks.length + (es ? ' pruebas' : ' checks') : ''}
-              </div>
-              ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
-              ${a.digest_preview && !a.error ? html`<div class="small-text" style="margin-top:4px">${a.digest_preview}</div>` : null}
-              ${files.length ? html`<ul class="agent-files">${files.slice(0, 12).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
-              <div class="agent-actions">
-                <button class="small" onClick=${() => inspectChildDialog(a)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
-                <button class="small" onClick=${() => inspectUsageDialog(a)}>${PDC.t('gui.usage.title', null, 'Usage evidence')}</button>
-                <button class="small danger" disabled=${!cActive} onClick=${() => act(cid, 'cancel', {}, es ? 'Hijo cancelado.' : 'Child cancelled.')}>${es ? 'Cancelar' : 'Cancel'}</button>
-                <button class="small" disabled=${!cRetry} onClick=${() => act(cid, 'retry', {}, es ? 'Reintentando hijo.' : 'Retrying child.')}>${es ? 'Reintentar' : 'Retry'}</button>
-                <button class="small" disabled=${!cTerm} onClick=${() => PDC.prompt(es ? 'Seguimiento para ' + cid : 'Follow-up for ' + cid, '', es ? 'Enviar' : 'Send', '').then((msg) => { if (msg) act(cid, 'followup', { message: msg }, es ? 'Seguimiento enviado.' : 'Follow-up started.'); })}>${es ? 'Continuar' : 'Follow-up'}</button>
-              </div>
-            </div>`;
+          return html`<${SubagentCard} key=${a.child_id || a.session_id} sub=${a} scope="registry" />`;
         }
         const st = a.state || 'idle';
         const prog = a.progress || {};
@@ -1009,4 +1228,4 @@ function agentsDialog() {
 }
 
 
-export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, CHILD_ACTIVE, childStatusLabel, inspectChildDialog, agentsDialog, PopoutAgents };
+export { _gb, _gbShort, _memText, _memCompact, HardwareBadge, serversDialog, procsDialog, AGENT_ACTIVE, CHILD_ACTIVE, childStatusLabel, inspectChildDialog, agentsDialog, PopoutAgents, SubagentCard, SUBAGENT_TERMINAL, markSubagentRetrying, retryChildAgent, cancelChildAgent, subagentParentLive, subagentStatusLabel };

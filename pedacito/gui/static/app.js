@@ -431,6 +431,19 @@ function ssRemove(key) {
 const GUI_DEFAULT_SESSION = 'gui-default';
 const DRAFT_KEY = 'pedacito_draft_prompt';
 const SCOPED_OPTS_KEY = 'pdc_scoped_opts_v1';
+// WP-91103A Slice 4B: the user's manual GUI tab order (drag / arrow buttons /
+// Alt+Arrows) survives reloads through this localStorage cache; the server's
+// `tab_order` (when a slice ships it) stays the shared source of truth.
+const TAB_ORDER_KEY = 'pdc_gui_tab_order_v1';
+
+function readTabOrderCache() {
+  try {
+    const raw = lsGet(TAB_ORDER_KEY, '[]');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((id) => String(id || '')).filter(Boolean);
+  } catch (e) { return []; }
+}
 
 function scopeIdentityOf(s, sid) {
   s = s || S.status || {};
@@ -531,6 +544,7 @@ const S = {
   statusLoaded: false,
   activeSessionId: ssGet('pedacito_active_session', GUI_DEFAULT_SESSION) || GUI_DEFAULT_SESSION,
   guiSessions: [],
+  tabOrder: readTabOrderCache(),
   sessionDrafts: readSessionDrafts(),
   sessionScroll: {},
   pendingScroll: null,
@@ -1160,7 +1174,10 @@ function applyStatus(s) {
     }
   }
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
-  if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
+  if (Array.isArray(s.gui_sessions)) {
+    S.guiSessions = s.gui_sessions;
+    applyTabOrder(S.guiSessions);   // keep the manual tab order across refreshes
+  }
   syncPermissionModal(s);
   if (prev.active_thread_id && s.active_thread_id && s.active_thread_id !== prev.active_thread_id) {
     S.msgs = []; S.msgTick++; S.loop = null;   // thread switch: drop the stale loop pill
@@ -1365,8 +1382,97 @@ function newGuiSession() {
     if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not open a new tab.', true); return; }
     const newSid = j.session_id || (j.session && j.session.id);
     S.guiSessions = j.sessions || S.guiSessions;
+    applyTabOrder(S.guiSessions);
     if (!newSid) { PDC.toast('Could not open a new tab.', true); return; }
     switchGuiSession(newSid);
+  });
+}
+
+// WP-91103A Slice 4B: manual tab order. `applyTabOrder` is the single
+// normalizer: it merges an id list (drag/arrow moves, a server `tab_order`)
+// or a fresh row listing into S.tabOrder — unknown ids append in incoming
+// order — caches the result in localStorage and sorts S.guiSessions to match.
+// Callers emit() themselves.
+function sortRowsByOrder(list, order) {
+  const rank = new Map((order || []).map((id, i) => [id, i]));
+  const end = (order || []).length;
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) => {
+    const ra = rank.get(String(a.session_id));
+    const rb = rank.get(String(b.session_id));
+    return (ra === undefined ? end : ra) - (rb === undefined ? end : rb);
+  });
+}
+
+function applyTabOrder(rows) {
+  const raw = Array.isArray(rows) ? rows : [];
+  if (!raw.length) return Array.isArray(S.guiSessions) ? S.guiSessions : [];
+  if (raw.every((r) => typeof r === 'string')) {
+    // Order-only update (manual move): keep the current row objects.
+    const current = Array.isArray(S.guiSessions) ? S.guiSessions.slice() : [];
+    const currentIds = current.map((r) => String(r.session_id));
+    const known = new Set(currentIds);
+    const order = [];
+    const seen = new Set();
+    raw.forEach((id) => {
+      const k = String(id || '');
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      order.push(k);                       // the requested order leads
+    });
+    currentIds.forEach((id) => {
+      if (!seen.has(id)) { seen.add(id); order.push(id); }
+    });
+    S.tabOrder = order;
+    lsSet(TAB_ORDER_KEY, JSON.stringify(order));
+    S.guiSessions = sortRowsByOrder(current, order);
+    return S.guiSessions;
+  }
+  const list = raw.filter((r) => r && typeof r === 'object' && r.session_id);
+  if (!list.length) return Array.isArray(S.guiSessions) ? S.guiSessions : [];
+  const ids = list.map((r) => String(r.session_id));
+  const known = new Set(ids);
+  const order = [];
+  const seen = new Set();
+  (Array.isArray(S.tabOrder) ? S.tabOrder : []).forEach((id) => {
+    const k = String(id || '');
+    if (!k || seen.has(k) || !known.has(k)) return;
+    seen.add(k);
+    order.push(k);
+  });
+  ids.forEach((id) => { if (!seen.has(id)) { seen.add(id); order.push(id); } });
+  S.tabOrder = order;
+  lsSet(TAB_ORDER_KEY, JSON.stringify(order));
+  S.guiSessions = sortRowsByOrder(list, order);
+  return S.guiSessions;
+}
+
+// Persist a manual reorder: optimistic local move first (the drag already
+// looks right), then the round-trip; any refusal snaps the bar back instead of
+// half-agreeing with the server.
+function reorderGuiTabs(order) {
+  const wanted = (Array.isArray(order) ? order : [])
+    .map((id) => String(id || '')).filter(Boolean);
+  if (!wanted.length) return;
+  const prevOrder = Array.isArray(S.tabOrder) ? S.tabOrder.slice() : [];
+  const prevRows = Array.isArray(S.guiSessions) ? S.guiSessions.slice() : [];
+  applyTabOrder(wanted);
+  emit();
+  PDC.api('/api/gui/sessions/reorder', { order: S.tabOrder.slice() }).then((j) => {
+    if (j && j.ok) {
+      if (Array.isArray(j.tab_order)) applyTabOrder(j.tab_order);
+      else if (Array.isArray(j.sessions)) applyTabOrder(j.sessions);
+      emit();
+      return;
+    }
+    S.tabOrder = prevOrder;
+    S.guiSessions = prevRows;
+    emit();
+    PDC.toast((j && j.detail) || 'Could not save the new tab order.', true);
+  }, () => {
+    S.tabOrder = prevOrder;
+    S.guiSessions = prevRows;
+    emit();
+    PDC.toast('Could not save the new tab order.', true);
   });
 }
 
@@ -1401,9 +1507,12 @@ function SessionTabBar() {
            onKeyDown=${(e) => sessionBarKeyDown(e)}>
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
-        <div class="session-tabs" id="sessionTabs" onWheel=${wheelSessionTabs}>
-          ${rows.map((row) => html`
+        <div class="session-tabs" id="sessionTabs" onWheel=${wheelSessionTabs}
+             title=${PDC.t('gui.session.reorder_hint', null,
+               'Drag tabs or use Alt+Arrow to reorder them')}>
+          ${rows.map((row, i) => html`
             <${SessionTabItem} key=${row.session_id} row=${row} active=${row.session_id === S.activeSessionId}
+                               index=${i} count=${rows.length}
                                onSwitch=${switchGuiSession} onClose=${closeGuiSession} />`)}
         </div>
         <button class="sess-scroll" id="sessScrollR" title="scroll tabs right"
@@ -3396,4 +3505,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
   });
 }
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isInternalBootJob, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, projectOpenActive, projectOpenInfo, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, applyTabOrder, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isInternalBootJob, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, projectOpenActive, projectOpenInfo, refreshState, registerPendingAttach, reorderGuiTabs, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

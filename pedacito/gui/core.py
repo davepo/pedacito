@@ -390,6 +390,44 @@ _ACTIVE_SUBAGENT_STATUSES = frozenset({
     "running", "starting", "swapping", "pending",
 })
 
+# WP-91103A: the subagent card vocabularies. A card in a TERMINAL status must
+# never keep a "running" badge or a Cancel action; an interrupted/cancelled
+# child reports that honestly instead of looking alive forever.
+SUBAGENT_TERMINAL_STATUSES = frozenset({
+    "done", "failed", "interrupted", "cancelled",
+})
+_SUBAGENT_TERMINAL_ALIASES = {
+    "ok": "done", "done": "done", "success": "done", "succeeded": "done",
+    "complete": "done", "completed": "done", "passed": "done",
+    "failed": "failed", "fail": "failed", "error": "failed",
+    "timeout": "failed", "timed_out": "failed", "timeout_kill": "failed",
+    "cancelled": "cancelled", "canceled": "cancelled", "stopped": "cancelled",
+    "interrupted": "interrupted", "aborted": "interrupted",
+}
+
+
+def normalize_subagent_status(kind: str, fields: Any) -> str:
+    """The honest GUI status for one subagent event (WP-91103A).
+
+    ``kind`` is the harness event (`subagent_start`/`subagent_step`/
+    `subagent_finished`/`subagent_failed`); ``fields`` its payload. A finished
+    or failed event always yields a terminal status, so a card can never be
+    stranded on "running" after the child actually ended.
+    """
+    f = fields if isinstance(fields, dict) else {}
+    raw = str(f.get("status") or "").strip().lower()
+    mapped = _SUBAGENT_TERMINAL_ALIASES.get(raw, "")
+    if str(kind or "") == "subagent_failed":
+        return "failed"
+    if str(kind or "") == "subagent_finished":
+        if mapped:
+            return mapped
+        if f.get("cancelled") or f.get("interrupted"):
+            return "interrupted"
+        return "done" if f.get("ok", True) is not False else "failed"
+    return mapped or "running"
+
+
 _CANONICAL_SESSION_STATUSES = frozenset({
     "running",
     "waiting_subagent",
@@ -1762,6 +1800,51 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
 
 
 DEFAULT_SESSION_ID = "gui-default"
+# WP-91103A: the user's manual GUI tab order persists in the per-user state
+# dir (a UI preference, never project state) so a reload -- or a second window
+# -- reopens the same tab sequence.
+TAB_ORDER_FILE = "gui_tab_order.json"
+
+
+def tab_order_path() -> Path:
+    """Absolute path of the persisted GUI tab-order file."""
+    try:
+        return Path(config_mod.USER_STATE_DIR) / "gui" / TAB_ORDER_FILE
+    except Exception:
+        return Path.home() / ".local" / "state" / "pedacito" / "gui" / TAB_ORDER_FILE
+
+
+def load_tab_order() -> list[str]:
+    """The persisted tab order (possibly empty; never raises)."""
+    try:
+        with open(tab_order_path(), "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    order = raw.get("order") if isinstance(raw, dict) else raw
+    if not isinstance(order, list):
+        return []
+    out: list[str] = []
+    for item in order:
+        sid = str(item or "").strip()
+        if sid and sid not in out:
+            out.append(sid)
+    return out
+
+
+def save_tab_order(order: Any) -> None:
+    """Persist the tab order; every failure degrades to memory-only silence."""
+    ids = [str(s or "").strip() for s in (order or [])]
+    ids = [s for i, s in enumerate(ids) if s and s not in ids[:i]]
+    path = tab_order_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"order": ids}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        logger.debug("Could not persist the GUI tab order", exc_info=True)
 
 
 def resolve_post_session(body=None):
@@ -3929,6 +4012,7 @@ class State:
         pending = bool(self.review_queue.pending_reviews())
         stall_cleared = False
         internal_boot = False
+        subagents_settled = False
         with self.lock:
             job.active = False
             job.done_event.set()
@@ -3937,6 +4021,14 @@ class State:
             internal_boot = job_is_internal_boot(job, self)
             self.llm_call = {}      # no request outlives its job's indicator
             stall_cleared = self._clear_stall_locked()
+            # WP-91103A: no nested subagent card outlives its parent's run as
+            # "running" with a live Cancel action -- every still-active child
+            # settles honestly (interrupted when stopped, failed on an error).
+            subagents_settled = self._reconcile_subagents_locked(
+                job,
+                "interrupted" if job.cancelled else "failed",
+                error or ("cancelled" if job.cancelled else "parent run ended"),
+            )
             if job.cancelled:
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
@@ -3995,6 +4087,15 @@ class State:
             self._persist_session_status(settled)
         if stall_cleared:
             self.bus.publish("status")
+        if subagents_settled:
+            # Push the settled nested cards so the UI drops every stale
+            # "running" badge / Cancel action the moment the parent ends.
+            try:
+                self.bus.publish(
+                    "subagent", job=job.id,
+                    subagents=[dict(x) for x in job.subagents])
+            except Exception:
+                pass
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root,
                          terminal_status=job.terminal_status,
@@ -4043,6 +4144,10 @@ class State:
             job.done_event.set()
             self.llm_call = {}
             stall_cleared = self._clear_stall_locked()
+            # WP-91103A: a detached cancelled job settles its nested subagent
+            # cards too -- nothing can stay "running" once the run is over.
+            subagents_settled = self._reconcile_subagents_locked(
+                job, "interrupted", reason or "cancelled by user")
             self.rate_limit = None
             self.last_job_error = reason or "Stopped by user (worker detached)."
             self.last_job_done = False
@@ -4077,6 +4182,13 @@ class State:
             job.lock_owner = None
         if stall_cleared:
             self.bus.publish("status")
+        if subagents_settled:
+            try:
+                self.bus.publish(
+                    "subagent", job=job.id,
+                    subagents=[dict(x) for x in job.subagents])
+            except Exception:
+                pass
         if lock_owner is not None and lock_root is not None:
             try:
                 workspace.release_lock(lock_root, owner=lock_owner)
@@ -4407,8 +4519,8 @@ class State:
         """Fold one harness event (the agent's EventLog listener) into the
         activity telemetry: the live phase and a recent tool-action feed.
         Only a phase change or a recorded action pings the page."""
-        if kind in ("llm_start", "call", "subagent_start", "subagent_step",
-                    "subagent_finished", "subagent_failed"):
+        if kind in ("llm_start", "call", "subagent_start", "subagent_started",
+                    "subagent_step", "subagent_finished", "subagent_failed"):
             try:
                 from . import jobs as _jobs_mod
                 _jobs_mod.update_live_telemetry_event(self, kind, f)
@@ -4456,7 +4568,7 @@ class State:
         if kind in ("tool_start", "tool_done"):
             self._record_tool_timeline(kind, f)
             return
-        if kind in ("subagent_start", "subagent_started",
+        if kind in ("subagent_start", "subagent_started", "subagent_step",
                     "subagent_finished", "subagent_failed",
                     "subagent_evidence"):
             self._record_subagent_event(kind, f)
@@ -4655,7 +4767,14 @@ class State:
             self.bus.publish("tool_timeline", job=job_id, item=card_out)
 
     def _record_subagent_event(self, kind: str, f: dict) -> None:
-        """Track active/completed subagent cards on the active Job for F-11."""
+        """Track active/completed subagent cards on the active Job for F-11.
+
+        WP-91103A: each card carries the parent linkage (`parent_session_id`,
+        `child_id`), the worktree branch and the live activity the UI needs for
+        a nested card (activity label, turn count, tokens, cost). A child is
+        NEVER promoted to a top-level GUI tab: it lives inside its parent's
+        `job.subagents` list only.
+        """
         now = time.time()
         job_id = 0
         snapshot = None
@@ -4664,12 +4783,14 @@ class State:
             if job is None:
                 return
             job_id = job.id
-            sid = str(f.get("session_id") or f.get("child_id")
-                      or f.get("id") or f"sub-{len(job.subagents) + 1}")
+            cid = str(f.get("child_id") or "").strip()
+            sid = str(f.get("session_id") or cid or f.get("id")
+                      or f"sub-{len(job.subagents) + 1}")
             role = str(f.get("role") or "subagent")
             matched = None
             for item in job.subagents:
-                if item.get("session_id") == sid:
+                if item.get("session_id") == sid \
+                        or (cid and item.get("child_id") == cid):
                     matched = item
                     break
             if matched is None:
@@ -4684,21 +4805,117 @@ class State:
                     "ok": None,
                     "error": "",
                     "started_at": now,
+                    "child_id": cid,
+                    "parent_session_id": str(
+                        f.get("parent_session_id") or self.session_id or ""),
+                    "branch": str(f.get("worktree_branch")
+                                  or f.get("branch") or ""),
+                    "turns": 0,
+                    "activity": "",
+                    "updated_at": now,
+                    "tokens": 0,
+                    "cost_usd": 0.0,
                 }
                 job.subagents.append(matched)
                 if len(job.subagents) > 32:
                     del job.subagents[:-32]
-            if kind == "subagent_finished":
-                ok = bool(f.get("ok", True))
-                matched["status"] = "done" if ok else "failed"
-                matched["ok"] = ok
-            elif kind == "subagent_failed":
-                matched["status"] = "failed"
-                matched["ok"] = False
-                matched["error"] = safety.redact(str(f.get("error") or ""))[:300]
+            if cid:
+                matched["child_id"] = cid
+            for key in ("role", "profile", "model"):
+                val = str(f.get(key) or "").strip()
+                if val:
+                    matched[key] = val
+            branch = str(f.get("worktree_branch") or f.get("branch")
+                         or "").strip()
+            if branch:
+                matched["branch"] = branch
+            parent = str(f.get("parent_session_id") or "").strip()
+            if parent:
+                matched["parent_session_id"] = parent
+            try:
+                total = int(f.get("tokens") or 0)
+                if not total:
+                    total = int(f.get("tokens_in") or 0) \
+                        + int(f.get("tokens_out") or 0)
+                if total:
+                    matched["tokens"] = max(int(matched.get("tokens") or 0),
+                                            total)
+                cost = float(f.get("cost_usd") or 0.0)
+                if cost:
+                    matched["cost_usd"] = max(
+                        float(matched.get("cost_usd") or 0.0), cost)
+            except (TypeError, ValueError):
+                pass
+            if kind == "subagent_step":
+                try:
+                    matched["turns"] = max(int(matched.get("turns") or 0),
+                                           int(f.get("step_index") or 0))
+                except (TypeError, ValueError):
+                    pass
+                act = str(f.get("action") or "").strip()
+                summ = str(f.get("summary") or "").strip()
+                label = (act + (" " + summ if summ else "")).strip() or "step"
+                matched["activity"] = safety.redact(label)[:120]
+                matched["updated_at"] = now
+            if kind in ("subagent_finished", "subagent_failed"):
+                status = normalize_subagent_status(kind, f)
+                matched["status"] = status
+                matched["ok"] = status == "done"
+                matched["activity"] = ""
+                if status != "done":
+                    err = str(f.get("error") or "").strip()
+                    if not err:
+                        err = {"cancelled": "cancelled",
+                               "interrupted": "interrupted"}.get(status,
+                                                                 "failed")
+                    matched["error"] = safety.redact(err)[:300]
+                else:
+                    matched["error"] = ""
+                matched["updated_at"] = now
+            elif kind in ("subagent_start", "subagent_started"):
+                status = normalize_subagent_status(kind, f)
+                if str(matched.get("status") or "").lower() in \
+                        SUBAGENT_TERMINAL_STATUSES or status != "running":
+                    # A retry on the same card starts a fresh attempt: never
+                    # inherit the previous attempt's terminal verdict.
+                    matched["started_at"] = now
+                    matched["turns"] = 0
+                    matched["activity"] = ""
+                    matched["error"] = ""
+                    matched["ok"] = None
+                matched["status"] = status
+                matched["updated_at"] = now
             snapshot = [dict(x) for x in job.subagents]
         if snapshot is not None:
             self.bus.publish("subagent", job=job_id, subagents=snapshot)
+
+    @staticmethod
+    def _reconcile_subagents_locked(job: Job, status: str = "interrupted",
+                                    error: str = "") -> bool:
+        """Force every still-active subagent card of `job` to a terminal
+        verdict. Caller holds ``self.lock``; True when something changed.
+
+        WP-91103A: an interrupted/ended parent run must never leave a nested
+        card stuck on "running" with a live Cancel action.
+        """
+        changed = False
+        now = time.time()
+        reason = safety.redact(str(error or status or "interrupted"))[:300]
+        for item in list(getattr(job, "subagents", ()) or ()):
+            if not isinstance(item, dict):
+                continue
+            current = str(item.get("status") or "").strip().lower()
+            if current in SUBAGENT_TERMINAL_STATUSES:
+                continue
+            item["status"] = status if status in SUBAGENT_TERMINAL_STATUSES \
+                else "interrupted"
+            item["ok"] = False
+            if not str(item.get("error") or "").strip():
+                item["error"] = reason
+            item["activity"] = ""
+            item["updated_at"] = now
+            changed = True
+        return changed
 
     def _note_interleaved(self, kind: str, f: dict) -> None:
         """One interleaved-engine event: keep a bounded feed for the Activity
@@ -7129,10 +7346,76 @@ class SessionRegistry:
         # The server-side "active tab" pointer: `POST /api/gui/sessions/new`
         # (activate: true) switches it; /api/gui/sessions reports it.
         self._active_id = self._default_id
+        # WP-91103A: manual tab order + the ids the user closed but the
+        # registry must keep routable (`default()`/`get()` stay authoritative
+        # fallbacks even while the default tab is hidden from the tab bar).
+        self._order: list[str] = self._seed_order()
+        self._hidden: set[str] = set()
+
+    def _seed_order(self) -> list[str]:
+        """The persisted order restricted to ids this registry owns."""
+        order = [self._default_id]
+        for sid in load_tab_order():
+            if sid in self._states and sid not in order:
+                order.append(sid)
+        return order
 
     @property
     def default_id(self) -> str:
         return self._default_id
+
+    def tab_order(self) -> list[str]:
+        """The visible tab ids in the user's manual order.
+
+        Closed (hidden) ids never appear. The registry always exposes at least
+        one tab: when every tab was closed the default reveals itself again, so
+        `list_summaries()` and the tab bar are never empty.
+        """
+        with self._lock:
+            known: list[str] = []
+            for sid in self._order:
+                if sid in self._states and sid not in self._hidden \
+                        and sid not in known:
+                    known.append(sid)
+            for sid in sorted(self._states):
+                if sid not in known and sid not in self._hidden:
+                    known.append(sid)
+            if not known:
+                known = [self._default_id]
+                self._hidden.discard(self._default_id)
+            self._order = known
+            return list(known)
+
+    def _visible_ids_locked(self) -> list[str]:
+        """Ids currently visible, without the "never empty" fallback."""
+        return [sid for sid in self._order
+                if sid in self._states and sid not in self._hidden]
+
+    def reorder(self, ids: Any) -> list[str]:
+        """Apply a user-supplied tab order (WP-91103A).
+
+        Unknown ids are ignored and known ids missing from ``ids`` are
+        appended in their previous relative order, so the tab bar never loses
+        a session.
+        """
+        with self._lock:
+            visible = [sid for sid in self.tab_order()]
+            known = set(visible)
+            wanted: list[str] = []
+            seen: set[str] = set()
+            for raw in (ids if isinstance(ids, (list, tuple)) else []):
+                sid = str(raw or "").strip()
+                if sid and sid in known and sid not in seen:
+                    seen.add(sid)
+                    wanted.append(sid)
+            for sid in visible:
+                if sid not in seen:
+                    seen.add(sid)
+                    wanted.append(sid)
+            self._order = wanted
+        save_tab_order(self._order)
+        return list(self._order)
+
 
     def active_id(self) -> str:
         """The currently active GUI tab's session id (defaults to the default)."""
@@ -7194,12 +7477,99 @@ class SessionRegistry:
             return None
         with self._lock:
             st = self._states.pop(sid, None)
+            if sid in self._order:
+                self._order = [s for s in self._order if s != sid]
+            self._hidden.discard(sid)
             if sid == self._active_id:
                 self._active_id = self._default_id
         if st is not None:
             st.deny_all_permissions("session removed")
             st.bus.close()
         return st
+
+    def close_tab(self, session_id: str, *, replace: bool = False) -> dict:
+        """Close one GUI tab, including the default/first one (WP-91103A).
+
+        Without ``replace`` the historical contract holds (the default tab is
+        refused and the caller answers 400). With ``replace`` every tab is
+        closable; when the close would leave no visible tab, the default is
+        reseeded as a fresh EMPTY tab and activated, so the shell is never
+        left without a tab. Returns a dict describing the outcome; `error`
+        is ``(http_status, detail)`` when nothing was closed.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "error": (400, "A session_id is required.")}
+        if sid == self._default_id and not replace:
+            return {"ok": False,
+                    "error": (400, "The default session cannot be closed.")}
+        if self.get(sid, create=False) is None:
+            return {"ok": False, "error": (404, f"unknown session {sid!r}")}
+        if sid != self._default_id:
+            # Stop the closed tab's run FIRST (its `use_session` scope resolves
+            # the tab through this registry and would recreate a removed
+            # state), then drop it from the registry.
+            self._audit_closed_tab(sid)
+            self.remove(sid)
+        else:
+            # The default tab stays routable (`default()` is the fallback for
+            # every unresolved request) but drops out of the tab bar.
+            with self._lock:
+                self._hidden.add(sid)
+                if sid == self._active_id:
+                    self._active_id = self._default_id
+        with self._lock:
+            visible = self._visible_ids_locked()
+        fresh_id = ""
+        if not visible:
+            fresh_id = self._reseed_fresh_default()
+        remaining = self.tab_order()
+        if self._active_id not in remaining:
+            self.activate(remaining[0] if remaining else self._default_id)
+        save_tab_order(remaining)
+        return {"ok": True, "error": None, "fresh": bool(fresh_id),
+                "fresh_session_id": fresh_id,
+                "active_session_id": self.active_id(),
+                "tab_order": remaining}
+
+    def _audit_closed_tab(self, sid: str) -> None:
+        """Stop any run the closed tab owned (best effort, never raises)."""
+        try:
+            from . import jobs as _jobs_mod
+            with session_ctx.use_session(session_ctx.SessionContext(
+                    session_id=sid)):
+                _jobs_mod.stop_job()
+            _jobs_mod.cancel_parked_rate_limit(sid)
+        except Exception:
+            logger.debug("Could not stop the closed tab %s", sid,
+                         exc_info=True)
+
+    def _reseed_fresh_default(self) -> str:
+        """Rebuild the default tab as a fresh, empty, visible, active tab.
+
+        Closing the last remaining tab must never orphan the shell, and the
+        replacement has to be EMPTY: a reused thread/messages list would look
+        like the closed conversation came back.
+        """
+        with self._lock:
+            old = self._states.get(self._default_id)
+            self._hidden.discard(self._default_id)
+        if old is not None:
+            try:
+                old.deny_all_permissions("session closed")
+                old.bus.close()
+            except Exception:
+                pass
+            self._audit_closed_tab(self._default_id)
+        fresh = State(session_id=self._default_id,
+                      load_global_threads=False)
+        fresh._deferred_global_threads = True
+        with self._lock:
+            self._states[self._default_id] = fresh
+            self._active_id = self._default_id
+            self._order = [self._default_id] + [
+                s for s in self._order if s != self._default_id]
+        return self._default_id
 
     def list_ids(self) -> list[str]:
         with self._lock:
@@ -7361,16 +7731,24 @@ class SessionRegistry:
                 st.bus.close()
                 raise ValueError(f"session {sid!r} already exists")
             self._states[sid] = st
+            self._hidden.discard(sid)
+            if sid not in self._order:
+                # WP-91103A: a new tab appends at the END of the user's order.
+                self._order.append(sid)
             if activate:
                 self._active_id = sid
+            order = list(self._order)
+        save_tab_order(order)
         return st
 
     def list_summaries(self) -> list[dict[str, Any]]:
         """Lightweight per-tab rows for the tab bar and sidebar. Reads only
         in-memory state: no disk or SQLite I/O, so `/api/state?lite=1` stays
-        fast."""
+        fast. Rows follow the persisted tab order and skip closed tabs."""
+        ordered = self.tab_order()
         with self._lock:
-            states = list(self._states.values())
+            states = [self._states[sid] for sid in ordered
+                      if sid in self._states]
         rows: list[dict[str, Any]] = []
         for st in states:
             cfg = st.cfg if st.cfg is not None else st._global_cfg

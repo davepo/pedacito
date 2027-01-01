@@ -2896,7 +2896,13 @@ class SubagentScheduler:
         Inside a real ``run_id`` the retry also claims a fresh monotonic
         ``child_id`` so the new ``subagent_start``/``subagent_finished`` pair
         can never collide with the earlier attempt in the same run.  Dependency
-        edges are remapped to the new id so graph semantics are preserved."""
+        edges are remapped to the new id so graph semantics are preserved.
+
+        WP-91103A: the superseded attempt is closed out with an honest terminal
+        ``subagent_finished`` (``status="interrupted"``) before the new
+        ``subagent_start``, so a GUI nested subagent card can never keep a
+        stale "running" badge or Cancel action after the Retry click."""
+        superseded: tuple[str, Any, dict, int] | None = None
         with self._lock:
             cid = self._resolve_child_id_locked(str(child_id or ""))
             old_attempt = self._attempts.get(cid, 1)
@@ -2904,38 +2910,73 @@ class SubagentScheduler:
             ev = self._cancel_events.setdefault(cid, threading.Event())
             if not self.run_id:
                 self._attempts[cid] = attempt
-                ev.set()
-                return attempt
-            with _RUN_CHILD_ID_LOCK:
-                new_cid = _claim_run_child_id_locked(self.run_id, "")
-            if not new_cid or new_cid == cid:
-                new_cid = f"{cid or 'child'}-r{attempt}"
-            old_spec = self._by_id.get(cid)
-            if old_spec is not None:
-                new_specs = []
-                for spec in self.specs:
-                    deps = tuple(new_cid if str(d) == cid else str(d)
-                                 for d in spec.depends_on)
-                    if spec.child_id == cid:
-                        new_specs.append(replace(spec, child_id=new_cid,
-                                                 depends_on=deps))
-                    else:
-                        new_specs.append(replace(spec, depends_on=deps))
-                self.specs = new_specs
-                self._by_id = {sp.child_id: sp for sp in self.specs}
-                self._deps = {sp.child_id: sp.depends_on for sp in self.specs}
-                if cid in self._targets:
-                    self._targets[new_cid] = self._targets.pop(cid)
-                self._outcomes.pop(cid, None)
-                self._resumed = [new_cid if str(r) == cid else r
-                                 for r in self._resumed]
-                self._retry_aliases[cid] = new_cid
-            self._cancel_events.pop(cid, None)
-            self._attempts[cid] = attempt
-            self._attempts[new_cid] = attempt
-            self._cancel_events[new_cid] = threading.Event()
+                superseded = (cid, self._by_id.get(cid),
+                              dict(self._targets.get(cid) or {}), old_attempt)
+            else:
+                with _RUN_CHILD_ID_LOCK:
+                    new_cid = _claim_run_child_id_locked(self.run_id, "")
+                if not new_cid or new_cid == cid:
+                    new_cid = f"{cid or 'child'}-r{attempt}"
+                old_spec = self._by_id.get(cid)
+                superseded = (cid, old_spec,
+                              dict(self._targets.get(cid) or {}), old_attempt)
+                if old_spec is not None:
+                    new_specs = []
+                    for spec in self.specs:
+                        deps = tuple(new_cid if str(d) == cid else str(d)
+                                     for d in spec.depends_on)
+                        if spec.child_id == cid:
+                            new_specs.append(replace(spec, child_id=new_cid,
+                                                     depends_on=deps))
+                        else:
+                            new_specs.append(replace(spec, depends_on=deps))
+                    self.specs = new_specs
+                    self._by_id = {sp.child_id: sp for sp in self.specs}
+                    self._deps = {sp.child_id: sp.depends_on for sp in self.specs}
+                    if cid in self._targets:
+                        self._targets[new_cid] = self._targets.pop(cid)
+                    self._outcomes.pop(cid, None)
+                    self._resumed = [new_cid if str(r) == cid else r
+                                     for r in self._resumed]
+                    self._retry_aliases[cid] = new_cid
+                self._cancel_events.pop(cid, None)
+                self._attempts[cid] = attempt
+                self._attempts[new_cid] = attempt
+                self._cancel_events[new_cid] = threading.Event()
         ev.set()
+        if superseded is not None:
+            self._emit_superseded(*superseded)
         return attempt
+
+    def _emit_superseded(self, child_id: str, spec: Any, target: Any,
+                         attempt: int) -> None:
+        """Close out a superseded attempt with an honest terminal event.
+
+        WP-91103A: the GUI's nested card for the retried child must flip off
+        "running" (and lose its Cancel action) the instant Retry is clicked,
+        never waiting for the replacement attempt to report.
+        """
+        if not getattr(self, "emit_events", False):
+            return
+        tgt = target if isinstance(target, dict) else {}
+        try:
+            _emit_event(
+                self.parent_ctx, "subagent_finished",
+                run_id=self.run_id,
+                parent_session_id=self.parent_ctx.session_id,
+                child_id=str(child_id or ""),
+                role=str(getattr(spec, "role", "") or "subagent"),
+                attempt_id=int(attempt or 0),
+                profile=str(tgt.get("profile") or ""),
+                model=str(tgt.get("model") or ""),
+                is_hosted=bool(tgt.get("is_hosted")),
+                ok=False,
+                status="interrupted",
+                error="interrupted by retry",
+                interrupted=True,
+            )
+        except Exception:
+            pass
 
     def cancel_all(self) -> None:
         """Cancel the whole run (the swap sequence's ``finally:`` unwinds)."""

@@ -239,7 +239,9 @@ def _rate_limit_auto_resume(q, body):
 def _gui_sessions(q, body=None):
     """The open GUI tabs (tab bar and sidebar), with the addressed one."""
     return 200, {"ok": True, "active_session_id": STATE.session_id,
+                 "tab_order": REGISTRY.tab_order(),
                  "sessions": REGISTRY.list_summaries()}
+
 
 @post("/api/gui/sessions/new")
 def _gui_sessions_new(q, body=None):
@@ -263,23 +265,50 @@ def _gui_sessions_new(q, body=None):
         or profile or (getattr(REGISTRY.default(), "profile_request", "") or ""))
     return 200, {"ok": True, "session_id": st.session_id,
                  "active_session_id": active_id, "profile": resolved_profile,
+                 "tab_order": REGISTRY.tab_order(),
                  "sessions": REGISTRY.list_summaries()}
+
+
+@post("/api/gui/sessions/reorder")
+def _gui_sessions_reorder(q, body=None):
+    """Persist the user's manual tab order (WP-91103A).
+
+    Unknown ids are ignored and known ids missing from `order` keep their
+    previous relative order after the ones that were named, so a stale client
+    can never drop a live tab.
+    """
+    body = body or {}
+    order = body.get("order")
+    if not isinstance(order, list):
+        return 400, {"ok": False, "detail": "`order` must be a list of session ids."}
+    REGISTRY.reorder(order)
+    return 200, {"ok": True, "tab_order": REGISTRY.tab_order(),
+                 "sessions": REGISTRY.list_summaries()}
+
 
 @post("/api/gui/sessions/close")
 def _gui_sessions_close(q, body=None):
-    sid = str((body or {}).get("session_id") or "").strip()
+    body = body or {}
+    sid = str(body.get("session_id") or "").strip()
     if not sid:
         return 400, {"ok": False, "detail": "A session_id is required."}
-    if sid == REGISTRY.default_id:
-        return 400, {"ok": False,
-                     "detail": "The default session cannot be closed."}
-    if REGISTRY.get(sid, create=False) is None:
-        return 404, {"ok": False, "detail": f"unknown session {sid!r}"}
-    with session_ctx.use_session(session_ctx.SessionContext(session_id=sid)):
-        jobs.stop_job()
-    jobs.cancel_parked_rate_limit(sid)
-    REGISTRY.remove(sid)
-    return 200, {"ok": True, "sessions": REGISTRY.list_summaries()}
+    # WP-91103A: `replace: true` makes EVERY tab closable (including the
+    # default/first one); closing the last remaining tab answers a fresh empty
+    # replacement tab instead of leaving the shell without one. Without it the
+    # historical refusal of the default tab stands.
+    replace = body.get("replace", False) is True
+    outcome = REGISTRY.close_tab(sid, replace=replace)
+    if not outcome.get("ok"):
+        status, detail = outcome.get("error") or (400, "Could not close the tab.")
+        return status, {"ok": False, "detail": detail}
+    return 200, {"ok": True, "sessions": REGISTRY.list_summaries(),
+                 "tab_order": outcome.get("tab_order")
+                 or REGISTRY.tab_order(),
+                 "active_session_id": outcome.get("active_session_id")
+                 or REGISTRY.active_id(),
+                 "fresh": bool(outcome.get("fresh")),
+                 "fresh_session_id": str(outcome.get("fresh_session_id") or "")}
+
 
 @get("/api/engine")
 def _engine(q, body=None):
@@ -2043,10 +2072,12 @@ _CHILD_RECORDS_MAX = 256
 
 _CANONICAL_CHILD_STATUSES = frozenset({
     "queued", "loading", "running", "waiting", "review",
-    "done", "failed", "cancelled",
+    "done", "failed", "cancelled", "interrupted",
 })
 _ACTIVE_CHILD_STATUSES = frozenset({"queued", "loading", "running", "waiting"})
-_TERMINAL_CHILD_STATUSES = frozenset({"review", "done", "failed", "cancelled"})
+_TERMINAL_CHILD_STATUSES = frozenset({
+    "review", "done", "failed", "cancelled", "interrupted",
+})
 
 
 def _normalize_child_status(raw: Any, *, default: str = "running") -> str:
@@ -2061,6 +2092,10 @@ def _normalize_child_status(raw: Any, *, default: str = "running") -> str:
         return "failed"
     if val in ("canceled", "stopped", "aborted"):
         return "cancelled"
+    # WP-91103A: an interrupted child reports that honestly instead of looking
+    # cancelled or, worse, still running.
+    if val in ("interrupt", "superseded", "replaced", "retried"):
+        return "interrupted"
     return default
 
 
@@ -2140,6 +2175,12 @@ def _sanitize_child_record(rec: dict) -> dict:
 
 def _job_subagent_view(rec: dict) -> dict:
     clean = _sanitize_child_record(rec)
+    steps = clean["steps"]
+    last_step = steps[-1] if steps else {}
+    activity = ""
+    if last_step:
+        activity = (str(last_step.get("action") or "") + " "
+                    + str(last_step.get("summary") or "")).strip()[:120]
     return {
         "child_id": clean["child_id"],
         "session_id": clean["child_id"],
@@ -2158,6 +2199,14 @@ def _job_subagent_view(rec: dict) -> dict:
         "cost_usd": clean["cost_usd"],
         "tokens_in": clean["tokens_in"],
         "tokens_out": clean["tokens_out"],
+        # WP-91103A nested-card fields: the live activity label, the turn
+        # count, the worktree branch and the token/cost totals the compact
+        # in-parent card renders while the child is still working.
+        "tokens": clean["tokens"]["total"],
+        "turns": len(steps),
+        "activity": activity,
+        "branch": str(clean.get("worktree_branch") or ""),
+        "updated_at": float(clean.get("updated_at") or 0.0),
         "duration_s": clean["duration_s"],
         "worktree_branch": str(clean.get("worktree_branch") or ""),
         "cross_family": bool(clean.get("cross_family")),

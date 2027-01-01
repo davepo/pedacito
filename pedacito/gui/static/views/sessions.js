@@ -9,7 +9,7 @@ import { securityPreflight } from './dialogs.js';
 import { startRun, openProject } from './workspace.js';
 import { openCheckpointsDialog } from './review.js';
 import { openCutover } from './cutover.js';
-import { MODES, PDC, RT, S, currentScope, emit, loadSnapshot, lsGet, lsSet, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
+import { MODES, PDC, RT, S, applyTabOrder, currentScope, emit, loadSnapshot, lsGet, lsSet, reorderGuiTabs, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
 
 const GUI_DEFAULT_SESSION = 'gui-default';
 const SCOPED_DRAFTS_KEY = 'pdc_scoped_drafts_v1';
@@ -135,15 +135,94 @@ function persistSessionDrafts() {
   ssSet(SESSION_DRAFTS_KEY, JSON.stringify(S.sessionDrafts));
 }
 
+// ---- WP-91103A Slice 4B: GUI tab reorder (drag, arrow buttons, Alt+Arrows) ----
+// The tab bar order lives in S.tabOrder (app.js); these helpers turn a user
+// gesture into the next full id order and hand it to `reorderGuiTabs`, which
+// applies it optimistically and persists it.
+function guiTabCount() {
+  return Array.isArray(S.guiSessions) ? S.guiSessions.length : 0;
+}
+
+function guiTabIds() {
+  return (Array.isArray(S.guiSessions) ? S.guiSessions : [])
+    .map((r) => String((r && r.session_id) || '')).filter(Boolean);
+}
+
+function tabOrderAfterMove(sid, delta) {
+  const ids = guiTabIds();
+  const from = ids.indexOf(String(sid || ''));
+  const to = from + Number(delta || 0);
+  if (from < 0 || to < 0 || to >= ids.length) return null;
+  const next = ids.slice();
+  next.splice(from, 1);
+  next.splice(to, 0, String(sid));
+  return next;
+}
+
+function tabOrderAfterDrop(fromSid, toSid) {
+  const from = String(fromSid || '');
+  const to = String(toSid || '');
+  if (!from || !to || from === to) return null;
+  const ids = guiTabIds();
+  const at = ids.indexOf(to);
+  if (at < 0) return null;
+  const without = ids.filter((id) => id !== from);
+  const insertAt = Math.max(0, Math.min(without.indexOf(to), without.length));
+  without.splice(insertAt, 0, from);
+  return without;
+}
+
+function moveGuiTab(sid, delta) {
+  const order = tabOrderAfterMove(sid, delta);
+  if (!order) return;
+  reorderGuiTabs(order);
+}
+
+function dropGuiTab(fromSid, toSid) {
+  const order = tabOrderAfterDrop(fromSid, toSid);
+  if (!order) return;
+  reorderGuiTabs(order);
+}
+
+function clearTabDrag() {
+  if (!S.ui) return;
+  S.ui.dragGuiTab = '';
+  S.ui.dragOverGuiTab = '';
+}
+
 function closeGuiSession(sid) {
-  if (!sid || sid === GUI_DEFAULT_SESSION) return;
-  if (sid === S.activeSessionId) switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
-  PDC.api('/api/gui/sessions/close', { session_id: sid }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'Could not close that tab.', true); return; }
-    S.guiSessions = j.sessions || S.guiSessions;
+  sid = String(sid || '');
+  if (!sid) return;
+  // WP-91103A Slice 4B: the main tab anchors the workspace (the server refuses
+  // to close it) and the last remaining tab must not orphan the shell -- both
+  // explain themselves instead of failing silently.
+  if (sid === GUI_DEFAULT_SESSION || guiTabCount() <= 1) {
+    PDC.toast(PDC.t('gui.session.close_last_hint', null,
+      'The main tab stays open \u2014 close the other tabs instead.'));
+    return;
+  }
+  const wasActive = sid === (S.activeSessionId || GUI_DEFAULT_SESSION);
+  // POST first (with `replace: true`): the server may answer a fresh
+  // replacement tab, so switching away before the round-trip would land the
+  // user on a stale tab. Adopt the server truth, then move if we closed the
+  // active tab.
+  PDC.api('/api/gui/sessions/close', { session_id: sid, replace: true }).then((j) => {
+    if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not close that tab.', true); return; }
+    if (Array.isArray(j.tab_order)) applyTabOrder(j.tab_order);
+    S.guiSessions = Array.isArray(j.sessions) ? j.sessions : S.guiSessions;
+    applyTabOrder(S.guiSessions);
     delete S.sessionDrafts[sid];
     delete S.sessionScroll[sid];
     persistSessionDrafts();
+    if (wasActive) {
+      const rows = Array.isArray(S.guiSessions) ? S.guiSessions : [];
+      const next = String(j.fresh_session_id || j.active_session_id
+        || (rows[0] && rows[0].session_id) || GUI_DEFAULT_SESSION);
+      if (j.fresh_session_id) {
+        PDC.toast(PDC.t('gui.session.fresh_tab', null, 'Fresh tab opened.'));
+      }
+      switchGuiSession(next, { keep: false });
+    }
     emit();
   });
 }
@@ -155,13 +234,60 @@ function attentionBadge(state) {
   return label ? html`<span class=${'attn attn-' + state} title=${state}>${label}</span>` : null;
 }
 
-function SessionTabItem({ row, active, onSwitch, onClose }) {
+function SessionTabItem({ row, active, index, count, onSwitch, onClose }) {
   ensureOrgState();
   const st = sessionStatusMeta(row.status || row.attention_state);
   const urgentBadge = (row.attention_state === 'waiting_permission' || row.attention_state === 'waiting_review')
     ? attentionBadge(row.attention_state) : null;
   const sid = row.session_id;
   const renaming = S.ui.renamingGuiTab === sid;
+  const total = Math.max(1, Number(count) || guiTabCount() || 1);
+  const idx = Math.max(0, Math.min(Number(index) || 0, total - 1));
+  const isDefault = sid === GUI_DEFAULT_SESSION;
+  const dragging = S.ui.dragGuiTab === sid;
+  const dragOver = !!S.ui.dragGuiTab && S.ui.dragOverGuiTab === sid && !dragging;
+  // WP-91103A Slice 4B: every tab is a drag source/target and carries
+  // move-left/move-right buttons plus Alt+ArrowLeft/Right for keyboard users.
+  const moveTab = (delta) => (e) => {
+    stop(e);
+    moveGuiTab(sid, delta);
+  };
+  const tabKey = (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey
+        && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      e.stopPropagation();
+      moveGuiTab(sid, e.key === 'ArrowLeft' ? -1 : 1);
+    }
+  };
+  const onDragStart = (e) => {
+    if (renaming) { try { e.preventDefault(); } catch (err) {} return; }
+    S.ui.dragGuiTab = sid;
+    S.ui.dragOverGuiTab = '';
+    try {
+      e.dataTransfer.setData('text/plain', sid);
+      e.dataTransfer.effectAllowed = 'move';
+    } catch (err) {}
+    emit();
+  };
+  const onDragOver = (e) => {
+    if (!S.ui.dragGuiTab || S.ui.dragGuiTab === sid) return;
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'move'; } catch (err) {}
+    if (S.ui.dragOverGuiTab !== sid) { S.ui.dragOverGuiTab = sid; emit(); }
+  };
+  const onDrop = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    let from = '';
+    try { from = String(e.dataTransfer.getData('text/plain') || ''); } catch (err) {}
+    if (!from) from = String(S.ui.dragGuiTab || '');
+    clearTabDrag();
+    dropGuiTab(from, sid);
+  };
+  const onDragEnd = () => {
+    if (S.ui.dragGuiTab || S.ui.dragOverGuiTab) { clearTabDrag(); emit(); }
+  };
   // WP-9902: a double-click (click `detail` >= 2) starts the inline rename and
   // must never re-trigger the tab switch; a single plain click still switches.
   const switchOnce = (e) => {
@@ -170,8 +296,15 @@ function SessionTabItem({ row, active, onSwitch, onClose }) {
   };
   const stop = (e) => e.stopPropagation();
   return html`
-    <div class=${'sess-tab' + (active ? ' on' : '')} data-session-id=${sid}
-         data-rename-active=${renaming ? 'true' : null}>
+    <div class=${'sess-tab' + (active ? ' on' : '') + (dragging ? ' dragging' : '')
+            + (dragOver ? ' drag-over' : '')}
+         data-session-id=${sid}
+         data-rename-active=${renaming ? 'true' : null}
+         draggable=${renaming ? null : 'true'}
+         onDragStart=${onDragStart}
+         onDragOver=${onDragOver}
+         onDrop=${onDrop}
+         onDragEnd=${onDragEnd}>
       ${renaming ? html`
         <input type="text" class="sess-tab-rename-input" data-session-id=${sid}
                value=${S.ui.guiTabRenameDraft}
@@ -195,19 +328,36 @@ function SessionTabItem({ row, active, onSwitch, onClose }) {
               title=${(row.root || row.title) + ' \u2014 ' + st.label + '\n'
                       + PDC.t('gui.session.rename_dblclick', null, 'Double-click to rename')}
               onClick=${switchOnce}
-              onDblClick=${() => startGuiTabRename(row)}>
+              onDblClick=${() => startGuiTabRename(row)}
+              onKeyDown=${tabKey}>
         <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
         ${urgentBadge}
         <span class="sess-tab-title">${row.title || sid}</span>
-      </button>
+      </button>`}
+      <button class="sess-tab-move-left" data-session-id=${sid}
+              disabled=${idx <= 0 ? 'true' : null}
+              title=${PDC.t('gui.session.move_left', null, 'Move tab left')}
+              aria-label=${PDC.t('gui.session.move_left', null, 'Move tab left')}
+              onClick=${moveTab(-1)}>\u2039</button>
+      <button class="sess-tab-move-right" data-session-id=${sid}
+              disabled=${idx >= total - 1 ? 'true' : null}
+              title=${PDC.t('gui.session.move_right', null, 'Move tab right')}
+              aria-label=${PDC.t('gui.session.move_right', null, 'Move tab right')}
+              onClick=${moveTab(1)}>\u203a</button>
       <button class="sess-tab-rename" data-session-id=${sid}
               title=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
               aria-label=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
               onClick=${(e) => { stop(e); startGuiTabRename(row); }}>\u270e</button>
-      ${sid !== GUI_DEFAULT_SESSION ? html`
-        <button class="sess-tab-close" title=${PDC.t('gui.session.close', null, 'Close tab')}
-                aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
-                onClick=${(e) => { stop(e); onClose(sid); }}>\u00d7</button>` : null}`}
+      <button class="sess-tab-close" data-session-id=${sid}
+              title=${isDefault
+                ? PDC.t('gui.session.close_last_hint', null,
+                    'The main tab stays open \u2014 close the other tabs instead.')
+                : PDC.t('gui.session.close', null, 'Close tab')}
+              aria-label=${isDefault
+                ? PDC.t('gui.session.close_last_hint', null,
+                    'The main tab stays open \u2014 close the other tabs instead.')
+                : PDC.t('gui.session.close', null, 'Close tab')}
+              onClick=${(e) => { stop(e); onClose(sid); }}>\u00d7</button>
     </div>`;
 }
 
@@ -239,6 +389,10 @@ function ensureOrgState() {
   if (u.sessionRenameDraft === undefined) u.sessionRenameDraft = '';
   if (u.renamingGuiTab === undefined) u.renamingGuiTab = '';
   if (u.guiTabRenameDraft === undefined) u.guiTabRenameDraft = '';
+  // WP-91103A Slice 4B: HTML5 drag-and-drop tab reorder state (classes
+  // `dragging` / `drag-over` are derived from these in SessionTabItem).
+  if (u.dragGuiTab === undefined) u.dragGuiTab = '';
+  if (u.dragOverGuiTab === undefined) u.dragOverGuiTab = '';
   if (!u.sessionTagDrafts) u.sessionTagDrafts = {};
   if (u.linkedSessionId === undefined) u.linkedSessionId = '';
   if (u.linkedData === undefined) u.linkedData = null;
@@ -2144,12 +2298,14 @@ function renderSessionRow(row, children, childrenByParent) {
         <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>
         ${row.pinned ? html`<span class="sess-pill">${PDC.t('gui.session.groups_pinned', null, 'Pinned')}</span>` : null}
         <span class="sess-row-name">${row.title || sid}</span>
-        ${model ? html`<span class="sess-pill sess-pill-model" title=${model}>${model}</span>` : null}
-        ${row.git_branch ? html`<span class="sess-pill sess-branch-badge" title=${row.git_branch}>${row.git_branch}</span>` : null}
         ${attn}
-        <span class="sess-pill sess-turns" title=${PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}>${
-          PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}</span>
         ${folder ? html`<span class="sess-pill sess-pill-folder">${folder}</span>` : null}
+        ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
+      </div>
+      <div class="sess-row-meta">
+        ${model ? html`<span class="sess-pill sess-pill-model" title=${model}>${model}</span>` : null}
+        ${row.git_branch ? html`<span class="sess-pill sess-branch-badge"
+                title=${PDC.t('gui.session.branch', null, 'Branch') + ': ' + row.git_branch}>${row.git_branch}</span>` : null}
         ${tags.map((tg) => html`
           <span class="sess-tag-chip" key=${tg}>
             <span class="sess-tag-name">${tg}</span>
@@ -2158,13 +2314,15 @@ function renderSessionRow(row, children, childrenByParent) {
                     title=${PDC.t('gui.session.tag_remove', { tag: tg }, 'Remove tag {tag}')}
                     onClick=${() => sessionRemoveTag(row, tg)}>\u00d7</button>
           </span>`)}
-        ${row.archived ? html`<span class="sess-pill">${PDC.t('gui.session.archived_pill', null, 'archived')}</span>` : null}
-        ${tsLabel ? html`<span class="sess-time">${tsLabel}</span>` : null}
+        <span class="sess-pill sess-turns" title=${PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}>${
+          PDC.t('gui.session.turn_count', { count: turnCount }, String(turnCount))}</span>
+        ${tsLabel ? html`<span class="sess-time"
+                title=${PDC.t('gui.session.updated', null, 'Updated') + ' ' + tsLabel}>${tsLabel}</span>` : null}
       </div>
       ${row.snippet ? html`<div class="sess-snippet">${row.snippet}</div>` : null}
     </div>`;
   const rowActions = html`
-    <div class="sess-row-actions">
+    <div class="sess-row-actions" aria-label=${PDC.t('gui.session.actions', null, 'Session actions')}>
       <button class="ghost small" onClick=${() => sessionOpen(row)}>${PDC.t('gui.session.open', null, 'Open')}</button>
       <button class="ghost small" disabled=${!!forkReason}
               title=${forkReason || PDC.t('gui.session.fork', null, 'Fork')}

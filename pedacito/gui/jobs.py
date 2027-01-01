@@ -2633,6 +2633,7 @@ def stop_job(force: bool = False) -> bool:
     client = None
     rate_provider = ""
     clear_rate = False
+    stop_subagents = None
     with STATE.lock:
         job = STATE.job
         rl = getattr(STATE, "rate_limit", None)
@@ -2665,6 +2666,15 @@ def stop_job(force: bool = False) -> bool:
                 job.cancelled_at = now
                 job.stop_reason = "Stopped by user"
                 job.stream_phase = "stopped"
+                # WP-91103A: Stop settles every nested subagent card in the
+                # same breath, so no card keeps a "running" badge or a live
+                # Cancel action while the cancelled run unwinds.
+                try:
+                    if STATE._reconcile_subagents_locked(
+                            job, "interrupted", "cancelled by user"):
+                        stop_subagents = [dict(x) for x in job.subagents]
+                except Exception:
+                    stop_subagents = None
                 event = getattr(job, "cancel_event", None)
                 if event is not None:
                     try:
@@ -2709,6 +2719,12 @@ def stop_job(force: bool = False) -> bool:
     cancel_waiters = getattr(STATE, "cancel_waiters", None)
     if callable(cancel_waiters):
         cancel_waiters("Stopped by user")
+    if stop_subagents is not None:
+        try:
+            STATE.bus.publish("subagent", job=job.id,
+                              subagents=[dict(x) for x in stop_subagents])
+        except Exception:
+            pass
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
                       reason=job.stop_reason,
                       internal_boot=job_is_internal_boot(job, STATE))

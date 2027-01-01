@@ -168,6 +168,51 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .ist-node { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 5px; }
 .ist-branch { color: var(--muted); font-family: var(--mono); flex: none; }
 
+/* WP-91103A Slice 4B: nested subagent cards -- one compact expandable card per
+   subagent under its parent (role, profile/model, branch, live activity,
+   ticking elapsed, tokens, cost, with Inspect / Pop-out / Retry / Cancel). */
+.ist-node-card { display: block; min-width: 0; }
+.subagent-card { display: flex; flex-direction: column; min-width: 0;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.subagent-card.st-running { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.subagent-card-head { display: flex; align-items: center; gap: 4px; min-width: 0;
+  padding: 1px 2px; flex-wrap: wrap; }
+.subagent-card-toggle { display: flex; align-items: center; gap: 5px; min-width: 0;
+  flex: 1 1 auto; border: 0; background: transparent; color: var(--text); cursor: pointer;
+  padding: 3px 4px; text-align: left; font-size: 12px; border-radius: 5px; }
+.subagent-card-toggle:hover { background: color-mix(in srgb, var(--muted) 10%, transparent); }
+.subagent-card-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.subagent-card-chevron { flex: none; font-size: 10px; line-height: 1; color: var(--muted);
+  transition: transform .15s ease; }
+.subagent-card-toggle[aria-expanded="true"] .subagent-card-chevron { transform: rotate(90deg); }
+.subagent-card-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-card-elapsed { flex: none; font-family: var(--mono); font-size: 10.5px;
+  color: var(--muted); font-variant-numeric: tabular-nums; }
+.subagent-card-actions { display: flex; align-items: center; gap: 3px; flex: none; flex-wrap: wrap; }
+.subagent-card-actions .small { min-height: 22px; padding: 1px 6px; font-size: 11px; }
+.subagent-pill { flex: none; font-size: 10px; font-weight: 700; padding: 1px 6px;
+  border-radius: 999px; border: 1px solid var(--border); }
+.subagent-pill.st-ok { color: var(--success); border-color: color-mix(in srgb, var(--success) 50%, var(--border)); }
+.subagent-pill.st-err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+.subagent-pill.st-review, .subagent-pill.st-running { color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); }
+@keyframes subagent-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+.subagent-card.st-running .subagent-pill { animation: subagent-pulse 1.6s ease-in-out infinite; }
+.subagent-card.cancelling .subagent-pill { animation: none; opacity: .65; }
+@media (prefers-reduced-motion: reduce) {
+  .subagent-card.st-running .subagent-pill { animation: none; }
+  .subagent-card-chevron { transition: none; }
+}
+.subagent-card-body { display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: 4px 6px 6px; border-top: 1px solid var(--border); }
+.subagent-card-meta { display: flex; flex-wrap: wrap; gap: 3px 10px; min-width: 0; }
+.subagent-field { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; max-width: 100%; }
+.subagent-field-label { flex: none; font-size: 10px; text-transform: uppercase;
+  letter-spacing: .5px; color: var(--muted); }
+.subagent-field-value { min-width: 0; font-size: 11.5px; overflow-wrap: anywhere; }
+.subagent-card-conflict { min-width: 0; }
+.subagent-none { padding: 2px 4px; }
+
 /* WP-91102A Slice 2B-2 (Calm Workspace): collapsed-by-default tool activity
    group + inline "Thinking…" indicator in the chat stream. */
 .inline-tool-group { display: flex; flex-direction: column; gap: 4px;
@@ -562,12 +607,21 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   border: 1px solid var(--border); border-radius: 5px; background: var(--surface-alt);
   color: var(--muted); font-size: 14px; cursor: pointer; }
 .sess-scroll:hover { color: var(--text); border-color: var(--muted); }
-.sess-tab { display: flex; align-items: center; flex: none; max-width: 240px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-alt); }
+.sess-tab { display: flex; align-items: center; flex: none; min-width: 0; max-width: 240px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-alt); }
 .sess-tab.on { border-color: var(--accent); background: var(--accent-soft); }
-.sess-tab-main { display: flex; align-items: center; gap: 6px; min-width: 0; border: 0; background: transparent; padding: 3px 8px; }
+.sess-tab-main { display: flex; align-items: center; gap: 6px; min-width: 0; border: 0; background: transparent; padding: 3px 8px; cursor: pointer; }
 .sess-tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
 .sess-tab-close { border: 0; background: transparent; padding: 0 6px; color: var(--muted); }
 .sess-tab-close:hover { color: var(--danger); }
+/* WP-91103A Slice 4B: drag-to-reorder + move-left/right buttons on every tab. */
+.sess-tab.dragging { opacity: .55; border-style: dashed; }
+.sess-tab.drag-over { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.sess-tab-move-left, .sess-tab-move-right { flex: none; border: 0; background: transparent;
+  padding: 0 3px; color: var(--muted); font-size: 11px; line-height: 1; cursor: pointer; }
+.sess-tab-move-left:hover:not(:disabled), .sess-tab-move-right:hover:not(:disabled) { color: var(--accent); }
+.sess-tab-move-left:disabled, .sess-tab-move-right:disabled { opacity: .35; cursor: default; }
+.sess-tab-move-left:focus-visible, .sess-tab-move-right:focus-visible,
+.sess-tab-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .attn { flex: none; font-size: 11px; line-height: 16px; padding: 0 6px; border: 1px solid currentColor; border-radius: 999px; white-space: nowrap; }
 .attn-running { color: var(--accent); }
 .attn-waiting_permission { color: var(--warning); }
@@ -1108,6 +1162,15 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 
 /* Session rows: concise badges + compact org controls. */
 .sess-row { flex-wrap: wrap; }
+/* WP-91103A Slice 4B redesign: title + status on the first line, branch /
+   model / tags / turns / timestamp on a clean meta line, actions on their own
+   wrapped line -- never a horizontal overflow. */
+.sess-row, .sess-row-main, .sess-row-title, .sess-row-meta, .sess-row-actions,
+.sess-row-org, .sess-snippet { min-width: 0; }
+.sess-row-meta { display: flex; align-items: center; gap: 6px; min-width: 0;
+  flex-wrap: wrap; margin-top: 1px; }
+.sess-row-meta .sess-pill { min-width: 0; max-width: 100%; }
+.sess-row-meta .sess-time { margin-left: auto; }
 /* Recursive child trees render inside the parent row; the nested list takes
    its own wrapped line and each extra level indents. */
 .sess-row > .sess-children { flex-basis: 100%; min-width: 0; }

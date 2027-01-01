@@ -81,6 +81,7 @@ _ROUTE_ORDER = {
         '/api/voice/transcribe',
         '/api/rate-limit/auto-resume',
         '/api/gui/sessions/new',
+        '/api/gui/sessions/reorder',
         '/api/gui/sessions/close',
         '/api/remote/pair',
         '/api/remote/pair-code',
