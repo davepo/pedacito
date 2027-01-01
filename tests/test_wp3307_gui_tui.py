@@ -411,9 +411,15 @@ def test_settings_profiles_list_has_ellipsis_title_and_score_chip():
     pname_m = re.search(r"\.pname\s*\{([^}]*)\}", css)
     assert pname_m
     pbody = pname_m.group(1)
-    for prop in ("min-width: 0", "white-space: normal",
-                 "overflow-wrap: anywhere"):
+    for prop in ("min-width: 0", "white-space: normal"):
         assert prop in pbody
+    # Long unbroken profile names must still wrap rather than overflow; the
+    # v0.9.10 P1 layout fix uses break-word (not anywhere) so names keep their
+    # natural width while rows wrap (see tests/test_wp91000_settings_layout.py).
+    assert ("overflow-wrap: anywhere" in pbody
+            or "overflow-wrap: break-word" in pbody)
+    pitem_m = re.search(r"\.pgroup-list\s+\.pitem\s*\{([^}]*)\}", css)
+    assert pitem_m and "flex-wrap: wrap" in pitem_m.group(1)
 
 
 def test_domcheck_baseline_prints_unchanged_confirmation(tmp_path, monkeypatch,
