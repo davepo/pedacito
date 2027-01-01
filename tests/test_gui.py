@@ -2136,3 +2136,173 @@ def test_restore_and_rename_refuse_while_job_active(gui):
     finally:
         with core.STATE.lock:
             core.STATE.job = None
+
+
+def test_new_tab_on_indexed_project_does_not_hydrate_chunks(tmp_path, monkeypatch):
+    """A + New Tab on an indexed project must stay lazy.
+
+    Regression: the background session index load used to call
+    ``apply_index`` -> ``len(idx.chunks)``, which hydrated every chunk row
+    while holding ``Index._lock``. The new tab's first /api/snapshot then
+    blocked in ``files_signature`` -> ``len(idx.files)`` on that lock, leaving
+    the tab stuck on ``RT.identityResolved=false`` until hydration finished.
+    """
+    from pedacito import index as index_mod
+    from pedacito import index_store
+
+    cfg_path = tmp_path / "cfg" / "config.toml"
+    monkeypatch.setattr(config_mod, "USER_CONFIG", cfg_path)
+    monkeypatch.setattr(core, "USER_CONFIG", cfg_path)
+
+    root = tmp_path / "indexed_proj"
+    pkg = root / "pkg"
+    pkg.mkdir(parents=True)
+    for i in range(20):
+        (pkg / f"mod_{i}.py").write_text(
+            f"def fn_{i}(x):\n    return x + {i}\n\n\n"
+            f"class Klass_{i}:\n    def method(self):\n        return {i}\n",
+            encoding="utf-8",
+        )
+    cfg = config_mod.Config()
+    built = index_mod.build([str(root)], cfg, client=None, root=root,
+                            summarise=False, verbose=False)
+    expected_files = len(built.files)
+    expected_chunks = len(built.chunks)
+    assert expected_files >= 20
+    assert expected_chunks >= 40
+
+    hydration_calls = []
+
+    def _no_hydration(self):
+        hydration_calls.append("hydrate")
+        raise AssertionError("full chunk hydration was triggered")
+
+    monkeypatch.setattr(index_mod.Index, "_ensure_all_chunks_loaded",
+                        _no_hydration)
+    monkeypatch.setattr(index_store.IndexStore, "get_all_chunks",
+                        _no_hydration)
+
+    class _FakeClient:
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self.stats = {}
+
+    registry = core.SessionRegistry()
+    base = registry.default()
+    base.root = root
+    base.cfg = cfg
+    base.client = _FakeClient(cfg)
+
+    started = time.monotonic()
+    st = registry.create_session(session_id="indexed-tab", activate=False)
+    assert st._lazy_index_event is not None
+    assert st._lazy_index_event.wait(5.0), \
+        "background index load did not finish"
+    assert time.monotonic() - started < 5.0
+
+    assert st.index_meta["indexed"] is True
+    assert st.index_meta["files"] == expected_files
+    assert st.index_meta["chunks"] == expected_chunks
+
+    snap = st.snapshot()
+    assert snap["status"]["index_files"] == expected_files
+    assert snap["status"]["index_chunks"] == expected_chunks
+
+    # The new tab's isolated index must still be lazy, and the cheap counts
+    # must be available without touching the `chunks` hydration path.
+    assert st._idx is not None
+    assert st._idx._all_chunks_loaded is False
+    assert st._idx.file_count == expected_files
+    assert st._idx.chunk_count == expected_chunks
+    assert hydration_calls == []
+    registry.remove("indexed-tab")
+
+
+def test_lazy_index_load_does_not_deadlock_commands_state_lock(
+        tmp_path, monkeypatch):
+    """Regression: `/api/commands` resolves `.idx` outside `State.lock`.
+
+    The background lazy-index loader used to hold `_lazy_index_lock` across
+    the whole `Index.load()` and then take `State.lock` to install the index.
+    A request holding `State.lock` while reading `.idx` entered
+    `_ensure_lazy_index()` and waited for `_lazy_index_lock` -- a lock-order
+    inversion that deadlocked new-tab `/api/commands` and `/api/snapshot`
+    until the page hung on `RT.switchingSession=true`.
+    """
+    from pedacito import index as index_mod
+    from pedacito.gui.routes import files as files_routes
+
+    cfg_path = tmp_path / "cfg" / "config.toml"
+    monkeypatch.setattr(config_mod, "USER_CONFIG", cfg_path)
+    monkeypatch.setattr(core, "USER_CONFIG", cfg_path)
+
+    root = tmp_path / "deadlock_proj"
+    root.mkdir()
+    (root / "a.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+    cfg = config_mod.Config()
+    index_mod.build([str(root)], cfg, client=None, root=root,
+                    summarise=False, verbose=False)
+
+    entered_load = threading.Event()
+    release_load = threading.Event()
+    real_load = index_mod.Index.load
+
+    def _slow_load(cls, root_arg):
+        entered_load.set()
+        if not release_load.wait(5.0):
+            raise AssertionError("slow index load was never released")
+        return real_load(root_arg)
+
+    monkeypatch.setattr(index_mod.Index, "load", classmethod(_slow_load))
+
+    class _FakeClient:
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self.stats = {}
+
+    registry = core.SessionRegistry()
+    base = registry.default()
+    base.root = root
+    base.cfg = cfg
+    base.client = _FakeClient(cfg)
+    st = registry.create_session(session_id="deadlock-tab", activate=False)
+
+    entered_ensure = threading.Event()
+    orig_ensure = core.State._ensure_lazy_index
+
+    def _traced_ensure(self):
+        entered_ensure.set()
+        return orig_ensure(self)
+
+    monkeypatch.setattr(core.State, "_ensure_lazy_index", _traced_ensure)
+    # Route functions are rebound onto the server module's globals.
+    monkeypatch.setattr(server, "STATE", st)
+
+    result = {}
+
+    def _commands():
+        try:
+            result["resp"] = files_routes._commands_list({})
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            result["error"] = exc
+
+    worker = threading.Thread(target=_commands, daemon=True,
+                              name="test-commands-deadlock")
+    worker.start()
+    try:
+        assert entered_load.wait(5.0), "background index load did not start"
+        assert entered_ensure.wait(5.0), "commands route did not resolve idx"
+        # Release the slow load only after the route is resolving `.idx`.
+        release_load.set()
+        worker.join(5.0)
+        assert not worker.is_alive(), \
+            "lazy index load deadlocked with State.lock"
+        assert "error" not in result and "resp" in result, result.get("error")
+        status, body = result["resp"]
+        assert status == 200 and body["ok"] is True
+        assert st._lazy_index_pending is False
+        assert st._idx is not None
+    finally:
+        release_load.set()
+        worker.join(1.0)
+        registry.remove("deadlock-tab")

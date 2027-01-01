@@ -1765,6 +1765,61 @@ def _cdp_select_all_type(gui, selector: str, text: str,
     return True
 
 
+def _dismiss_fresh_auto_setup_modal(gui, timeout: float = 12.0) -> bool:
+    """Dismiss the fresh-XDG soft auto-setup onboarding modal, if any.
+
+    A brand-new empty XDG (``needs_setup`` true) auto-opens the Settings
+    onboarding modal once per tab with soft chrome (``.overlay.soft``). The
+    scripted fresh-GUI first-screen captures must dismiss that intentional
+    onboarding via its real UI Close control before taking the screenshot so
+    the clean default welcome/composer surface is captured, never the
+    mid-load "Settings / Loading..." modal. Only the soft auto-setup overlay
+    is touched; regular modals are never masked. Bounded: returns False
+    instead of hanging if the modal never appears.
+    """
+    close_sel = ".overlay.soft button[aria-label=Close]"
+    saw_soft = False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            st = gui.eval(
+                "(() => { const o = document.querySelector('.overlay.soft');"
+                " const s = (window.PDC && PDC.S && PDC.S.status) || {};"
+                " return {loaded: !!(window.PDC && PDC.S && "
+                "PDC.S.statusLoaded), needs_setup: !!s.needs_setup,"
+                " present: !!o,"
+                " settings: !!(o && o.querySelector('.settings-modal, .modal')),"
+                " close: !!(o && o.querySelector('button[aria-label=Close]'))};"
+                "})()") or {}
+        except Exception:
+            st = {}
+        if st.get("present"):
+            saw_soft = True
+            # Wait for the modal (Loading... initially) to expose its real
+            # Close control, then click it through the browser input path.
+            if st.get("settings") and st.get("close"):
+                try:
+                    if gui.click_selector(close_sel):
+                        break
+                except Exception:
+                    pass
+        elif st.get("loaded") and not st.get("needs_setup"):
+            return saw_soft
+        # needs_setup is true (or status still loading) but the modal module
+        # may still be loading; keep waiting briefly for the soft overlay.
+        time.sleep(0.25)
+    else:
+        return False
+    gone = gui.wait_dom("!document.querySelector('.overlay.soft')",
+                        timeout=5.0)
+    # Bounded wait for the clean welcome/composer screen to be present
+    # before the first-screen capture.
+    composer = gui.wait_dom(
+        "window.PDC && PDC.S && PDC.S.statusLoaded === true && "
+        "!!document.querySelector('#composer, #intentBar')", timeout=5.0)
+    return bool(gone and composer)
+
+
 def _gui_click_modal_close(gui) -> bool:
     """Real CDP click on a Close button inside the current Settings modal."""
     cdp_mod = load_cdp_module()
@@ -3485,6 +3540,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                                       env=benv, name="r13-blind")
                     sessions.append(bgui)
                     binfo = bgui.start(timeout=60.0)
+                    _dismiss_fresh_auto_setup_modal(bgui)
                     shot = out / R13_098_FIRST_SCREEN_PNG
                     bshot = bgui.screenshot(shot)
                     bgui.close()
@@ -3542,6 +3598,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                                          env=benv099, name="r13-099-blind")
                     sessions.append(bgui099)
                     binfo099 = bgui099.start(timeout=60.0)
+                    _dismiss_fresh_auto_setup_modal(bgui099)
                     shot099 = out / R13_099_FIRST_SCREEN_PNG
                     bshot099 = bgui099.screenshot(shot099)
                     bgui099.close()
@@ -3607,6 +3664,7 @@ def run(wheel: str, scratch_root: str, *, pdc: str, python: str,
                                          env=benv010, name="r13-010-blind")
                     sessions.append(bgui010)
                     binfo010 = bgui010.start(timeout=60.0)
+                    _dismiss_fresh_auto_setup_modal(bgui010)
                     shot010 = out / R13_010_FIRST_SCREEN_PNG
                     bshot010 = bgui010.screenshot(shot010)
                     bgui010.close()

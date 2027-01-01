@@ -41,12 +41,18 @@ def _workspace_packages(q, body=None):
     }
 
 def _active_context():
-    """(root, index) for read-only context endpoints, lock-safe when present."""
+    """(root, index) for read-only context endpoints, lock-safe when present.
+
+    Only snapshot `root` under STATE.lock; resolving `.idx` may trigger the
+    lazy index loader (which takes `_lazy_index_lock`), so it must run
+    outside STATE.lock to avoid a lock-order inversion."""
     lock = getattr(STATE, "lock", None)
     if lock is not None:
         with lock:
-            return getattr(STATE, "root", None), getattr(STATE, "idx", None)
-    return getattr(STATE, "root", None), getattr(STATE, "idx", None)
+            root = getattr(STATE, "root", None)
+    else:
+        root = getattr(STATE, "root", None)
+    return root, getattr(STATE, "idx", None)
 
 @get("/api/context/suggest")
 def _context_suggest(q, body=None):

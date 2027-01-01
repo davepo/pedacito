@@ -716,6 +716,58 @@ def _case_i05(pdc, clone, rund, out, deadline, prior_wheel, candidate) -> dict:
 
 
 # ------------------------------------------------------------ T01-T05
+def _dismiss_auto_setup_modal(gui, timeout: float = 10.0) -> bool:
+    """Dismiss the fresh-XDG soft auto-setup onboarding modal, if any.
+
+    A brand-new XDG (``needs_setup`` true) auto-opens the Settings onboarding
+    modal once per browser tab with soft chrome (``.overlay.soft``). T01 must
+    get past this intentional first-run onboarding via its real UI Close
+    control before judging the default surface; regular Settings or other
+    modals are never touched so real default-surface clutter stays visible to
+    the clutter check. Returns True when a soft modal was dismissed and is gone.
+    """
+    close_sel = ".overlay.soft button[aria-label=Close]"
+    saw_soft = False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            st = gui.eval(
+                "(() => { const o = document.querySelector('.overlay.soft');"
+                " if (!o) return {present: false};"
+                " return {present: true,"
+                " settings: !!o.querySelector('.settings-modal, .modal'),"
+                " close: !!o.querySelector('button[aria-label=Close]')};"
+                "})()") or {}
+        except Exception:
+            st = {}
+        if st.get("present"):
+            saw_soft = True
+            # Wait for the modal (Loading... initially) to expose its real
+            # Close control, then click it through the browser input path.
+            if st.get("settings") and st.get("close"):
+                try:
+                    if gui.click_selector(close_sel):
+                        break
+                except Exception:
+                    pass
+        else:
+            try:
+                expected = bool(gui.eval(
+                    "!!(window.PDC && PDC.S && PDC.S.status && "
+                    "PDC.S.status.needs_setup)"))
+            except Exception:
+                expected = False
+            if not expected:
+                return saw_soft
+            # needs_setup is true but the modal module may still be loading;
+            # keep waiting briefly for the soft overlay to appear.
+        time.sleep(0.25)
+    else:
+        return False
+    return gui.wait_dom("!document.querySelector('.overlay.soft')",
+                        timeout=5.0)
+
+
 def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
               version) -> dict:
     t0 = time.time()
@@ -777,6 +829,10 @@ def _case_t01(pdc, clone, rund, out, deadline, mock_holder, sessions,
             gui.wait_dom("window.PDC && PDC.S && "
                          "PDC.S.statusLoaded === true", timeout=25)
             gui.wait_dom("!!document.querySelector('#intentBar')", timeout=20)
+            # Fresh-XDG first-run onboarding: the v0.9.9 soft auto-setup
+            # Settings modal opens once per tab. Dismiss it via its real
+            # Close control so the clean default composer surface is judged.
+            _dismiss_auto_setup_modal(gui)
             # v0.9.9 (WP-9900/Sec.2G R1): the default surface on a fresh
             # install is the 2-intent composer (Build / Edit, Plan / Ask)
             # with the specialized modes collapsed into the Power Options

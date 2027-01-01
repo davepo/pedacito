@@ -868,6 +868,48 @@ def detect_index_meta(root) -> dict:
             "chunks": stats.chunk_count, "time": stamp}
 
 
+def _index_file_count(idx, fallback=None) -> int:
+    """Cheap file count for status/index_meta payloads.
+
+    A real ``Index`` exposes a lock-free ``file_count``; test doubles and
+    older index-like objects fall back to their ``files`` collection.
+    """
+    counter = getattr(idx, "file_count", None)
+    if counter is not None:
+        try:
+            return int(counter() if callable(counter) else counter)
+        except Exception:
+            pass
+    try:
+        return len(idx.files)
+    except Exception:
+        if fallback is None:
+            raise
+        return int(fallback)
+
+
+def _index_chunk_count(idx, fallback=None) -> int:
+    """Cheap chunk count that never forces lazy full-chunk hydration.
+
+    A real ``Index`` answers from ``chunk_count`` (a cached SQLite
+    ``COUNT(*)`` when lazy), so status/index_meta never touch ``chunks``.
+    Index-like test doubles keep the old ``len(chunks)`` behaviour; if that
+    raises (a hydration tripwire), the caller's cheap fallback is used.
+    """
+    counter = getattr(idx, "chunk_count", None)
+    if counter is not None:
+        try:
+            return int(counter() if callable(counter) else counter)
+        except Exception:
+            pass
+    try:
+        return len(idx.chunks)
+    except Exception:
+        if fallback is None:
+            raise
+        return int(fallback)
+
+
 def load_recent() -> list[str]:
     """The most-recently-opened project paths, newest first. Cached by
     `(mtime_ns, size)` so the once-a-second `/api/state` poll never re-reads
@@ -2049,46 +2091,48 @@ class State:
     # --- lazy index & deferred thread helpers ----------------------------------
 
     def _ensure_lazy_index(self) -> None:
+        # Lock order: never hold `_lazy_index_lock` while taking `self.lock`
+        # (and never take `_lazy_index_lock` under `self.lock`). The lazy lock
+        # only guards the pending flag/event; the actual load runs unlocked.
         with self._lazy_index_lock:
             if not self._lazy_index_pending:
                 return
             ev = self._lazy_index_event
         if ev is not None and not ev.is_set():
             ev.wait(timeout=30.0)
-        with self._lazy_index_lock:
+        with self.lock:
             if not self._lazy_index_pending:
                 return
-            with self.lock:
-                root = self.root
-                cfg = self.cfg
-                client = self.client
-                cur_idx = self._idx
-                cur_agent = self._agent
-            loaded_idx = cur_idx
-            if loaded_idx is None and root is not None:
-                try:
-                    from .. import index as index_mod
-                    loaded_idx = index_mod.Index.load(root)
-                except _GUI_CORE_ERRORS as exc:
-                    logger.debug("Could not lazy-load index for %s: %s", root, exc)
-                    loaded_idx = None
-            new_agent = cur_agent
-            if loaded_idx is not None and new_agent is None and client is not None and cfg is not None:
-                try:
-                    from ..agent import Agent
-                    new_agent = Agent(loaded_idx, client, cfg)
-                except _GUI_CORE_ERRORS as exc:
-                    logger.debug("Could not build lazy agent for %s: %s", root, exc)
-            with self.lock:
-                if self.root == root and self._idx is None and loaded_idx is not None:
-                    self._idx = loaded_idx
-                if self.root == root and self._agent is None and new_agent is not None:
-                    self._agent = new_agent
-                self._lazy_index_pending = False
-            if loaded_idx is not None:
-                self.apply_index(loaded_idx)
-            if ev is not None:
-                ev.set()
+            root = self.root
+            cfg = self.cfg
+            client = self.client
+            cur_idx = self._idx
+            cur_agent = self._agent
+        loaded_idx = cur_idx
+        if loaded_idx is None and root is not None:
+            try:
+                from .. import index as index_mod
+                loaded_idx = index_mod.Index.load(root)
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not lazy-load index for %s: %s", root, exc)
+                loaded_idx = None
+        new_agent = cur_agent
+        if loaded_idx is not None and new_agent is None and client is not None and cfg is not None:
+            try:
+                from ..agent import Agent
+                new_agent = Agent(loaded_idx, client, cfg)
+            except _GUI_CORE_ERRORS as exc:
+                logger.debug("Could not build lazy agent for %s: %s", root, exc)
+        with self.lock:
+            if self.root == root and self._idx is None and loaded_idx is not None:
+                self._idx = loaded_idx
+            if self.root == root and self._agent is None and new_agent is not None:
+                self._agent = new_agent
+            self._lazy_index_pending = False
+        if loaded_idx is not None:
+            self.apply_index(loaded_idx)
+        if ev is not None:
+            ev.set()
 
     @property
     def idx(self):
@@ -2219,8 +2263,19 @@ class State:
                              / index_store.INDEX_DB_FILE).stat().st_mtime
                 except OSError:
                     pass
-            meta = {"indexed": True, "files": len(idx.files),
-                    "chunks": len(idx.chunks), "time": stamp}
+            fallback = None
+            if (getattr(idx, "file_count", None) is None
+                    or getattr(idx, "chunk_count", None) is None):
+                fallback = detect_index_meta(
+                    root if root is not None else getattr(idx, "root", None))
+            meta = {
+                "indexed": True,
+                "files": _index_file_count(
+                    idx, fallback["files"] if fallback else None),
+                "chunks": _index_chunk_count(
+                    idx, fallback["chunks"] if fallback else None),
+                "time": stamp,
+            }
         else:
             meta = detect_index_meta(root)
         with self.lock:
@@ -4850,7 +4905,7 @@ class State:
             targets: list[object] = []
             if self.cfg is not None:
                 targets.append(self.cfg)
-            agent = getattr(self, "agent", None)
+            agent = self._agent  # raw read: do not trigger lazy index under lock
             agent_cfg = getattr(agent, "cfg", None) if agent is not None else None
             if agent_cfg is not None:
                 targets.append(agent_cfg)
@@ -6090,9 +6145,13 @@ class State:
         if not rels:
             return
         with self.lock:
-            idx, cfg, root = self.idx, self.cfg, self.root
+            cfg = self.cfg
+            root = self.root
             busy = self.job is not None and self.job.active
-        if busy or idx is None or cfg is None:
+        if busy:
+            return
+        idx = self.idx  # resolve the lazy index outside the lock
+        if idx is None or cfg is None:
             return
         from .. import index as index_mod  # lazy: core loads before index
         # WP-9101: batched incremental persistence (one save_files, never a
@@ -6203,7 +6262,9 @@ class State:
         with self.lock:
             idx = self._idx
             root = self.root
-            n = len(idx.files) if idx is not None else int((self.index_meta or {}).get("files") or 0)
+            fallback_files = int((self.index_meta or {}).get("files") or 0)
+            n = (_index_file_count(idx, fallback_files)
+                 if idx is not None else fallback_files)
             gen = self.index_gen
         dir_mtime = 0
         if root is not None:
@@ -6599,10 +6660,10 @@ class State:
                 "review_default": bool(cfg.review) if cfg else True,
                 "has_index": indexed,
                 "indexed": indexed,
-                "index_files": (len(idx.files) if idx is not None
-                                else meta["files"]),
-                "index_chunks": (len(idx.chunks) if idx is not None
-                                 else meta["chunks"]),
+                "index_files": (_index_file_count(idx, meta["files"])
+                                if idx is not None else meta["files"]),
+                "index_chunks": (_index_chunk_count(idx, meta["chunks"])
+                                 if idx is not None else meta["chunks"]),
                 "index_time": meta["time"],
                 "files_sig": files_sig,
                 "monorepo": monorepo_info,
@@ -7024,34 +7085,44 @@ class SessionRegistry:
                 def _bg_load_session_index(target: State = st,
                                            done_ev: threading.Event = ev) -> None:
                     try:
+                        # Never hold `_lazy_index_lock` across the load or
+                        # across `target.lock`/`apply_index`: the HTTP side
+                        # takes `target.lock`, then resolves `.idx` which
+                        # takes `_lazy_index_lock` briefly. Holding either
+                        # lock across the other inverts that order.
                         with target._lazy_index_lock:
                             if not target._lazy_index_pending:
                                 return
-                            from .. import index as index_mod
-                            loaded_idx = None
+                        with target.lock:
+                            root = target.root
+                            client = target.client
+                            cfg = target.cfg
+                        from .. import index as index_mod
+                        loaded_idx = None
+                        if root is not None:
                             try:
-                                loaded_idx = index_mod.Index.load(target.root)
+                                loaded_idx = index_mod.Index.load(root)
                             except _GUI_CORE_ERRORS as exc:
                                 logger.debug(
                                     "Could not auto-load index for session %s: %s",
                                     target.session_id, exc)
-                            new_agent = None
-                            if loaded_idx is not None and target.client is not None and target.cfg is not None:
-                                try:
-                                    from ..agent import Agent
-                                    new_agent = Agent(loaded_idx, target.client, target.cfg)
-                                except _GUI_CORE_ERRORS as exc:
-                                    logger.debug(
-                                        "Could not build agent for session %s: %s",
-                                        target.session_id, exc)
-                            with target.lock:
-                                if target._idx is None and loaded_idx is not None:
-                                    target._idx = loaded_idx
-                                if target._agent is None and new_agent is not None:
-                                    target._agent = new_agent
-                                target._lazy_index_pending = False
-                            if loaded_idx is not None:
-                                target.apply_index(loaded_idx)
+                        new_agent = None
+                        if loaded_idx is not None and client is not None and cfg is not None:
+                            try:
+                                from ..agent import Agent
+                                new_agent = Agent(loaded_idx, client, cfg)
+                            except _GUI_CORE_ERRORS as exc:
+                                logger.debug(
+                                    "Could not build agent for session %s: %s",
+                                    target.session_id, exc)
+                        with target.lock:
+                            if target._idx is None and loaded_idx is not None:
+                                target._idx = loaded_idx
+                            if target._agent is None and new_agent is not None:
+                                target._agent = new_agent
+                            target._lazy_index_pending = False
+                        if loaded_idx is not None:
+                            target.apply_index(loaded_idx)
                     finally:
                         with target.lock:
                             target._lazy_index_pending = False

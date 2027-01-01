@@ -1737,6 +1737,9 @@ class Gate0Runner:
             self._wait_state(
                 lambda s: str(s.get("profile") or "") == name,
                 timeout=15, desc=f"topbar profile switched to {name}")
+        self._wait_gui_ready(
+            profile=name, timeout=min(15.0, self._remaining()),
+            desc=f"GUI ready after profile switch to {name}")
 
     # ---- GUI helpers
     def _start_gui_browser(self) -> None:
@@ -1776,6 +1779,37 @@ class Gate0Runner:
                 return json.loads(r.read().decode("utf-8"))
         except Exception:
             return {}
+
+    def _wait_gui_ready(self, *, non_default_session: bool = False,
+                        profile: str | None = None,
+                        root: str | None = None,
+                        timeout: float = 15.0,
+                        desc: str = "GUI session ready") -> None:
+        """Wait until the frontend finished any session/project switch."""
+        checks = [
+            "window.PDC && window.PDC.S && window.PDC.RT",
+            "window.PDC.S.statusLoaded === true",
+            "window.PDC.RT.identityResolved === true",
+            "!!window.PDC.S.activeSessionId",
+            "!window.PDC.RT.switchingSession",
+            "!(window.PDC.S.ui && window.PDC.S.ui.switchingProfile)",
+            "!(window.PDC.S.ui && window.PDC.S.ui.pendingProfile != null)",
+        ]
+        if non_default_session:
+            checks.append("window.PDC.S.activeSessionId !== 'gui-default'")
+        if profile is not None:
+            checks.append(
+                "!!window.PDC.S.status && "
+                "String(window.PDC.S.status.profile || '') === "
+                f"{json.dumps(profile)}")
+        if root is not None:
+            checks.append(
+                "!!window.PDC.S.status && "
+                "String(window.PDC.S.status.root || '') === "
+                f"{json.dumps(root)}")
+        self.browser.wait(
+            " && ".join(checks),
+            timeout=min(timeout, self._remaining()), desc=desc)
 
     def _wait_state(self, pred: Callable[[dict], bool], *, timeout: float = 20.0,
                     desc: str = "state condition") -> dict:
@@ -2380,6 +2414,35 @@ class Gate0Runner:
             "return String((S.drafts || {})[S.mode] || '').trim() === "
             f"{json.dumps(text.strip())}; }})()"))
 
+    def _retry_send_if_idle(self) -> bool:
+        """Retry #sendBtn only while it is an idle Send with no active job.
+
+        The check and click run in one synchronous JS evaluation so a
+        Stop/Force-stop transition cannot slip between them.
+        """
+        res = self.browser.eval("""(() => {
+          const el = document.querySelector('#sendBtn');
+          const S = window.PDC && window.PDC.S;
+          if (!el || el.disabled) return {clicked: false, reason: 'missing-or-disabled'};
+          if (!S || !S.status || S.status.job) {
+            return {clicked: false, reason: 'active-job'};
+          }
+          const tm = (window.PDC && PDC.topModal) ? PDC.topModal() : null;
+          if (tm && tm.box && String(tm.box.innerText || '').trim()) {
+            return {clicked: false, reason: 'modal-open'};
+          }
+          const txt = String(el.innerText || el.textContent || '').trim();
+          const low = txt.toLowerCase();
+          if (!low || low.includes('stop') || low.includes('detener')
+              || low.includes('cancel')
+              || (el.classList && el.classList.contains('danger'))) {
+            return {clicked: false, reason: 'not-idle-send', text: txt};
+          }
+          el.click();
+          return {clicked: true, text: txt};
+        })()""") or {}
+        return bool(res.get("clicked"))
+
     def _send_prompt(self, text: str, *, mode_label: str | None = None,
                      wait_done: bool = True) -> None:
         if mode_label:
@@ -2407,12 +2470,8 @@ class Gate0Runner:
                     dispatched = True
                     break
                 if (not retried and time.monotonic() > deadline_send - 15.0):
-                    btn_txt = str(self.browser.eval(
-                        "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                    ) or "").strip().lower()
-                    if "stop" not in btn_txt and "detener" not in btn_txt:
+                    if self._retry_send_if_idle():
                         retried = True
-                        self.browser.click("#sendBtn")
                 time.sleep(0.15)
             if not dispatched:
                 raise GateFailure(
@@ -2485,12 +2544,8 @@ class Gate0Runner:
                         sample = last_running
                     return st, sample
                 if (not retried and time.monotonic() > deadline - 25.0):
-                    btn = str(self.browser.eval(
-                        "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                    ) or "").strip().lower()
-                    if "stop" not in btn and "detener" not in btn:
+                    if self._retry_send_if_idle():
                         retried = True
-                        self.browser.click("#sendBtn")
             time.sleep(0.1)
         raise GateFailure("live telemetry prompt did not finish/dispatch")
 
@@ -2535,12 +2590,8 @@ class Gate0Runner:
             if (not retried_send and not seen_activity
                     and time.monotonic() - started > 5.0
                     and not st.get("pending_permission")):
-                btn_txt = str(self.browser.eval(
-                    "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                ) or "").strip().lower()
-                if "stop" not in btn_txt and "detener" not in btn_txt:
+                if self._retry_send_if_idle():
                     retried_send = True
-                    self.browser.click("#sendBtn")
             pp = st.get("pending_permission")
             if pp:
                 if not seen_perm:
@@ -2585,8 +2636,9 @@ class Gate0Runner:
             timeout=min(35.0, self._remaining()), desc="project opened")
         self._wait_job_idle(timeout=min(35.0, self._remaining()),
                             desc="project open job idle")
-        # Make sure initial status arrived.
-        time.sleep(0.15)
+        self._wait_gui_ready(
+            root=str(path.resolve()), timeout=min(15.0, self._remaining()),
+            desc=f"GUI ready after project open {path.name}")
 
     def _tui_smoke(self, project: Path) -> str:
         driver = SCRIPT_DIR / "tui_driver.py"
@@ -3800,17 +3852,9 @@ class Gate0Runner:
                 break
             if (not retried_send and time.monotonic() > deadline_perm - 15.0
                     and not st.get("job")
-                    and not st.get("pending_permission")
-                    and not str(self.browser.eval(
-                        "(() => { const m=(window.PDC&&PDC.topModal)?"
-                        "PDC.topModal():null; return m&&m.box?"
-                        "(m.box.innerText||''):''; })()") or "").strip()):
-                btn_txt = str(self.browser.eval(
-                    "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                ) or "").strip().lower()
-                if "stop" not in btn_txt and "detener" not in btn_txt:
+                    and not st.get("pending_permission")):
+                if self._retry_send_if_idle():
                     retried_send = True
-                    self.browser.click("#sendBtn")
             overlay = str(self.browser.eval(
                 "(() => { const m = (window.PDC && PDC.topModal) ? "
                 "PDC.topModal() : null; return m && m.box ? "
@@ -4307,6 +4351,10 @@ class Gate0Runner:
                     raise GateFailure(
                         f"new GUI tab did not become active: "
                         f"{prev_info} -> {cur_info}")
+                self._wait_gui_ready(
+                    non_default_session=True,
+                    timeout=min(15.0, self._remaining()),
+                    desc=f"new GUI tab {i} session switch ready")
                 time.sleep(0.2)
             token = f"GATE0_SESSION_TOKEN_{i}_CLONE"
             tokens.append(token)
@@ -4939,6 +4987,20 @@ print("RESULT=" + json.dumps(out))
         # honest fit-label implementation.
         try:
             self._open_essential_settings()
+            # Earlier cases in the shared browser session may have left Show
+            # Advanced ON (persisted in sessionStorage as
+            # pedacito_show_advanced='1'). Normalize through the product
+            # toggle so the default-surface check starts from a fresh OFF.
+            show_advanced = b.eval(
+                "(document.querySelector('#settingsShowAdvanced')||{})"
+                ".getAttribute('aria-checked') === 'true'")
+            if show_advanced:
+                b.click("#settingsShowAdvanced")
+                b.wait(
+                    "(document.querySelector('#settingsShowAdvanced')||{})"
+                    ".getAttribute('aria-checked') === 'false'",
+                    timeout=8,
+                    desc="R1-010 Show Advanced reset off for default surface")
             tabs_before = b.eval("""Array.from(document.querySelectorAll(
               '.modal.settings-modal .stabs button'))
               .map(x => x.getAttribute('data-stab'))""") or []

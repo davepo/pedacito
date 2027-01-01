@@ -1709,8 +1709,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         sid = str(getattr(target_state, "session_id", "gui-default") or "gui-default")
         root = getattr(target_state, "root", None)
         base_cfg = getattr(target_state, "cfg", None)
-        idx = getattr(target_state, "idx", None)
         client = getattr(target_state, "client", None)
+    idx = getattr(target_state, "idx", None)  # resolve lazy index outside lock
     run_cfg = session_ctx.clone_config(base_cfg)
     # H3: each turn gets a distinct trace-run key so the Execution Trace
     # Inspector shows one run per turn (model/started_at/tokens stay accurate)
@@ -3925,18 +3925,22 @@ def _project(need_index: bool = True) -> SimpleNamespace:
         profile = str(getattr(STATE, "profile_request", "") or "")
         raw_cfg, raw_client = STATE.cfg, STATE.client
         config_error = str(getattr(STATE, "_config_error", "") or "")
-        if raw_cfg is not None and not config_error:
-            if need_index and STATE.agent is None:
-                raise ConfigError("This project has no index yet -- build it "
-                                  "first (the banner in the chat has a button).")
-            cfg = session_ctx.clone_config(raw_cfg)
-            override = getattr(STATE, "thinking_override", None)
-            if override is not None:
-                apply_thinking_override(cfg, override)
-            return SimpleNamespace(root=root, args=args,
-                                   cfg=cfg,
-                                   client=raw_client, idx=STATE.idx,
-                                   agent=STATE.agent)
+    if raw_cfg is not None and not config_error:
+        # Resolve `.idx`/`.agent` outside STATE.lock: the properties may
+        # trigger the lazy loader (which takes `_lazy_index_lock`).
+        idx = STATE.idx
+        agent = STATE.agent
+        if need_index and agent is None:
+            raise ConfigError("This project has no index yet -- build it "
+                              "first (the banner in the chat has a button).")
+        cfg = session_ctx.clone_config(raw_cfg)
+        override = getattr(STATE, "thinking_override", None)
+        if override is not None:
+            apply_thinking_override(cfg, override)
+        return SimpleNamespace(root=root, args=args,
+                               cfg=cfg,
+                               client=raw_client, idx=idx,
+                               agent=agent)
     # Root was adopted but open_project's config load failed: re-propagate the
     # actionable ConfigError instead of handing a None cfg/client downstream
     # (R03: raw NoneType.stream_callback AttributeError in index build).
@@ -4012,8 +4016,9 @@ def _swap_index(idx) -> None:
     with STATE.lock:
         STATE.idx = idx
         STATE.index_gen += 1
-        if STATE.agent is not None:
-            STATE.agent.index = idx
+        agent = STATE._agent  # raw read: never resolve lazy index under lock
+    if agent is not None:
+        agent.index = idx
     STATE.apply_index(idx)
 
 
@@ -4032,8 +4037,8 @@ def _ensure_index(job: Job) -> None:
     with STATE.lock:
         if STATE.root is None:
             raise ConfigError("Open a project first.")
-        if STATE.agent is not None:
-            return
+    if STATE.agent is not None:  # resolve lazy index outside STATE.lock
+        return
     build_index(job, summarise=False)
 
 
@@ -4487,8 +4492,8 @@ def reload_config_in_place(
         root = STATE.root
         old_cfg = STATE.cfg
         old_client = STATE.client
-        old_agent = STATE.agent
-        old_idx = STATE._idx if hasattr(STATE, "_idx") else STATE.idx
+        old_agent = STATE._agent
+        old_idx = STATE._idx
         old_req = STATE.profile_request
         override = STATE.thinking_override
         STATE._user_cfg_stamp = None
@@ -4619,12 +4624,12 @@ def switch_profile(profile: str) -> dict:
     with STATE.lock:
         root = STATE.root
         job = STATE.job
-        idx = STATE.idx
-        if root is None:
-            raise ConfigError("Open a project first.")
-        if job is not None and job.active:
-            raise ConfigError("A job is running. Stop it before switching "
-                              "profiles.")
+    if root is None:
+        raise ConfigError("Open a project first.")
+    if job is not None and job.active:
+        raise ConfigError("A job is running. Stop it before switching "
+                          "profiles.")
+    idx = STATE.idx  # resolve lazy index outside STATE.lock
     args = args_for(str(root), profile)
     cfg = cli_mod._config(args)
     name = str(profile or "").strip()
@@ -4667,7 +4672,6 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
     """
     with target_state.lock:
         root = target_state.root
-        idx = target_state.idx
         job = target_state.job
         base_cfg = target_state.cfg
     if job is not None and job.active:
@@ -4676,6 +4680,7 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
         raise ConfigError("Open a project first.")
     if base_cfg is None:
         raise ConfigError("This tab has no config yet -- open a project first.")
+    idx = target_state.idx  # resolve lazy index outside target_state.lock
     name = str(profile_name or "").strip()
     args = args_for(str(root), name or None)
     cfg = cli_mod._config(args)
@@ -5736,9 +5741,10 @@ def restore_snapshot(name: str = "") -> tuple[bool, str]:
     Files created since the snapshot stay on disk. A pending external write is
     also reverted in the same click (even when no workspace snapshot exists)."""
     with STATE.lock:
-        root, cfg, idx = STATE.root, STATE.cfg, STATE.idx
+        root, cfg = STATE.root, STATE.cfg
         if STATE.job is not None and STATE.job.active:
             return False, "A job is running; wait for it or stop it first."
+    idx = STATE.idx  # resolve lazy index outside STATE.lock
     if root is None:
         # Restore belongs to the workspace-backed group: with no project open
         # it reads the scratchpad's backups instead of refusing.

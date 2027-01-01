@@ -1285,8 +1285,92 @@ def test_gate0_v0910_registration():
     assert "visual" in src.lower() and "security" in src.lower()
     assert "extensions" in src.lower() and "enterprise" in src.lower()
     assert "clutter" in src.lower()
+    # 4) default-surface check normalizes Show Advanced OFF via the toggle
+    # before reading tabs_before (earlier cases may leave it ON in the shared
+    # browser session's sessionStorage).
+    tabs_at = src.index("tabs_before = b.eval")
+    open_at = src.rindex("self._open_essential_settings()", 0, tabs_at)
+    pre_tabs = src[open_at:tabs_at]
+    assert "#settingsShowAdvanced" in pre_tabs
+    assert "aria-checked') === 'true'" in pre_tabs
+    assert 'b.click("#settingsShowAdvanced")' in pre_tabs
+    assert "aria-checked') === 'false'" in pre_tabs
+    assert (pre_tabs.index("aria-checked') === 'true'")
+            < pre_tabs.index('b.click("#settingsShowAdvanced")')
+            < pre_tabs.index("aria-checked') === 'false'"))
+    assert src.index('if "extensions" in tabs_before:') > tabs_at
     # the failed-edit report is honest [FAIL], never a false success
     assert "failed_report" in src or "_report" in src
+
+
+def test_dogfood_send_retry_is_synchronous_idle_only():
+    """Retry clicks must not split the idle-Send check from the click.
+
+    A retry that checks #sendBtn text in one eval and clicks in a separate
+    action can land after the first click turned the control into Stop and
+    cancel the job.  Both drivers must use a single synchronous JS helper
+    that requires an idle Send (no stop/detener/cancel) and no active job.
+    """
+    gate = load_script("gate0")
+    orch = load_script("sh_orchestrated")
+    old_probe = "((document.querySelector('#sendBtn')||{}).innerText||'')"
+    assert old_probe not in script_source("gate0")
+    assert old_probe not in script_source("sh_orchestrated")
+
+    tokens = ("#sendBtn", "S.status.job", "el.disabled", "el.click()",
+              "stop", "detener", "cancel")
+    gate_cls = _gate0_runner_class(gate)
+    gate_helper = inspect.getsource(gate_cls._retry_send_if_idle)
+    for token in tokens:
+        assert token in gate_helper, f"gate0 retry helper missing {token!r}"
+    for name in ("_send_prompt", "_send_prompt_with_live_sample",
+                 "_send_task_to_review", "case_g04"):
+        src = inspect.getsource(getattr(gate_cls, name))
+        assert "_retry_send_if_idle()" in src, (
+            f"gate0 {name} does not use the synchronous idle retry helper")
+
+    gui_cls = next(v for v in vars(orch).values()
+                   if isinstance(v, type)
+                   and hasattr(v, "retry_send_if_idle"))
+    orch_helper = inspect.getsource(gui_cls.retry_send_if_idle)
+    for token in tokens:
+        assert token in orch_helper, (
+            f"sh_orchestrated retry helper missing {token!r}")
+    for name in ("_case_o04", "_case_o05"):
+        src = inspect.getsource(getattr(orch, name))
+        assert "gui.retry_send_if_idle()" in src, (
+            f"sh_orchestrated {name} does not use the synchronous idle "
+            "retry helper")
+
+
+def test_gate0_g05_new_tab_waits_for_session_switch_ready():
+    """G0.5 must wait for async session switch readiness before sending.
+
+    switchGuiSession() clears RT.identityResolved while loadSnapshot runs;
+    typing/sending before statusLoaded + identityResolved are true drops the
+    prompt.  The + New Tab loop must wait for the bounded GUI readiness check
+    (including a non-default active session) before _send_prompt.
+    """
+    gate = load_script("gate0")
+    cls = _gate0_runner_class(gate)
+    helper = inspect.getsource(cls._wait_gui_ready)
+    for token in ("browser.wait", "statusLoaded", "identityResolved",
+                  "activeSessionId", "gui-default", "switchingSession",
+                  "self._remaining()"):
+        assert token in helper, f"GUI readiness helper missing {token!r}"
+
+    g05 = inspect.getsource(cls.case_g05)
+    new_tab = g05.index('b.click("#newGuiSession")')
+    ready = g05.index("self._wait_gui_ready(", new_tab)
+    send = g05.index("self._send_prompt(", ready)
+    assert new_tab < ready < send, (
+        "G0.5 new-tab loop must wait for session readiness before sending")
+    assert "non_default_session=True" in g05[ready:send]
+
+    for name in ("_open_project", "_select_topbar_profile"):
+        src = inspect.getsource(getattr(cls, name))
+        assert "_wait_gui_ready(" in src, (
+            f"gate0 {name} does not wait for GUI switch readiness")
 
 
 def test_lanes_nongpu_all_v0910_ids_registered():
@@ -1433,6 +1517,41 @@ def test_lane_gpu_visual_v0910_dry_run_plan(tmp_path):
     assert "golden_path_2" in windows.get("window1_coding_4b", [])
 
 
+def test_lane_gpu_visual_r13_first_screen_dismisses_auto_setup_modal():
+    # Fresh empty-XDG R13 first-screen captures must dismiss the intentional
+    # soft auto-setup onboarding Settings modal via its real Close control
+    # BEFORE screenshotting, so the evidence shows the clean welcome/composer
+    # screen rather than the mid-load "Settings / Loading..." modal.
+    lane = load_script("lane_gpu_visual")
+    run_src = inspect.getsource(lane.run)
+    helper_src = inspect.getsource(lane._dismiss_fresh_auto_setup_modal)
+    assert ".overlay.soft" in helper_src
+    assert ".settings-modal" in helper_src
+    assert "needs_setup" in helper_src
+    assert "button[aria-label=Close]" in helper_src
+    assert "click_selector" in helper_src
+    # bounded: no unbounded wait if the onboarding modal never appears
+    assert "deadline" in helper_src and "time.sleep" in helper_src
+    for gui_var, png_const, shot_var in (
+            ("bgui", "R13_098_FIRST_SCREEN_PNG", "bshot"),
+            ("bgui099", "R13_099_FIRST_SCREEN_PNG", "bshot099"),
+            ("bgui010", "R13_010_FIRST_SCREEN_PNG", "bshot010")):
+        dismiss_call = f"_dismiss_fresh_auto_setup_modal({gui_var})"
+        shot_call = f"{shot_var} = {gui_var}.screenshot("
+        dismiss_at = run_src.find(dismiss_call)
+        shot_at = run_src.find(shot_call)
+        png_at = run_src.find(f"out / {png_const}")
+        assert dismiss_at != -1, f"missing modal dismissal for {png_const}"
+        assert shot_at != -1, f"missing screenshot for {png_const}"
+        assert png_at != -1, f"missing PNG path for {png_const}"
+        assert dismiss_at < shot_at, (
+            f"R13 first-screen must dismiss auto-setup modal before "
+            f"screenshot for {png_const}")
+        # dismissal sits in the same capture block as the PNG path
+        assert abs(png_at - dismiss_at) < 1200, (
+            f"unexpected capture block for {png_const}")
+
+
 def test_sh_interactive_v0910_prior_wheel_and_plan(tmp_path):
     sh = load_script("sh_interactive")
     # I05 upgrades from the PUBLISHED v0.9.9 wheel with the exact published
@@ -1469,6 +1588,40 @@ def test_sh_interactive_v0910_prior_wheel_and_plan(tmp_path):
     assert "PRIOR_WHEEL_VERSION" in i05
     assert "PRIOR_WHEEL_SHA256_PREFIX" in i05
     assert "startswith(PRIOR_WHEEL_SHA256_PREFIX)" in i05
+
+    # T01 dismisses the fresh-XDG soft auto-setup onboarding modal via its
+    # real UI Close control before the default-surface clutter check and the
+    # t01-gui.png capture (so intentional onboarding is not counted as
+    # clutter, while regular Settings modals are never masked).
+    t01 = inspect.getsource(sh._case_t01)
+    dismiss_at = t01.find("_dismiss_auto_setup_modal(gui)")
+    clutter_at = t01.find("_gui_default_surface_clutter_check(gui)")
+    shot_at = t01.find('out / "t01-gui.png"')
+    assert dismiss_at != -1 and clutter_at != -1 and shot_at != -1
+    assert dismiss_at < clutter_at < shot_at
+    dismiss_src = inspect.getsource(sh._dismiss_auto_setup_modal)
+    assert ".overlay.soft" in dismiss_src
+    assert ".settings-modal" in dismiss_src
+    assert "button[aria-label=Close]" in dismiss_src
+    assert "click_selector" in dismiss_src
+
+
+def test_o01_desktop_accepts_clean_native_launch_without_fallback():
+    """O01 accepts a clean PySide6 desktop launch as well as fallback."""
+    orch = load_script("sh_orchestrated")
+    src = inspect.getsource(orch._case_o01)
+    assert "clean_native = (" in src
+    # Clean native requires live server, no early exit, closed port, no bad
+    # traceback/SIGTRAP/temp-dir lines.
+    for token in ("ok_port", "not crashed", "port_closed", "not bad"):
+        assert token in src
+    # expect_fallback is satisfied by either fallback diagnostics OR a clean
+    # native launch; an unconditional fallback_seen requirement is the bug.
+    assert "expect_fallback and not (fallback_seen or clean_native)" in src
+    assert "expect_fallback and not fallback_seen" not in src
+    # detail reports which desktop outcome occurred.
+    assert "launch={launch_kind}" in src
+    assert '"clean_native"' in src and '"fallback_diag"' in src
 
 
 def test_sh_orchestrated_v0910_contract(tmp_path, monkeypatch):

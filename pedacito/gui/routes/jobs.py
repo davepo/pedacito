@@ -1115,7 +1115,8 @@ def _refactor_rename(q, body):
             res["backup"] = str(state["dir"].relative_to(root))
         if apply_it and res["files_modified"]:
             with STATE.lock:
-                idx, cfg = STATE.idx, STATE.cfg
+                cfg = STATE.cfg
+            idx = STATE.idx  # resolve lazy index outside STATE.lock
             checkpoints_mod.record_checkpoint(
                 root, f"rename {old} -> {new}", mode="manual",
                 enabled=bool(getattr(cfg, "checkpoints", True)),
@@ -2982,9 +2983,9 @@ def _spawn_child_task_async(
     with state_obj.lock:
         root = state_obj.root
         base_cfg = state_obj.cfg
-        idx = state_obj.idx
         client = state_obj.client
         parent_sid = str(getattr(state_obj, "session_id", "") or "")
+    idx = state_obj.idx  # resolve lazy index outside state_obj.lock
     if base_cfg is None:
         base_cfg = state_obj.global_config()
     run_cfg = session_ctx.clone_config(base_cfg)

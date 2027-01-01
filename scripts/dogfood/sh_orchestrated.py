@@ -2084,6 +2084,35 @@ class GuiHarness:
         self._mouse_click(float(loc["x"]), float(loc["y"]))
         return loc
 
+    def retry_send_if_idle(self) -> bool:
+        """Retry #sendBtn only while it is an idle Send with no active job.
+
+        The check and click run in one synchronous JS evaluation so a
+        Stop/Force-stop transition cannot slip between them.
+        """
+        res = self.eval("""(() => {
+          const el = document.querySelector('#sendBtn');
+          const S = window.PDC && window.PDC.S;
+          if (!el || el.disabled) return {clicked: false, reason: 'missing-or-disabled'};
+          if (!S || !S.status || S.status.job) {
+            return {clicked: false, reason: 'active-job'};
+          }
+          const tm = (window.PDC && PDC.topModal) ? PDC.topModal() : null;
+          if (tm && tm.box && String(tm.box.innerText || '').trim()) {
+            return {clicked: false, reason: 'modal-open'};
+          }
+          const txt = String(el.innerText || el.textContent || '').trim();
+          const low = txt.toLowerCase();
+          if (!low || low.includes('stop') || low.includes('detener')
+              || low.includes('cancel')
+              || (el.classList && el.classList.contains('danger'))) {
+            return {clicked: false, reason: 'not-idle-send', text: txt};
+          }
+          el.click();
+          return {clicked: true, text: txt};
+        })()""") or {}
+        return bool(res.get("clicked"))
+
     def key(self, key: str, *, modifiers: int = 0) -> None:
         vk_map = {"Enter": 13, "Escape": 27, "Tab": 9, "Backspace": 8,
                   "ArrowUp": 38, "ArrowDown": 40, "ArrowLeft": 37,
@@ -2276,7 +2305,15 @@ def _case_o01(pdc: str, python: str, rund: Path, out: Path,
         fallback_seen = protect_fallback or desktop_unavailable
         if not ok_port:
             bad.append("GUI server port never opened")
-        if expect_fallback and not fallback_seen:
+        # A clean native desktop launch (PySide6 present) is an accepted
+        # O01 outcome alongside the explicit --browser fallback diagnostic.
+        # Require a live server, no early exit, closed owned port, and no
+        # bad output lines; a genuine crash/SIGTRAP/temp/port failure is not
+        # a clean native launch.
+        clean_native = (
+            not fallback_seen and ok_port and not crashed and port_closed
+            and not bad)
+        if expect_fallback and not (fallback_seen or clean_native):
             bad.append(
                 "missing explicit protect-config or desktop-unavailable -> "
                 "browser diagnostic")
@@ -2285,8 +2322,15 @@ def _case_o01(pdc: str, python: str, rund: Path, out: Path,
         if not port_closed:
             bad.append("owned GUI port did not close")
         ok = not bad
-        detail = (f"{mode}: port_opened={ok_port} crashed={crashed} "
-                  f"fallback_diag={fallback_seen} port_closed={port_closed} "
+        if fallback_seen:
+            launch_kind = "fallback_diag"
+        elif clean_native:
+            launch_kind = "clean_native"
+        else:
+            launch_kind = "failed"
+        detail = (f"{mode}: launch={launch_kind} port_opened={ok_port} "
+                  f"crashed={crashed} fallback_diag={fallback_seen} "
+                  f"clean_native={clean_native} port_closed={port_closed} "
                   f"issues={bad or 'none'}")
         return ok, detail, fallback_seen
 
@@ -2931,16 +2975,12 @@ def _case_o04(pdc: str, rund: Path, out: Path, deadline: float,
                 if not saw_activity:
                     elapsed = time.monotonic() - sent_at
                     if not retried_send and 6.0 < elapsed < 20.0:
-                        btn = str(gui.eval(
-                            "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                        ) or "").lower()
-                        if "stop" not in btn and "detener" not in btn:
-                            retried_send = True
-                            try:
-                                gui.click("#sendBtn")
-                            except CaseFailure:
-                                pass
-                    if elapsed < 12.0:
+                        try:
+                            if gui.retry_send_if_idle():
+                                retried_send = True
+                        except CaseFailure:
+                            pass
+                    if elapsed < 22.0:
                         time.sleep(0.15)
                         continue
                     break
@@ -3359,16 +3399,12 @@ def _case_o05(pdc: str, rund: Path, out: Path, deadline: float,
                 if not saw_activity:
                     elapsed = time.monotonic() - sent_at
                     if not retried_send and 6.0 < elapsed < 20.0:
-                        btn = str(gui.eval(
-                            "((document.querySelector('#sendBtn')||{}).innerText||'')"
-                        ) or "").lower()
-                        if "stop" not in btn and "detener" not in btn:
-                            retried_send = True
-                            try:
-                                gui.click("#sendBtn")
-                            except CaseFailure:
-                                pass
-                    if elapsed < 12.0:
+                        try:
+                            if gui.retry_send_if_idle():
+                                retried_send = True
+                        except CaseFailure:
+                            pass
+                    if elapsed < 22.0:
                         time.sleep(0.15)
                         continue
                     break

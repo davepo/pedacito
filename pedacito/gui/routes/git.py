@@ -461,7 +461,8 @@ def _reindex_after_restore(restored, deleted) -> None:
     try:
         from .. import index as index_mod
         with STATE.lock:
-            idx, cfg = STATE.idx, STATE.cfg
+            cfg = STATE.cfg
+        idx = STATE.idx  # resolve lazy index outside STATE.lock
         if idx is None or cfg is None:
             return
         for rel in restored:

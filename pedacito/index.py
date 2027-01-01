@@ -459,6 +459,9 @@ class Index:
         )
         # bumped by every mutation; derived caches key off it
         self.generation = 0
+        # Cached COUNT(*) for a lazily-loaded index; invalidated by mutations.
+        # Never populated by hydrating `self.chunks`.
+        self._chunk_count_cache: int | None = None
         # (file::qualname) of units whose summary predates their last edit
         self.stale_summaries: set[str] = set()
         self._by_file: dict[str, list[Chunk]] = defaultdict(list)
@@ -519,6 +522,34 @@ class Index:
         with self._lock:
             self._chunks = list(value)
             self._all_chunks_loaded = True
+
+    @property
+    def chunk_count(self) -> int:
+        """Number of indexed chunks without forcing lazy hydration.
+
+        A lazily loaded index answers from a cached ``COUNT(*)`` over the
+        SQLite store; touching ``self.chunks`` here would hydrate every chunk
+        row and rebuild the symbol/call caches while holding ``_lock``, which
+        freezes status/snapshot polling for large projects.
+        """
+        if self._all_chunks_loaded:
+            return len(self._chunks)
+        cached = self._chunk_count_cache
+        if cached is not None:
+            return cached
+        count: int | None = None
+        try:
+            db_path = state_dir(self.root, index_store.INDEX_DB_FILE)
+            if db_path.exists():
+                with index_store.IndexStore(self.root, read_only=True) as store:
+                    count = int(store.stats().chunk_count)
+        except _BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not count chunks for %s: %s", self.root, exc)
+        if count is None:
+            # No usable store: only the already-loaded files are knowable.
+            count = sum(len(v) for v in self._by_file.values())
+        self._chunk_count_cache = count
+        return count
 
     def _ensure_all_chunks_loaded(self) -> None:
         """Load any not-yet-loaded file chunks from ``.pedacito/index.db``."""
@@ -993,6 +1024,16 @@ class Index:
                 self._files_sorted = sorted(self._known_files)
             return self._files_sorted
 
+    @property
+    def file_count(self) -> int:
+        """Number of indexed files without taking ``_lock``.
+
+        ``files`` itself is cheap, but ``_lock`` is also held across full lazy
+        chunk hydration, so status/snapshot polling must use this lock-free
+        count to stay responsive while a background load is in progress.
+        """
+        return len(self._known_files)
+
     def in_file(self, rel: str) -> list[Chunk]:
         """All chunks belonging to one file, in line order."""
         with self._lock:
@@ -1057,6 +1098,7 @@ class Index:
             self.file_summaries.pop(rel, None)
             self._last_staleness_sig = None
             self._files_sorted = None
+            self._chunk_count_cache = None
             self.generation += 1
 
     def forget(self, rel: str) -> None:

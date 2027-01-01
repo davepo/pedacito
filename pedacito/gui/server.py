@@ -321,8 +321,11 @@ def project_files() -> dict:
     all before the first index is built. `indexed` marks which entries the
     index knows."""
     with STATE.lock:
-        root, idx, args = STATE.root, STATE.idx, STATE.args
-        indexed = sorted(idx.files) if idx is not None else []
+        root = STATE.root
+        args = STATE.args
+    idx = STATE.idx  # resolve lazy index outside STATE.lock
+    indexed = sorted(idx.files) if idx is not None else []
+    with STATE.lock:
         sig = STATE.files_signature()
     out = {
         "sig": sig,
