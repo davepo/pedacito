@@ -25,7 +25,8 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, focusThemePill, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, syncModalChrome, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
+import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, toggleDrawer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
+import { GitStatusBar, PanelHeadButtons, initLayoutSync, restorePanelMax } from './views/workspace.js';
 import { openDiagnostics } from './views/diagnostics.js';
 import { MobileView, mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './views/mobile.js';
 
@@ -553,6 +554,8 @@ const S = {
   ui: { diffOpen: false, wsCollapsed: false, termFollow: true, optsOpen: false,
         sessionsOpen: false, sessionQuery: '', sessionHits: null, sessionRecent: [],
         reviewTab: 'diff',
+        drawerCollapsed: lsGet('pedacito_drawer_collapsed', null) === '1',
+        maxPanel: '',
         diffMode: lsGet('pedacito_diff_mode', 'split') || 'split',
         view: 'chat', popout: null, popoutAgents: null, folds: {}, planEditing: false, pendingProfile: null,
         refining: false, previousPrompt: null, switchingProfile: false,
@@ -2995,6 +2998,7 @@ function WorkspacePane() {
           <label class="chk"><input type="checkbox" checked=${S.ui.termFollow}
                  onchange=${(e) => { S.ui.termFollow = e.target.checked; if (RT.term) { RT.term.follow = e.target.checked; if (e.target.checked) RT.term.schedule(); } }} />follow</label>
           <button class="ghost small" onClick=${() => clearTerm()}>Clear</button>` : null}
+        <${PanelHeadButtons} name="workspace" />
         <button class="ghost small" title="collapse / expand"
                 onClick=${() => { S.ui.wsCollapsed = !S.ui.wsCollapsed; emit(); }}>${S.ui.wsCollapsed ? '\u25B2' : '\u25BC'}</button>
       </div>
@@ -3101,6 +3105,7 @@ function App() {
     subs.add(fn);
     return () => { subs.delete(fn); };
   }, []);
+  useEffect(() => { initLayoutSync(); }, []);   // boot layout read; failures ignored
   const s = S.status;
   const dm = diffMode();
   const popout = S.ui.popout;
@@ -3109,8 +3114,13 @@ function App() {
       S.ui.view = 'chat';
       if (typeof document !== 'undefined' && document.body) document.body.dataset.view = 'chat';
     }
-    syncResponsiveLayout(appRef.current, rightRef.current, dm);
-  }, [dm, S.ui.view, S.ui.wsCollapsed, popout]);
+    // WP-91102A: while the right-hand drawer is collapsed the chat gets the
+    // full width -- recomputing --left/--right against that wide app box would
+    // pick a bigger --right and jump the layout when the drawer reopens.
+    if (!(S.ui.drawerCollapsed && !popout)) {
+      syncResponsiveLayout(appRef.current, rightRef.current, dm);
+    }
+  }, [dm, S.ui.view, S.ui.wsCollapsed, popout, S.ui.drawerCollapsed, S.ui.maxPanel]);
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onResize = () => {
@@ -3132,9 +3142,16 @@ function App() {
       ${!popout ? html`<a class="skip-link" href="#mainContent"
         onClick=${(e) => { const mc = $('mainContent'); if (mc) { e.preventDefault(); mc.focus(); } }}>${PDC.t('gui.a11y.skip_to_main', null, 'Skip to main content')}</a>` : null}
       ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />`
-        : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
+        : popout === 'trace' ? html`<${TracePopout} />`
+        : popout === 'activity' ? html`<${ActivityPane} />`
+        : popout === 'plan' ? html`<${PlanPane} />`
+        : popout === 'workspace' ? html`
+          <div class="popout-head"><h2>${PDC.t('gui.panel.workspace', null, 'Workspace')}</h2></div>
+          <${WorkspacePane} />`
+        : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
+      ${!popout ? html`<${GitStatusBar} />` : null}
       <${SecurityBanner} /><${ProjectOpenBar} />
       <${UpdateBanner} />
       ${S.connLost ? html`
@@ -3144,7 +3161,9 @@ function App() {
         </div>` : null}
       ${!popout ? html`<${ShellAlerts} dm=${dm} isNarrow=${isNarrow} />` : null}
       <main id="mainContent" tabindex="-1">
-      <div id="app" ref=${appRef} data-diff=${dm}>
+      <div id="app" ref=${appRef} data-diff=${dm}
+           data-drawer=${S.ui.drawerCollapsed ? 'collapsed' : 'open'}
+           data-max-panel=${S.ui.maxPanel || null}>
         <section class="panel" id="chatPanel">
           <div class="panel-head">
             <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
@@ -3156,6 +3175,12 @@ function App() {
                       onClick=${() => { S.ui.diffOpen = true; emit(); }}>
                 \u29C6 ${s.review && s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
                 ${s.review && (s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
+            <button type="button" id="drawerToggle" class="ghost small"
+                    aria-controls="rightPane" aria-expanded=${S.ui.drawerCollapsed ? 'false' : 'true'}
+                    title=${S.ui.drawerCollapsed
+                      ? PDC.t('gui.drawer.expand', null, 'Expand the workspace drawer')
+                      : PDC.t('gui.drawer.collapse', null, 'Collapse the workspace drawer')}
+                    onClick=${() => toggleDrawer()}>${PDC.t('gui.drawer.toggle', null, 'Workspace drawer')}</button>
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
                     value=${s.active_thread_id || ''} disabled=${!!s.job}
                     onchange=${(e) => selectThread(e.target.value)}>
@@ -3206,7 +3231,7 @@ function App() {
         <section class="panel" id="diffPanel">
           <${ReviewPane} />
         </section>
-        <div class="splitter" title="drag to resize" onMousedown=${dragRight(appRef)}></div>
+        <div class="splitter" id="splitRight" title="drag to resize" onMousedown=${dragRight(appRef)}></div>
         <aside class="panelcol" id="rightPane" ref=${rightRef}
                aria-label=${PDC.t('gui.a11y.workspace_aside', null, 'Activity, plan and workspace')}>
           <${ActivityPane} />
@@ -3306,9 +3331,12 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
   (function initPopout() {
     try {
       const params = new URLSearchParams(location.search);
-      if (params.get('popout') !== '1') return;
-      const view = params.get('view') || '';
-      if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
+      const pop = params.get('popout') || '';
+      let view = '';
+      if (pop === '1') view = params.get('view') || '';
+      else if (pop === 'activity' || pop === 'plan' || pop === 'workspace') view = pop;
+      if (view !== 'agent' && view !== 'diff' && view !== 'trace'
+          && view !== 'activity' && view !== 'plan' && view !== 'workspace') return;
       const sid = (params.get('session_id') || '').trim();
       if (sid) S.activeSessionId = sid;
       S.ui.popout = view;
@@ -3352,6 +3380,12 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
         return;
       }
     }
+    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.repeat
+        && (e.key === 'd' || e.key === 'D')) {
+      e.preventDefault();
+      toggleDrawer();
+      return;
+    }
     const reloadKey = e.key === 'F5'
       || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
     if (!reloadKey) {
@@ -3382,6 +3416,18 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
       return;
     }
     if (document.querySelector('.overlay, .dropdown, #ctxMenu, #slashMenu, #modeMenu, #optsBox, #helpDrawer, #btwOverlay')) return;
+    // WP-91102A 2B-1: Escape restores a maximized right-hand panel -- but only
+    // when nothing else (modal, typing target) owns the key first.
+    if (S.ui.maxPanel) {
+      const el = document.activeElement;
+      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+        || el.tagName === 'SELECT');
+      if (!typing) {
+        e.preventDefault();
+        restorePanelMax();
+        return;
+      }
+    }
     const j = job();
     const forceReady = isForceStopReady(j);
     if (j && !isInternalBootJob(j) && (!j.cancelled || forceReady)) {

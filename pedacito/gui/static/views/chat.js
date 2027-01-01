@@ -536,6 +536,25 @@ function ChatStatusAnnouncer() {
   return html`<div id="chatStreamStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true">${text}</div>`;
 }
 
+// WP-91102A Slice 2B-2 (Calm Workspace): explicit inline "Thinking…" indicator
+// inside the chat stream (not only the side Activity panel). Shown while a
+// non-boot job is active and has not reached a terminal state; it clears
+// cleanly when the job finishes, errors, is stopped/cancelled, or when
+// S.status.job becomes null. Independent of #liveInlineCard — both may be
+// visible simultaneously while running.
+function ChatThinking() {
+  const rawJob = job();
+  const j = isInternalBootJob(rawJob) ? null : rawJob;   // WP-91101: boot jobs are not chat runs
+  if (!j || j.cancelled) return null;
+  const term = String(j.terminal_status || '').toLowerCase();
+  if (term) return null;
+  return html`
+    <div class="chat-thinking" id="chatThinking" role="status" aria-live="polite">
+      <span class="chat-thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="chat-thinking-label">${PDC.t('gui.chat.thinking', null, 'Thinking\u2026')}</span>
+    </div>`;
+}
+
 function MessageList() {
   const listRef = useRef(null);
   const rawJob = job();
@@ -570,6 +589,7 @@ function MessageList() {
           return html`<${MessageView} key=${String(m.id) + ':' + (live ? 'live' : 'settled')} m=${m}/>`;
         })}
         <${LiveInlineActivity} />
+        <${ChatThinking} />
       </div>`,
   ];
 }
@@ -857,11 +877,48 @@ function ToolTimelineCard({ item }) {
     </details>`;
 }
 
+// WP-91102A Slice 2B-2 (Calm Workspace): the tool timeline is collapsed by
+// default into one compact expandable group. Failing tool cards always stay
+// surfaced outside the collapsed body so their error text is readable without
+// expanding. Open/closed state is component-local (never persisted).
+function _toolItemState(item) {
+  return String((item && item.status)
+    || (item && item.ok === false ? 'error' : item && item.ok === true ? 'ok' : 'running'));
+}
+
+function _toolItemFailed(item) {
+  return !!(item && (_toolItemState(item) === 'error' || item.ok === false));
+}
+
 function ToolTimelineList({ items }) {
-  if (!items || !items.length) return null;
+  const list = Array.isArray(items) ? items : [];
+  const [open, setOpen] = useState(false);
+  if (!list.length) return null;
+  const running = list.some((item) => _toolItemState(item) === 'running');
+  const failedItems = list.filter(_toolItemFailed);
+  const bodyItems = list.filter((item) => !_toolItemFailed(item));
+  const toggleTip = PDC.t('gui.tools.group_toggle', null, 'Show or hide the individual tool calls');
+  const label = running
+    ? PDC.t('gui.tools.group_running', { n: list.length }, 'Running tools (' + list.length + ')\u2026')
+    : PDC.t('gui.tools.group_done', { n: list.length }, 'Ran ' + list.length + ' tools');
   return html`
     <div class="inline-tool-list" role="region" aria-label=${PDC.t('gui.tool.timeline', null, 'Tool calls')}>
-      ${items.map((item, idx) => html`<${ToolTimelineCard} key=${item.id || idx} item=${item} />`)}
+      <div class="inline-tool-group" data-tool-group=${open ? 'open' : 'collapsed'} data-tool-count=${list.length}>
+        <button type="button" class="inline-tool-group-head" aria-expanded=${open ? 'true' : 'false'}
+          title=${toggleTip} aria-label=${toggleTip} onClick=${() => setOpen(!open)}>
+          <span class="inline-tool-group-chevron" aria-hidden="true">\u25B8</span>
+          <span class="inline-tool-group-label">${label}</span>
+          ${failedItems.length ? html`<span class="inline-tool-group-fail">${
+            PDC.t('gui.tools.group_failed', { n: failedItems.length }, failedItems.length + ' failed')}</span>` : null}
+        </button>
+        ${failedItems.length ? html`
+          <div class="inline-tool-group-errors">
+            ${failedItems.map((item, idx) => html`<${ToolTimelineCard} key=${item.id || ('fail-' + idx)} item=${item} />`)}
+          </div>` : null}
+        <div class="inline-tool-group-body" hidden=${!open}>
+          ${bodyItems.map((item, idx) => html`<${ToolTimelineCard} key=${item.id || idx} item=${item} />`)}
+        </div>
+      </div>
     </div>`;
 }
 

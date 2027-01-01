@@ -129,6 +129,136 @@ def _is_not_git_error(exc: Exception) -> bool:
     return "not a git repository" in str(exc).lower()
 
 
+# --- WP-91102A: lightweight calm-workspace summary -----------------------------
+_GIT_SUMMARY_TIMEOUT = 4
+_GIT_SUMMARY_TTL = 1.0
+_GIT_SUMMARY_CACHE_MAX = 32
+_git_summary_cache: dict[str, tuple[float, dict]] = {}
+_AB_RE = re.compile(r"\[([^\]]*)\]")
+_GIT_SUMMARY_EMPTY = {
+    "ok": True,
+    "is_git": False,
+    "root": "",
+    "branch": "",
+    "detached": False,
+    "ahead": 0,
+    "behind": 0,
+    "dirty_count": 0,
+    "staged_count": 0,
+    "unstaged_count": 0,
+    "untracked_count": 0,
+    "conflict_count": 0,
+    "head_sha": "",
+    "head_short": "",
+    "head_subject": "",
+}
+
+
+def _parse_ahead_behind(header: str) -> tuple[int, int]:
+    """(ahead, behind) parsed from a `## branch...remote [ahead 1, behind 2]`."""
+    match = _AB_RE.search(str(header or ""))
+    if not match:
+        return 0, 0
+    ahead = behind = 0
+    for part in match.group(1).split(","):
+        frag = re.match(r"\s*(ahead|behind)\s*(\d+)", part.strip().lower())
+        if not frag:
+            continue
+        if frag.group(1) == "ahead":
+            ahead = int(frag.group(2))
+        else:
+            behind = int(frag.group(2))
+    return ahead, behind
+
+
+def _git_summary_payload(root) -> dict:
+    """Branch, ahead/behind, dirty counts and the latest commit.
+
+    Never raises: a non-git folder (or a missing `git`) is a normal calm
+    state, so the caller always gets a complete payload."""
+    out = dict(_GIT_SUMMARY_EMPTY)
+    out["root"] = str(root)
+    try:
+        resolved = gitops._require_repo(root)
+    except (gitops.GitOpsError, OSError):
+        return out
+    try:
+        proc = gitops._git(resolved, "status", "--porcelain=v1", "-b",
+                           timeout=_GIT_SUMMARY_TIMEOUT)
+    except (gitops.GitOpsError, OSError):
+        return out
+    if proc.returncode != 0:
+        return out
+    text = proc.stdout or ""
+    header = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            header = line[3:]
+            break
+    parsed = gitops._parse_status(text)
+    changed: set[str] = set()
+    for key in ("staged", "unstaged", "untracked", "conflicts"):
+        changed.update(parsed.get(key) or [])
+    ahead, behind = _parse_ahead_behind(header)
+    detached = (header == "HEAD" or header.startswith("HEAD ")
+                or "(no branch)" in header)
+    out.update({
+        "is_git": True,
+        "root": str(resolved),
+        "branch": "" if detached else str(parsed.get("branch") or ""),
+        "detached": bool(detached),
+        "ahead": ahead,
+        "behind": behind,
+        "dirty_count": len(changed),
+        "staged_count": len(parsed.get("staged") or []),
+        "unstaged_count": len(parsed.get("unstaged") or []),
+        "untracked_count": len(parsed.get("untracked") or []),
+        "conflict_count": len(parsed.get("conflicts") or []),
+    })
+    try:
+        log = gitops._git(resolved, "log", "-1",
+                          "--pretty=format:%H%x00%h%x00%s",
+                          timeout=_GIT_SUMMARY_TIMEOUT)
+    except (gitops.GitOpsError, OSError):
+        log = None
+    if log is not None and log.returncode == 0 and (log.stdout or "").strip():
+        parts = (log.stdout or "").strip().split("\x00")
+        if len(parts) >= 3:
+            out["head_sha"] = parts[0].strip()
+            out["head_short"] = parts[1].strip()
+            out["head_subject"] = parts[2].strip()[:120]
+    return out
+
+
+@get("/api/git/summary")
+def _git_summary(q, body=None):
+    """Calm workspace bar: branch, ahead/behind, dirty count and HEAD.
+
+    Timeout-bounded and TTL-cached so the 20s UI poll never blocks and never
+    spawns a git process per request. A non-git folder is HTTP 200 with
+    `is_git: false` (no console noise, no error styling)."""
+    q = q or {}
+    force = str((q.get("refresh") or [""])[0]).lower() in (
+        "1", "true", "yes", "on")
+    root = _project_root()
+    if root is None:
+        out = dict(_GIT_SUMMARY_EMPTY)
+        out["no_project"] = True
+        return 200, out
+    key = str(root)
+    now = time.monotonic()
+    if not force:
+        cached = _git_summary_cache.get(key)
+        if cached and (now - cached[0]) < _GIT_SUMMARY_TTL:
+            return 200, dict(cached[1])
+    payload = _git_summary_payload(root)
+    _git_summary_cache[key] = (time.monotonic(), payload)
+    if len(_git_summary_cache) > _GIT_SUMMARY_CACHE_MAX:
+        for stale in list(_git_summary_cache)[:_GIT_SUMMARY_CACHE_MAX // 2]:
+            _git_summary_cache.pop(stale, None)
+    return 200, dict(payload)
+
+
 @get("/api/git/status")
 def _git_status(q, body=None):
     """Branch, dirty state and the staged secret scan."""

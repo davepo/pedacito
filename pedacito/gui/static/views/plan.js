@@ -5,6 +5,7 @@
 import { html, useEffect, useMemo, useState } from '../vendor.js';
 import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, stopButtonTitle, useForceStopReady } from '../app.js';
 import { UsageEvidence, usageCostText, usageFooterCostText } from './usage.js';
+import { PanelHeadButtons } from './workspace.js';
 
 const planEdit = { current: null };
 let planDiff = '';
@@ -651,6 +652,7 @@ function ActivityPane() {
           <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phaseLabel}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
+        <${PanelHeadButtons} name="activity" />
         ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
       ${s.pending_permission ? html`<strong class="pane-summary">${s.pending_permission.action_summary}</strong>` : null}
@@ -769,6 +771,7 @@ function PlanPane() {
           : null}
         ${nonSuccessTerm ? html`<span id="planTermBadge" class=${'phase ' + nonSuccessTerm}>${termLabel}</span>` : null}
         <span class="muted small-text grow mono" id="planPath">${p.exists ? p.path : ''}</span>
+        <${PanelHeadButtons} name="plan" />
         ${p.exists && !S.ui.planGenerating ? html`
           <button class="small" id="planEditBtn" disabled=${planSaving}
                   onClick=${() => { if (S.ui.planEditing) cancelPlanEdit(); else enterPlanEdit(); }}>

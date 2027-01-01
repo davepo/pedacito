@@ -14,6 +14,7 @@ _ROUTE_ORDER = {
         '/api/state',
         '/api/voice/status',
         '/api/gui/sessions',
+        '/api/gui/layout',
         '/api/engine',
         '/api/snapshot',
         '/api/control/snapshot',
@@ -30,6 +31,7 @@ _ROUTE_ORDER = {
         '/api/rules',
         '/api/backups',
         '/api/git/status',
+        '/api/git/summary',
         '/api/checkpoints',
         '/api/checkpoints/diff',
         '/api/arena/last',
@@ -75,6 +77,7 @@ _ROUTE_ORDER = {
     ),
     "POST": (
         '/api/reload',
+        '/api/gui/layout',
         '/api/voice/transcribe',
         '/api/rate-limit/auto-resume',
         '/api/gui/sessions/new',
@@ -266,10 +269,11 @@ def post(path):
 from . import sessions, jobs, files, git, preview, review, settings, projects
 from . import servers, misc, campaign
 from . import extensions
+from . import layout
 
 _ROUTE_MODULES = (
     sessions, jobs, files, git, preview, review, settings, projects, servers,
-    misc, campaign, extensions,
+    misc, campaign, extensions, layout,
 )
 
 

@@ -3,7 +3,7 @@
 import { html, useEffect, useRef, useState } from '../vendor.js';
 import {
   $, MODES, OPTS, PDC, RT, S, applyStatus, clearScopedDraft, currentScope, emit,
-  eventsUrl, fireWebNotification, inputEl, job, loadPlan, loadPromptReport,
+  eventsUrl, fireWebNotification, inputEl, job, loadPlan, loadPromptReport, lsSet,
   loadReview, openPreviewTab, opt, refreshState, scopeKey, send,
   setTitleAttention, switchGuiSession, writeDraft, writeUpdateDismissed,
 } from '../app.js';
@@ -1544,6 +1544,173 @@ function dragTerm(paneRef) {
   });
 }
 
+// ------------------------------------------------- WP-91102A Slice 2B-1 -----
+// Calm workspace shell: collapsible right-hand drawer, per-panel maximize,
+// per-panel pop-out and the git status bar. Shared state lives on S.ui
+// (drawerCollapsed / maxPanel) so app.js only renders declaratively.
+
+const DRAWER_KEY = 'pedacito_drawer_collapsed';
+const MAX_PANELS = ['activity', 'plan', 'workspace'];
+const GIT_BAR_REFRESH_MS = 20000;
+
+function drawerPrefStored() {
+  try { return localStorage.getItem(DRAWER_KEY) !== null; } catch (e) { return true; }
+}
+
+// Fire-and-forget layout persistence; the /api/gui/layout endpoint is owned by
+// Slice 2A and may not exist yet -- failures are swallowed silently.
+function postLayoutPrefs() {
+  try {
+    Promise.resolve(PDC.api('/api/gui/layout', {
+      drawer_collapsed: !!S.ui.drawerCollapsed,
+      maximized_panel: S.ui.maxPanel || '',
+    })).catch(() => {});
+  } catch (e) {}
+}
+
+// One-shot boot read of the server-side layout. localStorage (once the user
+// toggles) always wins, so drawer_collapsed is applied only when the key is
+// unset; any error (endpoint missing, bad JSON) is ignored.
+function fetchLayoutPrefs() {
+  try {
+    Promise.resolve(PDC.api('/api/gui/layout')).then((j) => {
+      if (!j || typeof j !== 'object' || j.ok === false) return;
+      if (!drawerPrefStored() && j.drawer_collapsed !== undefined) {
+        S.ui.drawerCollapsed = !!j.drawer_collapsed;
+        emit();
+      }
+      // maximized_panel has no localStorage copy: the server value is the only
+      // source, and an unknown/empty value simply means "not maximized".
+      const maxp = String(j.maximized_panel || '');
+      if (MAX_PANELS.indexOf(maxp) >= 0 && S.ui.maxPanel !== maxp) {
+        S.ui.maxPanel = maxp;
+        emit();
+      }
+    }, () => {});
+  } catch (e) {}
+}
+function initLayoutSync() { fetchLayoutPrefs(); }
+
+function toggleDrawer(force) {
+  S.ui.drawerCollapsed = typeof force === 'boolean' ? force : !S.ui.drawerCollapsed;
+  lsSet(DRAWER_KEY, S.ui.drawerCollapsed ? '1' : '0');
+  postLayoutPrefs();
+  emit();
+}
+
+function togglePanelMax(name) {
+  const n = String(name || '');
+  if (MAX_PANELS.indexOf(n) < 0) return;
+  S.ui.maxPanel = S.ui.maxPanel === n ? '' : n;
+  postLayoutPrefs();
+  emit();
+}
+
+function restorePanelMax() {
+  if (!S.ui.maxPanel) return;
+  S.ui.maxPanel = '';
+  postLayoutPrefs();
+  emit();
+}
+
+// `/?popout=<panel>` standalone routes (no full shell; CSS shows only #popout).
+function buildPopoutUrl(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (MAX_PANELS.indexOf(n) < 0) return '';
+  const q = new URLSearchParams({ popout: n });
+  const sid = (S.activeSessionId && S.activeSessionId !== RT.GUI_DEFAULT_SESSION)
+    ? String(S.activeSessionId) : '';
+  if (sid) q.set('session_id', sid);
+  return '/?' + q.toString();
+}
+
+function openPanelPopout(name) {
+  const url = buildPopoutUrl(name);
+  if (!url) return;
+  try { window.open(url, '_blank', 'noopener,noreferrer'); } catch (e) {}
+}
+
+// Maximize / pop-out button pair shared by the three right-hand panel heads.
+function PanelHeadButtons(props) {
+  const name = String((props && props.name) || '');
+  const active = S.ui.maxPanel === name;
+  const maxTitle = active ? PDC.t('gui.panel.restore', null, 'Restore')
+    : PDC.t('gui.panel.maximize', null, 'Maximize');
+  const popTitle = PDC.t('gui.panel.popout', null, 'Pop out');
+  return html`
+    <button type="button" class=${'ghost small panel-max-btn' + (active ? ' on' : '')}
+            data-panel-max=${name} title=${maxTitle} aria-label=${maxTitle}
+            aria-pressed=${active ? 'true' : 'false'}
+            onClick=${() => togglePanelMax(name)}>\u2922</button>
+    <button type="button" class="ghost small" data-panel-popout=${name}
+            title=${popTitle} aria-label=${popTitle}
+            onClick=${() => openPanelPopout(name)}>\u29C9</button>`;
+}
+
+function gitBarSubject(subj) {
+  const t = String(subj || '').replace(/\s+/g, ' ').trim();
+  return t.length > 60 ? t.slice(0, 59).trimEnd() + '\u2026' : t;
+}
+
+// Calm git status bar: 20s poll of /api/git/summary (Slice 2A), refreshed on
+// project change and on job completion. Every failure leaves the bar quietly
+// empty -- no console noise, no banner, no layout shift.
+function GitStatusBar() {
+  const st = S.status || {};
+  const root = st.root || '';
+  const [g, setG] = useState(null);
+  const jobRef = useRef('');
+  const fetchGit = () => {
+    try {
+      Promise.resolve(PDC.api('/api/git/summary')).then((j) => {
+        setG(j && typeof j === 'object' && j.ok !== false
+          && typeof j.is_git === 'boolean' ? j : null);
+      }, () => setG(null));
+    } catch (e) { setG(null); }
+  };
+  useEffect(() => {
+    if (!root) { setG(null); return undefined; }
+    setG(null);
+    fetchGit();
+    const t = setInterval(fetchGit, GIT_BAR_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [root]);
+  useEffect(() => {
+    const jid = (st.job && st.job.id) ? String(st.job.id) : '';
+    if (!jid && jobRef.current) fetchGit();   // S.status.job transitioned to null
+    jobRef.current = jid;
+  }, [(st.job && st.job.id) ? String(st.job.id) : '']);
+  if (!root) return null;
+  const isGit = !!(g && g.is_git);
+  const ahead = g ? Number(g.ahead) || 0 : 0;
+  const behind = g ? Number(g.behind) || 0 : 0;
+  const dirty = g ? Number(g.dirty_count) || 0 : 0;
+  const detached = !!(g && (g.detached || !g.branch));
+  return html`
+    <div class="git-status-bar" id="gitStatusBar" role="status"
+         aria-label=${PDC.t('gui.git.bar.label', null, 'Git workspace status')}
+         data-git=${isGit ? 'repo' : 'none'}>
+      ${g === null ? null : !isGit ? html`
+        <span class="git-bar-none">${PDC.t('gui.git.bar.non_git', null, 'Not a git repository')}</span>`
+      : html`
+        <span class="git-bar-branch" title=${detached
+          ? PDC.t('gui.git.bar.detached', null, 'detached HEAD')
+          : String(g.branch || '')}>${detached
+          ? PDC.t('gui.git.bar.detached', null, 'detached HEAD')
+          : String(g.branch || '')}</span>
+        ${ahead > 0 ? html`<span class="git-bar-arrow git-bar-ahead"
+            title=${PDC.t('gui.git.bar.ahead', { n: ahead }, ahead + ' ahead')}>\u2191${ahead}</span>` : null}
+        ${behind > 0 ? html`<span class="git-bar-arrow git-bar-behind"
+            title=${PDC.t('gui.git.bar.behind', { n: behind }, behind + ' behind')}>\u2193${behind}</span>` : null}
+        <span class="git-bar-dirty" id="gitDirtyCount">${dirty > 0
+          ? PDC.t('gui.git.bar.dirty', { n: dirty }, dirty + ' changed')
+          : PDC.t('gui.git.bar.clean', null, 'Clean')}</span>
+        <span class="git-bar-commit" title=${PDC.t('gui.git.bar.commit', null, 'Latest commit')}>
+          ${String(g.head_short || '')}${g.head_subject
+            ? ' ' + gitBarSubject(g.head_subject) : ''}</span>`}
+    </div>`;
+}
+
 let composerH = 110;
 let preferredComposerH = 110;
 try {
@@ -2166,4 +2333,6 @@ export {
   startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
   swapTranscript, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer,
   useForceStopReady,
+  buildPopoutUrl, GitStatusBar, initLayoutSync, openPanelPopout, PanelHeadButtons,
+  restorePanelMax, toggleDrawer, togglePanelMax,
 };
