@@ -157,6 +157,40 @@ def resolve_inside(root_resolved: Path, rel: str) -> Path | None:
     return p
 
 
+def existing_path_alias(root_resolved: Path, rel: str) -> str | None:
+    """Canonical relative path of an EXISTING in-root file when `rel` misses.
+
+    R13-010: a model often spells a project file with the project folder in
+    front of it (``project/hello.py`` for ``hello.py``) or with the working
+    directory pasted in.  The literal path then does not exist, and a plain
+    read-only ``pdc ask`` used to fail with "no edit matched: this path does
+    not exist yet ... To CREATE the file" -- for a file that demonstrably
+    exists.  Only an alias that resolves to a file already on disk is returned,
+    so a genuine new-file creation is never rewritten.
+    """
+    raw = str(rel or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    literal = resolve_inside(root_resolved, raw)
+    if literal is not None and literal.is_file():
+        return None                    # the literal path is already right
+    parts = [part for part in raw.lstrip("/").split("/")
+             if part and part != "."]
+    if len(parts) < 2:
+        return None
+    # Strip at most a few leading segments (project folder name, a parent
+    # directory the model copied from the prompt) and accept the first
+    # candidate that is a real file inside the project.
+    for drop in range(1, min(len(parts), 4)):
+        candidate = "/".join(parts[drop:])
+        if not candidate:
+            continue
+        path = resolve_inside(root_resolved, candidate)
+        if path is not None and path.is_file():
+            return candidate
+    return None
+
+
 def is_external_edit_target(root_resolved: Path, rel: str) -> bool:
     """True when `rel` is an explicit absolute/`~` path that resolves OUTSIDE
     the project root (an external edit target, WP-8521 BUG-015).

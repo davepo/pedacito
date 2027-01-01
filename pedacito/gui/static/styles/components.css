@@ -2,13 +2,18 @@
  * command palette, settings, discovery, how/help & sessions (extracted from app.css). */
 
 /* ------------------------------------------------------------------ chat -- */
-.hello { text-align: center; color: var(--muted); padding: 36px 18px; font-size: 13.5px;
+/* WP-91102B: welcome copy must never clip — wrap long tokens, keep the copy
+ * on the 8px spacing scale, and lift muted-text contrast one step toward --text
+ * (color-mix keeps every themes.css palette compliant without new tokens). */
+.hello { text-align: center; color: color-mix(in srgb, var(--muted) 80%, var(--text));
+  padding: 40px 16px; font-size: 13.5px; line-height: 1.5;
+  min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: normal;
   display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.hello h3 { margin: 0 0 4px; font-size: 19px; letter-spacing: .5px; color: var(--text); font-weight: 800; }
-.hello ul { margin: 6px 0; padding-left: 22px; text-align: left; max-width: 44ch; }
-.hello li { margin: 4px 0; }
+.hello h3 { margin: 0 0 8px; font-size: 19px; letter-spacing: .5px; color: var(--text); font-weight: 800; }
+.hello ul { margin: 8px 0; padding-left: 24px; text-align: left; max-width: min(44ch, 100%); min-width: 0; }
+.hello li { margin: 4px 0; overflow-wrap: anywhere; }
 .hello b { color: var(--accent); }
-.hello button { margin-top: 8px; padding: 7px 14px; }
+.hello button { margin-top: 8px; padding: 8px 16px; }
 
 .msg { max-width: 76%; align-self: flex-start; min-width: 0; }
 .msg .tag { font-size: 10px; text-transform: uppercase; letter-spacing: .7px;
@@ -873,6 +878,8 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 @media (max-width: 540px) {
   .tele-label, .tele-bar { display: none; }
   #telemetryBar .tele-row { gap: 5px; padding-inline: 5px; }
+  /* WP-91102B: phone-width welcome copy wraps instead of clipping. */
+  .hello { padding: 24px 16px; }
 }
 @media (max-height: 760px), (max-width: 980px) {
   .composer-tools { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: none; }
@@ -882,8 +889,10 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
 }
 @media (max-height: 540px) {
-  /* WP-9805B: the welcome screen must not waste its tight height on padding. */
-  .hello { padding: 10px 14px; }
+  /* WP-9805B: the welcome screen must not waste its tight height on padding.
+     WP-91102B: keep the short-height padding on the 8px scale and let the
+     copy wrap (no fixed heights anywhere in the .hello block). */
+  .hello { padding: 8px 16px; }
   #shell #topbar[data-tb-expanded="1"] { max-height: 16vh; overflow-y: auto; }
   #shell #chatPanel { overflow-y: auto; }
   #chatPanel #messages { padding-block: 4px; }

@@ -41,6 +41,7 @@ from ..config import (Config, ConfigError, REFERENCE_TEMPLATE, TEMPLATE,
                      USER_CONFIG, _ask, _guess_tier, apply_safe_mode,
                      auto_fit, cost_blind_warning, fill_default_prices,
                      find_project_config, interactive_setup,
+                     is_placeholder_model, is_placeholder_profile,
                      is_project_config_path, load as load_config,
                      write_template)
 from ..llm import CancelledError, LLMClient, LLMError, estimate_tokens

@@ -1424,13 +1424,18 @@ TASK_ROLES = ("explore", "general", "verifier")
 
 
 def configured_profile_names(cfg) -> list[str]:
-    """Sorted configured profile names for task-tool discovery, or []."""
+    """Sorted configured profile names for task-tool discovery, or [].
+
+    An unedited starter-template profile (`model = "REPLACE_WITH_MODEL_ID"`) is
+    never offered: dispatching work to it can only fail."""
     if cfg is None:
         return []
     profiles = getattr(cfg, "profiles", None)
     if not isinstance(profiles, dict) or not profiles:
         return []
-    return sorted(str(name) for name in profiles if str(name).strip())
+    from ..config.schema import is_placeholder_profile
+    return sorted(str(name) for name, prof in profiles.items()
+                  if str(name).strip() and not is_placeholder_profile(prof))
 
 
 def _configured_profiles_sentence(cfg) -> str:

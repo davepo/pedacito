@@ -801,6 +801,26 @@ def head_id(root) -> str:
     return str(_load_index(root).get("head_id") or "")
 
 
+def baseline_id(root) -> str:
+    """Id of the PRISTINE workspace baseline checkpoint, or '' when none.
+
+    R13-010: `pdc restore` reverts one run (the newest backup), so a user who
+    wants the original bytes had to discover `pdc checkout <baseline-id>`.
+    The pristine baseline is the oldest checkpoint in the tree with no parent
+    (what `ensure_baseline` records before the first run); when every entry
+    carries a parent the chronologically first entry is used.
+    """
+    data = _load_index(root)
+    entries = [dict(c) for c in (data.get("checkpoints") or [])]
+    if not entries:
+        return ""
+    for entry in entries:
+        cid = str(entry.get("id") or "")
+        if cid and not str(entry.get("parent_id") or ""):
+            return cid
+    return str(entries[0].get("id") or "")
+
+
 def _set_head(root, checkpoint_id: str) -> None:
     with _ckpt_index_lock(root):
         data = _load_index(root)

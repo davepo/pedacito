@@ -29,6 +29,7 @@ from .validate_targets import (
     _plausible_new_path,
     _validate,
     binary_asset_text_refusal,
+    existing_path_alias,
     fragment_refusal,
     generated_asset_text_skip,
     is_external_edit_target,
@@ -36,6 +37,25 @@ from .validate_targets import (
     resolve_inside,
     syntax_check,
 )
+
+
+def _reattach_existing_paths(groups: dict[str, list[Edit]],
+                             root_resolved: Path) -> dict[str, list[Edit]]:
+    """Fold edit paths that miss onto an EXISTING in-root file.
+
+    R13-010: a model that spells a project file as ``project/hello.py`` (the
+    project folder it saw in the prompt) used to fail a plain read-only `ask`
+    with "no edit matched: this path does not exist yet ... To CREATE the file"
+    -- for a file that demonstrably exists. Only a miss whose alias is a real
+    file on disk is renamed, so genuine new-file creations are untouched, and
+    the canonical path is used for every later gate (policy, allowlist,
+    protected paths).
+    """
+    remapped: dict[str, list[Edit]] = {}
+    for rel, group in groups.items():
+        key = existing_path_alias(root_resolved, rel) or rel
+        remapped.setdefault(key, []).extend(group)
+    return remapped
 
 
 def _external_edit_rel(root_resolved: Path, rel: str) -> bool:
@@ -201,6 +221,12 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     root_resolved = Path(root).resolve()
     task_text = str(getattr(cfg, "_task_text", "") or "")
     policy = getattr(cfg, "policy", None)
+
+    # ---- R13-010: project-prefixed / absolute paths that miss ----------------
+    # Applied before every gate below so a policy/allowlist/protected-path
+    # decision is made against the real (canonical) project path.
+    if groups:
+        groups = _reattach_existing_paths(groups, root_resolved)
 
     # ---- malformed prose/placeholder paths (R1-NEW-D) ----------------------
     # Reject an explanatory label in the file field BEFORE policy/staging or

@@ -451,6 +451,8 @@ COMMAND_SPECS = [
         arg(("--delete-created",), action="store_true", dest="delete_created",
             help="also delete the files that run created (they "
                  "have no original to restore)"),
+        arg(("--baseline", "--all"), dest="baseline", action="store_true",
+            help=t_("cli.restore.opt.baseline")),
         arg(("--config",), metavar="FILE"),
     ]},
     {"name": "undo", "help": t_("cli.cmd.undo"), "args": [
@@ -822,7 +824,12 @@ COMMAND_SPECS = [
             help="suppress the post-task telemetry ribbon (same as "
                  "PEDACITO_TELEMETRY=off); routine hints stay off "
                  "stderr so pipelines do not raise NativeCommandError"),
-        arg(("--apply",), action="store_true", help=t_("cli.opt.apply")),
+        arg(("--apply",), action="store_true",
+            help=ot_("cli.opt.apply",
+                     "write edits to disk -- `pdc ask` is read-only by "
+                     "default: this ONE flag is what writes the proposed "
+                     "edits (add --allow-write if your config sets "
+                     "allow_write = false)")),
         arg(("--review",), action="store_true", help=t_("cli.opt.review")),
         arg(("--no-review",), dest="no_review", action="store_true",
             help=t_("cli.opt.no_review")),
@@ -1768,6 +1775,10 @@ COMMAND_SPECS = [
                  "path and show the config snippet"),
         arg(("--no-practice",), dest="no_practice", action="store_true",
             help="skip the disposable edit/test/undo practice task"),
+        arg(("--prefer-4b",), dest="prefer_4b", action="store_true",
+            help=t_("cli.setup.prefer_4b")),
+        arg(("--max-size-gb",), dest="max_size_gb", type=float, default=None,
+            metavar="GB", help=t_("cli.setup.max_size_gb")),
     ]},
     {"name": "bundle", "help": t_("cli.cmd.bundle"), "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),

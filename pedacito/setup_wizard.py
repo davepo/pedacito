@@ -600,14 +600,31 @@ def _pick_runtime(hw: HardwareProbe, explicit: str = "") -> str:
     return "ollama"
 
 
-def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelRecommendation, ...]:
-    """Return offline deterministic model recommendations for tiny/small/medium tiers."""
+def recommend_models(hw: HardwareProbe, *, runtime: str = "",
+                     max_size_gb: float | None = None
+                     ) -> tuple[ModelRecommendation, ...]:
+    """Return offline deterministic model recommendations for tiny/small/medium tiers.
+
+    ``max_size_gb`` caps the candidates to models at or below that size (GB),
+    so a user constrained to a small model is never offered a 14B+ download."""
     chosen_rt = _pick_runtime(hw, runtime)
     known_vram = hw.vram_gb is not None and hw.vram_gb > 0
     recs: list[ModelRecommendation] = []
+    cap_gb: float | None = None
+    if max_size_gb is not None:
+        try:
+            parsed_cap = float(max_size_gb)
+        except (TypeError, ValueError):
+            parsed_cap = 0.0
+        if parsed_cap > 0:
+            cap_gb = parsed_cap
 
     for spec in _TIER_SPECS:
         model_id = spec["models"].get(chosen_rt, spec["models"]["ollama"])
+        if cap_gb is not None:
+            size_gb = model_size_gb(model_id, spec)
+            if size_gb > 0 and size_gb > cap_gb:
+                continue
         disk_note = ""
         if hw.disk_free_gb > 0 and hw.disk_free_gb < spec["min_vram_gb"] * 1.2:
             disk_note = f" Low disk warning ({hw.disk_free_gb:.1f} GB free)."
@@ -680,6 +697,10 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
     if not recs:
         spec = _TIER_SPECS[0]
         model_id = spec["models"].get(chosen_rt, spec["models"]["ollama"])
+        cap_note = ""
+        if cap_gb is not None:
+            cap_note = (f" No catalog tier fits the {cap_gb:g} GB size cap, so "
+                        "the smallest tier is shown instead.")
         if known_vram:
             assert hw.vram_gb is not None
             why = (
@@ -694,6 +715,7 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
                 f"recommended minimum."
             )
             tok_s = spec["cpu_tok_s"]
+        why += cap_note
         recs.append(
             ModelRecommendation(
                 tier=spec["tier"],
@@ -713,22 +735,35 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
 
 
 def _default_recommendation(recs, *, vram_gb: float | None = None,
-                            ram_gb: float | None = None):
+                            ram_gb: float | None = None,
+                            prefer_4b: bool = False):
     """Pick the default catalog tier without defaulting to a 30B+ model.
 
     Prefer the largest fitting tiny/small/medium (<=20B) entry; only fall
     back to a large-tier entry when no smaller tier is available/fits.
+    With ``prefer_4b`` (R13-010), prefer the SMALLEST fitting 4B-class entry
+    instead of the largest: a user constrained to a 4B model gets it directly
+    rather than having to reject the 14B default.
     """
     items = list(recs or ())
     if not items:
         return None
     small = []
+    tiny_fit = []
     for rec in items:
         info = model_fit_info(rec.model_id, vram_gb=vram_gb or 0,
                               ram_gb=ram_gb or 0)
         total = float(info.get("total_params_b") or 0.0)
         if total <= 20.0 and info.get("fits") is not False:
             small.append(rec)
+            if 0.0 < total <= PREFER_4B_MAX_PARAMS_B:
+                tiny_fit.append(rec)
+    if prefer_4b:
+        if tiny_fit:
+            return tiny_fit[0]
+        if small:
+            return small[0]
+        return items[0]
     if small:
         return small[-1]
     return items[-1]
@@ -1098,6 +1133,34 @@ def model_fit_info(model_id: str, *, vram_gb: float | None = None,
     }
 
 
+# R13-010: a new user constrained to a small (4B-class) model needs an explicit
+# way to ask for it -- `--prefer-4b` (default = the smallest fitting tier) and
+# `--max-size-gb N` (cap the candidate list), aligning `pdc setup` with
+# `pdc models scan` which already filters by size.
+PREFER_4B_MAX_PARAMS_B = 4.0
+
+
+def model_size_gb(model_id: str, spec: dict | None = None) -> float:
+    """Best-effort on-disk size (GB) for one model id.
+
+    Prefers the weight estimate from :func:`model_fit_info` (parameter count x
+    quant bytes) and falls back to the tier spec's download size. Returns 0.0
+    when the size is genuinely unknown so callers never guess a cap."""
+    try:
+        info = model_fit_info(model_id)
+        weights = float(info.get("weights_gb") or 0.0)
+    except Exception:
+        weights = 0.0
+    if weights > 0:
+        return round(weights, 3)
+    if spec:
+        try:
+            return round(float(spec.get("download_mb") or 0.0) / 1024.0, 3)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
 def pick_fit_model(models, *, vram_gb: float | None = None,
                    ram_gb: float | None = None) -> str:
     """Pick the best-fitting model id from a server's listing.
@@ -1291,14 +1354,20 @@ def _recs_payload(recs, hw_obj) -> list[dict]:
 def recommend_configuration(hw, *, runtime: str = "", model: str = "",
                             installed_models=(), reachable_servers=(),
                             available_ram_gb: float | None = None,
-                            disk_free_gb: float | None = None) -> dict:
+                            disk_free_gb: float | None = None,
+                            max_size_gb: float | None = None,
+                            prefer_4b: bool = False) -> dict:
     """One explained local-model recommendation plus speed/quality alternatives.
 
     Deterministic and offline. Considers hardware (RAM/VRAM/disk), runtimes on
     PATH, installed models and reachable configured servers. Returns a plain
     JSON-serializable dict: ``recommended`` (one configuration), ``alternatives``
     (each with a speed/quality tradeoff and download/disk estimate),
-    ``explanation``, ``next_action`` and the evidence used."""
+    ``explanation``, ``next_action`` and the evidence used.
+
+    ``max_size_gb`` caps the candidate catalog to models at or below that size
+    and ``prefer_4b`` makes the default the smallest fitting 4B-class model
+    (R13-010: users constrained to a small local model)."""
     hw_obj = hw
     if isinstance(hw, dict):
         hw_obj = HardwareProbe(
@@ -1312,7 +1381,8 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
             running_servers=tuple(hw.get("running_servers") or ()),
         )
     chosen_rt = _pick_runtime(hw_obj, runtime)
-    recs = recommend_models(hw_obj, runtime=chosen_rt)
+    recs = recommend_models(hw_obj, runtime=chosen_rt,
+                            max_size_gb=max_size_gb)
     servers = _normalize_servers(reachable_servers)
     seen_servers = {(s["runtime"], s["base_url"], tuple(s["models"]))
                     for s in servers}
@@ -1427,7 +1497,8 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
         # 3. Offline deterministic catalog recommendation.
         if selected_rec is None:
             default_rec = _default_recommendation(
-                recs, vram_gb=hw_obj.vram_gb, ram_gb=hw_obj.ram_gb) \
+                recs, vram_gb=hw_obj.vram_gb, ram_gb=hw_obj.ram_gb,
+                prefer_4b=prefer_4b) \
                 or recs[-1]
             selected_rec = asdict(default_rec)
             chosen_model = selected_rec["model_id"]
@@ -3127,6 +3198,9 @@ def _announce_interactive(hw: HardwareProbe,
     for i, rec in enumerate(recs, 1):
         say(f"  {i}) [{rec.tier}] {rec.model_id} ({rec.runtime}, {rec.quant}, "
             f"ctx {rec.context_tokens}, {rec.expected_tok_s}) -- {rec.reason}")
+    say(f"{i18n.t('cli.setup.prefer_4b_prompt')} "
+        "(type 4b at the tier prompt, or re-run with --prefer-4b / "
+        "--max-size-gb N for a smaller model)")
     say()
 
 
@@ -3136,11 +3210,13 @@ def _prompt_interactive_choice(
     explicit_runtime: str,
     explicit_model: str,
     ask_fn,
+    prefer_4b: bool = False,
 ) -> tuple[str, str, str, str]:
     rt = _pick_runtime(hw, explicit_runtime)
     running = _find_running_server(hw, rt, explicit_model)
     default_rec = _default_recommendation(
-        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb) or recs[-1]
+        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb,
+        prefer_4b=prefer_4b) or recs[-1]
 
     if explicit_model:
         chosen_model = explicit_model
@@ -3173,12 +3249,23 @@ def _prompt_interactive_choice(
             print(f"  {i}) {r.tier}: {r.model_id}", file=sys.stdout)
         ans = str(
             ask_fn(
-                f"Choose recommended tier [1-{len(recs)}, default {default_idx} ({default_rec.tier}: {default_rec.model_id})]: "
+                f"Choose recommended tier [1-{len(recs)}, default {default_idx} ({default_rec.tier}: {default_rec.model_id})] "
+                "(type 4b for the smallest 4B-class model): "
             )
             or ""
         ).strip()
         if ans.isdigit() and 1 <= int(ans) <= len(recs):
             picked = recs[int(ans) - 1]
+            chosen_model = picked.model_id
+            chosen_tier = picked.tier
+            rt = picked.runtime
+        elif ans.lower() in ("4b", "small", "tiny"):
+            # R13-010: an explicit 4B-class answer always wins over the
+            # largest-fitting default, so a constrained user is not pushed
+            # onto a 14B download.
+            picked = _default_recommendation(
+                recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb,
+                prefer_4b=True) or recs[0]
             chosen_model = picked.model_id
             chosen_tier = picked.tier
             rt = picked.runtime
@@ -3264,6 +3351,8 @@ def run_setup(
     manual: bool = False,
     practice: bool = True,
     progress=None,
+    prefer_4b: bool = False,
+    max_size_gb: float | None = None,
 ) -> dict:
     """Guided setup wizard: probe hardware, recommend models, consent-gated
     pull/serve, write config, auto-calibrate, and optional smoke task.
@@ -3305,6 +3394,8 @@ def run_setup(
             practice=practice,
             _timer=timer,
             progress=progress,
+            prefer_4b=prefer_4b,
+            max_size_gb=max_size_gb,
         )
     except _SetupBudgetExceeded as exc:
         timer.record(exc.stage, 0.0, status="timeout")
@@ -3338,6 +3429,8 @@ def _run_setup_impl(
     practice: bool = True,
     _timer: _SetupTimer | None = None,
     progress=None,
+    prefer_4b: bool = False,
+    max_size_gb: float | None = None,
 ) -> dict:
     """Body of :func:`run_setup` (timings are attached by the wrapper)."""
     timer = _timer or _SetupTimer()
@@ -3421,16 +3514,18 @@ def _run_setup_impl(
     )
     chosen_rt = _pick_runtime(hw, runtime)
     recs = timer.run("recommend_models", recommend_models, hw,
-                     runtime=chosen_rt)
+                     runtime=chosen_rt, max_size_gb=max_size_gb)
     running = _find_running_server(hw, chosen_rt)
     default_rec = _default_recommendation(
-        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb) or recs[-1]
+        recs, vram_gb=hw.vram_gb, ram_gb=hw.ram_gb,
+        prefer_4b=bool(prefer_4b)) or recs[-1]
     installed_models = list(detect_installed_models())
     onboarding = recommend_configuration(
         hw, runtime=chosen_rt, model=model,
         installed_models=installed_models,
         reachable_servers=hw.running_servers,
-        disk_free_gb=hw.disk_free_gb)
+        disk_free_gb=hw.disk_free_gb,
+        max_size_gb=max_size_gb, prefer_4b=bool(prefer_4b))
     lan_info = _lan_status(
         urls=[], lan_urls=lan_urls, profile_urls=profile_urls,
         ports=discovery.DEFAULT_PORTS, lan_consent=bool(lan_consent),
@@ -3466,7 +3561,7 @@ def _run_setup_impl(
             base_url = str(hosted_setup["base_url"])
         else:
             chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
-                hw, recs, runtime, model, ask_fn
+                hw, recs, runtime, model, ask_fn, prefer_4b=bool(prefer_4b)
             )
         running = _find_running_server(hw, chosen_rt, chosen_model)
     else:
@@ -3520,6 +3615,9 @@ def _run_setup_impl(
         "lan": lan_info,
         "installed_models": installed_models,
         "reachable_servers": _hardware_dict(hw).get("running_servers", []),
+        "prefer_4b": bool(prefer_4b),
+        "max_size_gb": (float(max_size_gb)
+                        if max_size_gb is not None else None),
     }
 
     running_models = list(running.get("models") or ()) if running else []

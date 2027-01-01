@@ -2147,6 +2147,27 @@ def _dispatch_main(argv=None) -> int:
                 or (getattr(args, "snapshot", None)
                     if str(getattr(args, "snapshot", None) or "").startswith("cp_")
                     else None)
+            if cp_target and getattr(args, "baseline", False):
+                print("restore: --checkpoint/--snapshot wins over --baseline; "
+                      f"restoring {cp_target} instead of the pristine "
+                      "baseline.", file=sys.stderr)
+            elif not cp_target and getattr(args, "baseline", False):
+                # R13-010: `pdc restore` alone reverts the most recent run.
+                # `--baseline` (alias `--all`) restores the pristine workspace
+                # baseline instead, so nobody has to guess `pdc checkout`.
+                try:
+                    cp_target = checkpoints_mod.baseline_id(root)
+                except checkpoints_mod.CheckpointError as e:
+                    print(f"restore: {e}", file=sys.stderr)
+                    return 2
+                if not cp_target:
+                    print("restore --baseline: this project has no checkpoint "
+                          "yet (nothing was recorded before the first run); "
+                          "run `pedacito checkpoints` to see the history.",
+                          file=sys.stderr)
+                    return 1
+                print(i18n.t("cli.restore.baseline.summary"),
+                      file=sys.stderr)
             if cp_target:
                 # A checkpoint id (cp_...) is accepted in addition to a backup
                 # timestamp name.

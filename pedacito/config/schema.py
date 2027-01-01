@@ -2730,3 +2730,30 @@ def atomic_edits_enabled(cfg) -> bool:
             str(getattr(cfg, "provider", "") or ""))
     except Exception:
         return False
+
+
+# The starter template (`pedacito config --init`) writes this literal model id
+# into `[profiles.default]` until a real model is detected. An unedited
+# placeholder is not a usable model: profile listings hide it and `pdc setup`
+# replaces it. One source of truth for every surface (CLI/TUI/GUI).
+PLACEHOLDER_MODEL_ID = "REPLACE_WITH_MODEL_ID"
+
+
+def is_placeholder_model(value: object) -> bool:
+    """True when ``value`` is the unedited starter-template model id."""
+    return (str(value or "").strip().upper() == PLACEHOLDER_MODEL_ID)
+
+
+def is_placeholder_profile(profile: object) -> bool:
+    """True when a profile mapping/object carries no model but the placeholder.
+
+    Accepts a profile dict (``model``/``model_id``) or a Config-like object.
+    """
+    if profile is None:
+        return False
+    if isinstance(profile, dict):
+        model = profile.get("model") or profile.get("model_id")
+    else:
+        model = getattr(profile, "model", None) or getattr(
+            profile, "model_id", None)
+    return is_placeholder_model(model)

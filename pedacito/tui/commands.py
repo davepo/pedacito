@@ -678,6 +678,8 @@ Pedacito TUI commands
                             newest .pedacito/backups snapshot on old projects)
   /checkout ID              restore the whole workspace from a checkpoint
                             (a unique id prefix works)
+  /checkout baseline        restore the PRISTINE workspace baseline (undo
+                            every run, not just the last one)
   /tree [ID]                render the branching session tree (SessionStore)
   /sessions                 grouped session browser: type to filter, Tab/g
                             cycles folder/tag/status, Enter opens, p pin,
@@ -1003,6 +1005,8 @@ Comandos de Pedacito TUI
                             el motivo de cada una (activa o no) y su permiso
   /undo                     restaurar el estado anterior a la última ejecución
   /checkout ID              restaurar el espacio de trabajo desde un checkpoint
+  /checkout baseline        restaurar la línea base original (deshace todas
+                            las ejecuciones, no solo la última)
   /tree [ID]                mostrar el árbol de sesiones con ramas (SessionStore)
   /sessions                 navegador agrupado de sesiones: escribe para filtrar,
                             Tab/g alterna carpeta/etiqueta/estado, Enter abre,
@@ -12199,9 +12203,19 @@ class CommandsMixin:
     def _checkout(self, arg: str) -> None:
         checkpoint_id = str(arg or "").strip()
         if not checkpoint_id:
-            self._append("Usage: /checkout <id> (see /checkpoints)",
+            self._append("Usage: /checkout <id> (see /checkpoints); "
+                         "/checkout baseline restores the pristine baseline",
                          "error")
             return
+        if checkpoint_id.lower() in ("baseline", "pristine", "all"):
+            # R13-010: one word for the pristine workspace baseline, so a user
+            # does not have to hunt for the baseline checkpoint id.
+            try:
+                checkpoint_id = checkpoints_mod.baseline_id(self.root) \
+                    or checkpoint_id
+            except checkpoints_mod.CheckpointError as exc:
+                self._append(f"checkout: {exc}", "error")
+                return
         try:
             resolved = checkpoints_mod.resolve_id(self.root, checkpoint_id)
             result = checkpoints_mod.restore_checkpoint(self.root, resolved)

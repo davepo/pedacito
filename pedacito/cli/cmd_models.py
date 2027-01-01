@@ -128,6 +128,12 @@ def _cmd_profile(args) -> int:
         print(json.dumps(report, indent=1, default=str))
     else:
         print(profiler.format_profile_report(report))
+        if is_placeholder_model(getattr(cfg, "model", "")):
+            print("WARNING: this profile still carries the starter placeholder "
+                  f"model {str(cfg.model).strip()!r} and cannot run. Replace it "
+                  "with the model id your server reports, or run "
+                  "`pedacito setup` (or `pedacito config --setup`) to detect "
+                  "and write one for you.")
         print()
         print(f"LoRA adapter: {_lora_current or '(none)'}")
         if _lora_available:

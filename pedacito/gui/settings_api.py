@@ -2966,16 +2966,31 @@ def import_models(models) -> dict:
 
 def known_profiles() -> list[str]:
     """Profile names the calibration picker may offer: the live config's, or
-    the user file's when no project (and no loaded config) is open."""
+    the user file's when no project (and no loaded config) is open.
+
+    Unedited starter-template profiles whose model is still the
+    `REPLACE_WITH_MODEL_ID` placeholder are excluded -- they cannot run."""
+    from ..config.schema import is_placeholder_profile
     with STATE.lock:
         cfg = STATE.cfg
     if cfg is not None and cfg.profiles:
-        return sorted(cfg.profiles)
+        return sorted(name for name, prof in cfg.profiles.items()
+                      if not is_placeholder_profile(prof))
     try:
-        return sorted(config_editor.profile_names(
-            _read_text(config_path("user"))))
+        text = _read_text(config_path("user"))
     except (ConfigError, OSError):
         return []
+    names = config_editor.profile_names(text)
+    kept = []
+    for name in names:
+        try:
+            body = config_editor.profile_body(text, name) or {}
+        except Exception:
+            body = {}
+        if is_placeholder_profile(body):
+            continue
+        kept.append(name)
+    return sorted(kept)
 
 
 # --- pre-configured hosted provider profiles -------------------------------------

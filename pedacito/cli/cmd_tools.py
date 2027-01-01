@@ -674,6 +674,8 @@ def _cmd_setup(args) -> int:
             manual=bool(getattr(args, "manual", False)),
             practice=not bool(getattr(args, "no_practice", False)),
             progress=progress_cb,
+            prefer_4b=bool(getattr(args, "prefer_4b", False)),
+            max_size_gb=getattr(args, "max_size_gb", None),
         )
     except ConfigError as exc:
         # Broken pre-existing config (invalid TOML) must stay a controlled

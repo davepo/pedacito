@@ -32,6 +32,9 @@ pdc                                  # bare launch: unified setup wizard if new,
 pdc init                             # one-command repo onboarding (.pedacitoignore, AGENTS.md, .git/info/exclude)
 pdc gui ~/code/your-project          # native desktop app (or browser control panel)
 pdc ask "where is login handled?"    # one-shot CLI, from the project folder
+pdc setup --prefer-4b                  # wizard: prefer a small 4B-class model recommendation
+pdc setup --max-size-gb 4              # wizard: cap recommendations to models at or below 4 GB
+pdc restore --baseline                 # restore the pristine baseline (undoes every run checkpoint)
 ```
 
 Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp) — or add a hosted API key during `pdc` setup. In the GUI open **Settings → Model discovery → Scan local servers**, or run `pdc models scan` / `pdc doctor --fix`.

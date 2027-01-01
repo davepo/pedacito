@@ -116,6 +116,8 @@ from .schema import (
     capability_preset_state,
     detect_capability_preset,
     get_capability_preset,
+    is_placeholder_model,
+    is_placeholder_profile,
     normalize_capability_preset,
     normalize_specialty,
 )
@@ -256,6 +258,8 @@ __all__ = [
     "capability_preset_fields",
     "capability_preset_state",
     "detect_capability_preset",
+    "is_placeholder_model",
+    "is_placeholder_profile",
     "get_capability_preset",
     "normalize_capability_preset",
     "normalize_specialty",

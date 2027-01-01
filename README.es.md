@@ -32,6 +32,9 @@ pdc                                  # inicio directo: asistente de configuraci�
 pdc init                             # incorporación de repo en un comando (.pedacitoignore, AGENTS.md, .git/info/exclude)
 pdc gui ~/code/your-project          # app de escritorio nativa (o panel de control en navegador)
 pdc ask "where is login handled?"    # CLI de un solo comando, desde la carpeta del proyecto
+pdc setup --prefer-4b                  # asistente: prefiere recomendar un modelo pequeño de clase 4B
+pdc setup --max-size-gb 4              # asistente: limita las recomendaciones a modelos de 4 GB o menos
+pdc restore --baseline                 # restaura la línea base inicial (deshace todos los checkpoints)
 ```
 
 Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) — o añade una clave de API alojada durante el asistente `pdc`. Luego, en la GUI abre **Settings → Model discovery → Scan local servers**, o ejecuta `pdc models scan` / `pdc doctor --fix`.

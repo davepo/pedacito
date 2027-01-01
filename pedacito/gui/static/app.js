@@ -2715,6 +2715,16 @@ function TopBar() {
     const el = pathRef.current;
     if (el && s.root && document.activeElement !== el && el.value !== s.root) el.value = s.root;
   }, [s.root]);
+  // WP-91102B: manual path entry is the primary flow when the native folder
+  // picker bridge is unavailable (headless / desktop webview): autofocus the
+  // path input whenever the open-project UI appears (no project open, idle).
+  useEffect(() => {
+    const el = pathRef.current;
+    if (el && !s.root && !j && document.activeElement !== el) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) el.focus();
+    }
+  }, [s.root, j]);
   const peekOn = S.peek && pathRef.current && pathRef.current.value.trim() &&
     pathRef.current.value.trim() !== s.root && !j;
   const indexed = s.indexed || s.has_index;
@@ -2763,14 +2773,23 @@ function TopBar() {
         </button>
         <div id="projectBar">
           <input type="text" id="path" ref=${pathRef} placeholder=${PDC.t('gui.project.path_ph', null, '/path/to/your/project')}
-                 spellcheck="false" autocomplete="off"
+                 spellcheck="false" autocomplete="off" disabled=${false}
                  oninput=${(e) => { S.peek = null; RT.peeked = ''; peek(e.target.value.trim()); }}
-                 onkeydown=${(e) => { if (e.key === 'Enter') open(); }} />
+                 onkeydown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); open(); } }} />
           <button id="browseBtn" title=${PDC.t('gui.browse_title', null, 'browse folders on this machine')}
-                  onClick=${() => PDC.browse({ title: PDC.t('gui.browse_dialog_title', null, 'Choose a project folder'),
-                    start: ((pathRef.current && pathRef.current.value) || s.root || '').replace(/[\\/][^\\/]*[\\/]$/, ''),
-                    pickLabel: PDC.t('gui.browse_pick', null, 'Open this folder'),
-                    onPick: (p) => { if (pathRef.current) pathRef.current.value = p; openProject(p, S.ui.pendingProfile || ''); } })}>${PDC.t('gui.browse', null, 'Browse\u2026')}</button>
+                  onClick=${() => {
+                    try {
+                      PDC.browse({ title: PDC.t('gui.browse_dialog_title', null, 'Choose a project folder'),
+                        start: ((pathRef.current && pathRef.current.value) || s.root || '').replace(/[\\/][^\\/]*[\\/]$/, ''),
+                        pickLabel: PDC.t('gui.browse_pick', null, 'Open this folder'),
+                        onPick: (p) => { if (pathRef.current) pathRef.current.value = p; openProject(p, S.ui.pendingProfile || ''); } });
+                    } catch (e) {
+                      // WP-91102B: no native picker bridge (headless/Desktop) —
+                      // keep manual entry smooth: focus the input and guide the user.
+                      if (pathRef.current) pathRef.current.focus();
+                      PDC.toast('Folder picker unavailable — type the project path and press Enter.', true);
+                    }
+                  }}>${PDC.t('gui.browse', null, 'Browse\u2026')}</button>
           <${Menu} button=${html`<button id="recent" title=${PDC.t('gui.recent_title', null, 'projects you opened here before')}>${PDC.t('gui.recent', null, 'Recent')} \u25BE</button>`}>
             ${(s.recent || []).length ? (s.recent || []).map((r) => html`
               <button key=${r} class="menuitem ellip" title=${r}

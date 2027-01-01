@@ -1208,6 +1208,35 @@ function profileIsHosted(ctx, name) {
   return !!(cal.is_hosted || String(body.tier || '').toLowerCase() === 'hosted');
 }
 
+// WP-91102B Slice 3B-1: the starter template (pedacito/config/templates.py)
+// writes [profiles.default] with model = "REPLACE_WITH_MODEL_ID" until the
+// user runs setup. An unedited placeholder must never look like a usable
+// profile: selectors in this file skip it and list surfaces render the
+// non-actionable guard row below instead of a normal profile row.
+const PLACEHOLDER_MODEL_ID = 'REPLACE_WITH_MODEL_ID';
+
+function isPlaceholderProfile(p) {
+  const m = String((p && (p.model || p.model_id || p.modelId || '')) || '')
+    .trim().toUpperCase();
+  return m === PLACEHOLDER_MODEL_ID;
+}
+
+// Clearly labelled, non-actionable guard row for an unedited starter
+// placeholder (no select/save/delete/calibrate actions; the profile is never
+// deleted from config here). Plain English on purpose \u2014 no locale keys.
+function placeholderProfileRow(name) {
+  const label = String(name || 'default');
+  return h('div', { class: 'note-box', style: 'margin:6px 0' },
+    h('div', { class: 'row small-text', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
+      h('b', { class: 'prow-name ellip', text: label, title: label }),
+      h('span', { class: 'tag', text: 'starter placeholder' }),
+      h('span', { class: 'mono muted small-text', text: PLACEHOLDER_MODEL_ID })),
+    h('div', { class: 'muted small-text', style: 'margin-top:4px',
+      text: 'This profile is the unedited starter template placeholder \u2014 it is not a usable model yet. '
+        + 'Run "pedacito config --setup" to detect your model, or edit this profile with a real model id. '
+        + 'The profile was left in your config on purpose; nothing was deleted.' }));
+}
+
 function getProfileRates(ctx, name) {
   if (!name) return null;
   const d = ctx.data || {};
@@ -1224,6 +1253,17 @@ function getProfileRates(ctx, name) {
 }
 
 function ratePillCtx(ctx, name, extraClass) {
+  const body = profileBody(ctx, name);
+  if (isPlaceholderProfile(body)) {
+    // WP-91102B Slice 3B-1: never price-pill an unedited starter placeholder
+    // as if it were a usable, rate-resolved profile.
+    return h('span', {
+      class: 'rate-pill unknown' + (extraClass ? ' ' + extraClass : ''),
+      text: 'placeholder',
+      title: 'Unedited starter template placeholder ("' + PLACEHOLDER_MODEL_ID
+        + '") \u2014 run "pedacito config --setup" to detect a model.',
+    });
+  }
   const summary = rateSummary(getProfileRates(ctx, name), !profileIsHosted(ctx, name));
   return h('span', {
     class: 'rate-pill' + (summary.unknown ? ' unknown' : '')
@@ -1580,6 +1620,14 @@ function doImport(ctx) {
 
 function calibrateModal(name, mode, ctx) {
   const cal = ((ctx.data && ctx.data.calibration) || {})[name] || {};
+  const calBody = ((ctx.file().profiles || {})[name]) || {};
+  if (isPlaceholderProfile(calBody)) {
+    // WP-91102B Slice 3B-1: an unedited starter placeholder has no real model
+    // to calibrate; point the user at setup instead of starting a job.
+    PDC.toast('Profile "' + name + '" is the unedited starter placeholder (model "'
+      + PLACEHOLDER_MODEL_ID + '"). Run "pedacito config --setup" to detect a model first.', true);
+    return;
+  }
   if (cal.is_hosted) {
     const p = ((ctx.file().profiles || {})[name]) || {};
     PDC.toast('Calibration is only for local models. Profile \'' + name + '\' (' + (p.model || '') + ') is a hosted provider model and uses provider-table defaults automatically.', true);
@@ -1636,7 +1684,13 @@ function calibrateAllModal(labels) {
       Object.keys((d[w] || {}).profiles || {}).forEach((n) => { names[n] = 1; });
     });
     const all = Object.keys(names).sort();
-    const local = all.filter((n) => !(cal[n] || {}).is_hosted);
+    const local = all.filter((n) => {
+      if ((cal[n] || {}).is_hosted) return false;
+      // WP-91102B Slice 3B-1: unedited starter placeholders have no model to
+      // calibrate; keep them out of the batch list entirely.
+      const body = ((d.project || {}).profiles || {})[n] || ((d.user || {}).profiles || {})[n] || {};
+      return !isPlaceholderProfile(body);
+    });
     const hostedCount = all.length - local.length;
     if (!local.length) {
       PDC.toast('No local model profiles to calibrate' + (hostedCount ? ' \u2014 ' + hostedCount + ' hosted profile(s) use provider-table defaults automatically.' : '.'), true);
@@ -2005,9 +2059,14 @@ function tunePayload(extra) {
 function pairFromAutotune(rec, ctx) {
   const f = ctx.file();
   const current = (f.settings || {});
-  const names = Object.keys(f.profiles || {});
-  const architect = (ctx.data.active_profile && names.indexOf(ctx.data.active_profile) >= 0)
-    ? ctx.data.active_profile : (current.default_profile || '');
+  const allNames = Object.keys(f.profiles || {});
+  // WP-91102B Slice 3B-1: an unedited starter placeholder is never a valid
+  // architect/default selection here.
+  const names = allNames.filter((n) => !isPlaceholderProfile((f.profiles || {})[n]));
+  const active = ctx.data.active_profile;
+  const defName = current.default_profile || '';
+  const architect = (active && names.indexOf(active) >= 0)
+    ? active : (names.indexOf(defName) >= 0 ? defName : '');
   if (!architect) { PDC.toast('Pick an architect profile first.', true); return; }
   const spec = rec.scout_spec || {};
   PDC.api('/api/settings/scout', {
@@ -3270,6 +3329,7 @@ export {
   isRateNum, rateSummary, hostedRateSummary, verifiedImportPrices,
   fmtRate, rateSourceLabel, rateProvenanceTitle,
   PRICE_KEYS, ratePillCtx, pricingRatesSection, hostedPriceCell,
+  isPlaceholderProfile, placeholderProfileRow, PLACEHOLDER_MODEL_ID,
   hcImportStamp, hcImportList,
   loadCatalogStatus, catalogAction, catalogSection,
   loraAdapterSection, loraAdaptersFor, trajectoryExportSection,

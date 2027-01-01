@@ -8,6 +8,7 @@ import { PDC } from '../app.js';
 import {
   currentCalibration, calChips, calLine, calTitle, profileCalibrating,
   hostedRescanButton, openHostedDialog,
+  isPlaceholderProfile, placeholderProfileRow,
 } from './settings_providers.js';
 import {
   benchmarkEvidenceForProfile, benchmarkEvidenceInfo,
@@ -143,6 +144,13 @@ var t = function (key, vars, fb) {
       var calMap = (X.data && X.data.calibration) || {};
       names.forEach(function (n) {
         var p = f.profiles[n] || {};
+        // WP-91102B: an unedited starter-template profile (model still the
+        // REPLACE_WITH_MODEL_ID placeholder) is not a usable profile — render
+        // a labelled, non-actionable guard row instead of a normal row.
+        if (isPlaceholderProfile(p)) {
+          box.appendChild(placeholderProfileRow(n));
+          return;
+        }
         var sub = (p.model || '(no model set)') + (p.base_url ? ' @ ' + p.base_url : '');
         var cal = calMap[n] || {};
         var hosted = !!cal.is_hosted;

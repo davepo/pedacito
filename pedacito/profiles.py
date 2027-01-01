@@ -406,6 +406,14 @@ def list_profiles(cfg) -> list[dict]:
             rec["profile_rates"] = billing.resolve_profile_rate_summary(cfg, name)
         except Exception:
             rec["profile_rates"] = None
+        # WP-91102B: an unedited starter-template profile keeps the literal
+        # REPLACE_WITH_MODEL_ID model. It is not usable, so every listing marks
+        # it instead of presenting it as a normal profile.
+        try:
+            from .config.schema import is_placeholder_model
+            rec["placeholder"] = is_placeholder_model(model)
+        except Exception:
+            rec["placeholder"] = False
         out.append(rec)
     return out
 
@@ -585,6 +593,7 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         "tok_s", "context", "status"))
     rows = []
     warning_rows: list[tuple[str, list[str]]] = []
+    placeholder_names: list[str] = []
     for p in profiles:
         if p.get("is_image"):
             # CFG-03: an image profile's card score is not a harness fit.
@@ -600,6 +609,10 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         status = p["status"]
         if status == "ok":
             status = f"ok ({p['age_days']:.0f}d)"
+        if p.get("placeholder"):
+            # WP-91102B: the starter placeholder is never a working profile.
+            placeholder_names.append(str(p.get("name") or ""))
+            status = "placeholder"
         warnings = list(p.get("warnings") or ())
         if warnings:
             # C1-F16: a compact flag in the row plus the detail lines below.
@@ -622,6 +635,14 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
         for pname, warnings in warning_rows:
             for warning in warnings:
                 lines.append(f"  ! {pname}: {_compact_warning(warning)}")
+    if placeholder_names:
+        lines.append("")
+        lines.append(
+            "  ! unedited starter placeholder profile(s): "
+            + ", ".join(placeholder_names[:4])
+            + " -- model is still REPLACE_WITH_MODEL_ID; run "
+            "`pedacito setup` (or `pedacito config --setup`) to detect a "
+            "real model, or delete the profile.")
     if recommend_rows:
         lines.append("")
         lines.append(i18n.t("profiles.recommend_title"))
