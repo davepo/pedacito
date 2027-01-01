@@ -125,9 +125,20 @@ def _is_hosted(cfg) -> bool:
         return False
 
 
+def _explicit_task_profile(cfg) -> str:
+    """The caller-selected task profile locked onto ``cfg``, or ""."""
+    return str(getattr(cfg, "_explicit_task_profile", "") or "").strip()
+
+
 def cheap_subagent_model(cfg) -> str:
     """The provider's VERIFIED cheap helper model, or "" (ARCH-15: never an
-    unvalidated hardcoded id)."""
+    unvalidated hardcoded id).
+
+    An explicitly profiled task (``task(role=..., profile=...)``) is never
+    offered a cheap-helper substitution: its configured model is honored
+    verbatim."""
+    if _explicit_task_profile(cfg):
+        return ""
     try:
         provider = _provider_for(cfg)
         return _cheap_helper_model(cfg, provider, provider.economics)
@@ -182,6 +193,8 @@ def _cheap_helper_model(cfg, provider, econ) -> str:
     verified real model AND -- when both prices are known -- actually cheaper
     than the active model, so a stale or hallucinated id can never silently
     replace the session model."""
+    if _explicit_task_profile(cfg):
+        return ""
     override = str(getattr(cfg, "cheap_subagent_model", "") or "").strip()
     if override:
         return override
@@ -292,6 +305,7 @@ def select_cost_route(
     spent_usd: float = 0.0,
     deadline_s: float | None = None,
     policy_res=None,
+    explicit_profile: bool = False,
 ) -> CostRoutingDecision:
     """Choose the cheapest safe model/effort/tier for one hosted request.
 
@@ -445,7 +459,9 @@ def select_cost_route(
         # be explicitly configured or verified real (ARCH-15) -- never a
         # hardcoded unvalidated id. A policy-selected route (especially the
         # fixed-model pin) is NEVER swapped for a cheaper helper.
-        if not policy_locked and role in _CHEAP_ROLES:
+        if (not policy_locked and not explicit_profile
+                and not _explicit_task_profile(effective_cfg)
+                and role in _CHEAP_ROLES):
             helper = _cheap_helper_model(cfg, provider, econ)
             if helper:
                 selected_model = helper

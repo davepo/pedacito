@@ -3210,6 +3210,13 @@ def _prepare_child_plan_item(
             derived = roles.derive_config(cfg, prof_res.profile_name)
             if derived is None:
                 return None, f"ERROR: could not derive config for profile '{prof_res.profile_name}'."
+            if req_profile:
+                # Explicit task(profile=...) pins its configured model: cheap
+                # helper routing must never silently replace it.
+                try:
+                    derived._explicit_task_profile = req_profile
+                except Exception:
+                    pass
             if prof_res.thinking_effort:
                 try:
                     from ..config.profile_alias import (
@@ -3743,6 +3750,8 @@ def _run_prepared_child(
     except Exception:
         _billing = None
         _attribution = None
+    _explicit_lock_prev = ""
+    _explicit_lock_set = False
     try:
         if _ledger_ctx is not None:
             _ledger_ctx.__enter__()
@@ -3750,6 +3759,16 @@ def _run_prepared_child(
             _attribution.__enter__()
         try:
             item_client.site = "subagent"
+        except Exception:
+            pass
+        try:
+            _req_local = getattr(item_client, "_request_local", None)
+            if _req_local is not None:
+                _explicit_lock_prev = str(
+                    getattr(_req_local, "explicit_profile_lock", "") or "")
+                _req_local.explicit_profile_lock = str(
+                    prepared.get("profile_ref") or "")
+                _explicit_lock_set = True
         except Exception:
             pass
         if (
@@ -3770,6 +3789,12 @@ def _run_prepared_child(
             item_client.site = prev_site
         except Exception:
             pass
+        if _explicit_lock_set:
+            try:
+                item_client._request_local.explicit_profile_lock = \
+                    _explicit_lock_prev
+            except Exception:
+                pass
         if _attribution is not None:
             try:
                 _attribution.__exit__(None, None, None)

@@ -26,7 +26,7 @@ import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from '.
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, focusThemePill, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, modalFocusables, onModalKeyDown, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, syncModalChrome, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LAYOUT_MINS, LiveStreamDrawer, LiveTelemetryStrip, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, resolveTerminalStatus, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, toggleDrawer, useForceStopReady, wheelSessionTabs } from './views/workspace.js';
-import { GitStatusBar, PanelHeadButtons, initLayoutSync, restorePanelMax } from './views/workspace.js';
+import { GitStatusBar, PanelHeadButtons, handleDrawerChord, handleMaxPanelEscape, initLayoutSync, initViewState, initVvhSync, restorePanelMax, syncAppLayout } from './views/workspace.js';
 import { openDiagnostics } from './views/diagnostics.js';
 import { MobileView, mobilePrefLabel, nextViewModePref, openPairPhoneModal, setViewModePref } from './views/mobile.js';
 
@@ -3109,18 +3109,8 @@ function App() {
   const s = S.status;
   const dm = diffMode();
   const popout = S.ui.popout;
-  useEffect(() => {
-    if (dm === 'none' && S.ui.view === 'diff' && !popout) {
-      S.ui.view = 'chat';
-      if (typeof document !== 'undefined' && document.body) document.body.dataset.view = 'chat';
-    }
-    // WP-91102A: while the right-hand drawer is collapsed the chat gets the
-    // full width -- recomputing --left/--right against that wide app box would
-    // pick a bigger --right and jump the layout when the drawer reopens.
-    if (!(S.ui.drawerCollapsed && !popout)) {
-      syncResponsiveLayout(appRef.current, rightRef.current, dm);
-    }
-  }, [dm, S.ui.view, S.ui.wsCollapsed, popout, S.ui.drawerCollapsed, S.ui.maxPanel]);
+  useEffect(() => { syncAppLayout(appRef, rightRef, dm, popout); },
+    [dm, S.ui.view, S.ui.wsCollapsed, popout, S.ui.drawerCollapsed, S.ui.maxPanel]);
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
     const onResize = () => {
@@ -3145,9 +3135,7 @@ function App() {
         : popout === 'trace' ? html`<${TracePopout} />`
         : popout === 'activity' ? html`<${ActivityPane} />`
         : popout === 'plan' ? html`<${PlanPane} />`
-        : popout === 'workspace' ? html`
-          <div class="popout-head"><h2>${PDC.t('gui.panel.workspace', null, 'Workspace')}</h2></div>
-          <${WorkspacePane} />`
+        : popout === 'workspace' ? html`<div class="popout-head"><h2>${PDC.t('gui.panel.workspace', null, 'Workspace')}</h2></div><${WorkspacePane} />`
         : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
@@ -3176,10 +3164,7 @@ function App() {
                 \u29C6 ${s.review && s.review.pending ? PDC.t('gui.diff.review_staged', null, 'Review staged') : PDC.t('gui.diff.review', null, 'Review')}
                 ${s.review && (s.review.files || []).length ? ' \u00B7 ' + s.review.files.filter((f) => !f.source).length + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''} \u2014 ${PDC.t('gui.expand', null, 'expand')}</button>` : null}
             <button type="button" id="drawerToggle" class="ghost small"
-                    aria-controls="rightPane" aria-expanded=${S.ui.drawerCollapsed ? 'false' : 'true'}
-                    title=${S.ui.drawerCollapsed
-                      ? PDC.t('gui.drawer.expand', null, 'Expand the workspace drawer')
-                      : PDC.t('gui.drawer.collapse', null, 'Collapse the workspace drawer')}
+                    aria-controls="rightPane" aria-expanded=${S.ui.drawerCollapsed ? 'false' : 'true'} title=${PDC.t(S.ui.drawerCollapsed ? 'gui.drawer.expand' : 'gui.drawer.collapse', null, S.ui.drawerCollapsed ? 'Expand the workspace drawer' : 'Collapse the workspace drawer')}
                     onClick=${() => toggleDrawer()}>${PDC.t('gui.drawer.toggle', null, 'Workspace drawer')}</button>
             <select id="threadSel" title=${PDC.t('gui.thread.select_title', null, "this project's saved conversations")}
                     value=${s.active_thread_id || ''} disabled=${!!s.job}
@@ -3323,41 +3308,24 @@ function callSettings(opts) {
 }
 
 // ------------------------------------------------------------------- boot ----
-function initViewState() {
-  if (S.ui.view) document.body.dataset.view = S.ui.view;
-}
-
 if (!IS_OPAQUE_PREVIEW_SANDBOX) {
-  (function initPopout() {
+  function initPopout() {
     try {
       const params = new URLSearchParams(location.search);
       const pop = params.get('popout') || '';
-      let view = '';
-      if (pop === '1') view = params.get('view') || '';
-      else if (pop === 'activity' || pop === 'plan' || pop === 'workspace') view = pop;
-      if (view !== 'agent' && view !== 'diff' && view !== 'trace'
-          && view !== 'activity' && view !== 'plan' && view !== 'workspace') return;
+      const view = pop === '1' ? (params.get('view') || '') : (pop === 'activity' || pop === 'plan' || pop === 'workspace' ? pop : '');
+      if (view !== 'agent' && view !== 'diff' && view !== 'trace' && view !== 'activity' && view !== 'plan' && view !== 'workspace') return;
       const sid = (params.get('session_id') || '').trim();
       if (sid) S.activeSessionId = sid;
-      S.ui.popout = view;
-      S.ui.view = view;
+      S.ui.popout = S.ui.view = view;
       document.body.dataset.popout = '1';
       document.body.dataset.view = view;
     } catch (e) {}
-  })();
+  } initPopout();
 
   render(html`<${App}/>`, $('root'));
   initViewState();
-  if (typeof window !== 'undefined' && window.visualViewport) {
-    const syncVvh = () => {
-      try {
-        document.documentElement.style.setProperty('--vvh', window.visualViewport.height + 'px');
-      } catch (e) {}
-    };
-    syncVvh();
-    window.visualViewport.addEventListener('resize', syncVvh);
-    window.visualViewport.addEventListener('scroll', syncVvh);
-  }
+  initVvhSync();
   // Pre-pairing 401 noise: on a remote `/?pair=...` landing page (or a
   // cookie-rehydrated remote reload) wait for pairing/auth before firing the
   // first state/theme/snapshot polls. Local loopback boots immediately.
@@ -3380,12 +3348,7 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
         return;
       }
     }
-    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.repeat
-        && (e.key === 'd' || e.key === 'D')) {
-      e.preventDefault();
-      toggleDrawer();
-      return;
-    }
+    if (e.altKey && e.shiftKey && handleDrawerChord(e)) { e.preventDefault(); return; }
     const reloadKey = e.key === 'F5'
       || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
     if (!reloadKey) {
@@ -3416,18 +3379,7 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
       return;
     }
     if (document.querySelector('.overlay, .dropdown, #ctxMenu, #slashMenu, #modeMenu, #optsBox, #helpDrawer, #btwOverlay')) return;
-    // WP-91102A 2B-1: Escape restores a maximized right-hand panel -- but only
-    // when nothing else (modal, typing target) owns the key first.
-    if (S.ui.maxPanel) {
-      const el = document.activeElement;
-      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
-        || el.tagName === 'SELECT');
-      if (!typing) {
-        e.preventDefault();
-        restorePanelMax();
-        return;
-      }
-    }
+    if (handleMaxPanelEscape(e, restorePanelMax)) return;
     const j = job();
     const forceReady = isForceStopReady(j);
     if (j && !isInternalBootJob(j) && (!j.cancelled || forceReady)) {

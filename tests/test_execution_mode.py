@@ -329,6 +329,7 @@ def test_default_call_cap_gets_the_interleaved_floor_and_is_restored(tmp_path):
     root, agent = make_agent(tmp_path, client, execution_mode="interleaved")
     client.cfg = agent.cfg
     assert agent.cfg.max_total_model_calls == 30      # the gather-era default
+    assert loop._INTERLEAVED_CALL_FLOOR == 300
     tr = loop.run_task(root, agent.cfg, client, agent, agent.index, TASK,
                        apply=True)
     assert tr.applied

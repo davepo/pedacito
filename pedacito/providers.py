@@ -259,7 +259,7 @@ PROVIDERS: tuple[Provider, ...] = (
         economics=ProviderEconomics(
             cached_discount_pct=60.0, batch_discount_pct=50.0,
             batch_stacks_with_cache=False, cache_ttl_seconds=300,
-            cheap_subagent_model="qwen3.8-flash"),
+            cheap_subagent_model="qwen4-35b-a3b"),
     ),
     Provider(
         cache_mode="implicit",

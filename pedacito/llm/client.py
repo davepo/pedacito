@@ -590,6 +590,22 @@ class LLMClient(
             return site
         return "worker"
 
+    def _explicit_profile_locked(self) -> bool:
+        """True when this dispatch targets a caller-selected task profile.
+
+        An explicit ``task(role=..., profile=...)`` must run on that profile's
+        configured model verbatim; the provider's cheap helper may never
+        silently substitute it. The per-thread lock lets a shared parent
+        client carry the lock for a same-as-parent explicit-profile child
+        without mutating the parent's config.
+        """
+        local = getattr(self, "_request_local", None)
+        if local is not None and str(
+                getattr(local, "explicit_profile_lock", "") or "").strip():
+            return True
+        cfg = getattr(self, "cfg", None)
+        return bool(str(getattr(cfg, "_explicit_task_profile", "") or "").strip())
+
     @staticmethod
     def _policy_signature(cfg) -> tuple:
         """Fingerprint of ALL policy-affecting fields of the config."""
@@ -1377,7 +1393,8 @@ class LLMClient(
                 getattr(self.cfg, "disable_thinking", False)),
             cache_status=self.cache_ttl_status(),
             spent_usd=float(self.stats.get("cost", 0.0) or 0.0),
-            policy_res=policy_res)
+            policy_res=policy_res,
+            explicit_profile=self._explicit_profile_locked())
         self.last_cost_route = cost_decision
         if cost_decision.disable_thinking is not None \
                 and disable_thinking is None:

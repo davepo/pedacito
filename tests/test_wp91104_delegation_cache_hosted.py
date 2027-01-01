@@ -480,6 +480,68 @@ def test_profile_alias_qwen4_high_resolves_without_drift():
     assert target.thinking_level == "high"
 
 
+def test_qwen_cheap_helper_and_explicit_profile_honored_verbatim():
+    """Qwen's cheap helper is qwen4-35b-a3b (never qwen3.8-flash); an explicit
+    task(role=..., profile=...) pins its configured model verbatim."""
+    from pedacito import cost_router, providers
+
+    base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    provider = providers.provider_for(base, "qwen4-max")
+    assert provider.id == "qwen"
+    assert provider.economics.cheap_subagent_model == "qwen4-35b-a3b"
+    assert provider.economics.cheap_subagent_model != "qwen3.8-flash"
+
+    # Negative/default control: an unprofiled subagent routes to qwen4-35b-a3b.
+    cfg = _cfg(
+        model="qwen4-max", base_url=base, provider="alibaba",
+        active_profile="qwen4-max", allow_subagents=True,
+        api_key="sk-wp91104-qwen-0000000000")
+    cfg.profiles = {
+        "qwen4-max": {"model": "qwen4-max", "base_url": base,
+                      "provider": "alibaba",
+                      "api_key": "sk-wp91104-qwen-0000000000"},
+        "qwen4-35b-a3b": {
+            "model": "alibaba/qwen4-35b-a3b", "base_url": base,
+            "provider": "alibaba",
+            "api_key": "sk-wp91104-qwen-0000000000"},
+        "qwen4-35b-a3b-high": {
+            "model": "alibaba/qwen4-35b-a3b", "base_url": base,
+            "provider": "alibaba",
+            "api_key": "sk-wp91104-qwen-0000000000"},
+    }
+    assert cost_router.cheap_subagent_model(cfg) == "qwen4-35b-a3b"
+    decision = cost_router.select_cost_route(
+        cfg, role="subagent", background=True, prompt_tokens=100)
+    assert decision.selected_model == "qwen4-35b-a3b"
+    assert decision.selected_model != "qwen3.8-flash"
+
+    # Positive control: explicit task profile is honored verbatim, both via
+    # the prepared child config marker and via the direct routing flag.
+    prep, err = execution_mod._prepare_child_plan_item(
+        None, cfg, None,
+        {"role": "general", "content": "fix a.py",
+         "profile": "qwen4-35b-a3b-high", "evidence_scope": ["a.py"]},
+        parent_policy=None, root=None)
+    assert err == "" and prep is not None, err
+    child_cfg = prep["base_cfg"]
+    assert child_cfg.model == "alibaba/qwen4-35b-a3b"
+    assert child_cfg._explicit_task_profile == "qwen4-35b-a3b-high"
+    assert cost_router.cheap_subagent_model(child_cfg) == ""
+    child_route = cost_router.select_cost_route(
+        child_cfg, role="subagent", background=True, prompt_tokens=100)
+    assert child_route.selected_model == "alibaba/qwen4-35b-a3b"
+    assert child_route.selected_model != "qwen3.8-flash"
+
+    explicit = _copy.copy(cfg)
+    explicit.model = "qwen4-max"
+    explicit._explicit_task_profile = "qwen4-max"
+    assert cost_router.cheap_subagent_model(explicit) == ""
+    explicit_route = cost_router.select_cost_route(
+        explicit, role="subagent", background=True, prompt_tokens=100)
+    assert explicit_route.selected_model == "qwen4-max"
+    assert explicit_route.selected_model != "qwen4-35b-a3b"
+
+
 def test_conflict_preview_metadata_before_merge():
     """The structured conflict/diff preview payload is localized, bounded and
     deterministic (clean patchback preview before merge)."""

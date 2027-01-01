@@ -742,3 +742,8 @@
 .git-status-bar .git-bar-commit { flex: 1 1 auto; min-width: 0;
   text-align: right; color: var(--muted); }
 .git-status-bar[data-git="none"] .git-bar-none { font-style: italic; }
+/* Very short windows already spend their vertical budget on the compact
+   topbar/composer (max-height: 540px); keep the git bar from clipping it. */
+@media (max-height: 540px) {
+  .git-status-bar { display: none; }
+}

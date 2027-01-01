@@ -54,6 +54,8 @@ __all__ = [
 
 # Pop-out views the bridge may open; anything else is refused.
 _POPOUT_VIEWS = ("agent", "diff", "trace")
+# Standalone workspace panel pop-outs (`/?popout=<panel>`).
+_POPOUT_PANELS = ("activity", "plan", "workspace")
 
 # Right-click edit actions the native context menu exposes; every other
 # QtWebEngine action (Inspect Element / View Source / ...) stays suppressed.
@@ -845,6 +847,9 @@ def _popout_title_for_url(url_str: str) -> str:
     for view in _POPOUT_VIEWS:
         if f"view={view}" in (parsed.query or ""):
             return f"Pedacito · {view}"
+    for panel in _POPOUT_PANELS:
+        if f"popout={panel}" in (parsed.query or ""):
+            return f"Pedacito · {panel}"
     return "Pedacito"
 
 

@@ -119,7 +119,8 @@ class _OpenAICompatMixin:
             is_reasoning_turn=not bool(getattr(self.cfg, "disable_thinking", False)),
             cache_status=self.cache_ttl_status(),
             spent_usd=float(self.stats.get("cost", 0.0) or 0.0),
-            policy_res=policy_res)
+            policy_res=policy_res,
+            explicit_profile=self._explicit_profile_locked())
         self.last_cost_route = cost_decision
         if cost_decision.disable_thinking is not None and disable_thinking is None:
             disable_thinking = cost_decision.disable_thinking

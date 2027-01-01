@@ -129,6 +129,19 @@ def _fast_http_server_shutdown():
 
 
 @pytest.fixture(autouse=True)
+def _reset_git_summary_cache_after_test():
+    """Clear the process-global git summary cache so stale payloads never
+    leak across tests in the same xdist worker (CI Strategy §4.4)."""
+    yield
+    try:
+        from pedacito.gui.routes import git as gui_git_routes
+
+        gui_git_routes._git_summary_cache.clear()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
 def _reset_remote_manager_after_test():
     """Clear the process-global remote manager installed by remote tests.
 

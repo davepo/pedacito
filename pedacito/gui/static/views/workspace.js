@@ -1591,6 +1591,53 @@ function fetchLayoutPrefs() {
 }
 function initLayoutSync() { fetchLayoutPrefs(); }
 
+function initViewState() {
+  if (S.ui.view) document.body.dataset.view = S.ui.view;
+}
+
+function initVvhSync() {
+  if (typeof window === 'undefined' || !window.visualViewport) return;
+  const syncVvh = () => {
+    try {
+      document.documentElement.style.setProperty('--vvh', window.visualViewport.height + 'px');
+    } catch (e) {}
+  };
+  syncVvh();
+  window.visualViewport.addEventListener('resize', syncVvh);
+  window.visualViewport.addEventListener('scroll', syncVvh);
+}
+
+function syncAppLayout(appRef, rightRef, dm, popout) {
+  if (dm === 'none' && S.ui.view === 'diff' && !popout) {
+    S.ui.view = 'chat';
+    if (typeof document !== 'undefined' && document.body) document.body.dataset.view = 'chat';
+  }
+  // While the right-hand drawer is collapsed the chat gets the full width --
+  // recomputing against that wide app box would pick a bigger --right and
+  // jump the layout when the drawer reopens.
+  if (!(S.ui.drawerCollapsed && !popout)) {
+    syncResponsiveLayout(appRef.current, rightRef.current, dm);
+  }
+}
+
+function handleDrawerChord(e) {
+  if (!e || !e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.repeat) return false;
+  if (e.key !== 'd' && e.key !== 'D') return false;
+  toggleDrawer();
+  return true;
+}
+
+function handleMaxPanelEscape(e, restore) {
+  if (!S.ui.maxPanel) return false;
+  const el = document.activeElement;
+  const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'
+    || el.tagName === 'SELECT');
+  if (typing) return false;
+  e.preventDefault();
+  (restore || restorePanelMax)();
+  return true;
+}
+
 function toggleDrawer(force) {
   S.ui.drawerCollapsed = typeof force === 'boolean' ? force : !S.ui.drawerCollapsed;
   lsSet(DRAWER_KEY, S.ui.drawerCollapsed ? '1' : '0');
@@ -2333,6 +2380,7 @@ export {
   startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
   swapTranscript, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer,
   useForceStopReady,
-  buildPopoutUrl, GitStatusBar, initLayoutSync, openPanelPopout, PanelHeadButtons,
-  restorePanelMax, toggleDrawer, togglePanelMax,
+  buildPopoutUrl, GitStatusBar, handleDrawerChord, handleMaxPanelEscape,
+  initLayoutSync, initViewState, initVvhSync, openPanelPopout, PanelHeadButtons,
+  restorePanelMax, syncAppLayout, toggleDrawer, togglePanelMax,
 };

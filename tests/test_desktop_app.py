@@ -163,6 +163,20 @@ def test_popout_allowlist_is_exactly_agent_diff_trace():
     assert desktop_mod._POPOUT_VIEWS == ("agent", "diff", "trace")
 
 
+def test_popout_title_recognizes_view_and_workspace_panels():
+    from pedacito.gui import desktop as desktop_mod
+
+    assert desktop_mod._popout_title_for_url(
+        "http://127.0.0.1:8756/?view=diff&popout=1") == "Pedacito · diff"
+    for panel in ("activity", "plan", "workspace"):
+        assert desktop_mod._popout_title_for_url(
+            f"http://127.0.0.1:8756/?popout={panel}"
+        ) == f"Pedacito · {panel}", panel
+    # `popout=1` (the legacy view pop-out flag) stays generic.
+    assert desktop_mod._popout_title_for_url(
+        "http://127.0.0.1:8756/?popout=1") == "Pedacito"
+
+
 # --- drag-and-drop path validation ---------------------------------------------
 
 def test_validate_drop_paths(tmp_path):
