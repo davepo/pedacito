@@ -967,6 +967,30 @@ function SubagentTree({ items, liveAgents }) {
       refreshState();
     });
   };
+  // WP-91104: conflict/diff preview — fetch the recoverable patch the
+  // delegation backend staged and render it inline. A refused read (outside
+  // the workspace, sensitive path) degrades to the path text, never an error
+  // modal, and never auto-applies anything.
+  const previewConflictPatch = (cid, patchPath) => {
+    if (!patchPath) return;
+    const card = document.querySelector('[data-conflict-preview="' + cid + '"]');
+    if (!card) return;
+    const existing = card.querySelector('.conflict-patch-diff');
+    if (existing) { existing.remove(); return; }
+    PDC.api('/api/file?path=' + encodeURIComponent(patchPath), null, 'GET')
+      .then((j) => {
+        const pre = document.createElement('pre');
+        pre.className = 'conflict-patch-diff mono small-text';
+        pre.style.cssText = 'flex-basis:100%;margin:4px 0 0 0;max-height:220px;'
+          + 'overflow:auto;background:var(--bg,transparent);white-space:pre-wrap';
+        pre.textContent = (j && j.text) ? j.text
+          : String((j && j.detail) || (es ? 'Parche no disponible: ' : 'Patch not available: ') + patchPath);
+        card.appendChild(pre);
+      })
+      .catch(() => {
+        PDC.toast(es ? 'No se pudo leer el parche.' : 'Could not read the patch.', true);
+      });
+  };
   return html`
     <div class="inline-subagent-tree" role="region" aria-label=${PDC.t('gui.subagent.tree', null, 'Subagents & Background Jobs')}>
       <div class="ist-head">
@@ -1006,8 +1030,21 @@ function SubagentTree({ items, liveAgents }) {
             ${active ? html`<button type="button" class="small danger" onClick=${() => cancelDaemon(cid)}>${es ? 'Cancelar' : 'Cancel'}</button>` : null}
             ${retryable ? html`<button type="button" class="small" onClick=${() => retryChild(cid)}>${es ? 'Reintentar' : 'Retry'}</button>` : null}
             ${lastStep && active ? html`<div class="muted small-text" style="flex-basis:100%;padding-left:20px">${lastStep.action}: ${lastStep.summary}</div>` : null}
-            ${sub.conflict ? html`<div class="note-box err small-text" style="flex-basis:100%;margin-top:2px">
-              ${(es ? 'Conflicto: ' : 'Conflict: ') + (sub.conflict.conflict_kind || '') + ' ' + (sub.conflict.recoverable_patch_path || sub.conflict.resolution_hint || '')}
+            ${sub.conflict ? html`<div class="note-box err small-text" style="flex-basis:100%;margin-top:2px" data-conflict-preview=${cid}>
+              <b>${PDC.t('conflict.preview_title', null,
+                'Conflict preview (needs your decision before merge)')}</b>
+              <div>
+                ${(es ? 'Conflicto: ' : 'Conflict: ') + (sub.conflict.conflict_kind || '')}
+                ${sub.conflict.worktree_branch ? ' · ' + (es ? 'rama: ' : 'branch: ') + sub.conflict.worktree_branch : ''}
+              </div>
+              ${(sub.conflict.paths || []).length ? html`<div class="mono">${(es ? 'Archivos: ' : 'Files: ')
+                + sub.conflict.paths.join(', ')}</div>` : null}
+              <div>${PDC.t('conflict.preview_body', { files: String((sub.conflict.paths || []).length) },
+                ((sub.conflict.paths || []).length) + ' files conflict; review the recoverable patch before applying it.'
+                + (sub.conflict.resolution_hint ? ' Hint: ' + sub.conflict.resolution_hint : ''))}</div>
+              ${sub.conflict.recoverable_patch_path ? html`<button type="button" class="ghost small"
+                onClick=${() => previewConflictPatch(cid, sub.conflict.recoverable_patch_path)}>
+                ${es ? 'Ver parche' : 'Preview patch'}</button>` : null}
             </div>` : null}
             ${sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.error}</div>` : null}
             ${sub.digest_preview && !sub.error ? html`<div class="muted small-text ellip" style="flex-basis:100%;padding-left:20px">${sub.digest_preview}</div>` : null}

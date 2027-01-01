@@ -1318,6 +1318,56 @@ def _extended_task_enabled(cfg) -> bool:
     return False
 
 
+def _coordinator_is_hosted(cfg) -> bool:
+    """True when the parent/coordinator targets a hosted or frontier endpoint."""
+    if cfg is None:
+        return False
+    try:
+        from .. import delegation_plan as _dp
+        if _dp.parent_profile_is_hosted(cfg):
+            return True
+    except Exception:
+        pass
+    try:
+        from ..config import is_hosted as _cfg_is_hosted
+        return bool(_cfg_is_hosted(cfg))
+    except Exception:
+        return False
+
+
+def approved_roster_auto_dispatch(cfg) -> bool:
+    """Whether the harness may auto-dispatch a synthetic approved roster.
+
+    WP-91104: this rigid Turn-0 injection is ONLY a constrained local 4B/9B
+    guard (R4-NEW-01 / R4-NEW-09). Hosted/frontier coordinators must author
+    tailored per-slice ``task(role=..., profile=...)`` calls themselves instead
+    of receiving a duplicate ``approved_roster_1`` turn built from scraped
+    profile names.
+    """
+    if cfg is None:
+        return False
+    if getattr(cfg, "_subagent_role", None) or \
+            int(getattr(cfg, "_depth", 0) or 0) >= 1:
+        return False
+    if _coordinator_is_hosted(cfg):
+        return False
+    try:
+        from .. import tiers
+        band = str(tiers.resolve_model_band(cfg).band or "").strip()
+    except Exception:
+        band = ""
+    if band in ("15b-39b", "40b+", "hosted"):
+        return False
+    if band == "<=14b":
+        return True
+    try:
+        from .. import prompts
+        pack = prompts.pack_for(cfg)
+    except Exception:
+        pack = ""
+    return pack in ("tiny", "small")
+
+
 def approved_delegation_roster(cfg) -> list[dict]:
     """The immutable approved ``DelegationRunPlan`` workers as task specs.
 
@@ -1354,7 +1404,13 @@ def approved_delegation_roster(cfg) -> list[dict]:
 
 
 def approved_delegation_step(cfg) -> dict | None:
-    """A ready-to-dispatch `task` step for the approved worker roster, or None."""
+    """A ready-to-dispatch `task` step for the approved worker roster, or None.
+
+    Gated to explicit local small-tier roster approvals (WP-91104): hosted /
+    frontier coordinators receive None and author their own per-slice briefs.
+    """
+    if not approved_roster_auto_dispatch(cfg):
+        return None
     roster = approved_delegation_roster(cfg)
     if not roster:
         return None
@@ -1422,19 +1478,27 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
     roster = approved_delegation_roster(cfg) if cfg is not None else []
     description = (
         "Delegate a bounded task (or batched tasks) to a subagent "
-        "with optional role, profile, evidence_scope, and session_id."
+        "with optional role, profile, evidence_scope, and session_id. "
+        "Author a tailored `content` brief per slice and use disjoint "
+        "`evidence_scope` paths for parallel isolated worktrees."
         + profile_note
     )
     if roster:
-        description += (
-            " Approved worker roster (all workers are authorized and will be "
-            "executed): "
-            + "; ".join(
-                f"{i + 1}. {w['role']}"
-                + (f" ({w['profile']})" if w.get("profile") else "")
-                + f": {w['content'][:120]}"
-                for i, w in enumerate(roster))
-        )
+        roster_rows = "; ".join(
+            f"{i + 1}. {w['role']}"
+            + (f" ({w['profile']})" if w.get("profile") else "")
+            + f": {w['content'][:120]}"
+            for i, w in enumerate(roster))
+        if approved_roster_auto_dispatch(cfg):
+            description += (
+                " Approved worker roster (all workers are authorized and will "
+                "be executed): " + roster_rows)
+        else:
+            description += (
+                " Approved worker roster (authorized profile references; no "
+                "call is injected automatically — YOU must dispatch tailored "
+                "per-slice task(role=..., profile=..., content=...) calls "
+                "yourself): " + roster_rows)
     return {
         "type": "function",
         "function": {

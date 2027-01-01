@@ -720,6 +720,10 @@ _OFFLINE_FALLBACK_INDEX: dict[str, dict] = {
                               "price_input_per_mtok": 0.15,
                               "price_cached_per_mtok": 0.015,
                               "price_output_per_mtok": 0.60},
+    "alibaba|qwen4-max": {"context_tokens": 131072, "output_tokens": 16384,
+                          "price_input_per_mtok": 2.40,
+                          "price_cached_per_mtok": 0.48,
+                          "price_output_per_mtok": 9.60},
     "google|gemini-4-neon": {"context_tokens": 1048576, "output_tokens": 65536,
                              "price_input_per_mtok": 0.15,
                              "price_cached_per_mtok": 0.0375,
@@ -901,6 +905,115 @@ def lookup_model_meta(
                 return _decorate_catalog_hit(hit, cache)
 
     return {}
+
+
+def verified_profile_meta(base_url: str, model: str) -> dict:
+    """A verified signed-catalog record for ``model`` at ``base_url``.
+
+    Prefers the active catalog cache (already what ``lookup_model_meta``
+    resolves); when that cache is an unsigned/stale v1 fallback — provenance
+    ``builtin_estimate`` rows are estimates, never binding quotes — the
+    shipped signed snapshot's index is matched directly so a verified row is
+    never shadowed by older cache bytes. Same exact/alias candidate matching
+    as ``lookup_model_meta``; no network I/O."""
+    norm = normalize_model_id(model)
+    if not norm or is_local_base_url(base_url):
+        return {}
+    try:
+        meta = lookup_model_meta(base_url, model, allow_fetch=False)
+    except Exception:
+        meta = {}
+    status = str((meta or {}).get("pricing_status")
+                 or (meta or {}).get("rate_status") or "").strip().lower()
+    if status == "verified" or (meta or {}).get("verified") is True:
+        return meta or {}
+    try:
+        active = _choose_signed_active()
+    except Exception:
+        active = {}
+    if not active or active.get("kind") == "none" \
+            or not isinstance(active.get("verified"), dict):
+        return {}
+    index = active["verified"].get("index") or {}
+    if not index:
+        return {}
+    pids = list(provider_ids_for_base_url(base_url))
+    candidates = _candidate_model_ids(norm)
+    for pid in pids:
+        for cand in candidates:
+            hit = index.get(f"{pid}|{cand}")
+            if isinstance(hit, dict):
+                return hit
+    if "/" in norm:
+        vendor, bare = norm.split("/", 1)
+        for cand in candidates:
+            for pid in pids:
+                hit = index.get(f"{pid}|{cand}")
+                if isinstance(hit, dict):
+                    return hit
+            hit = index.get(f"{vendor}|{cand}")
+            if isinstance(hit, dict):
+                return hit
+    return {}
+
+
+def verified_profile_prices(base_url: str, model: str, cfg=None) -> dict:
+    """WP-91104: verified signed-catalog pricing fields for a hosted import.
+
+    Returns the config ``price_*`` keys the signed v2 catalog marks
+    ``verified`` for ``model`` at ``base_url`` — the subset a freshly imported
+    hosted profile needs so ``strict_cost_budget = true`` works out of the box
+    (no ``unknown_pricing`` stop, no manual TOML pricing edit). Only verified
+    entries bind: an offline-fallback / builtin estimate is never persisted,
+    so the live rate resolver can still improve on it (or refuse an unverified
+    host guess). Explicit verified ``$0.00`` is a real binding quote and is
+    kept; ``price_cache_write_per_mtok`` / ``price_reasoning_per_mtok`` only
+    land when the catalog reports a positive rate. Returns ``{}`` for local
+    endpoints and for models without a verified catalog entry — callers can
+    safely merge it under live Tier-1 provider-reported prices.
+    """
+    meta = verified_profile_meta(base_url, model)
+    if not isinstance(meta, dict) or not meta:
+        return {}
+    status = str(meta.get("pricing_status") or meta.get("rate_status")
+                 or "").strip().lower()
+    if status != "verified" and meta.get("verified") is not True:
+        return {}
+    src = str(meta.get("source") or meta.get("provenance") or "").lower()
+    if src and not src.startswith("signed") \
+            and meta.get("verified") is not True \
+            and status != "verified":
+        return {}
+    out: dict = {}
+    for key in ("price_input_per_mtok", "price_output_per_mtok",
+                "price_cached_per_mtok"):
+        if key not in meta or meta.get(key) is None:
+            continue
+        val = _num(meta.get(key), default=-1.0)
+        if val < 0:
+            continue
+        out[key] = val
+    for key in ("price_cache_write_per_mtok", "price_reasoning_per_mtok"):
+        val = _num(meta.get(key), default=0.0)
+        if val > 0:
+            out[key] = val
+    # DashScope/Qwen explicit prompt caching has $0/hour cache storage; persist
+    # that binding zero so a freshly imported Qwen profile passes strict
+    # storage checks without a manual TOML edit.
+    _base_low = str(base_url or "").lower()
+    _prov_low = str(meta.get("provider") or "").lower()
+    _up_low = str(meta.get("upstream") or "").lower()
+    _model_low = str(model or "").lower()
+    if ("dashscope" in _base_low or "aliyuncs" in _base_low
+            or _prov_low in ("alibaba", "alibaba-cn", "dashscope", "qwen")
+            or _up_low == "qwen" or _model_low.startswith("qwen")):
+        out["price_cache_storage_per_mtok_hour"] = 0.0
+    if not (out.get("price_input_per_mtok") is not None
+            or out.get("price_output_per_mtok") is not None):
+        # An input AND output pair is the minimum a strict cap can reserve
+        # with; a half-verified row stays resolver-driven.
+        return {}
+    return out
 
 
 # ============================================================================

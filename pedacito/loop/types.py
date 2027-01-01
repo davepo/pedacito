@@ -1425,6 +1425,7 @@ def timeout_reason_from_text(text: str, *, cfg: Any = None) -> tuple[str, str]:
     if ("progress_timeout" in low
             or "server_stall" in low
             or "no response or token progress" in low
+            or "waiting on model" in low
             or "server at " in low and "stalled" in low):
         limit = _extract_timeout_limit(str(text or ""), "progress_timeout", cfg)
         return "progress_timeout", timeout_stop_message(
@@ -1480,6 +1481,124 @@ def timeout_stop_info(stop_reason: str = "", error: str = "", *,
             return "max_task_seconds", pref
         return "timeout", pref
     return "", ""
+
+
+def _localized_text(key: str, default: str, *, lang: str | None = None,
+                    **kwargs: Any) -> str:
+    """Look up a WP-91104 locale key with an English fallback when missing."""
+    text = ""
+    try:
+        from .. import i18n
+        text = i18n.t(key, lang, **kwargs) if kwargs else i18n.t(key, lang)
+    except Exception:
+        text = ""
+    if not text or text == key:
+        text = default
+    if kwargs:
+        try:
+            class _Safe(dict):
+                def __missing__(self, name):
+                    return "{" + str(name) + "}"
+            text = text.format_map(_Safe(kwargs))
+        except Exception:
+            pass
+    return text
+
+
+def timeout_user_message(reason: str, limit: Any = None, *,
+                         lang: str | None = None) -> str:
+    """Explicit human-facing timeout copy (never opaque ``"cancelled"``).
+
+    Uses locale keys ``timeout.progress`` / ``timeout.max_task_seconds`` when
+    present, falling back to the built-in English strings.
+    """
+    name = str(reason or "").strip().lower()
+    if name in ("progress_timeout", "server_stall", "progress"):
+        secs = _format_timeout_seconds(limit)
+        if secs:
+            default = f"Timed out after {secs}s waiting on model"
+            return _localized_text(
+                "timeout.progress", default, lang=lang, seconds=secs)
+        # Without a known limit, avoid formatting a locale template with a
+        # dangling unit such as "Timed out after s waiting on model".
+        return "Timed out waiting on model"
+    secs = _format_timeout_seconds(limit)
+    if secs:
+        return _localized_text(
+            "timeout.max_task_seconds",
+            f"Reached max_task_seconds ({secs}s)", lang=lang, seconds=secs)
+    return "Reached max_task_seconds"
+
+
+def resume_metadata(*, cfg: Any = None, checkpoint_id: str = "",
+                    stop_reason: str = "", error: str = "",
+                    task: str = "", root: Any = "", lang: str | None = None,
+                    available: bool | None = None) -> dict:
+    """Resume/checkpoint metadata for CLI/TUI/GUI one-click Resume.
+
+    Explicit-only by contract: consumers must require a user action before
+    replaying. Never reports a timeout stop as opaque ``"cancelled"``.
+    """
+    reason, timeout_msg = timeout_stop_info(
+        str(stop_reason or ""), str(error or ""), cfg=cfg)
+    sr = str(stop_reason or "").strip()
+    sr_low = sr.lower()
+    if available is None:
+        available = bool(
+            timeout_msg or checkpoint_id
+            or sr_low in ("max_task_seconds", "progress_timeout",
+                          "server_stall", "cancelled", "interrupted"))
+    action = _localized_text("resume.action", "Resume", lang=lang)
+    hint = _localized_text(
+        "resume.hint",
+        "Click Resume to continue from the last checkpoint.", lang=lang)
+    return {
+        "available": bool(available),
+        "requires_explicit_action": True,
+        "action": action,
+        "label": action,
+        "hint": hint,
+        "checkpoint_id": str(checkpoint_id or ""),
+        "stop_reason": reason or sr,
+        "timeout_kind": reason,
+        "timeout_message": timeout_msg,
+        "error": str(timeout_msg or error or ""),
+        "task": str(task or "")[:4000],
+        "root": str(root or ""),
+    }
+
+
+def conflict_preview_metadata(*, conflicts: Any = None, diff_preview: str = "",
+                              files: Any = None, lang: str | None = None) -> dict:
+    """Structured conflict/diff preview payload shared by GUI/TUI surfaces."""
+    files_list = [str(f) for f in (files or ())]
+    if not files_list and conflicts:
+        files_list = sorted({
+            str(getattr(c, "rel", "") or
+                (c.get("path", "") if isinstance(c, dict) else "") or "")
+            for c in conflicts
+            if (getattr(c, "rel", "") or
+                (c.get("path", "") if isinstance(c, dict) else ""))
+        })
+    title = _localized_text(
+        "conflict.preview_title", "Conflict preview", lang=lang)
+    body = _localized_text(
+        "conflict.preview_body",
+        "Conflicting changes were detected. Review the diff preview before "
+        "merging.", lang=lang, files=str(len(files_list)))
+    return {
+        "title": title,
+        "body": body,
+        "conflicts": [
+            (c.to_dict() if hasattr(c, "to_dict") else
+             {"kind": getattr(c, "kind", ""),
+              "path": getattr(c, "rel", ""),
+              "detail": getattr(c, "detail", "")})
+            for c in (conflicts or ())
+        ],
+        "files": files_list,
+        "diff_preview": str(diff_preview or ""),
+    }
 
 
 def note_timeout_from_error(cfg: Any, exc: BaseException | str) -> str:

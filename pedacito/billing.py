@@ -3076,15 +3076,19 @@ def quote_attempt(
     storage_needed = bool(est.get("storage_requested") or est.get("has_cache_markers"))
     ttl_hours = Decimal(str(est.get("cache_ttl_hours") or 0))
     ttl_unknown = bool(est.get("cache_ttl_unknown"))
-    # DashScope/Qwen explicit prompt caching bills per-token cache writes
-    # (`price_cache_write_per_mtok`) and carries $0/hour storage (unlike
-    # Gemini's per-hour storage). With a configured cache-write price, cache
-    # markers have known zero storage exposure and no TTL storage bound needed.
+    # DashScope/Qwen explicit prompt caching carries $0/hour storage (unlike
+    # Gemini's per-hour storage). It is provable either from a priced cache
+    # write or from an explicitly configured $0 storage rate (which hosted
+    # imports now persist); an unpriced profile keeps storage:unknown so
+    # strict mode still refuses an unbounded storage exposure.
     dashscope_zero_storage = bool(
         est.get("has_cache_markers")
         and not est.get("storage_requested")
-        and rates.cache_write_per_mtok is not None
         and rates.storage_source != "invalid_storage_price"
+        and (rates.cache_write_per_mtok is not None
+             or (rates.cache_storage_per_mtok_hour is not None
+                 and float(rates.cache_storage_per_mtok_hour) == 0.0
+                 and rates.storage_source != ""))
         and _is_dashscope_qwen_route(rates, cfg, model=model,
                                      endpoint=endpoint)
     )

@@ -4241,6 +4241,17 @@ class CommandsMixin:
                 else:
                     self._append(f"ERROR: {type(error).__name__}: {error}",
                                  "error")
+                # WP-91104: a timeout stop gets the explicit human-readable
+                # line ("Timed out after Xs waiting on model" / "Reached
+                # max_task_seconds") plus the one-step Resume hint -- never an
+                # opaque "cancelled".
+                from .common import timeout_resume_hint, timeout_stop_notice
+                timeout_line = timeout_stop_notice(str(error),
+                                                   lang=self.lang)
+                if timeout_line:
+                    self._append(timeout_line, "system")
+                    self._append(timeout_resume_hint(lang=self.lang),
+                                 "system")
                 # WP-9701 Slice 1B: a refusal that blocked BEFORE any network
                 # dispatch gets the honest zeroed telemetry line + fix hint,
                 # never a stale success-looking usage story.
@@ -11365,11 +11376,45 @@ class CommandsMixin:
                     f"({sw.get('unloaded_model', '')} -> {sw.get('loaded_model', '')})"
                 )
             if rec.get("conflict"):
+                from .common import tui_localized as _tl_conflict
                 cf = rec["conflict"]
+                # WP-91104: the structured conflict/diff preview before a
+                # merge -- what clashed, on which branch, where the
+                # recoverable patch lives and how it resolves.
                 lines.append(
-                    f"  {'Conflicto' if es else 'Conflict'}: {cf.get('conflict_kind', '')} "
-                    f"{cf.get('recoverable_patch_path', '')} {cf.get('resolution_hint', '')}".rstrip()
-                )
+                    "  " + _tl_conflict(
+                        "conflict.preview_title",
+                        "Conflict preview (needs your decision before merge)",
+                        lang=self.lang))
+                lines.append(
+                    f"  {'Tipo' if es else 'Kind'}: {cf.get('conflict_kind', '')}"
+                    + (f" | {'rama' if es else 'branch'}: "
+                       f"{cf['worktree_branch']}"
+                       if cf.get("worktree_branch") else ""))
+                cf_paths = cf.get("paths") or []
+                if isinstance(cf_paths, (list, tuple)) and cf_paths:
+                    lines.append(
+                        f"  {'Archivos' if es else 'Files'}: "
+                        + ", ".join(str(p) for p in cf_paths))
+                hint = str(cf.get("resolution_hint") or "").strip()
+                patch = str(cf.get("recoverable_patch_path") or "").strip()
+                n_files = len(cf_paths) if isinstance(cf_paths, (list, tuple)) \
+                    else 0
+                # The shared locale contract formats `conflict.preview_body`
+                # with the conflicting file count; the resolution hint and the
+                # recoverable patch path stay on their own lines.
+                body = _tl_conflict(
+                    "conflict.preview_body",
+                    "{files} files conflict; review the recoverable patch "
+                    "before applying it",
+                    lang=self.lang, files=str(n_files))
+                lines.append(f"  {body}")
+                if hint:
+                    lines.append(
+                        f"  {'Pista' if es else 'Hint'}: {hint}")
+                if patch:
+                    lines.append(
+                        f"  {'Parche' if es else 'Patch'}: {patch}")
             if rec.get("error"):
                 lines.append(f"  {'Error' if es else 'Error'}: {rec['error']}")
             if rec.get("digest_preview"):

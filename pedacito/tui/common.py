@@ -522,3 +522,71 @@ def _screen_size(default=(100, 30)) -> tuple[int, int]:
     except (OSError, ValueError):
         size = os.terminal_size(default)
     return max(40, int(size.columns)), max(12, int(size.lines))
+
+
+# --- WP-91104: explicit timeout stops + one-click Resume copy ---------------
+
+def tui_localized(key: str, fallback: str, lang: str | None = None,
+                  **params) -> str:
+    """i18n with an explicit English fallback.
+
+    ``i18n.t`` degrades to the raw key when a locale is missing the entry; a
+    timeout/resume key that has not been translated into all 7 locales yet
+    must still read as a sentence, so an untranslated key falls back to the
+    bundled English copy here."""
+    from .. import i18n
+    text = i18n.t(key, lang=lang, **params)
+    if text == key:
+        return fallback.format(**params) if params else fallback
+    return text
+
+
+def timeout_stop_notice(text: str, lang: str | None = None) -> str:
+    """The explicit stop line for a timeout-stopped task.
+
+    Returns ``""`` when ``text`` is not a timeout stop. Never rewrites a
+    user cancel into a timeout: the loop's ``timeout_reason_from_text``
+    classifier does the recognition (it deliberately returns ``("", "")``
+    for real user cancellations), and this wrapper only localizes the copy
+    with the same limit the canonical message carries."""
+    try:
+        from ..loop.types import timeout_reason_from_text as _classify
+        kind, msg = _classify(str(text or ""))
+    except Exception:
+        kind, msg = "", ""
+    if not kind:
+        return ""
+    key = "timeout.progress" if kind == "progress_timeout" \
+        else "timeout.max_task_seconds"
+    fallback = ("Timed out after {seconds}s waiting on model"
+                if kind == "progress_timeout"
+                else "Reached max_task_seconds ({seconds}s)")
+    seconds = _timeout_limit_text(str(msg or text or "")) \
+        or _timeout_limit_text(str(text or ""))
+    if not seconds:
+        return ("Timed out waiting on model"
+                if kind == "progress_timeout" else "Reached max_task_seconds")
+    return tui_localized(key, fallback, lang=lang, seconds=seconds)
+
+
+def _timeout_limit_text(text: str) -> str:
+    """The ``(123s)`` / ``=123`` limit in a timeout stop text, as text."""
+    m = re.search(r"[((=]\s*(\d+(?:\.\d+)?)\s*s?\)?", str(text or ""))
+    return m.group(1) if m else ""
+
+
+def timeout_resume_hint(lang: str | None = None,
+                        checkpoint_id: str = "") -> str:
+    """The one-step Resume hint after a timeout stop."""
+    cp = str(checkpoint_id or "").strip()
+    if cp:
+        return tui_localized(
+            "resume.hint",
+            "Resume: run the same task again \u2014 it continues from the "
+            "saved turn context and checkpoint ({checkpoint_id}).",
+            lang=lang, checkpoint_id=cp)
+    return tui_localized(
+        "resume.hint",
+        "Resume: run the same task again \u2014 it continues from the saved "
+        "turn context.",
+        lang=lang)

@@ -3935,5 +3935,14 @@
   "settings.enterprise.save_hint": "Wird über /api/settings/set in der Benutzerkonfiguration persistiert; leere Felder entfernen ihren Schlüssel.",
   "settings.enterprise.loading": "Gespeicherte Werte werden geladen…",
   "settings.enterprise.auth_key": "API-Key (Subscription-Key)",
-  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)"
+  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)",
+  "timeout.progress": "Zeitüberschreitung nach {seconds}s Warten auf das Modell",
+  "timeout.max_task_seconds": "max_task_seconds erreicht ({seconds}s)",
+  "resume.action": "Fortsetzen",
+  "resume.label": "Letzten Lauf fortsetzen",
+  "resume.hint": "Von dem letzten Checkpoint fortfahren",
+  "conflict.preview_title": "Konfliktvorschau vor dem Zusammenführen",
+  "conflict.preview_body": "{files} Dateien stehen im Konflikt; prüfe den Diff vor dem Zusammenführen",
+  "delegation.brief_label": "Brief pro Slice",
+  "settings.hosted.catalog_verified_title": "Verifizierter Katalogpreis – wird beim Import gespeichert."
 }

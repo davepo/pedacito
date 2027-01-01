@@ -1028,6 +1028,9 @@ class Config:
     # Cache-write tokens (explicit prompt caching) are billed separately from
     # cache reads on Anthropic/DashScope-style providers.
     price_cache_write_per_mtok: float = 0.0
+    # Cache storage billed per million tokens per hour. Explicit 0.0 (e.g.
+    # DashScope/Qwen $0 storage) is a real binding quote; unset means unknown.
+    price_cache_storage_per_mtok_hour: float = 0.0
     # Optional USD per million reasoning tokens, sourced and verified like the
     # other price_* fields (0.0 = unset unless explicitly configured).
     price_reasoning_per_mtok: float = 0.0

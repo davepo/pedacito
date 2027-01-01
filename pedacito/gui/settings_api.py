@@ -3085,6 +3085,13 @@ def add_provider_preset(body: dict) -> dict:
     # rejects json_object and cannot cache).
     from .. import providers
     values.update(providers.profile_overrides(preset["base_url"], model))
+    # WP-91104: verified signed-catalog pricing so a one-click hosted add is
+    # strict_cost_budget-ready (no unknown_pricing stop, no manual TOML edit).
+    # An explicit preset/model row carries no contrary provenance marker, so
+    # the signed snapshot's verified prices land when the catalog has them.
+    from .. import model_catalog as _model_catalog
+    values.update(_model_catalog.verified_profile_prices(
+        preset["base_url"], model))
     preset_pid = str(preset.get("id") or "").strip().lower()
     if preset_pid and providers.provider_by_id(preset_pid) is not None:
         values["provider"] = preset_pid
@@ -3553,6 +3560,41 @@ _IMPORT_PRICE_KEYS = (
     "price_cache_write_per_mtok",
     "price_reasoning_per_mtok",
 )
+
+
+def _verified_catalog_import_prices(base_url: str, mid: str,
+                                    sel: dict) -> dict:
+    """WP-91104: verified signed-catalog pricing to persist at import.
+
+    The signed snapshot's verified row is authoritative enough to freeze into
+    a freshly imported profile so ``strict_cost_budget = true`` works out of
+    the box — but only when the caller's own provenance marker agrees: an
+    explicit non-signed marker (``models_dev`` / ``builtin_estimate`` /
+    ``unknown`` / unverified host estimate) means the caller resolved the row
+    from a NON-signed source and WP-9806A keeps it resolver-driven, and a
+    provider-reported row already owns persistence. A ``signed_catalog``
+    marker or an unmarked row (the CLI scan path) lets the verified snapshot
+    prices land. Returns ``{}`` for local endpoints and unverified models."""
+    if not isinstance(sel, dict):
+        return {}
+    if sel.get("unverified_host_estimate") is True or sel.get("unknown") is True:
+        return {}
+    rs = str(sel.get("rate_source") or "").strip().lower()
+    ms = str(sel.get("meta_source") or "").strip().lower()
+    if rs in ("models_dev", "builtin_estimate", "builtin",
+              "unverified_host_estimate", "unknown"):
+        return {}
+    if ms in ("builtin", "models_dev", "unverified_host_estimate"):
+        return {}
+    if ms == "catalog" and rs != "signed_catalog":
+        # A catalog row the caller resolved from a non-signed cache stays
+        # resolver-driven (WP-9806A); only the signed snapshot persists.
+        return {}
+    if rs == "provider" or ms == "provider" \
+            or sel.get("price_verified") is True or sel.get("verified") is True:
+        return {}
+    from .. import model_catalog
+    return model_catalog.verified_profile_prices(base_url, mid)
 
 
 def _verified_provider_import_prices(sel: dict) -> dict:
@@ -4252,8 +4294,15 @@ def import_hosted_models(body: dict) -> dict:
             # The provider table wins where a surface deviates from the generic
             # hosted default (Anthropic rejects json_object and cannot cache).
             values.update(providers.profile_overrides(base_url, mid))
+            # WP-91104: verified signed-catalog pricing lands on the profile so
+            # strict_cost_budget works out of the box (no unknown_pricing stop
+            # and no manual TOML pricing edit). Only a signed-verified entry
+            # binds, and only when the row's own provenance marker agrees;
+            # WP-9806A estimates stay resolver-driven.
+            values.update(_verified_catalog_import_prices(base_url, mid, sel))
             # WP-9806A: persist only verified Tier-1 provider-reported prices;
             # catalog/built-in/unverified host estimates stay resolver-driven.
+            # Provider-reported (live) quotes win over the signed snapshot.
             values.update(_verified_provider_import_prices(sel))
         if api_key:
             values["api_key"] = api_key

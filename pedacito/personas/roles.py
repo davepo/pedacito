@@ -381,6 +381,11 @@ class AgentPersona:
     read_only: bool = False
     max_steps: int = 0
     max_cost_usd: float = 0.0
+    # WP-91104: a persona may turn the strict cost ceiling ON (never off) —
+    # reserving before every billable call is strictly narrower than the
+    # legacy estimate-only path. The bundled `builder` persona pairs it with
+    # `max_cost_usd: 5.0` so delegated builder instances get a hard $5.00 cap.
+    strict_cost_budget: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-safe summary (the prompt is capped and redacted)."""
@@ -399,6 +404,7 @@ class AgentPersona:
             "read_only": self.read_only,
             "max_steps": self.max_steps,
             "max_cost_usd": self.max_cost_usd,
+            "strict_cost_budget": self.strict_cost_budget,
         }
 
 
@@ -501,6 +507,8 @@ def parse_persona_text(
         read_only=_as_bool(meta.get("read_only", False)),
         max_steps=_as_int(meta.get("max_steps"), 0),
         max_cost_usd=_as_float(meta.get("max_cost_usd"), 0.0),
+        strict_cost_budget=_as_bool(
+            meta.get("strict_cost_budget", False)),
     )
 
 
@@ -528,6 +536,12 @@ _BUNDLED_SPECS: dict[str, dict[str, Any]] = {
                           "usages", "write", "append", "move", "delete",
                           "run", "run_test", "diff", "done"),
         "max_steps": 30,
+        # WP-91104: a builder instance enforces a strict $5.00 cost ceiling.
+        # The persona only ever narrows: strict mode turns ON the
+        # reservation-based refusal path, and a $5.00 cap fills an unset
+        # cap (or lowers a larger one) exactly like max_cost_usd above.
+        "max_cost_usd": 5.0,
+        "strict_cost_budget": True,
         "prompt": (
             "You are the Builder. Implement the requested change with the "
             "smallest coherent edit set. Read before writing, preserve the "
@@ -617,6 +631,8 @@ def _bundled_persona(name: str) -> AgentPersona:
         permission_mode=str(spec.get("permission_mode") or ""),
         read_only=bool(spec.get("read_only", False)),
         max_steps=_as_int(spec.get("max_steps"), 0),
+        max_cost_usd=_as_float(spec.get("max_cost_usd"), 0.0),
+        strict_cost_budget=_as_bool(spec.get("strict_cost_budget", False)),
     )
 
 
@@ -808,6 +824,15 @@ def apply_persona_to_config(
                                       persona.max_steps)
     cfg_out.max_cost = _narrow_cost(getattr(cfg_out, "max_cost", 0.0),
                                     persona.max_cost_usd)
+    # WP-91104: a persona may only ever turn the strict cost ceiling ON.
+    # Strict mode is the reservation-based refusal path — strictly narrower
+    # than the legacy estimate-only budget — so enabling it stays within the
+    # "a persona can only narrow" invariant (the bundled builder persona
+    # pairs it with the $5.00 cap above). An already-strict config is kept.
+    if persona.strict_cost_budget and not bool(
+            getattr(cfg_out, "strict_cost_budget", False)):
+        cfg_out.strict_cost_budget = True
+        cfg_out.sources["strict_cost_budget"] = f"persona:{persona.name}"
     cfg_out.persona = persona.name
     cfg_out.persona_description = persona.description
     cfg_out.persona_system_prompt = persona.system_prompt
@@ -823,7 +848,7 @@ def apply_persona_to_config(
     wants_policy = bool(
         persona.allowed_tools or persona.denied_tools or persona.read_only
         or persona.permission_mode or persona.approval_policy
-        or persona.max_cost_usd > 0.0)
+        or persona.max_cost_usd > 0.0 or persona.strict_cost_budget)
     if wants_policy:
         parent = getattr(cfg, "policy", None)
         if parent is None:

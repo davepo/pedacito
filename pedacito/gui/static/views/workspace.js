@@ -1885,10 +1885,20 @@ function ShellAlerts({ dm, isNarrow }) {
   }
   const rr = s.resumable_run;
   if (!s.job && rr && rr.available && rr.requires_explicit_action) {
+    // WP-91104: a timeout stop reads as the explicit copy ("Timed out after
+    // Xs waiting on model" / "Reached max_task_seconds (Xs)"), never an
+    // opaque "cancelled"; every other stop keeps its own reason text.
+    const rrReason = String(rr.reason || '');
+    const rrSeconds = (rrReason.match(/[(=\s](\d+(?:\.\d+)?)s?\)/) || [])[1] || '';
+    const rrTimeout = /progress_timeout|server_stall|no response or token progress/i.test(rrReason)
+      ? PDC.t('timeout.progress', { seconds: rrSeconds }, 'Timed out after ' + (rrSeconds || '?') + 's waiting on model')
+      : /max_task_seconds|wall clock/i.test(rrReason)
+        ? PDC.t('timeout.max_task_seconds', { seconds: rrSeconds }, 'Reached max_task_seconds (' + (rrSeconds || '?') + 's)')
+        : '';
     alerts.push(html`
       <div class="shell-alert shell-alert-warn" id="resumeRunBanner" role="status">
-        <b>${PDC.t('gui.alerts.resume_available', null, 'Previous run was interrupted')}</b>
-        <span class="grow shell-alert-msg">${String(rr.title || rr.reason || '')}</span>
+        <b>${rrTimeout || PDC.t('gui.alerts.resume_available', null, 'Previous run was interrupted')}</b>
+        <span class="grow shell-alert-msg">${String(rrTimeout ? (rr.title || '') : (rr.reason || rr.title || ''))}</span>
         <button type="button" class="small primary" disabled=${!!S.ui.resumeBusy}
                 onClick=${() => {
                   if (S.ui.resumeBusy) return;
@@ -1907,7 +1917,7 @@ function ShellAlerts({ dm, isNarrow }) {
                     PDC.toast('Resume failed \u2014 the GUI server did not answer.', true);
                     emit();
                   });
-                }}>${PDC.t('gui.alerts.resume', null, 'Resume')}</button>
+                }}>${PDC.t('resume.action', null, PDC.t('gui.alerts.resume', null, 'Resume'))}</button>
       </div>`);
   }
   const costWarn = String(s.cost_warning || s.budget_warning || '');

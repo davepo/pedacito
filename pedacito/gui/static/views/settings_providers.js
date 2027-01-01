@@ -1135,14 +1135,20 @@ function hostedRateSummary(m) {
   // Only a verified provider quote reads "verified — persisted at import";
   // catalog rows stay catalog-provenance and everything else (builtin
   // estimate, legacy rows without rate_source) stays explicitly unverified.
+  // WP-91104: a signed-catalog row is ALSO persisted at import now (verified
+  // snapshot pricing lands on the profile), so it reads verified too.
   const title = verifiedProvider
     ? t('settings.hosted.price_provider_title', null,
       'Provider-reported price (verified) \u2014 persisted at import.')
-    : (src === 'signed_catalog' || src === 'models_dev' || src === 'catalog')
-      ? t('settings.hosted.price_catalog_title', null, 'Offline catalog price.')
-      : t('settings.hosted.price_estimate_title', null,
-        'Built-in per-host estimate (unverified) \u2014 never persisted as a price override.');
-  return { text: text, title: title, unknown: false, verified: verifiedProvider };
+    : src === 'signed_catalog'
+      ? t('settings.hosted.catalog_verified_title', null,
+        'Verified catalog price \u2014 persisted at import.')
+      : (src === 'models_dev' || src === 'catalog')
+        ? t('settings.hosted.price_catalog_title', null, 'Offline catalog price.')
+        : t('settings.hosted.price_estimate_title', null,
+          'Built-in per-host estimate (unverified) \u2014 never persisted as a price override.');
+  return { text: text, title: title, unknown: false,
+    verified: verifiedProvider || src === 'signed_catalog' };
 }
 
 // Verified provider-reported prices worth persisting at import (WP-9806A):

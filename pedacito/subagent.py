@@ -488,6 +488,11 @@ class SubagentOutcome:
     worker_report: Any = None       # bounded snapshot of what the worker claimed
     verification: Any = None        # independent parent VerificationReceipt
     parent_verified: bool = False
+    timeout_kind: str = ""
+    resume_available: bool = False
+    resume_hint: str = ""
+    resume: dict = field(default_factory=dict)
+    conflict_preview: dict = field(default_factory=dict)
 
     @property
     def self_report(self) -> Any:
@@ -2103,6 +2108,58 @@ class SubagentScheduler:
         except Exception:
             pass
 
+    def _with_resume_metadata(self, spec: SubagentSpec,
+                              outcome: SubagentOutcome) -> SubagentOutcome:
+        """Attach explicit timeout/Resume metadata to a worker outcome."""
+        try:
+            from .loop.types import resume_metadata, timeout_stop_info
+        except Exception:
+            return outcome
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        root = getattr(self.parent_ctx, "root", "")
+        err_text = str(getattr(outcome, "error", "") or "")
+        reason = str(getattr(outcome, "timeout_kind", "") or "")
+        if not reason:
+            _r, _m = timeout_stop_info("", err_text, cfg=cfg)
+            reason = _r
+            if not reason and "waiting on model" in err_text.lower():
+                reason = "progress_timeout"
+        explicit = False
+        if reason in ("progress_timeout", "max_task_seconds"):
+            try:
+                from .loop.types import timeout_user_message
+                _limit = (getattr(cfg, "progress_timeout", None)
+                          if reason == "progress_timeout"
+                          else getattr(cfg, "max_task_seconds", None))
+                human = timeout_user_message(reason, _limit)
+            except Exception:
+                human = ""
+            low_err = err_text.lower()
+            if human and not (
+                    low_err.startswith("timed out after")
+                    or low_err.startswith("reached max_task_seconds")):
+                err_text = human
+                explicit = True
+        try:
+            meta = resume_metadata(
+                cfg=cfg, checkpoint_id="", stop_reason=reason or outcome.status,
+                error=err_text, task=spec.brief, root=root,
+                available=bool(
+                    reason or outcome.resume_available
+                    or (not outcome.ok and outcome.status in ("failed",
+                                                              "cancelled"))))
+        except Exception:
+            meta = {}
+        if not reason or not meta:
+            return outcome
+        updates = dict(
+            timeout_kind=reason,
+            resume_available=bool(meta.get("available")),
+            resume_hint=str(meta.get("hint") or ""), resume=dict(meta))
+        if explicit:
+            updates["error"] = err_text
+        return replace(outcome, **updates)
+
     def _run_bounded_runner(
         self, spec: SubagentSpec, child: session_ctx.SessionContext,
         evidence: Any, attempt: int,
@@ -2175,23 +2232,22 @@ class SubagentScheduler:
                 break
             if deadline is not None and time.monotonic() >= deadline:
                 try:
-                    from .loop.types import timeout_stop_message
+                    from .loop.types import timeout_user_message
                 except Exception:
-                    timeout_stop_message = None
+                    timeout_user_message = None
                 cfg_now = getattr(self.parent_ctx, "cfg", None)
                 try:
                     cfg_max = float(getattr(cfg_now, "max_task_seconds", 0) or 0)
                 except (TypeError, ValueError):
                     cfg_max = 0.0
-                if (timeout_stop_message is not None
+                if (timeout_user_message is not None
                         and cfg_max > 0
                         and abs(float(max_seconds) - cfg_max) < 1e-3):
-                    error_detail = timeout_stop_message(
+                    error_detail = timeout_user_message(
                         "max_task_seconds", max_seconds)
-                elif timeout_stop_message is not None:
+                elif timeout_user_message is not None:
                     error_detail = (
-                        f"Timed out: worker time bound "
-                        f"({max_seconds:g}s) reached")
+                        f"Timed out after {max_seconds:g}s waiting on model")
                 else:
                     error_detail = (
                         f"Timed out: worker exceeded elapsed time bound "
@@ -2206,9 +2262,14 @@ class SubagentScheduler:
                 if (budget is not None
                         and budget.deadline_monotonic is not None
                         and time.monotonic() >= float(budget.deadline_monotonic)):
-                    error_detail = (
-                        "Timed out: max_task_seconds reached "
-                        "(run deadline)")
+                    try:
+                        from .loop.types import timeout_user_message
+                        error_detail = timeout_user_message(
+                            "max_task_seconds",
+                            getattr(getattr(self.parent_ctx, "cfg", None),
+                                    "max_task_seconds", None))
+                    except Exception:
+                        error_detail = "Reached max_task_seconds (run deadline)"
                     self._set_child_timeout_reason(child, error_detail)
                     child.cancel_event.set()
                     error_kind = "deadline"
@@ -3108,6 +3169,13 @@ class SubagentScheduler:
                     verification_ok=verification_ok,
                     verification_receipt_id=receipt_id,
                     error=outcome.error,
+                    timeout_kind=str(getattr(outcome, "timeout_kind", "") or ""),
+                    resume_available=bool(
+                        getattr(outcome, "resume_available", False)),
+                    resume_hint=str(getattr(outcome, "resume_hint", "") or ""),
+                    resume=dict(getattr(outcome, "resume", {}) or {}),
+                    conflict_preview=dict(
+                        getattr(outcome, "conflict_preview", {}) or {}),
                     digest_preview=(outcome.digest or "")[:200])
 
     def _emit_swap(self, from_state: str, to_state: str, *, unloaded_model: str = "",
@@ -3123,9 +3191,11 @@ class SubagentScheduler:
                     kv_saved=kv_saved, kv_restored=kv_restored, error=error)
 
     def _emit_conflict(self, spec: SubagentSpec, conflict: Any, branch: str,
-                       proposal_path: str) -> None:
+                       proposal_path: str, preview: dict | None = None) -> None:
         if not self.emit_events:
             return
+        preview = dict(preview or {})
+        meta = dict(preview.get("conflict_preview") or {})
         _emit_event(self.parent_ctx, "subagent_conflict", run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
                     child_id=spec.child_id,
@@ -3133,7 +3203,14 @@ class SubagentScheduler:
                     paths=[getattr(conflict, "rel", "")],
                     recoverable_patch_path=proposal_path,
                     worktree_branch=branch,
-                    resolution_hint=getattr(conflict, "detail", ""))
+                    resolution_hint=getattr(conflict, "detail", ""),
+                    diff_preview=str(
+                        preview.get("diff_preview")
+                        or meta.get("diff_preview") or ""),
+                    diff_files=list(preview.get("files") or []),
+                    conflict_preview=meta or preview,
+                    preview_title=str(meta.get("title") or ""),
+                    preview_body=str(meta.get("body") or ""))
 
     def _emit_patchback(self, spec: SubagentSpec, result: Any, files: tuple,
                         staging: Any) -> None:
@@ -3149,6 +3226,7 @@ class SubagentScheduler:
             })
         branch = staging if isinstance(staging, str) else str(
             getattr(staging, "branch", "") or "")
+        preview = dict(getattr(result, "preview", None) or {})
         _emit_event(self.parent_ctx, "subagent_patchback",
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
@@ -3160,6 +3238,13 @@ class SubagentScheduler:
                     worktree_branch=branch,
                     proposal_path=str(getattr(result, "proposal_path", "") or ""),
                     conflicts=conflicts,
+                    diff_preview=str(
+                        getattr(result, "diff_preview", "")
+                        or preview.get("diff_preview") or ""),
+                    diff_files=list(
+                        getattr(result, "diff_files", ()) or
+                        preview.get("files") or ()),
+                    preview=preview,
                     detail=str(getattr(result, "detail", "") or "")[:300])
 
     # ---------------------------------------------------------------- runner
@@ -3241,7 +3326,8 @@ class SubagentScheduler:
         if getattr(result, "action", "") == "conflict":
             for conflict in getattr(result, "conflicts", ()):
                 self._emit_conflict(spec, conflict, getattr(staging, "branch", ""),
-                                    getattr(result, "proposal_path", ""))
+                                    getattr(result, "proposal_path", ""),
+                                    preview=getattr(result, "preview", None))
         return result, files
 
     def _apply_patch_outcome(self, spec: SubagentSpec, outcome: SubagentOutcome,
@@ -3262,6 +3348,8 @@ class SubagentScheduler:
         # downstream caller can never misread it as a successful "done".
         return replace(outcome, ok=False, verified=False, files_touched=files,
                        patch_result=patch_result, status="failed",
+                       conflict_preview=dict(
+                           getattr(patch_result, "preview", None) or {}),
                        error=getattr(patch_result, "detail", "")
                        or "patch-back refused integration")
 
@@ -3475,6 +3563,7 @@ class SubagentScheduler:
         if outcome.worker_report is None:
             outcome = replace(outcome,
                               worker_report=_worker_report_snapshot(outcome))
+        outcome = self._with_resume_metadata(spec, outcome)
         self._record(cid, outcome)
         self._emit_finished(spec, outcome)
         return outcome
@@ -3598,7 +3687,8 @@ class SubagentScheduler:
                 for conflict in getattr(patch_result, "conflicts", ()) or ():
                     self._emit_conflict(
                         spec, conflict, branch,
-                        getattr(patch_result, "proposal_path", ""))
+                        getattr(patch_result, "proposal_path", ""),
+                        preview=getattr(patch_result, "preview", None))
             finished = self._clock()
             outcome = replace(
                 outcome, child_id=cid,

@@ -2494,6 +2494,16 @@ def _write_hosted_config(
     }
     if provider:
         entry["provider"] = provider
+    # WP-91104: a hosted setup import carries the provider table's cache mode
+    # plus the signed catalog's verified pricing, so strict_cost_budget works
+    # out of the box (no unknown_pricing stop, no manual TOML pricing edit).
+    try:
+        from . import providers as _providers
+        entry.update(_providers.profile_overrides(base_url, model))
+        from . import model_catalog as _model_catalog
+        entry.update(_model_catalog.verified_profile_prices(base_url, model))
+    except Exception:
+        pass
     if api_key_env:
         entry["api_key_env"] = api_key_env
     elif api_key_ref:

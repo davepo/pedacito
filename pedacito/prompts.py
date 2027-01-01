@@ -565,9 +565,10 @@ def delegation_turn_rule(cfg) -> str:
         "explicit `role` (`general` for write-capable implementation work; "
         "`explore`/`verifier` for read-only research/review), explicit "
         "`profile` (or `model`) arguments (including <profile>-high/"
-        "-medium/-low aliases), and disjoint `evidence_scope` paths. Do not "
-        "self-execute the whole task serially on one model; wait for the "
-        "parallel workers, verify their result, and integrate.")
+        "-medium/-low aliases), a tailored `content` brief per slice (never "
+        "a placeholder roster label), and disjoint `evidence_scope` paths. "
+        "Do not self-execute the whole task serially on one model; wait for "
+        "the parallel workers, verify their result, and integrate.")
 
 
 def gather_system(cfg, base: str, tool_help_full: str, pack: str | None = None

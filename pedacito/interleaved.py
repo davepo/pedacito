@@ -81,6 +81,7 @@ STOP_TEXT = "no_tool_call"
 STOP_CALLS = "max_total_model_calls"
 STOP_NO_PROGRESS = "max_no_progress_steps"
 STOP_SECONDS = "max_task_seconds"
+STOP_PROGRESS = "progress_timeout"
 STOP_TOKENS = "max_task_completion_tokens"
 STOP_CANCELLED = "cancelled"
 STOP_TRUNCATED = "truncated"
@@ -347,6 +348,10 @@ class InterleavedResult:
     incomplete: bool = False
     finish_reason: str = ""
     loop_mode: str = "interleaved"
+    timeout_kind: str = ""
+    resume_available: bool = False
+    resume_hint: str = ""
+    resume: dict = field(default_factory=dict)
 
 
 # =========================================================================
@@ -714,6 +719,60 @@ def build_system_prompt(cfg, schemas: list[dict], *, native: bool,
     return text
 
 
+def canonical_tool_schemas(schemas: list[dict]) -> list[dict]:
+    """Deep-copy tool schemas with deterministic dict key ordering.
+
+    The top-level tool list order is preserved (it is fixed by
+    :func:`build_tool_schemas`); every mapping inside each schema is rebuilt in
+    sorted-key order so the serialized static prefix is byte-identical across
+    turns/providers regardless of insertion-order drift.
+    """
+    def _canon(value, *, preserve_keys: bool = False):
+        if isinstance(value, dict):
+            keys = list(value) if preserve_keys else sorted(value, key=str)
+            return {
+                str(k): _canon(value[k],
+                               preserve_keys=str(k) == "properties")
+                for k in keys
+            }
+        if isinstance(value, list):
+            return [_canon(v) for v in value]
+        if isinstance(value, tuple):
+            return [_canon(v) for v in value]
+        return value
+    return [_canon(schema) for schema in (schemas or [])]
+
+
+def build_static_prefix(cfg, *, apply: bool = True, native: bool = True,
+                        root=None) -> dict:
+    """Deterministic static prompt prefix: system text + canonical tool schemas.
+
+    Contains no timestamps, random IDs, counters, or unsorted set/dict output,
+    and does not depend on conversation history. The same helper feeds
+    coordinator and subagent interleaved turns so DeepSeek, Alibaba DashScope
+    and OpenRouter implicit/explicit prefix caches see identical leading bytes.
+    """
+    schemas = canonical_tool_schemas(build_tool_schemas(cfg, apply=apply))
+    system = build_system_prompt(cfg, schemas, native=native, root=root)
+    return {"system": system, "tools": schemas}
+
+
+def static_prefix_digest(cfg, *, apply: bool = True, native: bool = True,
+                         root=None) -> str:
+    """SHA-256 of :func:`build_static_prefix` (canonical JSON bytes)."""
+    prefix = build_static_prefix(cfg, apply=apply, native=native, root=root)
+    try:
+        from .context_manager import prefix_sha256
+        return prefix_sha256([
+            {"role": "system", "content": prefix["system"]},
+            {"role": "user", "content": ""},
+        ], tools=prefix["tools"])
+    except Exception:
+        body = json.dumps(prefix, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, default=str).encode("utf-8")
+        return hashlib.sha256(body).hexdigest()
+
+
 def build_first_user(agent, task: str) -> str:
     """The first user turn: explicit pins, repo map, bounded prior conversation
     context (LH1), and the task."""
@@ -829,19 +888,236 @@ def canonical_name(name: str, valid) -> str:
     return alias if alias in valid else n
 
 
+_XML_LEAK_TAG_RE = re.compile(
+    r"<\s*\\?/\s*(?:arg_key|arg_value|parameter|tool_call|function)\b[^>]*>"
+    r"|<\s*(?:arg_key|arg_value|parameter|tool_call|function)\b[^>]*>",
+    re.IGNORECASE)
+_XML_ARG_PAIR_RES = (
+    re.compile(
+        r"<\s*\\?/?\s*arg_key\s*>\s*(.*?)\s*<\s*\\?/?\s*arg_key\s*>\s*"
+        r"<\s*arg_value\s*>\s*(.*?)\s*(?:<\s*\\?/?\s*arg_value\s*>|$)",
+        re.DOTALL | re.IGNORECASE),
+    re.compile(
+        r"<\s*parameter\s+name\s*=\s*['\"]?([^'\"\s>]+)['\"]?[^>]*>"
+        r"(.*?)<\s*/\s*parameter\s*>",
+        re.DOTALL | re.IGNORECASE),
+    re.compile(
+        r"<\s*parameter\s*=\s*([^>\s]+)\s*>(.*?)<\s*/\s*parameter\s*>",
+        re.DOTALL | re.IGNORECASE),
+)
+_STRING_ATTR_FRAG_RE = re.compile(
+    r"(?P<pre>\"?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)\"\s+string\s*=\s*\"true\"\s*>"
+    r"(?P<val>[^<\"}]*)",
+    re.IGNORECASE)
+_XML_LEAK_MARK_RE = re.compile(
+    r"string\s*=\s*\"true\"\s*>\s*"
+    r"|<\s*\\?/?\s*(?:arg_key|arg_value|parameter|tool_call|function)\b",
+    re.IGNORECASE)
+
+
+def _xml_pair_value(key: str, raw: str):
+    """Coerce an extracted XML argument value (JSON when it parses, else text)."""
+    try:
+        text = str(raw or "").strip()
+    except Exception:
+        text = ""
+    if not text:
+        return ""
+    if text[0] in "{[":
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
+    low = text.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"-?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            pass
+    if key in ("file", "path", "symbol", "subcommand"):
+        return text.strip()
+    if key in _XML_RAW_STRING_FIELDS:
+        return raw
+    return text
+
+
+def _extract_leaked_xml_args(text: str) -> dict:
+    """Extract key/value args from leaked XML tag fragments."""
+    body = str(text or "")
+    found: dict = {}
+    if not body:
+        return found
+    for pattern in _XML_ARG_PAIR_RES:
+        for m in pattern.finditer(body):
+            key = str(m.group(1) or "").strip()
+            if not key:
+                continue
+            val = m.group(2)
+            if key not in found:
+                found[key] = _xml_pair_value(key, val)
+    return found
+
+
+_XML_LEAK_SEGMENT_RE = re.compile(
+    r"(?:<\s*\\?/?\s*(?:arg_value|arg_key|parameter)\s*>\s*)?"
+    r"(?:<\s*arg_key\s*>.*?<\s*\\?/?\s*arg_key\s*>\s*"
+    r"<\s*arg_value\s*>.*?(?:<\s*\\?/?\s*arg_value\s*>|$)"
+    r"|<\s*parameter\b.*?(?:<\s*\\?/?\s*parameter\s*>|$))",
+    re.DOTALL | re.IGNORECASE)
+
+
+def _sanitize_corrupted_arg_text(text: str) -> str:
+    """Remove leaked XML argument blocks/tags from one value."""
+    body = str(text or "")
+    if not body or not _XML_LEAK_MARK_RE.search(body):
+        return body
+    # Remove whole embedded arg_key/arg_value or parameter blocks first (their
+    # key/value pairs are extracted into sibling args by _clean_arg_value).
+    body = _XML_LEAK_SEGMENT_RE.sub("", body)
+    # Then an XML-ish attribute token (`file" string="true" a.py`) -> payload.
+    body = _STRING_ATTR_FRAG_RE.sub(
+        lambda m: (m.group("val") or ""), body)
+    body = _XML_LEAK_TAG_RE.sub("", body)
+    body = re.sub(r"string\s*=\s*\"true\"\s*>", "", body, flags=re.I)
+    body = re.sub(r"<\s*\\?/?\s*tool_call\s*\\?/?\s*>", "", body, flags=re.I)
+    return body.strip()
+
+
+def _clean_arg_value(value):
+    if isinstance(value, str):
+        return _sanitize_corrupted_arg_text(value)
+    if isinstance(value, list):
+        return [_clean_arg_value(v) for v in value]
+    if isinstance(value, dict):
+        out = {}
+        extras: dict = {}
+        for k, v in value.items():
+            if isinstance(v, str):
+                extras.update(_extract_leaked_xml_args(v))
+            out[str(k)] = _clean_arg_value(v)
+        for k, v in extras.items():
+            cur = out.get(k)
+            if cur is None or cur == "" or (
+                    isinstance(cur, str) and not cur.strip()):
+                out[k] = v
+            elif k in out and isinstance(out[k], str) and \
+                    _XML_LEAK_MARK_RE.search(str(value.get(k, "") or "")):
+                out[k] = v
+        return out
+    return value
+
+
+def recover_malformed_tool_arguments(raw: str) -> dict | None:
+    """Best-effort recovery for malformed / XML-contaminated argument payloads.
+
+    OpenRouter GLM and DeepSeek models sometimes leak XML tag fragments into
+    JSON tool arguments (``</arg_value><arg_key>...`` or
+    ``file" string="true">``). Returns a clean dict of recovered key/value
+    arguments, or None when the payload cannot be recovered safely. Valid JSON
+    is never altered except for removing leaked XML markers from string values.
+    """
+    if not isinstance(raw, str):
+        return raw if isinstance(raw, dict) else None
+    text = raw.strip()
+    if not text:
+        return {}
+    # 1. Normal JSON first (still scrub any leaked XML fragments inside values).
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        return _clean_arg_value(obj)
+    if obj is not None:
+        return None
+    # 2. XML-ish argument fragments alone, or leaked key/value pairs.
+    pairs = _extract_leaked_xml_args(text)
+    partial: dict = {}
+    for m in re.finditer(
+            r'"([A-Za-z_][A-Za-z0-9_.-]*)"\s*:\s*'
+            r'("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)',
+            text, re.DOTALL):
+        key = m.group(1)
+        raw_val = m.group(2)
+        if key in partial:
+            continue
+        try:
+            partial[key] = json.loads(raw_val)
+        except ValueError:
+            pass
+    # Salvage a string value that was cut off by an embedded XML fragment
+    # (the opening quote is valid, the value continues up to `<`).
+    for m in re.finditer(
+            r'"([A-Za-z_][A-Za-z0-9_.-]*)"\s*:\s*"([^"<]*)', text):
+        key = m.group(1)
+        val = m.group(2)
+        if key not in partial and val.strip():
+            partial[key] = val.strip()
+    if pairs:
+        merged_pairs = {str(k): _clean_arg_value(v)
+                        for k, v in partial.items()}
+        for k, v in pairs.items():
+            if str(k) not in merged_pairs or merged_pairs[str(k)] in ("", None):
+                merged_pairs[str(k)] = _clean_arg_value(v)
+        return merged_pairs
+    # 3. Repair the `key" string="true">value` token glitch and parse JSON.
+    attr_pairs: dict = {}
+    for m in _STRING_ATTR_FRAG_RE.finditer(text):
+        key = str(m.group("key") or "").strip()
+        if key and key not in attr_pairs:
+            attr_pairs[key] = _xml_pair_value(key, m.group("val"))
+    repaired = _STRING_ATTR_FRAG_RE.sub(
+        lambda m: '"%s": "%s"' % (m.group("key"), m.group("val") or ""),
+        text)
+    repaired = re.sub(r'("?)(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)"\s+string\s*=\s*"true"\s*>',
+                      lambda m: '"%s": "' % m.group("key"), repaired,
+                      flags=re.IGNORECASE)
+    # Drop any leaked XML closing/opening tags outside strings.
+    repaired = _XML_LEAK_TAG_RE.sub("", repaired)
+    try:
+        obj = json.loads(repaired)
+        if isinstance(obj, dict):
+            return _clean_arg_value(obj)
+    except ValueError:
+        pass
+    merged: dict = {}
+    merged.update({str(k): _clean_arg_value(v) for k, v in partial.items()})
+    for k, v in attr_pairs.items():
+        merged.setdefault(str(k), v)
+    if merged:
+        return merged
+    if attr_pairs:
+        return attr_pairs
+    return None
+
+
 def _load_args(raw) -> tuple[dict, str]:
     """(arguments dict, error). Accepts a dict or a JSON object string."""
     if isinstance(raw, dict):
-        return raw, ""
+        cleaned = _clean_arg_value(raw)
+        return cleaned if isinstance(cleaned, dict) else raw, ""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}, ""
     if isinstance(raw, str):
         try:
             obj = json.loads(raw)
         except ValueError as exc:
+            recovered = recover_malformed_tool_arguments(raw)
+            if isinstance(recovered, dict) and recovered:
+                return recovered, ""
+            if _XML_LEAK_MARK_RE.search(raw):
+                return {}, (
+                    "arguments are not valid JSON (leaked XML tag fragments "
+                    "such as </arg_value>/<arg_key> or string=\"true\"> inside "
+                    "tool arguments). Retry with ONE clean JSON object and no "
+                    "XML tags: {\"file\": \"...\", \"content\": \"...\"}")
             return {}, f"arguments are not valid JSON ({exc})"
         if isinstance(obj, dict):
-            return obj, ""
+            return _clean_arg_value(obj), ""
         return {}, "arguments must be a JSON object"
     return {}, "arguments must be a JSON object"
 
@@ -3281,9 +3557,19 @@ class _Loop:
                         self.loop_profile.get("max_protocol_reminders", 1) or 1))
             except Exception:
                 self._protocol_limiter = None
-        self.schemas = build_tool_schemas(self.cfg, apply=ws.apply)
-        self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.io = _ModelIO(agent.client, self.cfg)
+        # WP-91104: canonicalize the static prefix once so consecutive turns
+        # (and subagent children) share byte-identical system + tool bytes for
+        # implicit/explicit provider prompt caches.
+        self._static_prefix_native = self.io.mode == "native"
+        self._static_prefix = build_static_prefix(
+            self.cfg, apply=ws.apply, native=self._static_prefix_native,
+            root=ws.root)
+        self._static_prefix_digest = static_prefix_digest(
+            self.cfg, apply=ws.apply, native=self._static_prefix_native,
+            root=ws.root)
+        self.schemas = self._static_prefix["tools"]
+        self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.gates = _Gates(ws, self.cfg)
         try:
             from .loop.types import task_context
@@ -3466,9 +3752,13 @@ class _Loop:
         protocol (native / JSON) and reused verbatim, so every request of a
         run starts with the same bytes."""
         if self._system is None:
-            system = build_system_prompt(
-                self.cfg, self.schemas, native=self.io.mode == "native",
-                root=self.ws.root)
+            if self.io.mode == "native" and self._static_prefix is not None:
+                system = self._static_prefix["system"]
+            else:
+                system = build_static_prefix(
+                    self.cfg, apply=self.ws.apply,
+                    native=self.io.mode == "native",
+                    root=self.ws.root)["system"]
             overlay = str(self.loop_profile.get("system_overlay") or "")
             if overlay:
                 system = system + overlay
@@ -3942,11 +4232,37 @@ class _Loop:
                 if self._economy is not None:
                     self._economy.record_retry()
                 retried_overflow = True
-            except llm_mod.CancelledError:
+            except llm_mod.CancelledError as exc:
+                try:
+                    from .loop.types import timeout_stop_info, timeout_user_message
+                    _tr, _tmsg = timeout_stop_info("", str(exc), cfg=self.cfg)
+                except Exception:
+                    _tr, _tmsg = "", ""
+                if _tr == "progress_timeout":
+                    raise _Stop(STOP_PROGRESS, timeout_user_message(
+                        "progress_timeout",
+                        getattr(self.cfg, "progress_timeout", None)))
+                if _tr == "max_task_seconds":
+                    raise _Stop(STOP_SECONDS, timeout_user_message(
+                        "max_task_seconds",
+                        getattr(self.cfg, "max_task_seconds", None)))
                 raise _Stop(STOP_CANCELLED, "")
             except llm_mod.BudgetExceeded as exc:
                 raise _Stop(STOP_TOKENS, str(exc))
             except llm_mod.LLMError as exc:
+                try:
+                    from .loop.types import timeout_stop_info, timeout_user_message
+                    _tr, _tmsg = timeout_stop_info("", str(exc), cfg=self.cfg)
+                except Exception:
+                    _tr, _tmsg = "", ""
+                if _tr == "progress_timeout":
+                    raise _Stop(STOP_PROGRESS, timeout_user_message(
+                        "progress_timeout",
+                        getattr(self.cfg, "progress_timeout", None)))
+                if _tr == "max_task_seconds":
+                    raise _Stop(STOP_SECONDS, timeout_user_message(
+                        "max_task_seconds",
+                        getattr(self.cfg, "max_task_seconds", None)))
                 raise _Stop(STOP_ERROR, str(exc))
             except Exception as exc:
                 raise _Stop(STOP_ERROR, f"{type(exc).__name__}: {exc}")
@@ -4027,14 +4343,25 @@ class _Loop:
 
     def _run_approved_delegation(self) -> None:
         """Execute an approved DelegationRunPlan roster before the first model
-        turn on 4B/9B tiers (R4-NEW-01), so approved workers actually run."""
+        turn on constrained local 4B/9B tiers (R4-NEW-01), so approved workers
+        actually run.
+
+        WP-91104: hosted/frontier coordinators never receive this synthetic
+        ``approved_roster_1`` injection; they author tailored per-slice
+        ``task(role=..., profile=...)`` calls themselves.
+        """
         if getattr(self.cfg, "_delegation_plan_executed", False):
             return
         if getattr(self.cfg, "_subagent_role", None) or \
                 getattr(self.agent, "_subagent_role", None):
             return
         try:
-            from .tools.schema import approved_delegation_step
+            from .tools.schema import (
+                approved_delegation_step,
+                approved_roster_auto_dispatch,
+            )
+            if not approved_roster_auto_dispatch(self.cfg):
+                return
             step = approved_delegation_step(self.cfg)
         except Exception:
             step = None
@@ -5154,6 +5481,47 @@ class _Loop:
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
+        if stop in (STOP_SECONDS, STOP_PROGRESS):
+            try:
+                from .loop.types import timeout_user_message
+            except Exception:
+                timeout_user_message = None
+            if stop == STOP_SECONDS:
+                res.timeout_kind = "max_task_seconds"
+                _limit = getattr(self.cfg, "max_task_seconds", None)
+            else:
+                res.timeout_kind = "progress_timeout"
+                _limit = getattr(self.cfg, "progress_timeout", None)
+            if timeout_user_message is not None:
+                res.error = timeout_user_message(res.timeout_kind, _limit)
+            elif not res.error:
+                res.error = (f"Reached max_task_seconds ({_limit}s)"
+                             if stop == STOP_SECONDS else
+                             f"Timed out after {_limit}s waiting on model")
+            res.resume_available = True
+        try:
+            from .loop.types import resume_metadata
+            _want_resume = bool(
+                res.resume_available
+                or (not res.ok and bool(res.checkpoint_id)))
+            res.resume = resume_metadata(
+                cfg=self.cfg, checkpoint_id=res.checkpoint_id,
+                stop_reason=res.stop_reason, error=res.error,
+                task=self.task, root=getattr(self.ws, "root", ""),
+                available=_want_resume)
+            res.resume_available = bool(res.resume.get("available"))
+            res.resume_hint = str(res.resume.get("hint") or "")
+            if not res.timeout_kind and res.resume.get("timeout_kind"):
+                res.timeout_kind = str(res.resume.get("timeout_kind") or "")
+        except Exception:
+            res.resume = {
+                "available": bool(res.resume_available),
+                "requires_explicit_action": True,
+                "checkpoint_id": res.checkpoint_id,
+                "stop_reason": res.stop_reason,
+                "error": res.error,
+            }
+            res.resume_hint = "Click Resume to continue from the last checkpoint."
         if (stop in (STOP_FINISH, STOP_TEXT)
                 and self.loop_profile.get("deterministic_verdict")):
             self._apply_deterministic_verdict(res)
@@ -5187,7 +5555,11 @@ class _Loop:
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,
                   applied=ws.apply, error=res.error,
-                  incomplete=res.incomplete, finish_reason=res.finish_reason)
+                  incomplete=res.incomplete, finish_reason=res.finish_reason,
+                  timeout_kind=res.timeout_kind,
+                  resume_available=res.resume_available,
+                  resume_hint=res.resume_hint,
+                  resume=res.resume)
         return res
 
     def _auto_summary(self) -> str:

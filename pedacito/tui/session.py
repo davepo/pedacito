@@ -210,6 +210,11 @@ def _tui_is_budget_refusal(text) -> bool:
     return any(marker in low for marker in _TUI_BUDGET_REFUSAL_MARKERS)
 
 
+# WP-91104: the localized timeout stop / resume-hint helpers live in
+# `tui.common` (the DAG leaf); `commands` may not import `session` without
+# creating the static commands -> session cycle the decomp test refuses.
+
+
 class _TuiBudgetScope:
     """Bind a durable ``BillingLedger`` around one TUI worker run + receipt."""
 

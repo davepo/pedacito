@@ -444,6 +444,48 @@ def _patch_text(rel: str, before_bytes: bytes | None,
             f"# after_sha={_sha256(after_bytes or b'')}\n")
 
 
+def summarize_child_diff(child_diff: ChildDiff,
+                         *, preview_limit: int = 4000) -> dict[str, Any]:
+    """Structured diff preview + per-file stats for GUI/TUI review.
+
+    Always deterministic and bounded: files are sorted by path (ChildDiff is
+    already sorted), and the unified diff text is capped to ``preview_limit``
+    characters so event payloads stay small.
+    """
+    files: list[dict[str, Any]] = []
+    patches: list[str] = []
+    for c in child_diff.changes:
+        patch = _patch_text(c.rel, c.before_bytes, c.after_bytes)
+        added = removed = 0
+        for line in patch.splitlines():
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+        files.append({
+            "path": c.rel,
+            "kind": c.kind,
+            "added": added,
+            "removed": removed,
+            "before_sha": c.before_sha,
+            "after_sha": c.after_sha,
+        })
+        patches.append(patch.rstrip("\n"))
+    body = "\n".join(p for p in patches if p).strip()
+    limit = max(200, int(preview_limit or 0))
+    truncated = len(body) > limit
+    preview = body[:limit].rstrip()
+    if truncated:
+        preview += "\n...[diff preview truncated]"
+    return {
+        "files": files,
+        "files_touched": [f["path"] for f in files],
+        "diff": preview,
+        "diff_preview": preview,
+        "truncated": truncated,
+    }
+
+
 def write_proposal_artifact(
     root: Path | str,
     child_diff: ChildDiff,
@@ -493,6 +535,9 @@ class PatchBackResult:
     artifact_dir: str = ""
     proposal_path: str = ""
     detail: str = ""
+    diff_preview: str = ""
+    diff_files: tuple[dict[str, Any], ...] = ()
+    preview: dict[str, Any] | None = None
 
 
 def _parent_content_hash(root: Path, rel: str) -> str:
@@ -613,12 +658,37 @@ def patch_back(
     ad = _artifact_dir(root, artifact_dir)
     proposal = write_proposal_artifact(root, child_diff, child_id=child_id,
                                        artifact_dir=ad)
+    preview = summarize_child_diff(child_diff)
+
+    def _preview(conflicts_tuple=()):
+        out = dict(preview)
+        if conflicts_tuple:
+            try:
+                from .loop.types import conflict_preview_metadata
+                meta = conflict_preview_metadata(
+                    conflicts=conflicts_tuple,
+                    diff_preview=preview.get("diff_preview", ""),
+                    files=preview.get("files_touched", ()))
+                out["conflict_preview"] = meta
+                out.setdefault("title", meta.get("title", ""))
+                out.setdefault("body", meta.get("body", ""))
+            except Exception:
+                pass
+        return out
+
+    def _result(ok, action, applied, conflicts_tuple, **kw):
+        pv = _preview(conflicts_tuple)
+        return PatchBackResult(
+            ok, action, applied, conflicts_tuple,
+            diff_preview=str(pv.get("diff_preview") or ""),
+            diff_files=tuple(pv.get("files") or ()),
+            preview=pv, **kw)
 
     if conflicts:
         detail = "; ".join(f"{c.rel}: {c.detail}" for c in conflicts)
-        return PatchBackResult(False, "conflict", (), tuple(conflicts),
-                               artifact_dir=str(ad), proposal_path=str(proposal),
-                               detail=detail)
+        return _result(False, "conflict", (), tuple(conflicts),
+                       artifact_dir=str(ad), proposal_path=str(proposal),
+                       detail=detail)
 
     # -- 4. apply through the canonical pipeline ----------------------------
     edits = _to_edits(changes)
@@ -628,10 +698,10 @@ def patch_back(
         dry = apply_edits(root, edits, dry_run=True, cfg=cfg)
         diffs = review_mod.diffs_from_results(dry, root=root)
         review_id = _stage_review(root, diffs, cfg=cfg, child_id=child_id)
-        return PatchBackResult(True, "review", (), (),
-                               review_id=review_id, artifact_dir=str(ad),
-                               proposal_path=str(proposal),
-                               detail="changes staged for review")
+        return _result(True, "review", (), (),
+                       review_id=review_id, artifact_dir=str(ad),
+                       proposal_path=str(proposal),
+                       detail="changes staged for review")
     else:
         from . import checkpoints
         from .edits import apply_edits_atomic
@@ -654,14 +724,13 @@ def patch_back(
             msg = "; ".join(r.message for r in failures if r.message)
             applied = tuple(c.rel for c in changes
                             if c.rel not in {r.file for r in failures})
-            return PatchBackResult(False, "conflict", applied, (),
-                                   artifact_dir=str(ad),
-                                   proposal_path=str(proposal),
-                                   detail=f"apply refused: {msg}")
-        return PatchBackResult(True, "applied", tuple(c.rel for c in changes),
-                               (), artifact_dir=str(ad),
-                               proposal_path=str(proposal),
-                               detail="applied atomically")
+            return _result(False, "conflict", applied, (),
+                           artifact_dir=str(ad),
+                           proposal_path=str(proposal),
+                           detail=f"apply refused: {msg}")
+        return _result(True, "applied", tuple(c.rel for c in changes), (),
+                       artifact_dir=str(ad), proposal_path=str(proposal),
+                       detail="applied atomically")
 
 
 def _stage_review(root: Path, diffs: list, *, cfg: Any,
@@ -1245,6 +1314,8 @@ class ChildReceipt:
     conflicts: tuple[PatchConflict, ...] = ()
     detail: str = ""
     receipt_id: str = ""
+    diff_preview: str = ""
+    diff_files: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return _json_safe(asdict(self))
@@ -1487,11 +1558,14 @@ class PatchBackCoordinator:
                                                    child_id=child_id)
                 detail = "; ".join(f"{v.rel}: {v.detail}"
                                    for v in violations)
+                _pv = summarize_child_diff(diff)
                 receipt = ChildReceipt(
                     child_id, "conflict", False, (),
                     proposal_path=str(proposal),
                     worktree_branch=worktree_branch, attempt_id=attempt,
-                    ownership_violations=tuple(violations), detail=detail)
+                    ownership_violations=tuple(violations), detail=detail,
+                    diff_preview=str(_pv.get("diff_preview") or ""),
+                    diff_files=tuple(_pv.get("files") or ()))
                 self._record(receipt)
                 return receipt
 
@@ -1529,7 +1603,9 @@ class PatchBackCoordinator:
             worktree_branch=worktree_branch, attempt_id=attempt,
             conflicts=tuple(result.conflicts),
             semantic_conflicts=semantic,
-            detail=str(result.detail or ""))
+            detail=str(result.detail or ""),
+            diff_preview=str(getattr(result, "diff_preview", "") or ""),
+            diff_files=tuple(getattr(result, "diff_files", ()) or ()))
         self._record(receipt)
         return receipt
 

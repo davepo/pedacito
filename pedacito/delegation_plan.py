@@ -1099,19 +1099,29 @@ def resolve_profile_ref(
                 return True
             if model_l.startswith(provider_l + "/") and q == model_l:
                 return True
+        alias_map: dict[str, str] = {}
+        try:
+            from . import providers as _providers_mod
+            alias_map = dict(getattr(_providers_mod, "_PROVIDER_ID_ALIASES", {}) or {})
+        except Exception:
+            alias_map = {}
         q_form = q
         for sep in ("/", ":"):
             if sep in q_form:
                 q_provider, _, q_model = q_form.partition(sep)
                 if not q_provider or not q_model:
                     continue
-                if provider_l and provider_l != q_provider:
+                q_provider_canon = alias_map.get(q_provider, q_provider)
+                provider_canon = alias_map.get(provider_l, provider_l)
+                if provider_l and provider_canon != q_provider_canon:
                     continue
                 if not provider_l:
                     # A full model id such as "openrouter/model" is matched as-is
                     # above; do not infer a provider when the profile has none.
                     continue
                 if q_model in model_variants:
+                    return True
+                if q_model == _strip_variant_suffix(model_l):
                     return True
                 # Configured model carrying a path prefix ("openai/gpt-4o") vs
                 # query "openai/gpt-4o" is handled above; compare basenames when
@@ -3422,7 +3432,7 @@ def build_profile_roster(
         if len(seen) <= 1 and active is not True:
             return ""
         lines = ["PROFILES (task.profile):"]
-        for name, model_id, kind in seen:
+        for name, model_id, kind in sorted(seen, key=lambda item: item[0]):
             lines.append(f"- {name}: {model_id} [{kind}]")
         return "\n".join(lines)
 
@@ -3454,7 +3464,7 @@ def build_profile_roster(
         return ""
 
     lines = ["PROFILES (task.profile):"]
-    for name, model_id, kind in entries:
+    for name, model_id, kind in sorted(entries, key=lambda item: item[0]):
         lines.append(f"- {name}: {model_id} [{kind}]")
     return "\n".join(lines)
 

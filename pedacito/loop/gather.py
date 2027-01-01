@@ -664,7 +664,14 @@ def _execute_approved_delegation(agent, messages, gathered) -> bool:
             getattr(agent, "_subagent_role", None):
         return False
     try:
-        from ..tools.schema import approved_delegation_step
+        from ..tools.schema import (
+            approved_delegation_step,
+            approved_roster_auto_dispatch,
+        )
+        # WP-91104: the synthetic Turn-0 roster is a constrained local 4B/9B
+        # guard only; hosted/frontier coordinators dispatch their own slices.
+        if not approved_roster_auto_dispatch(cfg):
+            return False
         step = approved_delegation_step(cfg)
     except Exception:
         step = None
@@ -2141,10 +2148,24 @@ def run_gather(agent, task: str, verbose: bool = True,
         if _roster:
             gather_text += "\n\n" + _roster
             if _deleg_plan is not None:
-                gather_text += (
-                    "\nWhen delegating, call task with role=... and "
-                    "profile=... from this roster; the approved worker roster "
-                    "is dispatched automatically with the configured profile.")
+                try:
+                    from ..tools.schema import approved_roster_auto_dispatch
+                    _auto_roster = approved_roster_auto_dispatch(agent.cfg)
+                except Exception:
+                    _auto_roster = False
+                if _auto_roster:
+                    gather_text += (
+                        "\nWhen delegating, call task with role=... and "
+                        "profile=... from this roster; the approved worker "
+                        "roster is dispatched automatically with the "
+                        "configured profile.")
+                else:
+                    gather_text += (
+                        "\nNo Turn-0 roster call is injected automatically. "
+                        "Author a tailored per-slice `content` brief and "
+                        "dispatch task(role=..., profile=..., content=..., "
+                        "evidence_scope=[...]) yourself in parallel for the "
+                        "slices you choose.")
     except Exception:
         pass
     pack = prompts_mod.pack_for(agent.cfg)

@@ -1957,6 +1957,18 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
                 continue
             if entry.get(k):
                 values[k] = entry[k]
+        # WP-91104: verified signed-catalog pricing rides through the same
+        # upsert. Prices keep an explicit $0.00 (a real binding quote), so
+        # they are matched on presence, not truthiness.
+        for k in ("price_input_per_mtok", "price_output_per_mtok",
+                  "price_cached_per_mtok", "price_cache_write_per_mtok",
+                  "price_reasoning_per_mtok",
+                  "price_cache_storage_per_mtok_hour"):
+            val = entry.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) \
+                    and val >= 0 and val == val \
+                    and val not in (float("inf"), float("-inf")):
+                values[k] = float(val)
         # CFG-04: persist the scan's weight size so the profile's tier and
         # VRAM context estimate resolve before the first calibration.
         size_bytes = _scan_size_bytes(entry)

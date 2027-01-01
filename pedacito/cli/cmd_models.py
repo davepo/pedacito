@@ -1543,6 +1543,20 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
         print(f"\nCalibration stopped: {e}", file=sys.stderr)
 
 
+def _catalog_import_prices(base_url: str, model: str) -> dict:
+    """WP-91104: verified signed-catalog price_* fields for a hosted import.
+
+    Thin pass-through over `model_catalog.verified_profile_prices` so both
+    hosted scan flows persist verified catalog pricing on the imported profile
+    (strict_cost_budget works out of the box, no unknown_pricing stop). Empty
+    for local endpoints and models without a verified catalog entry."""
+    try:
+        from .. import model_catalog
+        return model_catalog.verified_profile_prices(base_url, model)
+    except Exception:
+        return {}
+
+
 def _is_hosted_url(url: str) -> bool:
     from ..config import _endpoint_is_local
     return not _endpoint_is_local(url or "")
@@ -1584,6 +1598,9 @@ def _scan_hosted(args, urls: list[str]) -> list[dict]:
             rec = {"id": mid, "base_url": url, "server_label": _host_label(url),
                    "tier": "hosted", "api_key_env": api_key_env}
             rec.update(providers.profile_overrides(url, mid))
+            # WP-91104: verified signed-catalog pricing so an imported hosted
+            # profile is strict_cost_budget-ready without manual TOML edits.
+            rec.update(_catalog_import_prices(url, mid))
             out.append(rec)
     return out
 
@@ -1627,6 +1644,14 @@ def _to_scan_entry(m: dict) -> dict:
                    "prompt_cache": m.get("prompt_cache"),
                    "json_mode": m.get("json_mode"),
                    "tool_mode": m.get("tool_mode")}
+    # WP-91104: verified signed-catalog pricing rides with the scan entry so
+    # `upsert_profiles` persists it on the imported profile.
+    for _price_key in ("price_input_per_mtok", "price_output_per_mtok",
+                       "price_cached_per_mtok", "price_cache_write_per_mtok",
+                       "price_reasoning_per_mtok",
+                       "price_cache_storage_per_mtok_hour"):
+        if _price_key in m:
+            entry[_price_key] = m[_price_key]
     return entry
 
 
@@ -1708,6 +1733,9 @@ def _configured_provider_rows(args, query: str) -> dict | None:
         if not rec["api_key"]:
             rec.pop("api_key", None)
         rec.update(providers.profile_overrides(base_url, mid))
+        # WP-91104: verified signed-catalog pricing for the re-probe/import
+        # flow (same strict_cost_budget readiness as `models scan`).
+        rec.update(_catalog_import_prices(base_url, mid))
         rows.append(rec)
     return {"profile": profile_name, "provider": pid, "base_url": base_url,
             "rows": rows}

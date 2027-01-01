@@ -1134,6 +1134,20 @@ def load(root: Path | None = None, explicit: Path | None = None,
             f"auto-detected output ceiling for hosted thinking model "
             f"({cfg.model}); set max_output_tokens explicitly to override")
 
+    # WP-91104: hosted reasoning models legitimately think (and stream no
+    # bytes) far longer than the 120 s local default, so the stall watchdog
+    # used to abort a healthy hosted reasoning call mid-thought. Raise the
+    # DEFAULT progress timeout to 300 s for hosted reasoning models only;
+    # local defaults are untouched and an explicit progress_timeout (config
+    # file, profile, env or CLI flag) always wins.
+    if remote and cfg.sources.get("progress_timeout", "default") == "default" \
+            and _is_hosted_reasoning_model(cfg.model):
+        cfg.progress_timeout = max(300.0, float(cfg.progress_timeout or 0.0))
+        cfg.sources["progress_timeout"] = (
+            "auto-detected hosted reasoning default (300s; raise it for "
+            f"slow providers) ({cfg.model}); set progress_timeout explicitly "
+            "to override")
+
     if require_hardware:
         missing = _budgets.missing_hardware(cfg)
         if missing:
@@ -1201,6 +1215,24 @@ def load(root: Path | None = None, explicit: Path | None = None,
             print(f"[config warning] {blind}", file=sys.stderr)
     _validate_transport_settings(cfg)
     return cfg
+
+
+_HOSTED_REASONING_MODEL_TOKENS = (
+    "reasoner", "thinking", "qwq", "ergo", "glm-5",
+    "qwen4-max", "qwen-max", "o3", "o4-mini", "gpt-5",
+)
+
+
+def _is_hosted_reasoning_model(model: str) -> bool:
+    """WP-91104: True for hosted model ids whose family reasons before it
+    streams (DeepSeek reasoner, GLM-5.x, Qwen max/thinking, OpenAI o3/o4/GPT-5
+    and the ERGO escalation row). Only ever consulted for HOSTED endpoints, so
+    a locally served model with a matching name keeps the 120 s local
+    default."""
+    low = str(model or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _HOSTED_REASONING_MODEL_TOKENS)
 
 
 def _validate_transport_settings(cfg) -> None:

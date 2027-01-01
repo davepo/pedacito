@@ -3935,5 +3935,14 @@
   "settings.enterprise.save_hint": "Persists to the user config through /api/settings/set; blank fields remove their key.",
   "settings.enterprise.loading": "Loading saved values…",
   "settings.enterprise.auth_key": "API key (subscription key)",
-  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)"
+  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)",
+  "timeout.progress": "Timed out after {seconds}s waiting on model",
+  "timeout.max_task_seconds": "Reached max_task_seconds ({seconds}s)",
+  "resume.action": "Resume",
+  "resume.label": "Resume last run",
+  "resume.hint": "Continue from the last checkpoint",
+  "conflict.preview_title": "Conflict preview before merge",
+  "conflict.preview_body": "{files} files conflict; review the diff before merging",
+  "delegation.brief_label": "Per-slice brief",
+  "settings.hosted.catalog_verified_title": "Verified catalog price — persisted at import."
 }

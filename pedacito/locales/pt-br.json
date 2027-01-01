@@ -3935,5 +3935,14 @@
   "settings.enterprise.save_hint": "Persiste na configuração do usuário via /api/settings/set; campos vazios removem sua chave.",
   "settings.enterprise.loading": "Carregando valores salvos…",
   "settings.enterprise.auth_key": "Chave de API (chave de assinatura)",
-  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)"
+  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)",
+  "timeout.progress": "Tempo esgotado após {seconds}s aguardando o modelo",
+  "timeout.max_task_seconds": "max_task_seconds atingido ({seconds}s)",
+  "resume.action": "Retomar",
+  "resume.label": "Retomar a última execução",
+  "resume.hint": "Continuar do último checkpoint",
+  "conflict.preview_title": "Prévia de conflitos antes do merge",
+  "conflict.preview_body": "{files} arquivos em conflito; revise o diff antes de mesclar",
+  "delegation.brief_label": "Brief por slice",
+  "settings.hosted.catalog_verified_title": "Preço de catálogo verificado — salvo na importação."
 }

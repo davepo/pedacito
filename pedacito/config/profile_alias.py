@@ -16,14 +16,70 @@ _EFFORT_SUFFIXES = (
 )
 
 
+def _profile_aliases(body) -> set[str]:
+    if not isinstance(body, Mapping):
+        return set()
+    aliases = body.get("aliases")
+    out: set[str] = set()
+    if isinstance(aliases, (list, tuple, set)):
+        for item in aliases:
+            text = str(item or "").strip().lower()
+            if text:
+                out.add(text)
+    elif isinstance(aliases, str) and aliases.strip():
+        out.add(aliases.strip().lower())
+    return out
+
+
+def _resolve_base_profile(base: str, profiles: Mapping,
+                          lower_to_name: Mapping[str, str]) -> str:
+    """Resolve an alias base to a configured profile name, or ``""``.
+
+    Exact/case-insensitive profile names win. When there is no profile by that
+    name, a single profile whose ``model`` or explicit ``aliases`` equals the
+    base (or its provider-prefixed model basename, e.g. ``alibaba/qwen4-35b-a3b``)
+    is accepted so `<profile>-high` never drifts to an unrelated model.
+    """
+    raw = str(base or "").strip()
+    if not raw:
+        return ""
+    if raw in profiles:
+        return str(raw)
+    exact = lower_to_name.get(raw.lower())
+    if exact is not None:
+        return exact
+    low = raw.lower()
+    candidates = [low]
+    if "/" in low:
+        tail = low.rsplit("/", 1)[-1].strip()
+        if tail and tail not in candidates:
+            candidates.append(tail)
+    matches: list[str] = []
+    for name, body in profiles.items():
+        if not isinstance(body, Mapping):
+            continue
+        model = str(body.get("model") or "").strip().lower()
+        model_forms = {model}
+        if "/" in model:
+            model_forms.add(model.rsplit("/", 1)[-1].strip())
+        aliases = _profile_aliases(body)
+        names = {str(name).strip().lower()}
+        prof_forms = names | aliases | model_forms
+        if any(cand and cand in prof_forms for cand in candidates):
+            matches.append(str(name))
+    unique = list(dict.fromkeys(matches))
+    return unique[0] if len(unique) == 1 else ""
+
+
 def split_profile_effort_alias(ref: str, profiles) -> tuple[str, str]:
     """Return ``(profile_name, effort)`` for a profile reference.
 
     Exact configured names are returned unchanged with ``effort == ""`` so a
     profile literally named ``team-high`` keeps priority over alias stripping.
     Otherwise a trailing ``-high`` / ``-medium`` / ``-low`` suffix resolves to
-    the configured base profile when that base exists.  Unknown names are
-    returned unchanged (callers preserve their existing clear errors).
+    the configured base profile when that base exists (by profile name, exact
+    model id, or explicit alias).  Unknown names are returned unchanged
+    (callers preserve their existing clear errors).
     """
     raw = str(ref or "").strip()
     if not raw:
@@ -41,11 +97,9 @@ def split_profile_effort_alias(ref: str, profiles) -> tuple[str, str]:
         if not low.endswith(suffix) or len(raw) <= len(suffix):
             continue
         base = raw[:-len(suffix)]
-        if base in profiles:
-            return base, level
-        base_exact = lower_to_name.get(base.lower())
-        if base_exact is not None:
-            return base_exact, level
+        resolved = _resolve_base_profile(base, profiles, lower_to_name)
+        if resolved:
+            return resolved, level
     return raw, ""
 
 

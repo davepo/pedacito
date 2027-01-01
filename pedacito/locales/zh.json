@@ -3935,5 +3935,14 @@
   "settings.enterprise.save_hint": "通过 /api/settings/set 持久保存到用户配置；空字段会移除其键。",
   "settings.enterprise.loading": "正在加载已保存的值…",
   "settings.enterprise.auth_key": "API 密钥（订阅密钥）",
-  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)"
+  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)",
+  "timeout.progress": "等待模型{seconds}秒后超时",
+  "timeout.max_task_seconds": "已达到 max_task_seconds ({seconds}秒)",
+  "resume.action": "恢复",
+  "resume.label": "恢复上次运行",
+  "resume.hint": "从上一个检查点继续",
+  "conflict.preview_title": "合并前的冲突预览",
+  "conflict.preview_body": "{files} 个文件冲突；合并前请查看 diff",
+  "delegation.brief_label": "每个切片的简报",
+  "settings.hosted.catalog_verified_title": "已验证目录价格——导入时保存。"
 }

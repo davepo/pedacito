@@ -3935,5 +3935,14 @@
   "settings.enterprise.save_hint": "/api/settings/set 経由でユーザー設定に永続化されます。空のフィールドはキーを削除します。",
   "settings.enterprise.loading": "保存値を読み込み中…",
   "settings.enterprise.auth_key": "API キー（サブスクリプションキー）",
-  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)"
+  "settings.enterprise.auth_aad": "Microsoft Entra ID (AAD)",
+  "timeout.progress": "モデルの応答待ちで{seconds}秒後にタイムアウト",
+  "timeout.max_task_seconds": "max_task_secondsに到達 ({seconds}秒)",
+  "resume.action": "再開",
+  "resume.label": "前回の実行を再開",
+  "resume.hint": "最後のチェックポイントから続行",
+  "conflict.preview_title": "マージ前の競合プレビュー",
+  "conflict.preview_body": "{files}件のファイルが競合しています。マージ前にdiffを確認してください",
+  "delegation.brief_label": "スライスごとのブリーフ",
+  "settings.hosted.catalog_verified_title": "検証済みカタログ価格 — インポート時に保存されます。"
 }

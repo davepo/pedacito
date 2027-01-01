@@ -191,6 +191,35 @@ def _task_budget_stop_label(reason: str) -> str:
     return "max-minutes"
 
 
+_TIMEOUT_SECONDS_RE = re.compile(r"[((=]\s*(\d+(?:\.\d+)?)\s*s?\)?")
+
+
+def _timeout_stop_text(reason: str) -> str:
+    """WP-91104: the explicit timeout stop line for a budget_reason.
+
+    ``"Timed out after Xs waiting on model"`` for progress_timeout stalls and
+    ``"Reached max_task_seconds (Xs)"`` for the wall-clock task budget; the
+    localized keys (``timeout.progress`` / ``timeout.max_task_seconds``) fall
+    back to the bundled English copy. ``""`` when the stop is neither."""
+    text = str(reason or "")
+    low = text.lower()
+    if "progress_timeout" in low or "server_stall" in low \
+            or "no response or token progress" in low:
+        key = "timeout.progress"
+        fallback = "Timed out after {seconds}s waiting on model"
+    elif "max_task_seconds" in low or "wall clock >=" in low:
+        key = "timeout.max_task_seconds"
+        fallback = "Reached max_task_seconds ({seconds}s)"
+    else:
+        return ""
+    m = _TIMEOUT_SECONDS_RE.search(text)
+    seconds = m.group(1) if m else ""
+    out = i18n.t(key, seconds=seconds)
+    if out == key:
+        out = fallback.format(seconds=seconds)
+    return out
+
+
 def _ask_reply_for_stdout(reply: str, applied: bool) -> str:
     """Drop edit-protocol output after application, retaining any prose."""
     text = str(reply or "")
@@ -3068,8 +3097,18 @@ def _dispatch_main(argv=None) -> int:
                     stopped = _task_budget_stop_label(reason)
                     msg = f"stopped: {stopped} (task budget exhausted)"
                     print(msg, file=sys.stderr)
+                    # WP-91104: never an opaque "cancelled" — the explicit
+                    # timeout copy plus the one-step Resume hint.
+                    explicit = _timeout_stop_text(reason)
+                    if explicit:
+                        print(explicit, file=sys.stderr)
+                        hint = i18n.t("resume.hint")
+                        print(hint if hint != "resume.hint" else
+                              "Resume: re-run the same task to continue from "
+                              "the saved turn context and checkpoint.",
+                              file=sys.stderr)
                     elog.emit("exit", code=1)
-                    return _finish(1, ok=False, error=msg)
+                    return _finish(1, ok=False, error=explicit or msg)
                 landed = bool(getattr(tr, "applied", False)
                               or getattr(tr, "settled", False))
                 if (getattr(args, "apply", False)

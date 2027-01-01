@@ -1786,6 +1786,11 @@ _MODEL_PRICES: tuple[tuple[str, float, float, float], ...] = (
     ("qwen-3.8", 0.80, 0.16, 3.20),
     ("qwen-4", 1.60, 0.32, 6.40),
     ("qwen4", 1.60, 0.32, 6.40),
+    # WP-91104: qwen4-max (DashScope flagship, live coordinator profile) shares
+    # the qwen3.8-max / qwen-max flagship rate already in this table; without
+    # it the id falls through to the unverified per-host guess, which strict
+    # cost budgets must refuse.
+    ("qwen4-max", 2.40, 0.48, 9.60),
     ("qwen-max", 2.40, 0.48, 9.60),
     ("qwen-plus", 0.40, 0.08, 1.20),
     ("qwen-flash", 0.05, 0.01, 0.20),
