@@ -32,6 +32,17 @@ def _repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def test_create_list_remove_worktree(tmp_path):
+    root = _repo(tmp_path)
+    dest = worktree.create(root, "demo")
+    assert dest.is_dir() and (dest / ".git").exists()
+    assert (dest / "a.txt").read_text(encoding="utf-8") == "hi\n"
+    listed = {Path(p).resolve() for p in dict(worktree.list_paths(root))}
+    assert dest.resolve() in listed
+    worktree.remove(root, "demo")
+    assert not dest.exists()
+
+
 def _commit(root: Path, rel: str, content: str, message: str) -> None:
     (root / rel).write_text(content, encoding="utf-8")
     subprocess.run(["git", "add", rel], cwd=root, check=True)

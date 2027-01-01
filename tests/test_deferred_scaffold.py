@@ -48,40 +48,41 @@ def _edit(file: str, search: str, replace: str) -> str:
 
 
 # ------------------------------------------------------- C4-M1: source stubs --
-@pytest.mark.parametrize("rel,text", [
-    # comment-only files in every supported language
-    ("app.js", "// implement me\n"),
-    ("app.js", "/* implement me */\n"),
-    ("app.ts", "// implement me\n"),
-    ("app.py", "# implement me\n"),
-    ("app.html", "<!-- implement me -->\n"),
-    ("app.css", "/* implement me */\n"),
-    # Python placeholder bodies
-    ("app.py", "pass\n"),
-    ("app.py", "def main():\n    pass\n"),
-    ("app.py", "class App:\n    pass\n"),
-    # empty JS/TS declarations with no logic
-    ("app.js", "function main() {}\n"),
-    ("app.js", "export function main() {}\n"),
-    ("app.js", "function main() {\n}\n"),
-    ("app.js", "class App {}\n"),
-    ("app.js", "const main = () => {};\n"),
-    ("app.js", "export default () => {};\n"),
-    ("app.js", "const main = function () {};\n"),
-    ("app.js", "export default function App() {}\n"),
-    ("app.ts", "export function main(): void {}\n"),
-    ("app.ts", "interface App {}\n"),
-    ("app.ts", "export class App extends Base {}\n"),
-    # empty HTML shells and CSS rules
-    ("app.html", "<!DOCTYPE html>\n<html></html>\n"),
-    ("app.html", "<!DOCTYPE html><html><head><title>x</title></head>"
-                 "<body></body></html>\n"),
-    ("app.css", "body {}\n"),
-    ("app.css", "/* theme */\nbody {\n}\n"),
-])
-def test_source_stubs_are_never_already_complete(rel, text):
-    assert not scaffold._is_complete_non_stub_file(rel, text), text
-    assert not scaffold._stub_is_implemented(rel, "", text), text
+def test_source_stubs_are_never_already_complete():
+    cases = [
+        # comment-only files in every supported language
+        ("app.js", "// implement me\n"),
+        ("app.js", "/* implement me */\n"),
+        ("app.ts", "// implement me\n"),
+        ("app.py", "# implement me\n"),
+        ("app.html", "<!-- implement me -->\n"),
+        ("app.css", "/* implement me */\n"),
+        # Python placeholder bodies
+        ("app.py", "pass\n"),
+        ("app.py", "def main():\n    pass\n"),
+        ("app.py", "class App:\n    pass\n"),
+        # empty JS/TS declarations with no logic
+        ("app.js", "function main() {}\n"),
+        ("app.js", "export function main() {}\n"),
+        ("app.js", "function main() {\n}\n"),
+        ("app.js", "class App {}\n"),
+        ("app.js", "const main = () => {};\n"),
+        ("app.js", "export default () => {};\n"),
+        ("app.js", "const main = function () {};\n"),
+        ("app.js", "export default function App() {}\n"),
+        ("app.ts", "export function main(): void {}\n"),
+        ("app.ts", "interface App {}\n"),
+        ("app.ts", "export class App extends Base {}\n"),
+        # empty HTML shells and CSS rules
+        ("app.html", "<!DOCTYPE html>\n<html></html>\n"),
+        ("app.html", "<!DOCTYPE html><html><head><title>x</title></head>"
+                     "<body></body></html>\n"),
+        ("app.css", "body {}\n"),
+        ("app.css", "/* theme */\nbody {\n}\n"),
+    ]
+    for rel, text in cases:
+        assert not scaffold._is_complete_non_stub_file(rel, text), (rel, text)
+        assert not scaffold._stub_is_implemented(rel, "", text), (rel, text)
 
 
 @pytest.mark.parametrize("rel,text", [

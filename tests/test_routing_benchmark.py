@@ -373,18 +373,8 @@ def test_runner_restores_router_factory(corpus):
 
 
 # --------------------------------------------------------------------------- #
-# Strict lazy-loading: a cold import never pulls model2vec or numpy.
+# Strict lazy-loading: loading the corpus never pulls model2vec or numpy.
 # --------------------------------------------------------------------------- #
-
-def test_cold_import_never_pulls_model2vec_or_numpy():
-    code = (
-        "import sys\n"
-        "import pedacito.routing_benchmark\n"
-        "assert 'model2vec' not in sys.modules, 'model2vec leaked'\n"
-        "assert 'numpy' not in sys.modules, 'numpy leaked'\n"
-    )
-    subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), check=True)
-
 
 def test_load_corpus_does_not_import_heavy_modules():
     code = (

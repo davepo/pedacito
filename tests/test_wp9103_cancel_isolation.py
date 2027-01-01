@@ -399,6 +399,8 @@ def test_repeat_aborts_between_probes():
 def test_calibrate_image_model_passes_cancel_event(monkeypatch):
     from pedacito import imagegen
     seen = {}
+    monkeypatch.setattr(imagegen, "fetch_server_model_metadata",
+                        lambda *a, **kw: {})
     monkeypatch.setattr(imagegen, "generate_image",
                         lambda cfg, prompt, **kw: seen.update(kw) or {
                             "ok": False, "format": "", "width": 0, "height": 0,

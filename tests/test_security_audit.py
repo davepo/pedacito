@@ -305,22 +305,24 @@ def test_post_route_inventory_matches_the_source():
         assert path in server.POST_ROUTES, path
 
 
-@pytest.mark.parametrize("path", sorted(server.POST_ROUTES))
-def test_every_post_route_refuses_cross_site_and_non_json(gui, path):
-    # non-JSON Content-Type (a cross-site form cannot send application/json
-    # without a CORS preflight)
-    for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
-        status, _h, _b = gui.req("POST", path, raw="{}",
-                                 headers={"Content-Type": ctype})
-        assert status == 403, (path, ctype)
-    # foreign Origin / Referer (CSRF) and foreign Host (DNS rebinding).
-    # `Origin: null` is what a sandboxed preview iframe sends.
-    for headers in ({"Origin": "http://evil.example"},
-                    {"Origin": "null"},
-                    {"Referer": "http://evil.example/page"},
-                    {"Host": "evil.example"}):
-        status, _h, _b = gui.req("POST", path, {}, headers=headers)
-        assert status == 403, (path, headers)
+def test_every_post_route_refuses_cross_site_and_non_json(gui):
+    routes = sorted(server.POST_ROUTES)
+    assert routes, "POST_ROUTES must not be empty"
+    for path in routes:
+        # non-JSON Content-Type (a cross-site form cannot send application/json
+        # without a CORS preflight)
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", ""):
+            status, _h, _b = gui.req("POST", path, raw="{}",
+                                     headers={"Content-Type": ctype})
+            assert status == 403, (path, ctype)
+        # foreign Origin / Referer (CSRF) and foreign Host (DNS rebinding).
+        # `Origin: null` is what a sandboxed preview iframe sends.
+        for headers in ({"Origin": "http://evil.example"},
+                        {"Origin": "null"},
+                        {"Referer": "http://evil.example/page"},
+                        {"Host": "evil.example"}):
+            status, _h, _b = gui.req("POST", path, {}, headers=headers)
+            assert status == 403, (path, headers)
 
 
 def test_loopback_posts_still_work(gui):

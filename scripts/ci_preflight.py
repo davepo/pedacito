@@ -133,6 +133,78 @@ BROWSER_HEAVY_TESTS: tuple[str, ...] = (
     "tests/test_wp9905a_gui_self_hosting.py",
 )
 
+# Tiered cross-OS test suite (`pytest -m os_matrix`): path handling, Windows &
+# macOS portability, subprocess/shell execution, confinement/sandbox/isolation,
+# git/worktree, packaging/wheel/release integrity, and GUI/Desktop/TUI/PTY
+# platform behavior. Runs on Windows and macOS during PR and dev/* pushes; the
+# full suite runs across all OSes on main, release/*, tags, nightly schedule,
+# and workflow_dispatch(full_matrix=true).
+OS_MATRIX_TESTS: tuple[str, ...] = (
+    "tests/test_checkpoints_and_runner.py",
+    "tests/test_desktop_app.py",
+    "tests/test_desktop_linux.py",
+    "tests/test_env_resolve_v041.py",
+    "tests/test_external_read.py",
+    "tests/test_external_write_security.py",
+    "tests/test_external_write_ui_and_desktop.py",
+    "tests/test_gui.py",
+    "tests/test_gui_no_project.py",
+    "tests/test_harness_leases.py",
+    "tests/test_isolation.py",
+    "tests/test_local_service_broker.py",
+    "tests/test_macos_portability.py",
+    "tests/test_multi_repo.py",
+    "tests/test_packaging_spdx_v042.py",
+    "tests/test_regression_edit_path_validation.py",
+    "tests/test_release_integrity_workflow.py",
+    "tests/test_rpc.py",
+    "tests/test_sandbox_dynamic_mounts.py",
+    "tests/test_sandbox_parity.py",
+    "tests/test_sandbox_windows.py",
+    "tests/test_scoped_allowlist.py",
+    "tests/test_security_and_permissions.py",
+    "tests/test_security_audit.py",
+    "tests/test_session_isolation.py",
+    "tests/test_smoke.py",
+    "tests/test_tui.py",
+    "tests/test_tui_input_arrows.py",
+    "tests/test_v080_release_hygiene.py",
+    "tests/test_v094_permission_restart.py",
+    "tests/test_v094_portability_privacy.py",
+    "tests/test_v094_protected_host_policy.py",
+    "tests/test_v096_r05_two_phase_addopts.py",
+    "tests/test_windows_portability.py",
+    "tests/test_worktree_isolation.py",
+    "tests/test_worktree_lifecycle.py",
+    "tests/test_wp8109_cross_platform.py",
+    "tests/test_wp9002_sandbox_hardening.py",
+    "tests/test_wp9016a_gui_desktop_fixes.py",
+    "tests/test_wp91000_protect_config_split_desktop.py",
+    "tests/test_wp91001b_mobile_scoped_controls.py",
+    "tests/test_wp9101_sqlite_locks.py",
+    "tests/test_wp9102_platform_fixes.py",
+    "tests/test_wp9106_desktop_pyside6.py",
+    "tests/test_wp9107_tui_deadlock_signals.py",
+    "tests/test_wp9107_tui_render_clipboard.py",
+    "tests/test_wp9108_cli_git_sdk.py",
+    "tests/test_wp9108_runner_heartbeat.py",
+    "tests/test_wp9109_lh2_cross_process_leases.py",
+    "tests/test_wp91101_fast_open_liveness.py",
+    "tests/test_wp9200f_tui_cleanliness.py",
+    "tests/test_wp9201a1_edits_review_pathkey.py",
+    "tests/test_wp9202c_acp_mcp_sdk_daemon.py",
+    "tests/test_wp9307_tui_pty_r2.py",
+    "tests/test_wp9308_layout_tui.py",
+    "tests/test_wp9319_release_version.py",
+    "tests/test_wp9501_ci_preflight.py",
+    "tests/test_wp9508_08b_instance_propagation.py",
+    "tests/test_wp9620_preflight.py",
+    "tests/test_wp9629_confinement.py",
+    "tests/test_wp9906_external_move_delete_git.py",
+    "tests/test_wp9906_protect_surrogate_async.py",
+    "tests/test_wp9906_slice8b.py",
+)
+
 # WP-9620: committed-scope CI preflight keeps small diffs targeted, but a
 # large merge that selects most of the suite defers the duplicate test run to
 # the required full matrix. Workflow validation, lint, portability and wheel
@@ -318,6 +390,11 @@ def serial_only_tests(root: str | Path = REPO_ROOT) -> list[str]:
 def browser_heavy_tests(root: str | Path = REPO_ROOT) -> list[str]:
     """Browser/Qt-heavy test modules (normalized), sorted for determinism."""
     return sorted({normalize_path(item) for item in BROWSER_HEAVY_TESTS})
+
+
+def os_matrix_tests(root: str | Path = REPO_ROOT) -> list[str]:
+    """OS-sensitive test modules (normalized), sorted for determinism."""
+    return sorted({normalize_path(item) for item in OS_MATRIX_TESTS})
 
 
 def select_prepush(
@@ -1850,20 +1927,21 @@ def _matrix_combinations(matrix: Any) -> list[dict[str, Any]]:
     if keys:
         for values in itertools.product(*(axes[key] for key in keys)):
             combos.append(dict(zip(keys, values)))
-    else:
+    elif not matrix.get("include"):
         combos.append({})
     original = [dict(combo) for combo in combos]
     for include in matrix.get("include", []) or []:
         if not isinstance(include, dict):
             continue
         matched = False
-        for idx, orig in enumerate(original):
-            if all(orig.get(key) == value for key, value in include.items()
-                   if key in axes):
-                for key, value in include.items():
-                    if key not in axes or combos[idx].get(key) == value:
-                        combos[idx][key] = value
-                matched = True
+        if keys:
+            for idx, orig in enumerate(original):
+                if all(orig.get(key) == value for key, value in include.items()
+                       if key in axes):
+                    for key, value in include.items():
+                        if key not in axes or combos[idx].get(key) == value:
+                            combos[idx][key] = value
+                    matched = True
         if not matched:
             combos.append(dict(include))
     return combos
@@ -2081,24 +2159,39 @@ def validate_browser_wiring(job: Mapping[str, Any] | None) -> list[str]:
 
 
 def _validate_ci_triggers(data: Mapping[str, Any], errors: list[str]) -> None:
-    """Validate the WP-9906B CI triggers: push branches + workflow_dispatch."""
+    """Validate the tiered CI triggers: push branches/tags + PR + schedule + dispatch."""
     on_block = _workflow_on_block(data)
     if not isinstance(on_block, Mapping):
         errors.append("ci.yml: missing or invalid 'on' trigger block")
         return
     push = on_block.get("push")
     branches: list[str] = []
+    tags: list[str] = []
     if isinstance(push, Mapping):
         raw = push.get("branches")
         if isinstance(raw, list):
             branches = [str(b) for b in raw]
         elif isinstance(raw, str):
             branches = [raw]
+        raw_tags = push.get("tags")
+        if isinstance(raw_tags, list):
+            tags = [str(t) for t in raw_tags]
+        elif isinstance(raw_tags, str):
+            tags = [raw_tags]
     for required in ("main", "dev/*", "release/*"):
         if required not in branches:
             errors.append(
                 f"ci.yml: push.branches must include {required!r} for the "
                 "full/fast CI tier split")
+    if "v*" not in tags:
+        errors.append(
+            "ci.yml: push.tags must include 'v*' so release tags run the "
+            "full cross-OS matrix")
+    if "pull_request" not in on_block:
+        errors.append("ci.yml: missing pull_request trigger")
+    schedule = on_block.get("schedule")
+    if not isinstance(schedule, list) or not schedule:
+        errors.append("ci.yml: missing nightly schedule trigger")
     dispatch = on_block.get("workflow_dispatch")
     if not isinstance(dispatch, Mapping):
         errors.append("ci.yml: missing workflow_dispatch trigger")
@@ -2135,8 +2228,9 @@ def _validate_job_if(job_id: str, job: Mapping[str, Any],
 
     GitHub Actions does NOT expose the `matrix` context in
     `jobs.<job_id>.if` (only github, needs, vars and inputs are available).
-    The full `test` job runs on non-fast events; `test-fast` runs on dev/*
-    pushes and workflow_dispatch(full_matrix=false).
+    The full `test` job runs on main/release/*/v*-dev/tags, nightly schedule,
+    and workflow_dispatch(full_matrix!=false); `test-fast` runs on
+    pull_request, dev/* pushes, and workflow_dispatch(full_matrix=false).
     """
     expr = str(job.get("if") or "").strip()
     if not expr:
@@ -2155,24 +2249,24 @@ def _validate_job_if(job_id: str, job: Mapping[str, Any],
             + ", ".join(invalid))
     if mode == "full":
         for token in ("github.event_name", "refs/heads/dev/",
-                      "workflow_dispatch", "full_matrix"):
+                      "schedule", "workflow_dispatch", "full_matrix"):
             if token not in expr:
                 errors.append(
                     f"ci.yml: {job_id} job-level `if` must run the full matrix "
-                    f"on PR/main/release/*/v*-dev and workflow_dispatch "
-                    f"(missing {token!r})")
+                    f"on main/release/*/v*-dev/tags, schedule, and "
+                    f"workflow_dispatch (missing {token!r})")
         if "'push'" not in expr and '"push"' not in expr:
             errors.append(
                 f"ci.yml: {job_id} job-level `if` must distinguish push "
                 "events for the dev/* split")
     elif mode == "fast":
-        for token in ("github.event_name", "refs/heads/dev/",
+        for token in ("github.event_name", "pull_request", "refs/heads/dev/",
                       "workflow_dispatch", "inputs.", "full_matrix"):
             if token not in expr:
                 errors.append(
                     f"ci.yml: {job_id} job-level `if` must run the fast tier "
-                    f"only on dev/* pushes and workflow_dispatch(false) "
-                    f"(missing {token!r})")
+                    f"on pull_request, dev/* pushes, and "
+                    f"workflow_dispatch(false) (missing {token!r})")
         if "'push'" not in expr and '"push"' not in expr:
             errors.append(
                 f"ci.yml: {job_id} job-level `if` must check the push event")
@@ -2366,19 +2460,20 @@ def _validate_ci_workflow(
         matrix = (fast_job.get("strategy", {}) or {}).get("matrix", {})
         combos = _matrix_combinations(matrix)
         expected_fast = (
-            {("ubuntu-latest", "3.12", s, 3) for s in (1, 2, 3)}
-            | {("windows-latest", "3.12", s, 3) for s in (1, 2, 3)}
+            {("ubuntu-latest", "3.12", "unit", s, 2) for s in (1, 2)}
+            | {("windows-latest", "3.12", "os_matrix", 0, 1)}
+            | {("macos-15", "3.12", "os_matrix", 0, 1)}
         )
         actual_fast = {
             (str(c.get("os")), str(c.get("python-version")),
+             str(c.get("tier") or ""),
              int(c.get("shard", -1)), int(c.get("total_shards", -1)))
             for c in combos
         }
         if not combos or actual_fast != expected_fast:
             errors.append(
-                "ci.yml: test-fast matrix must be exactly Ubuntu/Windows "
-                "3.12 shards 1..3 with total_shards 3 (no macOS or other "
-                "Python versions)")
+                "ci.yml: test-fast matrix must be Ubuntu 3.12 unit shards "
+                "1..2 plus Windows 3.12 and macos-15 3.12 os_matrix jobs")
         steps = _job_steps(fast_job)
         all_run = "\n".join(_step_run(step) for step in steps)
         if "ruff check pedacito/ tests/ scripts/" not in all_run:
@@ -2403,8 +2498,8 @@ def _validate_ci_workflow(
         ]
         if len(shard_steps) != 1:
             errors.append(
-                "ci.yml: test-fast job must select shards through "
-                "`python scripts/ci_preflight.py select-shard`")
+                "ci.yml: test-fast job must select Linux fast unit shards "
+                "through `python scripts/ci_preflight.py select-shard`")
         if shard_steps:
             shard_run = _step_run(shard_steps[0])
             for serial in SERIAL_ONLY_TESTS:
@@ -2423,42 +2518,21 @@ def _validate_ci_workflow(
                 errors.append(
                     "ci.yml: test-fast sharded test step must pass SHARD and "
                     "TOTAL_SHARDS")
-        serial_steps = [
+        os_matrix_steps = [
             step for step in steps
-            if "select-serial" in _step_run(step)
+            if "select-os-matrix" in _step_run(step)
             and "scripts/ci_preflight.py" in _step_run(step)
         ]
-        if len(serial_steps) != 1:
+        if len(os_matrix_steps) != 1:
             errors.append(
-                "ci.yml: test-fast job must have one serial-only step invoking "
-                "`python scripts/ci_preflight.py select-serial`")
-        if serial_steps:
-            step = serial_steps[0]
-            run = _step_run(step)
-            if "-n 0" not in run:
+                "ci.yml: test-fast job must select Windows/macOS OS-matrix "
+                "tests through `python scripts/ci_preflight.py select-os-matrix`")
+        else:
+            os_run = _step_run(os_matrix_steps[0])
+            if "os_matrix" not in os_run:
                 errors.append(
-                    "ci.yml: test-fast serial-only step must run with `-n 0`")
-            if "python -m pytest" not in run:
-                errors.append(
-                    "ci.yml: test-fast serial-only step must invoke "
-                    "python -m pytest")
-            try:
-                counts: dict[str, int] = {}
-                for combo in combos:
-                    if evaluate_condition(step.get("if"), {"matrix": combo}):
-                        os_name = str(combo.get("os"))
-                        counts[os_name] = counts.get(os_name, 0) + 1
-            except ValueError as exc:
-                errors.append(
-                    f"ci.yml: cannot evaluate test-fast serial step condition: "
-                    f"{exc}")
-            else:
-                for os_name in {str(c.get("os")) for c in combos}:
-                    if counts.get(os_name, 0) != 1:
-                        errors.append(
-                            "ci.yml: test-fast serial-only step must run "
-                            f"exactly once on {os_name}, ran "
-                            f"{counts.get(os_name, 0)} times")
+                    "ci.yml: test-fast OS-matrix step must filter with the "
+                    "`os_matrix` marker")
         redteam = next(
             (step for step in steps
              if "pedacito redteam --mode deterministic" in _step_run(step)),
@@ -2468,6 +2542,17 @@ def _validate_ci_workflow(
             errors.append(
                 "ci.yml: test-fast deterministic prompt-injection redteam "
                 "step is missing")
+        # Validate every declared OS_MATRIX_TESTS module resolves in the repo
+        # when checking the real repository (minimal synthetic repos may not
+        # populate all 63 OS-matrix modules).
+        if len(discover_test_files(root)) >= len(OS_MATRIX_TESTS):
+            missing_os = [
+                rel for rel in os_matrix_tests(root)
+                if not (root / rel).is_file()
+            ]
+            if missing_os:
+                errors.append(
+                    "os_matrix modules missing: " + ", ".join(missing_os))
     elif "test-fast" in jobs:
         errors.append("ci.yml: test-fast job must be a mapping")
 
@@ -3609,6 +3694,12 @@ def build_parser() -> argparse.ArgumentParser:
                          choices=("unit", "browser"), required=True)
     prepush.add_argument("--json", action="store_true")
 
+    os_matrix = sub.add_parser(
+        "select-os-matrix",
+        help="Print the cross-OS targeted test modules (paths, subprocess, packaging, GUI/TUI).")
+    _add_common_root(os_matrix)
+    os_matrix.add_argument("--json", action="store_true")
+
     manifest = sub.add_parser("manifest", help="Emit and prove the shard manifest.")
     _add_common_root(manifest)
     manifest.add_argument("--windows-total", type=int, default=3)
@@ -3717,6 +3808,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if missing:
                 print("missing prepush tests: " + ", ".join(missing),
+                      file=sys.stderr)
+                return 1
+            print(" ".join(files))
+        return 1 if missing else 0
+
+    if args.command == "select-os-matrix":
+        root = Path(args.root).resolve()
+        files = os_matrix_tests(root)
+        missing = [item for item in files if not (root / item).is_file()]
+        if json_out:
+            _print_json({
+                "ok": not missing,
+                "files": files,
+                "missing": missing,
+                "count": len(files),
+            })
+        else:
+            if missing:
+                print("missing os_matrix modules: " + ", ".join(missing),
                       file=sys.stderr)
                 return 1
             print(" ".join(files))

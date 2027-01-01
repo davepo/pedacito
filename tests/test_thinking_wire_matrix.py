@@ -355,37 +355,37 @@ def _apply_wire_and_strip(ep, wire, base: dict) -> dict:
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("ep", ENDPOINTS, ids=lambda e: e["key"])
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("level", LEVELS)
-def test_adapter_matrix_no_vendor_leak(ep, mode, level):
-    spec = _spec(mode)
+def test_adapter_matrix_no_vendor_leak(ep):
     cfg = SimpleNamespace(model=ep["model"])
-    wire = build_thinking_wire(
-        cfg, level=level, spec=spec, server_kind=ep["server_kind"],
-        endpoint_kind=ep["endpoint_kind"], provider_id=ep["provider_id"])
+    for mode in MODES:
+        spec = _spec(mode)
+        for level in LEVELS:
+            wire = build_thinking_wire(
+                cfg, level=level, spec=spec, server_kind=ep["server_kind"],
+                endpoint_kind=ep["endpoint_kind"], provider_id=ep["provider_id"])
 
-    # (a) The adapter itself must only emit keys this endpoint accepts.
-    assert set(wire.top_level) <= ep["thinking_allowed"], (
-        f"{ep['key']}/{mode}/{level}: adapter emitted foreign keys "
-        f"{set(wire.top_level) - ep['thinking_allowed']}")
-    if wire.chat_template_kwargs:
-        assert "chat_template_kwargs" in ep["thinking_allowed"], (
-            f"{ep['key']}/{mode}/{level}: kwargs not accepted by endpoint")
+            # (a) The adapter itself must only emit keys this endpoint accepts.
+            assert set(wire.top_level) <= ep["thinking_allowed"], (
+                f"{ep['key']}/{mode}/{level}: adapter emitted foreign keys "
+                f"{set(wire.top_level) - ep['thinking_allowed']}")
+            if wire.chat_template_kwargs:
+                assert "chat_template_kwargs" in ep["thinking_allowed"], (
+                    f"{ep['key']}/{mode}/{level}: kwargs not accepted by endpoint")
 
-    # (b) A dirty payload carrying EVERY vendor field must sanitize clean.
-    base = _base_payload(ep)
-    for key in ALL_VENDOR:
-        base[key] = _DIRTY_VALUE[key]
-    clean = _apply_wire_and_strip(ep, wire, base)
-    violations = _validate(ep, clean)
-    assert not violations, (
-        f"{ep['key']}/{mode}/{level}: leaked {violations} in {sorted(clean)}")
+            # (b) A dirty payload carrying EVERY vendor field must sanitize clean.
+            base = _base_payload(ep)
+            for key in ALL_VENDOR:
+                base[key] = _DIRTY_VALUE[key]
+            clean = _apply_wire_and_strip(ep, wire, base)
+            violations = _validate(ep, clean)
+            assert not violations, (
+                f"{ep['key']}/{mode}/{level}: leaked {violations} in {sorted(clean)}")
 
-    # (c) Clamping: the effective level is the spec-clamped requested level
-    #     (DeepSeek classic variant routing is the one documented exception and
-    #     is not exercised here because the model id is a non-classic variant).
-    requested = resolve_requested_thinking_level(cfg, thinking_level=level)
-    assert wire.effective_level in ("default", spec.clamp_level(requested))
+            # (c) Clamping: the effective level is the spec-clamped requested level
+            #     (DeepSeek classic variant routing is the one documented exception and
+            #     is not exercised here because the model id is a non-classic variant).
+            requested = resolve_requested_thinking_level(cfg, thinking_level=level)
+            assert wire.effective_level in ("default", spec.clamp_level(requested))
 
 
 def test_matrix_dimensions():
@@ -442,22 +442,22 @@ def _strict_post(ep, captured):
 
 
 @pytest.mark.parametrize("ep", E2E_ENDPOINTS, ids=lambda e: e["key"])
-@pytest.mark.parametrize("level", LEVELS)
-def test_e2e_thinking_level_no_400_no_leak(ep, level, monkeypatch):
-    cfg = _e2e_cfg(ep)
-    cfg.sampler = dict(DIRTY_SAMPLER)
-    captured = []
-    monkeypatch.setattr("pedacito.llm.requests.post", _strict_post(ep, captured))
+def test_e2e_thinking_level_no_400_no_leak(ep, monkeypatch):
+    for level in LEVELS:
+        cfg = _e2e_cfg(ep)
+        cfg.sampler = dict(DIRTY_SAMPLER)
+        captured = []
+        monkeypatch.setattr("pedacito.llm.requests.post", _strict_post(ep, captured))
 
-    text = LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 64,
-                               thinking_level=level, stream=False)
+        text = LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 64,
+                                   thinking_level=level, stream=False)
 
-    assert text == "ok"
-    assert captured, "no request was dispatched"
-    for payload in captured:
-        assert not _validate(ep, payload), (
-            f"{ep['key']}/{level}: dispatched payload violated schema: "
-            f"{_validate(ep, payload)}")
+        assert text == "ok", f"{ep['key']}/{level}"
+        assert captured, f"{ep['key']}/{level}: no request was dispatched"
+        for payload in captured:
+            assert not _validate(ep, payload), (
+                f"{ep['key']}/{level}: dispatched payload violated schema: "
+                f"{_validate(ep, payload)}")
 
 
 _LEGACY_CASES = [
@@ -470,32 +470,29 @@ _LEGACY_CASES = [
 
 
 @pytest.mark.parametrize("ep", OPENAI_COMPAT_E2E, ids=lambda e: e["key"])
-@pytest.mark.parametrize("field,value", _LEGACY_CASES,
-                         ids=[f"{f}={v}" for f, v in _LEGACY_CASES])
-def test_e2e_legacy_path_no_400_no_leak(ep, field, value, monkeypatch):
+def test_e2e_legacy_path_no_400_no_leak(ep, monkeypatch):
     # No canonical thinking_level: exercise the legacy effort/off entry path and
     # prove the WP-8602b legacy strip keeps foreign sampler keys off the wire.
-    cfg = _e2e_cfg(ep)
-    cfg.sampler = dict(DIRTY_SAMPLER)
-    setattr(cfg, field, value)
-    # Local servers tolerate the legacy union of template spellings; hosted
-    # endpoints take only their exact top-level field.
     lep = dict(ep)
     if ep["group"] == "local":
         lep["thinking_allowed"] = ep["thinking_allowed"] | LOCAL_LEGACY_UNION
         lep["forbidden"] = frozenset(ALL_VENDOR) - lep["thinking_allowed"]
-    captured = []
-    monkeypatch.setattr("pedacito.llm.requests.post", _strict_post(lep, captured))
+    for field, value in _LEGACY_CASES:
+        cfg = _e2e_cfg(ep)
+        cfg.sampler = dict(DIRTY_SAMPLER)
+        setattr(cfg, field, value)
+        captured = []
+        monkeypatch.setattr("pedacito.llm.requests.post", _strict_post(lep, captured))
 
-    text = LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 64,
-                               stream=False)
+        text = LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 64,
+                                   stream=False)
 
-    assert text == "ok"
-    assert captured
-    for payload in captured:
-        assert not _validate(lep, payload), (
-            f"{ep['key']}/legacy {field}={value}: "
-            f"{_validate(lep, payload)}")
+        assert text == "ok", f"{ep['key']}/legacy {field}={value}"
+        assert captured, f"{ep['key']}/legacy {field}={value}"
+        for payload in captured:
+            assert not _validate(lep, payload), (
+                f"{ep['key']}/legacy {field}={value}: "
+                f"{_validate(lep, payload)}")
 
 
 # --------------------------------------------------------------------------

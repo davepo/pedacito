@@ -22,6 +22,8 @@ sys.path.insert(0, str(REPO / "scripts"))
 import ci_preflight  # noqa: E402
 from tests.helpers import wp9620_budgets as budgets  # noqa: E402
 
+_real_check_portability = ci_preflight.check_portability
+
 
 _FIXTURE_SEQ = itertools.count()
 
@@ -44,8 +46,15 @@ def _rules(root: Path, name: str = "test_fixture.py") -> set[str]:
 # 1. Zero false positives on the existing suite + paired broken/fixed fixtures
 # ---------------------------------------------------------------------------
 
-def test_existing_suite_has_zero_portability_false_positives():
-    report = ci_preflight.check_portability(REPO)
+@pytest.fixture(scope="module")
+def _repo_portability_report():
+    """Run the full repo AST portability sweep once per module."""
+    return ci_preflight.check_portability(REPO)
+
+
+def test_existing_suite_has_zero_portability_false_positives(
+        _repo_portability_report):
+    report = _repo_portability_report
     assert report["ok"], report["errors"][:20]
     assert report["findings"] == []
     assert report["checked_files"] >= 600
@@ -411,10 +420,17 @@ def _merge_changed_files() -> list[str]:
     return existing or sorted(ci_preflight.discover_test_files(REPO))
 
 
-def test_137_file_merge_replay_caps_tests_and_keeps_static_checks(monkeypatch):
+def test_137_file_merge_replay_caps_tests_and_keeps_static_checks(
+        monkeypatch, _repo_portability_report):
     monkeypatch.setattr(
         ci_preflight, "check_browser_install",
         lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    monkeypatch.setattr(
+        ci_preflight, "check_portability",
+        lambda root=REPO, paths=None: (
+            _repo_portability_report if paths is None and Path(root).resolve() == REPO.resolve()
+            else _real_check_portability(root, paths=paths)),
     )
     changed = _merge_changed_files()
     assert changed
@@ -448,10 +464,17 @@ def test_137_file_merge_replay_caps_tests_and_keeps_static_checks(monkeypatch):
         ci_preflight.discover_test_files(REPO))
 
 
-def test_small_committed_diff_stays_targeted(monkeypatch):
+def test_small_committed_diff_stays_targeted(
+        monkeypatch, _repo_portability_report):
     monkeypatch.setattr(
         ci_preflight, "check_browser_install",
         lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    monkeypatch.setattr(
+        ci_preflight, "check_portability",
+        lambda root=REPO, paths=None: (
+            _repo_portability_report if paths is None and Path(root).resolve() == REPO.resolve()
+            else _real_check_portability(root, paths=paths)),
     )
     plan = ci_preflight.build_preflight_plan(
         REPO, ["pedacito/testsel.py", "tests/test_testsel.py"],
@@ -466,7 +489,7 @@ def test_small_committed_diff_stays_targeted(monkeypatch):
 
 
 def test_merge_changed_files_shallow_fallback_caps_selection(
-        monkeypatch):
+        monkeypatch, _repo_portability_report):
     def no_git(*args, **kwargs):
         raise subprocess.CalledProcessError(128, "git")
 
@@ -474,6 +497,12 @@ def test_merge_changed_files_shallow_fallback_caps_selection(
     monkeypatch.setattr(
         ci_preflight, "check_browser_install",
         lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    monkeypatch.setattr(
+        ci_preflight, "check_portability",
+        lambda root=REPO, paths=None: (
+            _repo_portability_report if paths is None and Path(root).resolve() == REPO.resolve()
+            else _real_check_portability(root, paths=paths)),
     )
     all_tests = ci_preflight.discover_test_files(REPO)
     changed = _merge_changed_files()
@@ -491,7 +520,7 @@ def test_merge_changed_files_shallow_fallback_caps_selection(
 
 
 def test_cli_portability_and_committed_preflight_logs_selection(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, _repo_portability_report):
     broken = _write_fixture(
         tmp_path,
         "def test_iso():\n"
@@ -509,6 +538,12 @@ def test_cli_portability_and_committed_preflight_logs_selection(
     monkeypatch.setattr(
         ci_preflight, "check_browser_install",
         lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    monkeypatch.setattr(
+        ci_preflight, "check_portability",
+        lambda root=REPO, paths=None: (
+            _repo_portability_report if paths is None and Path(root).resolve() == REPO.resolve()
+            else _real_check_portability(root, paths=paths)),
     )
     changed = _merge_changed_files()
     rc = ci_preflight.main([

@@ -376,42 +376,43 @@ def test_models_scan_never_calibrates_hosted(tmp_path, monkeypatch, capsys):
 
 # --------------------------------------------- D3: architecture library
 
-@pytest.mark.parametrize("model,family", [
-    ("Qwen2.5-Coder-32B-Instruct", "qwen2.5-coder"),
-    ("qwen2_5_coder_14b", "qwen2.5-coder"),
-    ("Qwen3-Coder-30B", "qwen2.5-coder"),
-    ("Qwen3-8B", "qwen3"),
-    ("qwen3.5-32b", "qwen3.5"),
-    ("Qwen3.8-27B-GSQ-RCO-GGUF", "qwen3.8"),
-    ("Qwen4-32B", "qwen4"),
-    ("deepseek-coder-v2-lite", "deepseek-coder"),
-    ("DeepSeek-R1-Distill-Qwen-14B", "deepseek"),
-    ("DeepSeek-V3-0324", "deepseek"),
-    ("deepseek-v4.1-flash", "deepseek"),
-    ("QwQ-32B", "deepseek"),
-    ("nemotron-4-340b", "nemotron"),
-    ("gemma-3-27b-it", "gemma"),
-    ("gemma-4-12b", "gemma"),
-    ("glm-4-9b", "glm"),
-    ("glm-5-14b", "glm"),
-    ("gpt-oss-120b", "gpt-oss"),
-    ("codestral-22b", "mistral"),
-    ("devstral-small", "mistral"),
-    ("ministral-8b", "mistral"),
-    ("Mistral-7B-Instruct-v0.3", "mistral"),
-    ("granite-3.3-8b-instruct", "granite"),
-    ("phi-4-mini", "phi-4"),
-    ("Llama-3.1-8B-Instruct", "llama"),
-    ("Llama-4-Scout-17B", "llama"),
-    ("lfm-2-3b", "lfm"),
-    ("mystery-model-7b", None),
-])
-def test_match_arch_families(model, family):
-    entry = arch_defaults.match_arch(model)
-    if family is None:
-        assert entry is None
-    else:
-        assert entry is not None and entry["family"] == family
+def test_match_arch_families():
+    cases = [
+        ("Qwen2.5-Coder-32B-Instruct", "qwen2.5-coder"),
+        ("qwen2_5_coder_14b", "qwen2.5-coder"),
+        ("Qwen3-Coder-30B", "qwen2.5-coder"),
+        ("Qwen3-8B", "qwen3"),
+        ("qwen3.5-32b", "qwen3.5"),
+        ("Qwen3.8-27B-GSQ-RCO-GGUF", "qwen3.8"),
+        ("Qwen4-32B", "qwen4"),
+        ("deepseek-coder-v2-lite", "deepseek-coder"),
+        ("DeepSeek-R1-Distill-Qwen-14B", "deepseek"),
+        ("DeepSeek-V3-0324", "deepseek"),
+        ("deepseek-v4.1-flash", "deepseek"),
+        ("QwQ-32B", "deepseek"),
+        ("nemotron-4-340b", "nemotron"),
+        ("gemma-3-27b-it", "gemma"),
+        ("gemma-4-12b", "gemma"),
+        ("glm-4-9b", "glm"),
+        ("glm-5-14b", "glm"),
+        ("gpt-oss-120b", "gpt-oss"),
+        ("codestral-22b", "mistral"),
+        ("devstral-small", "mistral"),
+        ("ministral-8b", "mistral"),
+        ("Mistral-7B-Instruct-v0.3", "mistral"),
+        ("granite-3.3-8b-instruct", "granite"),
+        ("phi-4-mini", "phi-4"),
+        ("Llama-3.1-8B-Instruct", "llama"),
+        ("Llama-4-Scout-17B", "llama"),
+        ("lfm-2-3b", "lfm"),
+        ("mystery-model-7b", None),
+    ]
+    for model, family in cases:
+        entry = arch_defaults.match_arch(model)
+        if family is None:
+            assert entry is None, model
+        else:
+            assert entry is not None and entry["family"] == family, (model, entry)
 
 
 def test_arch_library_values():

@@ -576,8 +576,12 @@ def test_fault_server_gemini_429_retry_delay_end_to_end(fault_server, monkeypatc
     ],
 )
 def test_mid_stream_drop_before_and_after_output_across_all_transports(
-    fault_server, provider, base_suffix, model, extra_cfg, partial_chunks
+    fault_server, monkeypatch, provider, base_suffix, model, extra_cfg, partial_chunks
 ):
+    monkeypatch.setattr(
+        LLMClient, "_sleep_cancelable",
+        lambda self, seconds, cancel_event=None: None,
+    )
     base_url = f"http://127.0.0.1:{fault_server.server_address[1]}{base_suffix}"
 
     # A. Zero tokens committed before drop -> raises LLMError with tokens_committed=False,

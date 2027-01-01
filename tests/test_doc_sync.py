@@ -233,10 +233,14 @@ FEATURE_NEEDLES = [
 
 
 @pytest.mark.parametrize("doc_name", ["README.md", "QUICKSTART.md"])
-@pytest.mark.parametrize("needle,feature", FEATURE_NEEDLES)
-def test_new_features_are_documented(doc_name, needle, feature):
+def test_new_features_are_documented(doc_name):
     text = _norm(_doc_text(doc_name))
-    assert needle in text, f"{doc_name} missing {feature}: {needle!r}"
+    missing = [
+        f"{feature}: {needle!r}"
+        for needle, feature in FEATURE_NEEDLES
+        if needle not in text
+    ]
+    assert not missing, f"{doc_name} missing features: {missing}"
 
 
 @pytest.mark.parametrize("needle", [
@@ -379,27 +383,28 @@ def test_how_topic_references_resolve():
             assert key in setting_keys, (topic["id"], key)
 
 
-@pytest.mark.parametrize("question,topic", [
-    ("how do I add an mcp server in the gui?", "named-mcp-servers"),
-    ("how do I pair a scout with the architect?", "scout-model"),
-    ("how do I reset the project state?", "project-upkeep"),
-    ("how do I route tasks to specialist profiles?", "specialist-routing"),
-    ("how do I see tokens per second in the gui?", "live-telemetry"),
-    ("how do I calibrate all my local models?", "calibrate-model"),
-    ("how do I create a custom skill?", "skills-library"),
-    ("how do I consolidate a long session?", "consolidate-session"),
-    ("how do I turn on creative mode for design tasks?", "creative-mode"),
-    ("how do I preview my html page in the gui?", "live-preview"),
-    ("why does pedacito not send temperature to my hosted api?",
-     "hosted-sampling"),
-    ("how do I update pedacito to a newer release?", "update-pedacito"),
-    ("how do I switch the interface language to spanish?", "language-switch"),
-    ("how do I generate an image with a local image model?",
-     "image-generation"),
-])
-def test_new_topics_are_retrievable(question, topic):
-    ids = [m["id"] for m in how_index.search(question)["gui"]]
-    assert topic in ids, (question, ids)
+def test_new_topics_are_retrievable():
+    cases = [
+        ("how do I add an mcp server in the gui?", "named-mcp-servers"),
+        ("how do I pair a scout with the architect?", "scout-model"),
+        ("how do I reset the project state?", "project-upkeep"),
+        ("how do I route tasks to specialist profiles?", "specialist-routing"),
+        ("how do I see tokens per second in the gui?", "live-telemetry"),
+        ("how do I calibrate all my local models?", "calibrate-model"),
+        ("how do I create a custom skill?", "skills-library"),
+        ("how do I consolidate a long session?", "consolidate-session"),
+        ("how do I turn on creative mode for design tasks?", "creative-mode"),
+        ("how do I preview my html page in the gui?", "live-preview"),
+        ("why does pedacito not send temperature to my hosted api?",
+         "hosted-sampling"),
+        ("how do I update pedacito to a newer release?", "update-pedacito"),
+        ("how do I switch the interface language to spanish?", "language-switch"),
+        ("how do I generate an image with a local image model?",
+         "image-generation"),
+    ]
+    for question, topic in cases:
+        ids = [m["id"] for m in how_index.search(question)["gui"]]
+        assert topic in ids, (question, ids)
 
 
 def test_image_generation_is_discoverable_from_how():
@@ -658,26 +663,31 @@ def _v040_corpus(patterns: tuple[str, ...]) -> str:
     return "\n\n".join(p.read_text(encoding="utf-8") for p in paths)
 
 
-@pytest.mark.parametrize("needle,feature", [
-    ("pedacito daemon", "the session daemon command"),
-    ("permission_mode", "the permission mode setting"),
-    ("approval_policy", "the approval policy setting"),
-    ("pedacito-package.toml", "the package manifest"),
-    ("win_restricted", "the Windows sandbox backend"),
-    ("sandbox_win", "the Windows sandbox module"),
-    ("policy.toml", "the trust-gated policy file"),
-    ("SessionContext", "the session context"),
-    ("ModelLeaseManager", "the model lease manager"),
-    ("ProjectLockManager", "the project lock manager"),
-    ("TaskJournal", "the write-ahead task journal"),
-    ("SessionResourceRegistry", "the session resource registry"),
-    ("DaemonServer", "the daemon server"),
-    ("D14", "the unattended hard gate"),
-])
 @pytest.mark.parametrize("patterns", [V040_EN_DOCS, V040_ES_DOCS],
                          ids=["en", "es"])
-def test_v040_features_are_documented_in_both_languages(patterns, needle, feature):
-    assert needle in _v040_corpus(patterns), f"missing {feature}: {needle!r}"
+def test_v040_features_are_documented_in_both_languages(patterns):
+    corpus = _v040_corpus(patterns)
+    cases = [
+        ("pedacito daemon", "the session daemon command"),
+        ("permission_mode", "the permission mode setting"),
+        ("approval_policy", "the approval policy setting"),
+        ("pedacito-package.toml", "the package manifest"),
+        ("win_restricted", "the Windows sandbox backend"),
+        ("sandbox_win", "the Windows sandbox module"),
+        ("policy.toml", "the trust-gated policy file"),
+        ("SessionContext", "the session context"),
+        ("ModelLeaseManager", "the model lease manager"),
+        ("ProjectLockManager", "the project lock manager"),
+        ("TaskJournal", "the write-ahead task journal"),
+        ("SessionResourceRegistry", "the session resource registry"),
+        ("DaemonServer", "the daemon server"),
+        ("D14", "the unattended hard gate"),
+    ]
+    missing = [
+        f"{feature}: {needle!r}" for needle, feature in cases
+        if needle not in corpus
+    ]
+    assert not missing, f"missing v0.4.0 docs ({patterns}): {missing}"
 
 
 @pytest.mark.parametrize("rel", ["docs/SECURITY.md", "docs/es/SECURITY.md",

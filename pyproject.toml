@@ -111,8 +111,11 @@ train-axolotl = ["axolotl"]
 pythonpath = ["."]
 testpaths = ["tests"]
 markers = [
+    "unit: fast pure-Python unit tests (default local/PR feedback tier)",
+    "os_matrix: OS-sensitive tests (paths, subprocess/shell, confinement, packaging, GUI/TUI) run across Linux, macOS, and Windows",
+    "integration: multi-component, loopback server, daemon, or browser/Qt integration tests",
     "network: tests that spawn the fake LLM server (fast, local)",
-    "slow: heavy integration, Playwright domcheck, or crucible tests",
+    "slow: heavy integration, repo-wide quality sweeps, scale benchmarks, or Playwright domcheck timeout tests",
     "live_probe: tests that intentionally exercise real network or server probing",
 ]
 # Some environments ship a broken third-party pytest plugin (e.g. libtmux

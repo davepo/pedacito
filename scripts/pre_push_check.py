@@ -179,8 +179,8 @@ EXPECTED_WORKFLOW_INVENTORY: dict[str, Any] = {
             "steps": [
                 "Install (with dev extras)",
                 "Lint (ruff)",
-                "Scale and subprocess checks (isolated from parallel workers)",
-                "Unit + fake-server end-to-end tests",
+                "Fast unit + non-slow suite (Linux sharded with xdist)",
+                "Targeted OS-matrix suite (Windows & macOS)",
                 "Prompt-injection redteam (deterministic)",
             ],
             "python_versions": ["3.12"],

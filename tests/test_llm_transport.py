@@ -222,6 +222,7 @@ def test_persistent_rate_limit_gives_up_with_a_clear_error(monkeypatch):
 
 
 def test_circuit_breaker_fails_fast_after_repeated_server_errors(monkeypatch):
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
     calls = []
     _patch_post(monkeypatch, lambda *a, **k: calls.append(1) or Resp(
         500, text="boom"))
@@ -264,6 +265,7 @@ def test_circuit_breaker_ignores_rate_limits_and_bad_requests(monkeypatch):
 
 
 def test_circuit_breaker_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
     calls = []
     _patch_post(monkeypatch, lambda *a, **k: calls.append(1) or Resp(
         500, text="boom"))
@@ -302,32 +304,33 @@ def test_sampler_cannot_override_structural_keys(monkeypatch):
 
 
 # ----------------------------------------------------- thinking compatibility
-@pytest.mark.parametrize("text,expected", [
-    ("<think>plan</think>answer", "answer"),
-    ("<thinking>plan</thinking>answer", "answer"),
-    ("<reasoning>plan</reasoning>answer", "answer"),
-    ("<think>plan", ""),
-    ("preamble\n<think>plan", "preamble"),
-    ("answer</think>", "answer"),
-    ("[THINK]plan[/THINK]answer", "answer"),
-    ("[think]plan[/think]answer", "answer"),
-    ("[THINK]plan", ""),
-    ("answer[/THINK]", "answer"),
-    ("<seed:think>plan</seed:think>answer", "answer"),
-    ("<seed:think>plan", ""),
-    ("<seed:cot_budget_reflect>spent</seed:cot_budget_reflect>answer",
-     "answer"),
-    ('<|channel|>analysis<|message|>plan<|end|><|start|>assistant'
-     '<|channel|>final<|message|>answer<|end|>', "answer"),
-    ("<|channel|>analysis<|message|>only thoughts<|end|>", ""),
-    ("<|channel>thought\nplan<channel|>answer", "answer"),
-    ("<|channel>thought\n<channel|>answer", "answer"),
-    ("<|turn>model\n<|channel>thought\nplan<channel|>answer<turn|>",
-     "answer"),
-    ("<|channel>thought\nplan", ""),
-])
-def test_strip_reasoning_handles_family_markers(text, expected):
-    assert strip_reasoning(text) == expected
+def test_strip_reasoning_handles_family_markers():
+    cases = [
+        ("<think>plan</think>answer", "answer"),
+        ("<thinking>plan</thinking>answer", "answer"),
+        ("<reasoning>plan</reasoning>answer", "answer"),
+        ("<think>plan", ""),
+        ("preamble\n<think>plan", "preamble"),
+        ("answer</think>", "answer"),
+        ("[THINK]plan[/THINK]answer", "answer"),
+        ("[think]plan[/think]answer", "answer"),
+        ("[THINK]plan", ""),
+        ("answer[/THINK]", "answer"),
+        ("<seed:think>plan</seed:think>answer", "answer"),
+        ("<seed:think>plan", ""),
+        ("<seed:cot_budget_reflect>spent</seed:cot_budget_reflect>answer",
+         "answer"),
+        ('<|channel|>analysis<|message|>plan<|end|><|start|>assistant'
+         '<|channel|>final<|message|>answer<|end|>', "answer"),
+        ("<|channel|>analysis<|message|>only thoughts<|end|>", ""),
+        ("<|channel>thought\nplan<channel|>answer", "answer"),
+        ("<|channel>thought\n<channel|>answer", "answer"),
+        ("<|turn>model\n<|channel>thought\nplan<channel|>answer<turn|>",
+         "answer"),
+        ("<|channel>thought\nplan", ""),
+    ]
+    for text, expected in cases:
+        assert strip_reasoning(text) == expected, text
 
 
 def test_extract_content_reads_other_reasoning_fields():

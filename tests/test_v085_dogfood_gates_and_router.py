@@ -378,19 +378,6 @@ def test_live_routing_benchmark_safety_and_accuracy():
     assert data["corpus"]["total"] == 260
 
 
-def test_cold_import_never_pulls_model2vec_or_numpy():
-    code = (
-        "import sys\n"
-        "import pedacito\n"
-        "import pedacito.semantic_router\n"
-        "import pedacito.hybrid_routing\n"
-        "import pedacito.verify\n"
-        "assert 'model2vec' not in sys.modules\n"
-        "assert 'numpy' not in sys.modules\n"
-    )
-    subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), check=True)
-
-
 # --------------------------------------------------------------------------- #
 # BUG-009: JS arity gate honours optional trailing parameters.
 # --------------------------------------------------------------------------- #
@@ -458,49 +445,50 @@ def test_bug009_live_spec_gate_error_is_demoted(enemy_root):
     assert any("optional trailing parameters" in n for n in notes)
 
 
-@pytest.mark.parametrize("source,name,expected", [
-    # default value lowers the minimum
-    ("export function f(a, b, c = 1) {}", "f", (2, 3)),
-    ("export function f(a = 1, b = 2) {}", "f", (0, 2)),
-    # rest tail: any number of arguments at/above the minimum
-    ("export function f(a, ...rest) {}", "f", (1, None)),
-    ("export function f(...rest) {}", "f", (0, None)),
-    # body guards (the BUG-009 dogfood shapes)
-    ("export function f(a, b) { if (b) { use(b); } }", "f", (1, 2)),
-    ("export function f(a, b) { if (!b) return; use(b); }", "f", (1, 2)),
-    ("export function f(a, b) { if (b !== undefined) use(b); }", "f", (1, 2)),
-    ("export function f(a, b) { if (b == null) return; }", "f", (1, 2)),
-    ("export function f(a, b) { if (typeof b === 'object') use(b); }",
-     "f", (1, 2)),
-    ("export function f(a, b) { if (Array.isArray(b)) use(b); }", "f", (1, 2)),
-    ("export function f(a, b) { const ok = b && b.x; }", "f", (1, 2)),
-    ("export function f(a, b) { return b ?? 0; }", "f", (1, 2)),
-    ("export function f(a, b) { return b || 0; }", "f", (1, 2)),
-    ("export function f(a, b) { return b?.x; }", "f", (1, 2)),
-    # unguarded required parameters stay required
-    ("export function f(a, b) { use(b); }", "f", (2, 2)),
-    # a defaulted MIDDLE parameter cannot be skipped by a shorter call
-    ("export function f(a = 1, b) { use(b); }", "f", (2, 2)),
-    ("export function f(a, b = 2, c) { use(c); }", "f", (3, 3)),
-    # a guarded MIDDLE parameter does not lower min unless the tail is too
-    ("export function f(a, b, c) { if (b) use(b); }", "f", (3, 3)),
-    ("export function f(a, b, c) { if (b) use(b); if (c) use(c); }",
-     "f", (1, 3)),
-    # contiguous trailing optional run
-    ("export function f(a, b, c) { if (c) use(c); }", "f", (2, 3)),
-    # arrow function with a block body
-    ("export const f = (a, b) => { if (b) use(b); };", "f", (1, 2)),
-    # destructured parameters: only a default proves optionality
-    ("export function f(a, {x, y}) { use(x); }", "f", (2, 2)),
-    ("export function f(a, {x} = {}) { use(x); }", "f", (1, 2)),
-    # TS optional marker
-    ("export function f(a: number, b?: string) {}", "f", (1, 2)),
-    # comments/strings in the body must not fake a guard
-    ("export function f(a, b) { /* if (b) */ use(b); }", "f", (2, 2)),
-    ("export function f(a, b) { const s = 'if (b)'; use(b); }", "f", (2, 2)),
-])
-def test_js_function_arity_range(source, name, expected):
-    assert verify._js_function_arity_range(source, name) == expected
+def test_js_function_arity_range():
+    cases = [
+        # default value lowers the minimum
+        ("export function f(a, b, c = 1) {}", "f", (2, 3)),
+        ("export function f(a = 1, b = 2) {}", "f", (0, 2)),
+        # rest tail: any number of arguments at/above the minimum
+        ("export function f(a, ...rest) {}", "f", (1, None)),
+        ("export function f(...rest) {}", "f", (0, None)),
+        # body guards (the BUG-009 dogfood shapes)
+        ("export function f(a, b) { if (b) { use(b); } }", "f", (1, 2)),
+        ("export function f(a, b) { if (!b) return; use(b); }", "f", (1, 2)),
+        ("export function f(a, b) { if (b !== undefined) use(b); }", "f", (1, 2)),
+        ("export function f(a, b) { if (b == null) return; }", "f", (1, 2)),
+        ("export function f(a, b) { if (typeof b === 'object') use(b); }",
+         "f", (1, 2)),
+        ("export function f(a, b) { if (Array.isArray(b)) use(b); }", "f", (1, 2)),
+        ("export function f(a, b) { const ok = b && b.x; }", "f", (1, 2)),
+        ("export function f(a, b) { return b ?? 0; }", "f", (1, 2)),
+        ("export function f(a, b) { return b || 0; }", "f", (1, 2)),
+        ("export function f(a, b) { return b?.x; }", "f", (1, 2)),
+        # unguarded required parameters stay required
+        ("export function f(a, b) { use(b); }", "f", (2, 2)),
+        # a defaulted MIDDLE parameter cannot be skipped by a shorter call
+        ("export function f(a = 1, b) { use(b); }", "f", (2, 2)),
+        ("export function f(a, b = 2, c) { use(c); }", "f", (3, 3)),
+        # a guarded MIDDLE parameter does not lower min unless the tail is too
+        ("export function f(a, b, c) { if (b) use(b); }", "f", (3, 3)),
+        ("export function f(a, b, c) { if (b) use(b); if (c) use(c); }",
+         "f", (1, 3)),
+        # contiguous trailing optional run
+        ("export function f(a, b, c) { if (c) use(c); }", "f", (2, 3)),
+        # arrow function with a block body
+        ("export const f = (a, b) => { if (b) use(b); };", "f", (1, 2)),
+        # destructured parameters: only a default proves optionality
+        ("export function f(a, {x, y}) { use(x); }", "f", (2, 2)),
+        ("export function f(a, {x} = {}) { use(x); }", "f", (1, 2)),
+        # TS optional marker
+        ("export function f(a: number, b?: string) {}", "f", (1, 2)),
+        # comments/strings in the body must not fake a guard
+        ("export function f(a, b) { /* if (b) */ use(b); }", "f", (2, 2)),
+        ("export function f(a, b) { const s = 'if (b)'; use(b); }", "f", (2, 2)),
+    ]
+    for source, name, expected in cases:
+        assert verify._js_function_arity_range(source, name) == expected, source
 
 
 def test_js_function_arity_range_unprovable_shapes():
@@ -625,24 +613,24 @@ def test_duplicate_switch_cases_falls_back_without_tree_sitter(monkeypatch):
 # inverted ranges.
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.parametrize("line", [
-    "NEED src/main.js L226-256",
-    "NEED src/main.js:226-256",
-    "NEED src/main.js L256-226",               # inverted -> normalized
-    "NEED src/main.js:256-226",
-    "NEED src/main.js:L226-256",
-    "NEED src/main.js L226-L256",
-    "NEED src/main.js:L226-L256",
-    "NEED src/main.js l226-l256",
-    "NEED src/main.js L226–256",               # en-dash
-    "NEED src/main.js L226 to 256",
-    "- NEED src/main.js L226-256",
-    "1. NEED src/main.js L226-256",
-    "NEED `src/main.js` L226-256",
-    "  NEED src/main.js L226-256  ",
-])
-def test_bug012b_need_line_spellings(line):
-    assert verify.find_needs(line) == [("src/main.js", 226, 256)]
+def test_bug012b_need_line_spellings():
+    for line in (
+        "NEED src/main.js L226-256",
+        "NEED src/main.js:226-256",
+        "NEED src/main.js L256-226",               # inverted -> normalized
+        "NEED src/main.js:256-226",
+        "NEED src/main.js:L226-256",
+        "NEED src/main.js L226-L256",
+        "NEED src/main.js:L226-L256",
+        "NEED src/main.js l226-l256",
+        "NEED src/main.js L226–256",               # en-dash
+        "NEED src/main.js L226 to 256",
+        "- NEED src/main.js L226-256",
+        "1. NEED src/main.js L226-256",
+        "NEED `src/main.js` L226-256",
+        "  NEED src/main.js L226-256  ",
+    ):
+        assert verify.find_needs(line) == [("src/main.js", 226, 256)], line
 
 
 @pytest.mark.parametrize("line,expected", [

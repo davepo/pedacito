@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from pedacito import (
     arch_defaults,
     evolve,
@@ -231,8 +233,8 @@ def test_self_hosting_dogfood_end_to_end_contracts(tmp_path):
     assert dm["hallucination_gated_all_pass_rate"] == 0.5
 
 
-def test_packaging_wcag_aaa_and_quality_gate():
-    """Verify wheel packaging manifest, WCAG AAA contrast & quality_gate --all."""
+def test_packaging_and_wcag_aaa():
+    """Verify wheel packaging manifest and WCAG AAA contrast."""
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     for required in (
         '"pedacito.personas"',
@@ -249,6 +251,10 @@ def test_packaging_wcag_aaa_and_quality_gate():
         tok = themes.BUILTIN_THEMES[name]
         assert themes.contrast_ratio(tok["text"], tok["bg"]) >= 7.0
 
+
+@pytest.mark.slow
+def test_packaging_wcag_aaa_and_quality_gate():
+    """Full quality_gate --all subprocess gate (covered by dedicated CI job)."""
     # Full quality gate passes 4/4 (allow headroom for xdist / Windows NTFS
     # Defender contention; dedicated CI `quality-gates` runs uncontended).
     mult = "40.0" if sys.platform == "win32" else "3.0"

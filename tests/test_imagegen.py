@@ -77,24 +77,24 @@ def test_is_image_model_server_metadata():
     assert imagegen.is_image_model("model-a", labels=["text"]) is False
 
 
-@pytest.mark.parametrize("mid", [
-    "sd-turbo", "stabilityai/sdxl-turbo", "sd-1.5", "sd-2.1", "sd3-medium",
-    "stable-diffusion-xl", "flux-schnell", "z-image-turbo", "qwen-image",
-    "lsdir-v1", "dall-e-3", "gpt-image-1", "imagen-3", "kolors",
-    "auraflow-v0.3", "pixart-alpha", "kandinsky-3", "hidream-i1",
-    "cogview-3", "hunyuan-dit",
-])
-def test_is_image_model_id_heuristics(mid):
-    assert imagegen.is_image_model(mid) is True
+def test_is_image_model_id_heuristics():
+    for mid in (
+        "sd-turbo", "stabilityai/sdxl-turbo", "sd-1.5", "sd-2.1", "sd3-medium",
+        "stable-diffusion-xl", "flux-schnell", "z-image-turbo", "qwen-image",
+        "lsdir-v1", "dall-e-3", "gpt-image-1", "imagen-3", "kolors",
+        "auraflow-v0.3", "pixart-alpha", "kandinsky-3", "hidream-i1",
+        "cogview-3", "hunyuan-dit",
+    ):
+        assert imagegen.is_image_model(mid) is True, mid
 
 
-@pytest.mark.parametrize("mid", [
-    "qwen-vl-max", "Qwen2.5-VL-7B", "minicpm-o-2.6", "llava-1.6",
-    "pixtral-12b", "internvl2-8b", "gemma-3-27b", "gemma-4-12b",
-    "google/gemma-3-27b",
-])
-def test_is_image_model_vision_chat_models_are_not_generators(mid):
-    assert imagegen.is_image_model(mid) is False
+def test_is_image_model_vision_chat_models_are_not_generators():
+    for mid in (
+        "qwen-vl-max", "Qwen2.5-VL-7B", "minicpm-o-2.6", "llava-1.6",
+        "pixtral-12b", "internvl2-8b", "gemma-3-27b", "gemma-4-12b",
+        "google/gemma-3-27b",
+    ):
+        assert imagegen.is_image_model(mid) is False, mid
 
 
 # --------------------------------------------------------- sniff_image_format -

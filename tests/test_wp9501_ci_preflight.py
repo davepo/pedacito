@@ -342,6 +342,22 @@ def test_validate_ci_guard_rejects_legacy_macos_26_matrix(tmp_path):
         f"guard must name the required macos-15 baseline: {report['errors']}")
 
 
+def test_select_os_matrix_cli_and_markers(capsys):
+    rc = ci_preflight.main(["select-os-matrix", "--root", str(REPO), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["missing"] == []
+    assert payload["count"] == len(ci_preflight.OS_MATRIX_TESTS)
+    assert "tests/test_windows_portability.py" in payload["files"]
+    assert "tests/test_macos_portability.py" in payload["files"]
+    assert "tests/test_v096_r05_two_phase_addopts.py" in payload["files"]
+    assert "tests/test_security_audit.py" in payload["files"]
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    for marker in ("unit:", "os_matrix:", "integration:", "slow:"):
+        assert marker in pyproject, marker
+
+
 # ---------------------------------------------------------------------------
 # --prepush Windows portability checks (WP-91000 negative controls)
 # ---------------------------------------------------------------------------

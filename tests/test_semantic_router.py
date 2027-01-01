@@ -130,6 +130,13 @@ def test_cold_import_never_pulls_model2vec_or_numpy():
         "import sys\n"
         "import pedacito\n"
         "import pedacito.semantic_router\n"
+        "import pedacito.intent_router\n"
+        "import pedacito.llm.routing\n"
+        "import pedacito.cost_router\n"
+        "import pedacito.roles\n"
+        "import pedacito.hybrid_routing\n"
+        "import pedacito.routing_benchmark\n"
+        "import pedacito.verify\n"
         "assert 'model2vec' not in sys.modules, 'model2vec leaked into sys.modules'\n"
         "assert 'numpy' not in sys.modules, 'numpy leaked into sys.modules'\n"
     )

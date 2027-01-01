@@ -237,6 +237,7 @@ def test_quality_gate_cli_exit_codes_and_json(monkeypatch, capsys):
     assert out_fail["ok"] is False
 
 
+@pytest.mark.slow
 def test_quality_gate_subprocess_cli_exits_zero():
     proc = subprocess.run(
         [

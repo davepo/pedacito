@@ -1518,3 +1518,57 @@ def test_parent_non_budget_outcome_beats_child_refusal():
     assert is_budget2 is True
     assert non_budget2 is False
     assert detail2 == "Strict cost cap refused the run."
+
+
+def test_pkg_manifest_new_fields_and_backward_defaults(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / pkg_manifest.MANIFEST_FILENAME).write_text(
+        'schema_version = 1\nname = "legacy"\nversion = "1.0.0"\n'
+        'kind = "command"\ncapabilities = ["prompts"]\n\n'
+        '[entry_points]\nmain = "main.py"\n', encoding="utf-8")
+    manifest = pkg_manifest.load_manifest(legacy)
+    assert manifest.runtime == "python"
+    assert manifest.api_version == 1
+    assert manifest.permissions == ("prompts",)
+    assert manifest.service_dependencies == ()
+
+    declarative = tmp_path / "declarative"
+    declarative.mkdir()
+    (declarative / pkg_manifest.MANIFEST_FILENAME).write_text(
+        'schema_version = 1\nname = "dec"\nversion = "1.0.0"\n'
+        'kind = "skill"\n', encoding="utf-8")
+    assert pkg_manifest.load_manifest(declarative).runtime == "declarative"
+
+    full = tmp_path / "full"
+    _write_manifest(full, name="full", runtime="declarative",
+                    permissions=("read_workspace",),
+                    service_dependencies=("mcp:local",),
+                    entry_points={"command": "commands/x.md"},
+                    extra='[assets]\npanels = ["panels"]\n')
+    loaded = pkg_manifest.load_manifest(full)
+    assert loaded.runtime == "declarative"
+    assert loaded.api_version == 1
+    assert loaded.permissions == ("read_workspace",)
+    assert loaded.service_dependencies == ("mcp:local",)
+
+
+def test_module_level_api_shares_active_context_between_instances(tmp_path):
+    extensions.reset_active_extensions()
+    store = tmp_path / "store"
+    src = _python_extension(tmp_path / "src", name="mod-ext")
+    extensions.install_extension(src, root=store, scope="user")
+    info = extensions.enable_extension("mod-ext", root=store, scope="user")
+    assert info["status"] == "mounted"
+    rows = extensions.list_extensions(root=store, scope="user")
+    assert rows[0]["status"] == "mounted"
+    assert rows[0]["active_registrations"] >= 5
+    unwound = extensions.unload_extension("mod-ext", root=store, scope="user")
+    assert unwound
+    assert extensions.list_extensions(root=store, scope="user")[0][
+        "active_registrations"] == 0
+    extensions.enable_extension("mod-ext", root=store, scope="user")
+    extensions.reset_active_extensions()
+    assert not [t for t in threading.enumerate()
+                if t.name.startswith("pdc-ext-timer-mod-ext") and t.is_alive()]
+    assert extensions.remove_extension("mod-ext", root=store, scope="user") is True

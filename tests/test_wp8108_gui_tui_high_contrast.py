@@ -113,18 +113,16 @@ def test_every_builtin_theme_becomes_wcag_aaa_under_high_contrast(name):
     _assert_aaa(out, name)
 
 
-@pytest.mark.parametrize("label,palette", _synthetic_palettes(),
-                         ids=lambda item: item if isinstance(item, str) else "")
-def test_synthetic_custom_palettes_meet_wcag_aaa(label, palette):
-    out = themes.to_high_contrast(palette)
-    _assert_aaa(out, label)
+def test_synthetic_custom_palettes_meet_wcag_aaa():
+    for label, palette in _synthetic_palettes():
+        out = themes.to_high_contrast(palette)
+        _assert_aaa(out, label)
 
 
-@pytest.mark.parametrize("label,palette", _synthetic_palettes()[:40],
-                         ids=lambda item: item if isinstance(item, str) else "")
-def test_high_contrast_is_idempotent(label, palette):
-    once = themes.to_high_contrast(palette)
-    assert themes.to_high_contrast(once) == once, label
+def test_high_contrast_is_idempotent():
+    for label, palette in _synthetic_palettes()[:40]:
+        once = themes.to_high_contrast(palette)
+        assert themes.to_high_contrast(once) == once, label
 
 
 @pytest.mark.parametrize("name", ("high_contrast_dark", "high_contrast_light"))

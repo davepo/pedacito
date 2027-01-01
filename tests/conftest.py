@@ -37,6 +37,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import config as config_mod
 from pedacito import llm as llm_mod
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_tier_sets() -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    """Load tier module/node sets from scripts/ci_preflight.py (single source of truth)."""
+    scripts_dir = str(_REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import ci_preflight  # type: ignore[import-not-found]
+    return (
+        frozenset(ci_preflight.OS_MATRIX_TESTS),
+        frozenset(ci_preflight.SERIAL_ONLY_TESTS),
+        frozenset(ci_preflight.SERIAL_ONLY_NODES),
+        frozenset(ci_preflight.BROWSER_HEAVY_TESTS),
+    )
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    """Assign tier markers (`unit`, `os_matrix`, `integration`, `slow`) consistently.
+
+    * Modules listed in ``OS_MATRIX_TESTS`` receive ``os_matrix``.
+    * Modules/nodes in ``SERIAL_ONLY_TESTS`` / ``SERIAL_ONLY_NODES`` receive
+      ``slow`` and ``integration``.
+    * Modules in ``BROWSER_HEAVY_TESTS`` receive ``integration``.
+    * Any item not marked ``slow``, ``integration``, ``network``, or
+      ``live_probe`` receives ``unit``.
+    """
+    os_matrix_set, serial_files, serial_nodes, browser_files = _load_tier_sets()
+    mark_os = pytest.mark.os_matrix
+    mark_slow = pytest.mark.slow
+    mark_integration = pytest.mark.integration
+    mark_unit = pytest.mark.unit
+    for item in items:
+        try:
+            rel = Path(str(item.path)).resolve().relative_to(_REPO_ROOT).as_posix()
+        except Exception:
+            rel = str(item.nodeid).split("::", 1)[0].replace("\\", "/")
+        node_norm = str(item.nodeid).replace("\\", "/")
+        if rel in os_matrix_set:
+            item.add_marker(mark_os)
+        if rel in serial_files or node_norm in serial_nodes:
+            item.add_marker(mark_slow)
+            item.add_marker(mark_integration)
+        if rel in browser_files:
+            item.add_marker(mark_integration)
+        if not any(
+            item.get_closest_marker(name) is not None
+            for name in ("slow", "integration", "network", "live_probe")
+        ):
+            item.add_marker(mark_unit)
+
 
 @pytest.fixture
 def strict_grader():
@@ -58,6 +109,23 @@ if os.name == "nt":
     _USER_SITE = _user_site if _user_site and Path(_user_site).is_dir() else None
 else:
     _USER_SITE = None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fast_http_server_shutdown():
+    """Avoid 0.5s select() sleep on every loopback HTTP server teardown."""
+    import socketserver
+
+    orig = socketserver.BaseServer.serve_forever
+
+    def _fast_serve_forever(self, poll_interval=0.02):
+        return orig(self, poll_interval=min(float(poll_interval), 0.02))
+
+    socketserver.BaseServer.serve_forever = _fast_serve_forever
+    try:
+        yield
+    finally:
+        socketserver.BaseServer.serve_forever = orig
 
 
 @pytest.fixture(autouse=True)
@@ -290,8 +358,11 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
     from pedacito import auto_classifier
     from pedacito import leases as leases_mod
     from pedacito import security as security_mod
+    from pedacito.llm import cooldowns as llm_cooldowns
     auto_classifier.clear_session_taint()
     leases_mod.reset_default_lease_manager()
+    with llm_cooldowns._lock:
+        llm_cooldowns._entries.clear()
     # The permission broker is a process-wide global installed by the TUI, the
     # GUI and RPC. Snapshot and restore it so one test's (possibly unclosed)
     # session can never make later tests in the same xdist worker see a live
@@ -304,3 +375,5 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
         security_mod.install_permission_hook(previous_permission_hook)
         auto_classifier.clear_session_taint()
         leases_mod.reset_default_lease_manager()
+        with llm_cooldowns._lock:
+            llm_cooldowns._entries.clear()

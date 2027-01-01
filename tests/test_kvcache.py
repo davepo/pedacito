@@ -26,48 +26,47 @@ from pedacito.kvcache import kv_bytes_per_token, kv_quant_bits, normalise_kv_qua
 
 
 # ------------------------------------------------------------------ normalisation
-@pytest.mark.parametrize("spelling,canonical", [
-    ("q8_0", "q8_0"),
-    ("Q8_0", "q8_0"),            # case folds
-    ("f16", "f16"),
-    ("fp16", "fp16"),
-    ("bf16", "bf16"),
-    ("f32", "f32"),
-    ("q6_k", "q6_k"),
-    ("q5_1", "q5_1"),
-    ("q5_0", "q5_0"),
-    ("q4_1", "q4_1"),
-    ("q4_0", "q4_0"),
-    ("iq4_nl", "iq4_nl"),
-    ("iq4_xs", "iq4_xs"),
-])
-def test_normalise_keeps_canonical_names(spelling, canonical):
-    assert normalise_kv_quant(spelling) == canonical
+def test_normalise_keeps_canonical_names():
+    for spelling, canonical in (
+        ("q8_0", "q8_0"),
+        ("Q8_0", "q8_0"),            # case folds
+        ("f16", "f16"),
+        ("fp16", "fp16"),
+        ("bf16", "bf16"),
+        ("f32", "f32"),
+        ("q6_k", "q6_k"),
+        ("q5_1", "q5_1"),
+        ("q5_0", "q5_0"),
+        ("q4_1", "q4_1"),
+        ("q4_0", "q4_0"),
+        ("iq4_nl", "iq4_nl"),
+        ("iq4_xs", "iq4_xs"),
+    ):
+        assert normalise_kv_quant(spelling) == canonical, spelling
 
 
-@pytest.mark.parametrize("spelling,canonical", [
-    ("q8", "q8_0"),
-    ("q6", "q6_k"),
-    ("q6k", "q6_k"),
-    ("q5", "q5_1"),
-    ("q4", "q4_0"),
-    ("q4.0", "q4_0"),
-    ("q4.1", "q4_1"),
-    ("float16", "f16"),
-    ("half", "f16"),
-    ("float32", "f32"),
-    ("bfloat16", "bf16"),
-    ("q8-0", "q8_0"),            # dashes normalise to underscores
-    ("q8 0", "q8_0"),            # spaces normalise to underscores
-])
-def test_normalise_resolves_short_aliases(spelling, canonical):
-    assert normalise_kv_quant(spelling) == canonical
+def test_normalise_resolves_short_aliases():
+    for spelling, canonical in (
+        ("q8", "q8_0"),
+        ("q6", "q6_k"),
+        ("q6k", "q6_k"),
+        ("q5", "q5_1"),
+        ("q4", "q4_0"),
+        ("q4.0", "q4_0"),
+        ("q4.1", "q4_1"),
+        ("float16", "f16"),
+        ("half", "f16"),
+        ("float32", "f32"),
+        ("bfloat16", "bf16"),
+        ("q8-0", "q8_0"),            # dashes normalise to underscores
+        ("q8 0", "q8_0"),            # spaces normalise to underscores
+    ):
+        assert normalise_kv_quant(spelling) == canonical, spelling
 
 
-@pytest.mark.parametrize("value", ["", "auto", "default", "none", "false",
-                                   None, 0])
-def test_normalise_maps_empty_auto_and_none_to_blank(value):
-    assert normalise_kv_quant(value) == ""
+def test_normalise_maps_empty_auto_and_none_to_blank():
+    for value in ("", "auto", "default", "none", "false", None, 0):
+        assert normalise_kv_quant(value) == "", repr(value)
 
 
 def test_normalise_rejects_an_unknown_quantization():
@@ -76,24 +75,24 @@ def test_normalise_rejects_an_unknown_quantization():
 
 
 # ------------------------------------------------------------------ bit widths
-@pytest.mark.parametrize("spelling,bits", [
-    ("f32", 32.0),
-    ("f16", 16.0),
-    ("bf16", 16.0),
-    ("q8_0", 8.5),
-    ("q6_k", 6.5625),
-    ("q5_1", 6.0),
-    ("q5_0", 5.5),
-    ("q4_1", 5.0),
-    ("q4_0", 4.5),
-    ("iq4_nl", 4.5),
-    ("iq4_xs", 4.25),
-    ("q8", 8.5),                 # short aliases resolve first
-    ("q4", 4.5),
-    ("float16", 16.0),
-])
-def test_kv_quant_bits_for_known_spellings(spelling, bits):
-    assert kv_quant_bits(spelling) == bits
+def test_kv_quant_bits_for_known_spellings():
+    for spelling, bits in (
+        ("f32", 32.0),
+        ("f16", 16.0),
+        ("bf16", 16.0),
+        ("q8_0", 8.5),
+        ("q6_k", 6.5625),
+        ("q5_1", 6.0),
+        ("q5_0", 5.5),
+        ("q4_1", 5.0),
+        ("q4_0", 4.5),
+        ("iq4_nl", 4.5),
+        ("iq4_xs", 4.25),
+        ("q8", 8.5),                 # short aliases resolve first
+        ("q4", 4.5),
+        ("float16", 16.0),
+    ):
+        assert kv_quant_bits(spelling) == bits, spelling
 
 
 def test_kv_quant_bits_is_none_when_unset():

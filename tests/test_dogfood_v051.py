@@ -410,31 +410,43 @@ def test_save_user_language_oserror_is_logged(tmp_path, monkeypatch):
 # BUG-012: how corpus is disk-cached under USER_STATE_DIR
 # ---------------------------------------------------------------------------
 def test_cached_corpus_reuses_the_disk_cache(tmp_path, monkeypatch):
-    monkeypatch.setattr(how, "USER_STATE_DIR", tmp_path)
+    state_dir = tmp_path / "state"
+    docs_root = tmp_path / "docs_root"
+    docs_root.mkdir()
+    readme = docs_root / "README.md"
+    readme.write_text("# Pedacito\nSample help text.\n", encoding="utf-8")
+    monkeypatch.setattr(how, "USER_STATE_DIR", state_dir)
     calls = {"n": 0}
-    real = how.build_corpus
+    sample = how.chunk_reference("README.md", readme)
 
     def counting(root=None, lang="en"):
         calls["n"] += 1
-        return real(root, lang)
+        return list(sample)
 
     monkeypatch.setattr(how, "build_corpus", counting)
-    first = how.cached_corpus(lang="en")
+    first = how.cached_corpus(docs_root=docs_root, lang="en")
     assert calls["n"] == 1
-    assert (tmp_path / "how_corpus_en.json").is_file()
-    second = how.cached_corpus(lang="en")
+    assert (state_dir / "how_corpus_en.json").is_file()
+    second = how.cached_corpus(docs_root=docs_root, lang="en")
     assert calls["n"] == 1                 # served from cache, no rebuild
     assert len(second) == len(first)
 
 
 def test_cached_corpus_tolerates_read_only_state_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(how, "USER_STATE_DIR", tmp_path)
+    state_dir = tmp_path / "state"
+    docs_root = tmp_path / "docs_root"
+    docs_root.mkdir()
+    readme = docs_root / "README.md"
+    readme.write_text("# Pedacito\nSample help text.\n", encoding="utf-8")
+    monkeypatch.setattr(how, "USER_STATE_DIR", state_dir)
+    sample = how.chunk_reference("README.md", readme)
+    monkeypatch.setattr(how, "build_corpus", lambda root=None, lang="en": list(sample))
 
     def ro(*a, **k):
         raise OSError("read-only")
 
     monkeypatch.setattr(how.fileio, "write_bytes", ro)
-    chunks = how.cached_corpus(lang="en")  # must not raise
+    chunks = how.cached_corpus(docs_root=docs_root, lang="en")  # must not raise
     assert chunks
 
 

@@ -242,6 +242,7 @@ def test_domcheck_returns_a_result_for_a_quiet_page(tmp_path):
     assert res.snapshot.get("body_children")
 
 
+@pytest.mark.slow
 def test_domcheck_bounds_a_page_that_loops_forever(tmp_path):
     import time
     pytest.importorskip("playwright.sync_api")

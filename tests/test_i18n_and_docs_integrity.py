@@ -286,11 +286,11 @@ def _check_anchor(doc: Path, target: str, problems: list[str]) -> None:
         problems.append(f"{doc.relative_to(ROOT)}: missing anchor {target!r}")
 
 
-@pytest.mark.parametrize("doc", DOC_FILES, ids=lambda p: str(p.relative_to(ROOT)))
-def test_markdown_links_and_anchors_resolve(doc):
+def test_markdown_links_and_anchors_resolve():
     problems: list[str] = []
-    for target in _links(doc.read_text(encoding="utf-8")):
-        _check_anchor(doc, target, problems)
+    for doc in DOC_FILES:
+        for target in _links(doc.read_text(encoding="utf-8")):
+            _check_anchor(doc, target, problems)
     assert not problems, "\n".join(problems)
 
 
@@ -322,17 +322,16 @@ def _switcher_target(doc: Path, counterpart: Path) -> bool:
     return False
 
 
-@pytest.mark.parametrize("en_rel,es_rel", PAIRS,
-                         ids=lambda value: value.replace("/", "_"))
-def test_language_switcher_is_symmetric(en_rel, es_rel):
-    en = ROOT / en_rel
-    es = ROOT / es_rel
-    assert en.is_file(), f"missing English doc {en_rel}"
-    assert es.is_file(), f"missing Spanish mirror {es_rel}"
-    assert _switcher_target(en, es), \
-        f"{en_rel} has no near-top link to {es_rel}"
-    assert _switcher_target(es, en), \
-        f"{es_rel} has no near-top link to {en_rel}"
+def test_language_switcher_is_symmetric():
+    for en_rel, es_rel in PAIRS:
+        en = ROOT / en_rel
+        es = ROOT / es_rel
+        assert en.is_file(), f"missing English doc {en_rel}"
+        assert es.is_file(), f"missing Spanish mirror {es_rel}"
+        assert _switcher_target(en, es), \
+            f"{en_rel} has no near-top link to {es_rel}"
+        assert _switcher_target(es, en), \
+            f"{es_rel} has no near-top link to {en_rel}"
 
 
 # ------------------------------------------------------------ config parity ---

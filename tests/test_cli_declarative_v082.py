@@ -756,12 +756,11 @@ def test_inline_engine_set_is_exact():
 
 
 # ------------------------------------------------- golden parse equivalence
-@pytest.mark.parametrize("case", GOLDEN_PARSES,
-                         ids=lambda c: " ".join(c["argv"]))
-def test_representative_parse_matches_golden(case):
+def test_representative_parse_matches_golden():
     parser = build_parser(lang="en")
-    args = parser.parse_args(_normalize_package_alias(list(case["argv"])))
-    assert vars(args) == case["ns"]
+    for case in GOLDEN_PARSES:
+        args = parser.parse_args(_normalize_package_alias(list(case["argv"])))
+        assert vars(args) == case["ns"], case["argv"]
 
 
 def test_mutually_exclusive_groups_still_reject(capsys):

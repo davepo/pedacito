@@ -75,13 +75,14 @@ _CAPABILITIES = ("read", "write", "delete", "run", "hook", "mcp", "network",
 
 
 @pytest.mark.parametrize("mode", list(_MATRIX))
-@pytest.mark.parametrize("capability", _CAPABILITIES)
-def test_matrix(mode, capability):
-    expected = _MATRIX[mode][capability]
-    req = MUTATING_SUBAGENT if capability == "subagent" \
-        else PolicyRequest(capability, "target")
-    d = _engine(mode).evaluate(req)
-    assert d.decision == expected, (mode, capability, d)
+def test_matrix(mode):
+    engine = _engine(mode)
+    for capability in _CAPABILITIES:
+        expected = _MATRIX[mode][capability]
+        req = MUTATING_SUBAGENT if capability == "subagent" \
+            else PolicyRequest(capability, "target")
+        d = engine.evaluate(req)
+        assert d.decision == expected, (mode, capability, d)
 
 
 @pytest.mark.parametrize("mode", list(_MATRIX))

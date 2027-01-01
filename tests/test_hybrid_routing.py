@@ -15,7 +15,6 @@ stdlib + pedacito).
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -589,19 +588,4 @@ def test_register_router_backend_substitution_wires_through():
         sem_mod.reset_router_cache()
 
 
-# --------------------------------------------------------------------------- #
-# Lazy-loading: model2vec / numpy never enter sys.modules on a cold import.
-# --------------------------------------------------------------------------- #
 
-def test_cold_import_never_pulls_model2vec_or_numpy():
-    code = (
-        "import sys\n"
-        "import pedacito.intent_router\n"
-        "import pedacito.llm.routing\n"
-        "import pedacito.cost_router\n"
-        "import pedacito.roles\n"
-        "import pedacito.hybrid_routing\n"
-        "assert 'model2vec' not in sys.modules, 'model2vec leaked into sys.modules'\n"
-        "assert 'numpy' not in sys.modules, 'numpy leaked into sys.modules'\n"
-    )
-    subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), check=True)

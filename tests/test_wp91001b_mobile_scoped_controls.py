@@ -1413,12 +1413,11 @@ def _broker(tmp_path, *, timeout_s=60.0):
     return broker, root, pending, got
 
 
-def _request_in_thread(broker, info, results, timeout=15.0):
+def _request_in_thread(broker, info, results):
     def worker():
         results.append(broker.request(dict(info)))
     t = threading.Thread(target=worker, daemon=True)
     t.start()
-    t.join(timeout)
     return t
 
 

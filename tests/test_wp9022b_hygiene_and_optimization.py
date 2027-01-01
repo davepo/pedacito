@@ -33,6 +33,7 @@ def _production_sources() -> list[pathlib.Path]:
             if "__pycache__" not in p.parts and p.name != "schema.py"]
 
 
+@pytest.mark.slow
 def test_quality_gate_dead_code_lazy_imports_prompt_bloat_is_green():
     proc = subprocess.run(
         [PY, str(REPO_ROOT / "scripts" / "quality_gate.py"),

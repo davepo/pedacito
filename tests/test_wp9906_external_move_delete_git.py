@@ -1939,12 +1939,17 @@ def test_ci_workflow_fast_tier_split_and_macos15():
     assert mac and all(c["os"] == "macos-15" for c in mac)
     pys = {str(c.get("python-version")) for c in combos}
     assert {"3.11", "3.12", "3.13", "3.14"} <= pys
-    # Fast tier: Ubuntu 3.12 + Windows 3.12 shards only.
+    # Fast tier: Ubuntu 3.12 fast unit shards + Windows 3.12 & macos-15 3.12
+    # targeted os_matrix jobs.
     fast_combos = ci_preflight._matrix_combinations(
         jobs["test-fast"]["strategy"]["matrix"])
-    assert {c["os"] for c in fast_combos} == {"ubuntu-latest",
-                                              "windows-latest"}
+    assert {c["os"] for c in fast_combos} == {
+        "ubuntu-latest", "windows-latest", "macos-15"
+    }
     assert {str(c.get("python-version")) for c in fast_combos} == {"3.12"}
+    assert {c.get("tier") for c in fast_combos} == {"unit", "os_matrix"}
+    assert "pull_request" in fast_if
+    assert "schedule" in test_if
 
 
 def test_ci_preflight_validate_ci_passes_on_repository():

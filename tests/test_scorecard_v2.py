@@ -289,12 +289,12 @@ MUTATIONS = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(MUTATIONS))
-def test_validation_rejects_each_corruption(name):
-    card = copy.deepcopy(_card())
-    MUTATIONS[name](card)
-    errors = evalrun.validate_scorecard(card)
-    assert errors, name
+def test_validation_rejects_each_corruption():
+    for name in sorted(MUTATIONS):
+        card = copy.deepcopy(_card())
+        MUTATIONS[name](card)
+        errors = evalrun.validate_scorecard(card)
+        assert errors, name
 
 
 def test_validation_rejects_non_objects():
@@ -586,30 +586,31 @@ def test_every_pair_must_have_exactly_one_row_with_a_recomputed_summary():
     assert any("missing row" in e for e in errors)
 
 
-@pytest.mark.parametrize("key,bad", [
-    ("passed", "false"),          # the string 'false' must not become a pass
-    ("passed", 0),
-    ("passed", None),
-    ("first_apply_clean", "yes"),
-    ("repair_calls", "3"),
-    ("repair_calls", True),
-    ("prompt_tokens", 1.5),
-    ("prompt_tokens", True),
-    ("completion_tokens", "200"),
-    ("seconds", "1.5"),
-    ("seconds", True),
-    ("failure", ["wrong file"]),
-    ("kind", "essay"),
-    ("repeat", None),
-    ("repeat", "0"),
-])
-def test_malformed_runner_values_are_refused_not_coerced(key, bad):
-    rows = _corpus_rows()
-    target = next(i for i, r in enumerate(rows) if r["kind"] == "edit") \
-        if key == "first_apply_clean" else 0
-    rows[target] = dict(rows[target], **{key: bad})
-    with pytest.raises(evalrun.ScorecardError):
-        _card(rows=rows)
+def test_malformed_runner_values_are_refused_not_coerced():
+    cases = [
+        ("passed", "false"),          # the string 'false' must not become a pass
+        ("passed", 0),
+        ("passed", None),
+        ("first_apply_clean", "yes"),
+        ("repair_calls", "3"),
+        ("repair_calls", True),
+        ("prompt_tokens", 1.5),
+        ("prompt_tokens", True),
+        ("completion_tokens", "200"),
+        ("seconds", "1.5"),
+        ("seconds", True),
+        ("failure", ["wrong file"]),
+        ("kind", "essay"),
+        ("repeat", None),
+        ("repeat", "0"),
+    ]
+    for key, bad in cases:
+        rows = _corpus_rows()
+        target = next(i for i, r in enumerate(rows) if r["kind"] == "edit") \
+            if key == "first_apply_clean" else 0
+        rows[target] = dict(rows[target], **{key: bad})
+        with pytest.raises(evalrun.ScorecardError):
+            _card(rows=rows)
 
 
 def test_string_false_is_not_turned_into_a_pass():

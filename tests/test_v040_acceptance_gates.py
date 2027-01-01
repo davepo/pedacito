@@ -859,12 +859,12 @@ class TestGate10PolicyMatrixProof:
     """Every mode x capability cell is pinned; children only narrow."""
 
     @pytest.mark.parametrize("mode", MODES)
-    @pytest.mark.parametrize("capability", CAPABILITIES)
-    def test_matrix_cell(self, mode, capability):
+    def test_matrix_cell(self, mode):
         engine = policy.PolicyEngine(_cfg(mode, "ask"))
-        decision = engine.evaluate(policy.PolicyRequest(
-            capability, TARGETS[capability]))
-        assert decision.decision == EXPECTED[mode][capability], (mode, capability)
+        for capability in CAPABILITIES:
+            decision = engine.evaluate(policy.PolicyRequest(
+                capability, TARGETS[capability]))
+            assert decision.decision == EXPECTED[mode][capability], (mode, capability)
 
     def test_no_mode_exceeds_its_declared_capabilities(self):
         for mode in ("plan", "ask", "accept-edits"):
@@ -894,20 +894,20 @@ class TestGate10PolicyMatrixProof:
         d = engine.evaluate(policy.PolicyRequest("run", "pytest -q"))
         assert d.decision == "ask"
 
-    @pytest.mark.parametrize("parent_mode", MODES)
     @pytest.mark.parametrize("role", ["worker", "explore", "verifier"])
-    def test_child_policy_strictly_narrows(self, parent_mode, role):
-        parent = policy.PolicyEngine(_cfg(parent_mode, "ask"))
-        child = parent.child_policy(role=role)
-        for cap in CAPABILITIES:
-            req = policy.PolicyRequest(cap, TARGETS[cap],
-                                       metadata={"role": role} if cap == "subagent" else {})
-            p = parent.evaluate(req).decision
-            c = child.evaluate(req).decision
-            assert STRICT[c] >= STRICT[p], (parent_mode, role, cap, p, c)
-        if role in ("explore", "verifier"):
-            assert child.mode == "plan"
-            assert child.evaluate(policy.PolicyRequest("write", "app.py")).decision == "deny"
+    def test_child_policy_strictly_narrows(self, role):
+        for parent_mode in MODES:
+            parent = policy.PolicyEngine(_cfg(parent_mode, "ask"))
+            child = parent.child_policy(role=role)
+            for cap in CAPABILITIES:
+                req = policy.PolicyRequest(cap, TARGETS[cap],
+                                           metadata={"role": role} if cap == "subagent" else {})
+                p = parent.evaluate(req).decision
+                c = child.evaluate(req).decision
+                assert STRICT[c] >= STRICT[p], (parent_mode, role, cap, p, c)
+            if role in ("explore", "verifier"):
+                assert child.mode == "plan"
+                assert child.evaluate(policy.PolicyRequest("write", "app.py")).decision == "deny"
 
     def test_policy_decisions_are_emitted_to_the_session_bus(self):
         bus = events.SessionEventBus("ses_policy_bus")

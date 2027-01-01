@@ -358,6 +358,7 @@ def test_project_files_supports_10k_plus_files(gui, tmp_path: Path) -> None:  # 
 # 4. Headless Chromium DOM Virtualization Tests (10k+ tree & 10k+ line viewer)
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.slow
 @requires_pw
 def test_virtualized_file_tree_and_viewer_10k_dom_bounded(gui, tmp_path: Path) -> None:  # noqa: F811
     from playwright.sync_api import sync_playwright

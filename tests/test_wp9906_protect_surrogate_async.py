@@ -48,7 +48,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from pedacito import diagnostics, isolation, net, runner, surrogate_proxy
+from pedacito import diagnostics, isolation, net, runner, secrets_store, surrogate_proxy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCALES = REPO_ROOT / "pedacito" / "locales"
@@ -357,6 +357,12 @@ def test_surrogate_refuses_unapproved_host_redirect_and_unknown_handle():
             assert status == 403, body
             assert other.hits == 0 and other.auth_headers == []
             assert secret.encode() not in body
+            # Unknown/unapproved host outside the allowlist is refused too.
+            status_ext, body_ext, _ = _proxy_get(
+                proxy, "http://198.51.100.7/echo",
+                headers={"Authorization": f"Bearer {handle}"})
+            assert status_ext == 403
+            assert secret.encode() not in body_ext
             # Unknown handle: refused fail-closed, both at the resolver and
             # through the proxy.
             with pytest.raises(surrogate_proxy.SurrogateDeniedError):
@@ -426,6 +432,20 @@ def test_sandboxed_subprocess_cannot_observe_real_secret(monkeypatch,
     assert "SERVICE_TOKEN" not in seen
     assert secret not in result["stdout"]
     assert "tok-wp9906c-sandbox" not in result["stdout"]
+    # Credentials loading can return a handle without ever exposing the raw key.
+    resolved = secrets_store.resolve_api_key(
+        api_key=secret, surrogate=True, approved_hosts=["api.openai.com"],
+        name="openai")
+    assert resolved.startswith(surrogate_proxy.SURROGATE_PREFIX)
+    assert resolved != secret
+    assert secrets_store.resolve_api_key_surrogate(
+        api_key=secret, approved_hosts=["api.openai.com"],
+        name="openai2").startswith(surrogate_proxy.SURROGATE_PREFIX)
+    env_map = secrets_store.surrogate_env_for_config(SimpleNamespace(
+        api_key_env="OPENAI_API_KEY", api_key="", api_key_keyring="",
+        base_url="https://api.openai.com/v1"))
+    assert "OPENAI_API_KEY" in env_map
+    assert env_map["OPENAI_API_KEY"].startswith(surrogate_proxy.SURROGATE_PREFIX)
 
 
 def test_sanitize_env_swaps_known_secret_and_drops_unknown(monkeypatch):
@@ -777,20 +797,3 @@ def test_seven_locales_carry_the_new_runner_keys_with_parity():
     assert referenced, "no gui.runner keys found in runner_drawer.js"
     missing = sorted(k for k in referenced if k not in en)
     assert not missing, missing
-
-
-# --------------------------------------------------------------------------- #
-# 6) Scheduler hardening: targeted deterministic run (Py 3.14 flake fix)
-# --------------------------------------------------------------------------- #
-
-def test_scheduler_commit_fence_hardened_tests_pass_deterministically():
-    # Slice 8B replaced the bare wall-clock guard in the slow-worker bound
-    # test with the scheduler's own cancel_event fence.  Run the whole
-    # hardened file once, isolated in a subprocess (fast: ~1s of tests).
-    done = subprocess.run(
-        [sys.executable, "-m", "pytest",
-         "tests/test_v094_scheduler_commit_fence.py", "-q", "--no-header"],
-        cwd=str(REPO_ROOT), capture_output=True, text=True,
-        encoding="utf-8", timeout=120)
-    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-1000:]
-    assert "failed" not in done.stdout.lower().splitlines()[-1]

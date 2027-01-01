@@ -385,30 +385,32 @@ _REPLAY_CASES = [
 ]
 
 
-@pytest.mark.parametrize("failure_event,expected", _REPLAY_CASES)
-def test_known_failure_replays(failure_event, expected):
-    events = _replay_events(failure_event)
-    record = autopsy.build_diagnostic_record(None, "last", None,
-                                             events=events,
-                                             run_key="s-replay")
-    assert record["schema"] == autopsy.DIAGNOSTIC_SCHEMA
-    assert record["failure_class"] == expected
-    assert record["healthy"] is False
-    assert record["status"] == "failed"
-    # The shared record contract holds for every replay.
-    assert record["local_only"] is True
-    assert record["model_calls"] == 0
-    assert record["network_calls"] == 0
-    assert record["structure_only"] is True
-    assert record["prose_classified"] is False
-    assert record["evidence_ids"], "cited evidence must be present"
-    assert record["observed_facts"], "observed facts must be present"
-    assert record["hypotheses"], "hypotheses must be present"
-    assert record["next_read_only_check"]
-    assert record["next_read_only_checks"]
-    assert len(record["timeline"]) <= 40
-    # The pure classifier agrees with the record.
-    assert autopsy.classify_failure(events) == expected
+def test_known_failure_replays():
+    for param in _REPLAY_CASES:
+        failure_event, expected = param.values
+        case_id = param.id
+        events = _replay_events(failure_event)
+        record = autopsy.build_diagnostic_record(None, "last", None,
+                                                 events=events,
+                                                 run_key="s-replay")
+        assert record["schema"] == autopsy.DIAGNOSTIC_SCHEMA, case_id
+        assert record["failure_class"] == expected, case_id
+        assert record["healthy"] is False, case_id
+        assert record["status"] == "failed", case_id
+        # The shared record contract holds for every replay.
+        assert record["local_only"] is True, case_id
+        assert record["model_calls"] == 0, case_id
+        assert record["network_calls"] == 0, case_id
+        assert record["structure_only"] is True, case_id
+        assert record["prose_classified"] is False, case_id
+        assert record["evidence_ids"], f"{case_id}: cited evidence must be present"
+        assert record["observed_facts"], f"{case_id}: observed facts must be present"
+        assert record["hypotheses"], f"{case_id}: hypotheses must be present"
+        assert record["next_read_only_check"], case_id
+        assert record["next_read_only_checks"], case_id
+        assert len(record["timeline"]) <= 40, case_id
+        # The pure classifier agrees with the record.
+        assert autopsy.classify_failure(events) == expected, case_id
 
 
 def test_vram_mismatch_maps_to_setup_hardware_from_doctor_and_event():
