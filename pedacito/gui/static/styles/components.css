@@ -1580,3 +1580,36 @@ body[data-mobile-ui="1"] .conn-banner { display: none !important; }
 .security-scan .sm-redacted { font-size: 11.5px; color: var(--muted); }
 .security-scan .sm-diff-list .security-row > ul { margin: 4px 0 0 0; padding-left: 18px; }
 .security-scan .sm-diff-list .sm-diff-row { flex-direction: row; }
+
+/* WP-91101 Slice 1B: calm, non-blocking "Opening project" indicator. A slim
+   status banner (pointer-events:none so it can never swallow clicks aimed at
+   Settings, tabs, modals or the Security Acknowledge while a project opens). */
+.project-open-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 14px 7px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+.project-open-bar .po-label { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-open-bar .po-label b { color: var(--text); font-weight: 600; }
+.project-open-bar .po-heartbeat { margin-left: auto; flex: none; white-space: nowrap; }
+.project-open-bar[data-stalled="1"] .po-heartbeat { color: var(--warning, #b45309); }
+.po-dots { display: inline-flex; gap: 5px; flex: none; }
+.po-dot { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 40%, transparent); }
+.po-dot.done { background: var(--ok, var(--accent)); opacity: .75; }
+.po-dot.now { background: var(--accent); animation: po-pulse 1.4s ease-in-out infinite; }
+@keyframes po-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.po-bar-track { position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: color-mix(in srgb, var(--border) 60%, transparent); overflow: hidden; }
+.po-bar-fill { position: absolute; top: 0; bottom: 0; width: 40%;
+  background: var(--accent); opacity: .5; animation: po-slide 1.6s ease-in-out infinite; }
+.project-open-bar[data-stalled="1"] .po-bar-fill { animation-duration: 4s; opacity: .3; }
+@keyframes po-slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(360%); } }

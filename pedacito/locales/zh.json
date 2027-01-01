@@ -3944,5 +3944,16 @@
   "conflict.preview_title": "合并前的冲突预览",
   "conflict.preview_body": "{files} 个文件冲突；合并前请查看 diff",
   "delegation.brief_label": "每个切片的简报",
-  "settings.hosted.catalog_verified_title": "已验证目录价格——导入时保存。"
+  "settings.hosted.catalog_verified_title": "已验证目录价格——导入时保存。",
+  "gui.project_opening.title": "正在打开项目…",
+  "gui.project_opening.phase_loading_config": "正在加载配置…",
+  "gui.project_opening.phase_loading_index": "正在加载索引…",
+  "gui.project_opening.phase_checking_git": "正在检查 Git…",
+  "gui.project_opening.phase_security_scan": "正在运行安全扫描…",
+  "gui.project_opening.phase_ready": "项目已就绪",
+  "gui.project_opening.step_of": "第 {step}/{total} 步",
+  "gui.project_opening.alive": "启动中… {secs} 秒前有活动",
+  "gui.project_opening.still_working": "仍在处理中…",
+  "gui.project_opening.elapsed": "已耗时 {secs} 秒",
+  "gui.project_opening.send_title": "项目正在打开…"
 }

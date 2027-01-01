@@ -205,7 +205,9 @@ changed_files() {
   local base_ref="${PEDACITO_PREPUSH_BASE:-}"
   local candidate ref merge_base=""
   if [[ -z "$base_ref" ]]; then
-    for candidate in origin/dev/v0.9.8 dev/v0.9.8 origin/main main; do
+    # Compare against the release trunk first so a current dev branch does not
+    # re-run changed-file gates over every file since an old release branch.
+    for candidate in origin/main main origin/dev/v0.9.8 dev/v0.9.8; do
       if "$GIT_BIN" rev-parse --verify "${candidate}^{commit}" >/dev/null 2>&1; then
         base_ref="$candidate"
         break
@@ -311,20 +313,28 @@ for js in "${JS_FILES[@]}"; do
   "$NODE_BIN" --check "$js"
 done
 
-# 7. Hermetic full local pytest: parallel shard (without the serial-only
-# wall-clock modules/node) then the serial-only selection under -n 0, mirroring
-# CI so local timing gates do not race xdist workers.
-SHARD_STR="$("$PY_RUN" scripts/ci_preflight.py select-shard --shard 0 --total 1)"
-SHARD_TESTS=()
-read -r -a SHARD_TESTS <<< "$SHARD_STR"
-run_step "$PY_RUN" -m pytest -q -n auto -o faulthandler_timeout=120 \
+# 7. Hermetic local pytest in two passes (WP-91105A):
+#   Pass 1: non-browser unit tests on a bounded worker pool (never the whole
+#           suite on 2 workers; at most 8 xdist workers, capped by CPU count),
+#           excluding browser/Qt-heavy modules and serial-only selections.
+#   Pass 2: the small dedicated low-concurrency/serial pass for Playwright/Qt/
+#           domcheck modules plus the existing serial-only modules/nodes.
+WORKERS_STR="$("$PY_RUN" -c 'import os; print(max(1, min(8, os.cpu_count() or 4)))')"
+echo
+echo "==> prepush Pass 1: unit tests (xdist -n $WORKERS_STR)"
+UNIT_STR="$("$PY_RUN" scripts/ci_preflight.py select-prepush --pass unit)"
+UNIT_TESTS=()
+read -r -a UNIT_TESTS <<< "$UNIT_STR"
+run_step "$PY_RUN" -m pytest -q -n "$WORKERS_STR" -o faulthandler_timeout=120 \
   --deselect tests/test_wp9102_state_polling.py::test_api_state_p95_under_40ms_on_1000_file_repo \
-  "${SHARD_TESTS[@]}"
+  "${UNIT_TESTS[@]}"
 
-SERIAL_STR="$("$PY_RUN" scripts/ci_preflight.py select-serial)"
-SERIAL_TESTS=()
-read -r -a SERIAL_TESTS <<< "$SERIAL_STR"
-run_step "$PY_RUN" -m pytest -q -n 0 "${SERIAL_TESTS[@]}"
+BROWSER_STR="$("$PY_RUN" scripts/ci_preflight.py select-prepush --pass browser)"
+BROWSER_TESTS=()
+read -r -a BROWSER_TESTS <<< "$BROWSER_STR"
+echo
+echo "==> prepush Pass 2: browser/Qt + serial tests (serial -n 0)"
+run_step "$PY_RUN" -m pytest -q -n 0 "${BROWSER_TESTS[@]}"
 
 echo
 echo "==> local pre-push gate: PASS"

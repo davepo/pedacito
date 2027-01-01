@@ -3944,5 +3944,16 @@
   "conflict.preview_title": "マージ前の競合プレビュー",
   "conflict.preview_body": "{files}件のファイルが競合しています。マージ前にdiffを確認してください",
   "delegation.brief_label": "スライスごとのブリーフ",
-  "settings.hosted.catalog_verified_title": "検証済みカタログ価格 — インポート時に保存されます。"
+  "settings.hosted.catalog_verified_title": "検証済みカタログ価格 — インポート時に保存されます。",
+  "gui.project_opening.title": "プロジェクトを開いています…",
+  "gui.project_opening.phase_loading_config": "設定を読み込み中…",
+  "gui.project_opening.phase_loading_index": "インデックスを読み込み中…",
+  "gui.project_opening.phase_checking_git": "Git を確認中…",
+  "gui.project_opening.phase_security_scan": "セキュリティスキャンを実行中…",
+  "gui.project_opening.phase_ready": "プロジェクトの準備が完了しました",
+  "gui.project_opening.step_of": "ステップ {step}/{total}",
+  "gui.project_opening.alive": "起動中… {secs} 秒前に応答あり",
+  "gui.project_opening.still_working": "まだ処理中です…",
+  "gui.project_opening.elapsed": "経過時間 {secs} 秒",
+  "gui.project_opening.send_title": "プロジェクトを開いています…"
 }

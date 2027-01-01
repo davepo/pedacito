@@ -3,6 +3,98 @@ import { html, useEffect, useRef, useState } from '../vendor.js';
 import { callSettings, currentScope, PDC, RT, S } from '../app.js';
 import { threadScopeKey } from './sessions.js';
 
+// WP-91101: internal boot jobs (project open, index build, model-server check)
+// are infrastructure work, never an active LLM chat run. The composer must not
+// become a Stop button, the header must not print "job title…", and Escape
+// must not stop the shell while they run.
+const INTERNAL_BOOT_KINDS = ['project', 'index', 'check', 'open'];
+export function isInternalBootJob(j) {
+  return !!j && typeof j === 'object'
+    && (j.internal_boot === true
+      || INTERNAL_BOOT_KINDS.indexOf(String(j.kind || '').toLowerCase()) >= 0);
+}
+// Project-open progress, merged from the dedicated `project_open` state dict
+// (WP-91101 Slice 1B-1) and, as a fallback for older payloads, from the boot
+// job's own progress/started fields. The bare `project_opening` boolean is
+// NOT a trigger: on the current backend it also means "root open, no model
+// config" (a steady state), so trusting it alone would park the bar forever.
+export function projectOpenInfo() {
+  const s = S.status || {};
+  const po = (s.project_open && typeof s.project_open === 'object' && !Array.isArray(s.project_open))
+    ? s.project_open : null;
+  const j = s.job || null;
+  const bootJob = isInternalBootJob(j) ? j : null;
+  if (!po && !bootJob) return null;
+  if (po && po.active === false && !bootJob) return null;
+  const prog = (bootJob && bootJob.progress && typeof bootJob.progress === 'object' && !Array.isArray(bootJob.progress))
+    ? bootJob.progress : null;
+  const num = (v) => (Number(v) || 0);
+  const usePo = !!(po && po.active !== false);
+  return {
+    phase: String((usePo && po.phase) || (prog && (prog.phase || prog.step)) || (po && po.phase) || '').trim().toLowerCase(),
+    label: String((usePo && po.label) || (prog && (prog.label || prog.message)) || '').trim(),
+    started: num((usePo && po.started) || (bootJob && (bootJob.started_at || bootJob.started))),
+    heartbeat: num((usePo && po.heartbeat) || (prog && prog.heartbeat)),
+    hasHeartbeat: num((usePo && po.heartbeat) || (prog && prog.heartbeat)) > 0,
+    internalBoot: !!bootJob,
+    source: usePo ? 'project_open' : 'job',
+  };
+}
+export function projectOpenActive() { return !!projectOpenInfo(); }
+const PROJECT_OPEN_PHASE_KEYS = {
+  loading_config: ['gui.project_opening.phase_loading_config', 'Loading configuration\u2026'],
+  loading_index: ['gui.project_opening.phase_loading_index', 'Loading index\u2026'],
+  checking_git: ['gui.project_opening.phase_checking_git', 'Checking Git\u2026'],
+  security_scan: ['gui.project_opening.phase_security_scan', 'Running security scan\u2026'],
+  ready: ['gui.project_opening.phase_ready', 'Project ready'],
+};
+export function projectOpenPhaseLabel(phase) {
+  const def = PROJECT_OPEN_PHASE_KEYS[String(phase || '').trim().toLowerCase()];
+  if (def) return PDC.t(def[0], null, def[1]);
+  const info = projectOpenInfo();
+  return (info && info.label)
+    || PDC.t('gui.project_opening.title', null, 'Opening project\u2026');
+}
+// WP-91101: calm, non-blocking project-open indicator. A slim banner (never a
+// full-screen overlay) so Settings, tabs, modals and the Security Acknowledge
+// stay clickable while the project opens; pointer-events:none guarantees it
+// can never swallow a click aimed at a control underneath it.
+const PROJECT_OPEN_STEPS = ['loading_config', 'loading_index', 'checking_git', 'security_scan'];
+export function ProjectOpenBar() {
+  const info = projectOpenInfo();
+  const active = !!info;
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!active) return undefined;
+    const id = setInterval(() => tick((x) => x + 1), 1000);
+    return () => clearInterval(id);
+  }, [active, info && info.started, info && info.heartbeat]);
+  if (!active) return null;
+  const now = Date.now() / 1000;
+  const elapsed = info.started ? Math.max(0, Math.floor(now - info.started)) : 0;
+  const hbAge = info.hasHeartbeat ? Math.max(0, Math.round(now - info.heartbeat)) : null;
+  const stalled = hbAge !== null && hbAge > 5;
+  const stepIdx = PROJECT_OPEN_STEPS.indexOf(info.phase);
+  const title = PDC.t('gui.project_opening.title', null, 'Opening project\u2026');
+  const phaseLabel = projectOpenPhaseLabel(info.phase);
+  const liveness = hbAge === null
+    ? (elapsed ? PDC.t('gui.project_opening.elapsed', { secs: elapsed }, elapsed + 's elapsed') : '')
+    : stalled ? PDC.t('gui.project_opening.still_working', null, 'Still working\u2026')
+    : PDC.t('gui.project_opening.alive', { secs: hbAge }, 'Starting up\u2026 alive ' + hbAge + 's ago');
+  return html`
+    <div class="project-open-bar" id="projectOpenBar" role="status" aria-live="polite" data-stalled=${stalled ? '1' : '0'}>
+      <span class="po-dots" aria-hidden="true">
+        ${PROJECT_OPEN_STEPS.map((p, i) => html`
+          <i key=${p} class=${'po-dot' + (i < stepIdx ? ' done' : '') + (i === stepIdx ? ' now' : '')}></i>`)}
+      </span>
+      <span class="po-label grow"><b>${title}</b>${phaseLabel && phaseLabel !== title ? ' \u00B7 ' + phaseLabel : ''}${stepIdx >= 0
+        ? ' \u00B7 ' + PDC.t('gui.project_opening.step_of', { step: stepIdx + 1, total: PROJECT_OPEN_STEPS.length },
+          'step ' + (stepIdx + 1) + '/' + PROJECT_OPEN_STEPS.length) : ''}</span>
+      ${liveness ? html`<span class="po-heartbeat" id="projectOpenHeartbeat">${liveness}</span>` : null}
+      <span class="po-bar-track" aria-hidden="true"><i class="po-bar-fill"></i></span>
+    </div>`;
+}
+
 // WP-9801: execution-loop labels, tooltips and the reusable loop pill.
 const LOOP_MODE_FALLBACKS = {
   auto: 'Auto (recommended)',

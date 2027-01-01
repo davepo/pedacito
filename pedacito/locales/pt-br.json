@@ -3944,5 +3944,16 @@
   "conflict.preview_title": "Prévia de conflitos antes do merge",
   "conflict.preview_body": "{files} arquivos em conflito; revise o diff antes de mesclar",
   "delegation.brief_label": "Brief por slice",
-  "settings.hosted.catalog_verified_title": "Preço de catálogo verificado — salvo na importação."
+  "settings.hosted.catalog_verified_title": "Preço de catálogo verificado — salvo na importação.",
+  "gui.project_opening.title": "Abrindo o projeto…",
+  "gui.project_opening.phase_loading_config": "Carregando a configuração…",
+  "gui.project_opening.phase_loading_index": "Carregando o índice…",
+  "gui.project_opening.phase_checking_git": "Verificando o Git…",
+  "gui.project_opening.phase_security_scan": "Executando a verificação de segurança…",
+  "gui.project_opening.phase_ready": "Projeto pronto",
+  "gui.project_opening.step_of": "etapa {step}/{total}",
+  "gui.project_opening.alive": "Iniciando… ativo há {secs}s",
+  "gui.project_opening.still_working": "Ainda trabalhando…",
+  "gui.project_opening.elapsed": "{secs}s decorridos",
+  "gui.project_opening.send_title": "O projeto está abrindo…"
 }

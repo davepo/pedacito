@@ -63,11 +63,11 @@ def test_bug1_send_btn_is_purely_reactive_no_imperative_dom_mutation():
     assert "sendBtn.setAttribute('aria-busy'" not in app_js
 
     # views/chat.js must drive label, class, aria-busy, disabled from S.ui.preflightBusy
-    assert "const preflightBusy = !j && !!S.ui.preflightBusy;" in chat_js
+    assert "const preflightBusy = !jChat && !!S.ui.preflightBusy;" in chat_js
     assert "aria-busy=${preflightBusy ? 'true' : null}" in chat_js
-    assert "disabled=${preflightBusy || !!(j && j.cancelled && !forceStopReady)}" in chat_js
+    assert "disabled=${preflightBusy || bootJob || !!(jChat && jChat.cancelled && !forceStopReady)}" in chat_js
     assert "(preflightBusy ? ' busy' : '')" in chat_js
-    assert "const usePicard = !j && !preflightBusy;" in chat_js
+    assert "const usePicard = !jChat && !preflightBusy;" in chat_js
 
 
 # --------------------------------------------------------------------------- #

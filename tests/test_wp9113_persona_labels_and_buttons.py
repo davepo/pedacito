@@ -47,9 +47,9 @@ def test_stop_button_persona_label_and_title_wiring():
     # chat.js imports stopButtonTitle and wires it onto #sendBtn when j is active,
     # keeping Bug #1 reactive preflightBusy intact
     assert "stopButtonTitle" in chat_js
-    assert "j ? stopButtonTitle(j, forceStopReady)" in chat_js
-    assert "const preflightBusy = !j && !!S.ui.preflightBusy;" in chat_js
-    assert "const usePicard = !j && !preflightBusy;" in chat_js
+    assert "jChat ? stopButtonTitle(jChat, forceStopReady)" in chat_js
+    assert "const preflightBusy = !jChat && !!S.ui.preflightBusy;" in chat_js
+    assert "const usePicard = !jChat && !preflightBusy;" in chat_js
 
     # plan.js wires stopButtonTitle onto both #activityStopBtn and #planStopBtn
     assert "stopButtonTitle" in plan_js

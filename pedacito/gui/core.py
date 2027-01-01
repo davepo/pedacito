@@ -460,22 +460,91 @@ def _scrub_thread_text(text, root=None) -> str:
             return safety._REDACTED
 
 
-def _scrub_thread_value(value, root=None):
+def _scrub_thread_text_cached(text, root, cache):
+    """`_scrub_thread_text` with a per-load memo for repeated keys/strings.
+
+    Thread payloads carry many repeated field names and identical tool rows;
+    scrubbing each occurrence separately made `load_thread_records` an
+    O(messages x nested fields) regex pass. The memo is scoped to one load
+    call so behavior (and secret scrubbing) is otherwise unchanged.
+    """
+    if cache is None:
+        return _scrub_thread_text(text, root)
+    key = str(text or "")
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    out = _scrub_thread_text(key, root)
+    cache[key] = out
+    return out
+
+
+def _scrub_thread_value(value, root=None, _cache=None):
     """Recursively scrub every string inside a persisted thread value."""
     if isinstance(value, str):
-        return _scrub_thread_text(value, root)
+        return _scrub_thread_text_cached(value, root, _cache)
     if isinstance(value, dict):
-        return {(_scrub_thread_text(key, root)
+        return {(_scrub_thread_text_cached(key, root, _cache)
                  if isinstance(key, str) else key):
-                _scrub_thread_value(val, root)
+                _scrub_thread_value(val, root, _cache)
                 for key, val in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_scrub_thread_value(val, root) for val in value]
+        return [_scrub_thread_value(val, root, _cache) for val in value]
     return value
 
 
 # Job kinds that drive the Engine V2 loop (and thus the activity telemetry).
 RUN_KINDS = ("task", "explain", "auto", "new", "arena")
+# WP-91101: internal boot jobs (project open, index build, server check) are
+# infrastructure work, never chat runs. They may occupy the single job slot
+# (`job.active` stays True) but must not mark the chat session as running.
+INTERNAL_BOOT_KINDS = ("project", "index", "check", "open")
+PROJECT_OPEN_PHASES = (
+    "loading_config", "loading_index", "checking_git", "security_scan", "ready",
+)
+PROJECT_OPEN_LABELS = {
+    "loading_config": "Loading configuration",
+    "loading_index": "Loading index",
+    "checking_git": "Checking Git and workspace",
+    "security_scan": "Scanning workspace for secrets",
+    "ready": "Project ready",
+}
+
+
+def is_internal_boot_kind(kind: Any) -> bool:
+    """True for the infrastructure job kinds that are never chat runs."""
+    return str(kind or "").strip().lower() in INTERNAL_BOOT_KINDS
+
+
+def job_is_internal_boot(job: Any, state: Any = None) -> bool:
+    """Whether a job is internal boot infrastructure (not an LLM chat run).
+
+    Explicit kinds (`project`/`index`/`check`/`open`) are always internal
+    boot. Other jobs are internal boot only when they have no model target at
+    all; chat run kinds always resolve their model from the run config, so a
+    freshly spawned task is never misclassified before its first call.
+    """
+    if job is None:
+        return False
+    kind = str(getattr(job, "kind", "") or "").strip().lower()
+    if kind in INTERNAL_BOOT_KINDS:
+        return True
+    if getattr(job, "internal_boot", False) is True:
+        return True
+    # Chat run kinds are always interactive model runs, even before the route
+    # resolves/populates `target_model` (and in project-less/scratchpad tests).
+    if kind in RUN_KINDS or kind == "ask":
+        return False
+    # Other infrastructure kinds (calibrate/benchmark/campaign/...) are
+    # internal boot only when they carry no model target at all.
+    model = str(getattr(job, "target_model", "") or "").strip()
+    if model:
+        return False
+    client = getattr(job, "client", None)
+    ccfg = getattr(client, "cfg", None) if client is not None else None
+    if str(getattr(ccfg, "model", "") or "").strip():
+        return False
+    return True
 # Harness event kind -> the phase the ACTIVITY & PLAN panel should show.
 EVENT_PHASE = {"step": "gather", "gather_done": "edit", "answer": "edit",
                "edit_intents": "edit", "incremental_edit": "edit",
@@ -587,6 +656,7 @@ def read_thread_file(path):
     if not isinstance(raw_msgs, list):
         sys.stderr.write("[gui] ignoring thread %s: bad messages\n" % path.name)
         return None
+    scrub_cache: dict[str, str] = {}
     messages = []
     for i, m in enumerate(raw_msgs):
         if not isinstance(m, dict):
@@ -598,21 +668,22 @@ def read_thread_file(path):
         # the file stores {role, content, ts, ...}; the runtime transcript is
         # {id, role, text, time, ...}
         msg = {"id": i + 1, "role": str(m.get("role") or "user"),
-               "text": _scrub_thread_text(
+               "text": _scrub_thread_text_cached(
                    str(m.get("content") if "content" in m
-                       else m.get("text") or "")),
+                       else m.get("text") or ""), None, scrub_cache),
                "time": ts}
         for k in _THREAD_MSG_EXTRA_KEYS:
             if k in m and m[k] is not None:
-                msg[k] = _scrub_thread_value(m[k])
+                msg[k] = _scrub_thread_value(m[k], _cache=scrub_cache)
         messages.append(msg)
     try:
         created = float(data.get("created_at") or 0)
         updated = float(data.get("updated_at") or created or 0)
     except (TypeError, ValueError):
         created = updated = time.time()
-    title = _scrub_thread_text(
-        str(data.get("title") or "").strip() or default_thread_title())
+    title = _scrub_thread_text_cached(
+        str(data.get("title") or "").strip() or default_thread_title(),
+        None, scrub_cache)
     try:
         mirrored_max_id = int(data.get("mirrored_max_id") or 0)
     except (TypeError, ValueError):
@@ -621,7 +692,8 @@ def read_thread_file(path):
     if not isinstance(last_turn_failure, dict):
         last_turn_failure = None
     else:
-        last_turn_failure = _scrub_thread_value(last_turn_failure)
+        last_turn_failure = _scrub_thread_value(
+            last_turn_failure, _cache=scrub_cache)
     return {"id": tid, "title": title, "created_at": created, "updated_at": updated,
             "profile": str(data.get("profile") or ""),
             "title_custom": bool(data.get("title_custom")),
@@ -1102,6 +1174,10 @@ class Job:
         self.id = jid
         self.kind = kind
         self.title = title
+        # WP-91101: infrastructure boot jobs (project/index/check/open) are
+        # never chat runs. The marker is also emitted on SSE job events and
+        # /api/state job payloads.
+        self.internal_boot = is_internal_boot_kind(kind)
         self.started = time.time()
         self.thread: threading.Thread | None = None
         self.active = True
@@ -1899,6 +1975,20 @@ class State:
 
         self.job: Job | None = None
         self._job_counter = 0
+        # WP-91101: calm project-open progress/liveness surface for
+        # /api/state. Always present; `active` is True from the moment
+        # open_project starts until critical readiness + background index/
+        # security work reach phase "ready". `heartbeat` is wall-clock time
+        # touched every ~0.5s by the background worker and on phase changes.
+        self.project_open: dict[str, Any] = {
+            "active": False,
+            "phase": "",
+            "label": "",
+            "started": 0.0,
+            "heartbeat": 0.0,
+            "internal_boot": True,
+        }
+        self._project_open_token = 0
         self.error = ""
         self.note = ""
         # Last config-load failure for the adopted project root (R03): when
@@ -2188,6 +2278,109 @@ class State:
             if self.root is None and not self.messages and len(self.threads) <= 1:
                 self.threads = {r["id"]: r for r in records}
                 self._attach_thread(records[0])
+
+    # --- project open liveness (WP-91101) --------------------------------------
+
+    def begin_project_open(self, started: float | None = None) -> int:
+        """Start a new liveness token for an interactive project open."""
+        now = time.time()
+        with self.lock:
+            self._project_open_token = int(
+                getattr(self, "_project_open_token", 0) or 0) + 1
+            token = self._project_open_token
+            self.project_open = {
+                "active": True,
+                "phase": "loading_config",
+                "label": PROJECT_OPEN_LABELS["loading_config"],
+                "started": float(started if started is not None else now),
+                "heartbeat": now,
+                "internal_boot": True,
+            }
+        return token
+
+    def update_project_open(
+        self,
+        phase: str | None = None,
+        label: str | None = None,
+        *,
+        token: int | None = None,
+        active: bool | None = None,
+        touch: bool = True,
+    ) -> bool:
+        """Advance the project-open phase and/or heartbeat (lock-short)."""
+        now = time.time()
+        with self.lock:
+            if token is not None and int(token) != int(
+                    getattr(self, "_project_open_token", 0) or 0):
+                return False
+            current = getattr(self, "project_open", None)
+            if not isinstance(current, dict):
+                return False
+            po = dict(current)
+            if phase is not None:
+                phase_s = str(phase)
+                po["phase"] = phase_s
+                po["label"] = str(
+                    label if label is not None
+                    else PROJECT_OPEN_LABELS.get(phase_s, phase_s))
+            elif label is not None:
+                po["label"] = str(label)
+            if touch:
+                po["heartbeat"] = now
+            if active is not None:
+                po["active"] = bool(active)
+            if not po.get("started"):
+                po["started"] = now
+            po["internal_boot"] = True
+            self.project_open = po
+        return True
+
+    def touch_project_open(self, token: int | None = None) -> bool:
+        """Refresh the heartbeat while a project open is still active/owned."""
+        now = time.time()
+        with self.lock:
+            if token is not None and int(token) != int(
+                    getattr(self, "_project_open_token", 0) or 0):
+                return False
+            current = getattr(self, "project_open", None)
+            if not isinstance(current, dict) or not current.get("active"):
+                return False
+            po = dict(current)
+            po["heartbeat"] = now
+            po["internal_boot"] = True
+            self.project_open = po
+        return True
+
+    def finish_project_open(
+        self,
+        token: int,
+        *,
+        phase: str = "ready",
+        label: str | None = None,
+    ) -> bool:
+        """Mark a project open ready (or idle on failure) if still current."""
+        if phase == "ready":
+            return self.update_project_open(
+                "ready",
+                label if label is not None else PROJECT_OPEN_LABELS["ready"],
+                token=token, active=False, touch=True)
+        now = time.time()
+        with self.lock:
+            if int(token) != int(getattr(self, "_project_open_token", 0) or 0):
+                return False
+            current = getattr(self, "project_open", None)
+            if not isinstance(current, dict):
+                return False
+            po = dict(current)
+            po.update({
+                "active": False,
+                "phase": "",
+                "label": "",
+                "heartbeat": now,
+                "internal_boot": True,
+            })
+            self.project_open = po
+        return True
 
     # --- project & index auto-detect --------------------------------------------
 
@@ -3568,6 +3761,8 @@ class State:
             return "paused_rate_limit"
         job = self.job
         if job is not None and job.active:
+            if job_is_internal_boot(job, self):
+                return ""
             return "running"
         if self.last_job_terminal_status == "cancelled":
             return "stopped"
@@ -3586,6 +3781,11 @@ class State:
         if not norm:
             return
         with self.lock:
+            if norm == "running":
+                active_job = self.job
+                if (active_job is not None and active_job.active
+                        and job_is_internal_boot(active_job, self)):
+                    return
             root = self.root
             rec = self.threads.get(self.thread_id)
             ref = (rec or {}).get("review_ref", "")
@@ -3652,9 +3852,11 @@ class State:
             except (AttributeError, TypeError, RuntimeError) as exc:
                 logger.debug("Could not mark agent activity: %s", exc)
                 pass
-        self._persist_session_status("running")
+        internal_boot = job_is_internal_boot(job, self)
+        if not internal_boot:
+            self._persist_session_status("running")
         self.bus.publish("job", job=job.id, state="start", kind=kind,
-                         title=title)
+                         title=title, internal_boot=internal_boot)
         return job
 
     def _update_resumable_run_locked(self, job: Job) -> None:
@@ -3726,11 +3928,13 @@ class State:
         settled = ""
         pending = bool(self.review_queue.pending_reviews())
         stall_cleared = False
+        internal_boot = False
         with self.lock:
             job.active = False
             job.done_event.set()
             if self.job is not job:
                 return
+            internal_boot = job_is_internal_boot(job, self)
             self.llm_call = {}      # no request outlives its job's indicator
             stall_cleared = self._clear_stall_locked()
             if job.cancelled:
@@ -3787,13 +3991,14 @@ class State:
                 settled = "failed"
             else:
                 settled = "done"
-        if settled:
+        if settled and not internal_boot:
             self._persist_session_status(settled)
         if stall_cleared:
             self.bus.publish("status")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=error, project_root=job.project_root,
-                         terminal_status=job.terminal_status)
+                         terminal_status=job.terminal_status,
+                         internal_boot=internal_boot)
 
     def cancel_waiters(self, reason: str = "Stopped by user") -> None:
         """Immediately wake all blocked wait events (_perm_slots, _answers,
@@ -3877,15 +4082,18 @@ class State:
                 workspace.release_lock(lock_root, owner=lock_owner)
             except Exception:
                 pass
+        internal_boot = job_is_internal_boot(job, self)
         self.cancel_waiters(reason or "Stopped by user")
-        self._persist_session_status("stopped")
+        if not internal_boot:
+            self._persist_session_status("stopped")
         self.add_message("system",
                          reason or "Stopped by user.",
                          kind="cancelled")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=reason or "Stopped by user",
                          project_root=job.project_root,
-                         terminal_status=job.terminal_status)
+                         terminal_status=job.terminal_status,
+                         internal_boot=internal_boot)
         return True
 
     def attention_state(self) -> str:
@@ -3909,6 +4117,8 @@ class State:
             return "paused_rate_limit"
         job = self.job
         if job is not None and job.active:
+            if job_is_internal_boot(job, self):
+                return "idle"
             return "running"
         if self.last_job_terminal_status == "cancelled":
             return "cancelled"
@@ -3930,6 +4140,8 @@ class State:
             return attn
         job = self.job
         if job is not None and job.active:
+            if job_is_internal_boot(job, self):
+                return ""
             try:
                 subagents = list(job.subagents or ())
             except Exception:
@@ -6330,6 +6542,13 @@ class State:
             root = self.root
             rate_limit = self.rate_limit
         project_opening = bool(root is not None and cfg is None)
+        with self.lock:
+            project_open = dict(self.project_open) if isinstance(
+                getattr(self, "project_open", None), dict) else {
+                    "active": False, "phase": "", "label": "",
+                    "started": 0.0, "heartbeat": 0.0,
+                    "internal_boot": True}
+        project_open["internal_boot"] = True
         if cfg is None:
             # No project open yet (either scratchpad or `open_project` is still
             # indexing): the topbar, settings, and image dialog still need global
@@ -6544,6 +6763,7 @@ class State:
                     profile_models[name] = str(model or cfg.model or "")
             no_project = self.root is None
             if job:
+                job_internal_boot = job_is_internal_boot(job, self)
                 if lite:
                     tl_out = []
                     for x in job.tool_timeline[-20:]:
@@ -6553,6 +6773,7 @@ class State:
                         tl_out.append(item)
                     job_payload: dict[str, Any] | None = {
                         "id": job.id, "kind": job.kind, "title": job.title,
+                        "internal_boot": job_internal_boot,
                         "started": job.started,
                         "cancelled": job.cancelled,
                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
@@ -6581,6 +6802,7 @@ class State:
                 else:
                     job_payload = {
                         "id": job.id, "kind": job.kind, "title": job.title,
+                        "internal_boot": job_internal_boot,
                         "started": job.started,
                         "cancelled": job.cancelled,
                         "cancelled_at": float(getattr(job, "cancelled_at", 0.0) or 0.0),
@@ -6619,6 +6841,7 @@ class State:
                     if isinstance(getattr(self, "project_detection", None),
                                   dict) else {}),
                 "project_opening": project_opening,
+                "project_open": project_open,
                 "profile": cfg.active_profile if cfg else "",
                 "profiles": sorted(cfg.profiles) if cfg else [],
                 "profile_models": profile_models,

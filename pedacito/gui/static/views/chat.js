@@ -3,7 +3,7 @@
 // Chat transcript, message cards and the composer.
 
 import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, liveTelemetryOf, liveTokenText, liveCostText, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isInternalBootJob, isNewerVersion, isReminderDismissed, job, jobActive, liveTelemetryOf, liveTokenText, liveCostText, lsSet, md, opt, projectOpenInfo, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setCriticPass, setCriticProfile, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { scopeKey } from './sessions.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
@@ -505,7 +505,8 @@ function handlePromptPaste(e) {
 
 
 function ChatStatusAnnouncer() {
-  const j = job();
+  const raw = job();
+  const j = isInternalBootJob(raw) ? null : raw;   // WP-91101: boot jobs are not chat runs
   const s = S.status || {};
   const [text, setText] = useState('');
   const prevJobRef = useRef(0);
@@ -537,7 +538,8 @@ function ChatStatusAnnouncer() {
 
 function MessageList() {
   const listRef = useRef(null);
-  const j = job();
+  const rawJob = job();
+  const j = isInternalBootJob(rawJob) ? null : rawJob;   // WP-91101: boot jobs must not hide the welcome screen
   useEffect(() => {
     const el = listRef.current;
     const want = S.pendingScroll;
@@ -1097,7 +1099,8 @@ function LiveUsageLine() {
 }
 
 function LiveInlineActivity() {
-  const j = job();
+  const rawJob = job();
+  const j = isInternalBootJob(rawJob) ? null : rawJob;   // WP-91101: boot jobs are not chat runs
   const liveAgents = S.liveAgents || [];
   useEffect(() => {
     const es = RT.es;
@@ -1319,7 +1322,7 @@ function FoldMsg(props) {                 // stream / activity transcripts
   const preRef = useRef(null);
   const scrollRafRef = useRef(0);
   const stickRef = useRef(true);
-  if (m.uiOpen === undefined) m.uiOpen = jobActive(m.job);
+  if (m.uiOpen === undefined) m.uiOpen = jobActive(m.job) && !isInternalBootJob(job());
   const open = m.uiOpen;
   useEffect(() => {
     stickRef.current = true;
@@ -1346,7 +1349,7 @@ function FoldMsg(props) {                 // stream / activity transcripts
     : 'Lookups \u00B7 ' + lineCount;
   if (m.role === 'stream' && !shownText) return null;
   return html`
-    <div class=${'msg ' + m.role} aria-live="off" aria-busy=${jobActive(m.job) ? 'true' : null}>
+    <div class=${'msg ' + m.role} aria-live="off" aria-busy=${(jobActive(m.job) && !isInternalBootJob(job())) ? 'true' : null}>
       <details class=${m.role} open=${open} ontoggle=${(e) => { m.uiOpen = e.target.open; }}>
         <summary>${summary}</summary>
         <pre ref=${preRef} onScroll=${(e) => {
@@ -2864,13 +2867,18 @@ function PowerGrid() {
 
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
+  // WP-91101: an internal boot job (project open / index build / model check)
+  // is not a chat run — never style the composer as "running", never show a
+  // Stop button, and never offer "queue follow-up" against it.
+  const bootJob = isInternalBootJob(j);
+  const jChat = bootJob ? null : j;
   const taRef = useRef(null);
   const editorKey = scopeKey(currentScope());
   const dragDepthRef = useRef(0);
   const composingRef = useRef(false);
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
-  const forceStopReady = useForceStopReady(j);
+  const forceStopReady = useForceStopReady(jChat);
   useEffect(() => installKeyboardInsetHandlers(), []);
   // Restore before paint, including when Stop disabled and blurred the editor.
   // Selection can be restored without taking focus away from a dialog/button.
@@ -2925,7 +2933,7 @@ function Composer() {
     };
   }, [menuOpen]);
   const needIndex = s.root && !s.has_index && S.mode !== 'new' && S.mode !== 'how';
-  const steerable = j && j.kind === 'task' && s.allow_steering;
+  const steerable = jChat && jChat.kind === 'task' && s.allow_steering;
   const hasImageProfile = Object.values(s.calibration || {}).some((c) => c && c.is_image_model);
   const setMode = (k) => {
     selectComposerMode(k);
@@ -2942,7 +2950,7 @@ function Composer() {
     emit();
   };
   const autoText = (S.drafts.auto || '').trim();
-  const nudge = S.mode === 'auto' && !j && S.ui.modeCheck
+  const nudge = S.mode === 'auto' && !jChat && S.ui.modeCheck
     && S.ui.modeCheck.mismatch && S.ui.modeCheck.text === autoText
     && S.ui.autoAck !== autoText;
   const planning = (S.mode === 'auto' && !!opt('auto', 'plan_only'))
@@ -3130,7 +3138,7 @@ function Composer() {
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
            onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
-      <${RunControls} key=${j?.id || 0} turn=${j && j.id} />
+      <${RunControls} key=${jChat?.id || 0} turn=${jChat && jChat.id} />
       <div class="composer-scroll">
       <${PromptQueueDrawer} />
       ${S.btw.open ? html`<${BtwOverlay} />` : null}
@@ -3279,8 +3287,8 @@ function Composer() {
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
                 onselect=${rememberEditor} onkeyup=${rememberEditor} onfocus=${rememberEditor}
-                placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
-                disabled=${!!(j && j.cancelled && !forceStopReady)}
+                placeholder=${jChat ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
+                disabled=${!!(jChat && jChat.cancelled && !forceStopReady)}
                 onpaste=${handlePromptPaste}
                 oncompositionstart=${() => { composingRef.current = true; }}
                 oncompositionend=${() => { composingRef.current = false; }}
@@ -3374,9 +3382,15 @@ function Composer() {
                     e.preventDefault(); clearContextSuggest();
                     histRef.current.index = -1;
                     if (handleSideCommand(e.currentTarget.value)) return;
+                    // Read the live job at event time (not the render closure) so
+                    // allow_steering/kind changes after a refresh are honored.
                     const curJob = job();
+                    const curBoot = isInternalBootJob(curJob);
                     const curSteerable = !!(curJob && curJob.kind === 'task' && S.status && S.status.allow_steering);
-                    if (curJob && !curSteerable) queuePrompt();
+                    if (curBoot) {
+                      // Project still opening: nothing to queue or submit yet — stay calm, no toast.
+                    }
+                    else if (curJob && !curSteerable) queuePrompt();
                     else submitComposer();
                   }
                 }} />
@@ -3391,7 +3405,7 @@ function Composer() {
                 onClick=${helpToggle}>? ${PDC.t('gui.help.button', null, 'Help')}</button>
         <${VoiceMic} />
         <button id="attachBtn" title=${PDC.t('gui.composer.attach_title', null, 'Attach text files or images (or drag/paste here)')}
-                disabled=${!!j} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>
+                disabled=${!!jChat} onClick=${() => $('filePick').click()}>\uD83D\uDCCE ${PDC.t('gui.composer.attach', null, 'Attach')}</button>
         ${hasImageProfile ? html`
           <button id="imageGenBtn" class="ghost"
                   title=${PDC.t('gui.composer.image_title', null, 'Generate an image')}
@@ -3400,7 +3414,7 @@ function Composer() {
                 onClick=${() => { S.ui.optsOpen = !S.ui.optsOpen; emit(); }}>${PDC.t('gui.composer.options', null, 'Options')} \u25BE</button>
         <button id="refineBtn" class="ghost${S.ui.refining ? ' busy' : ''}"
                 title=${PDC.t('gui.composer.refine_title', null, 'expand this brief into a full spec with interface contracts (one architect call)')}
-                disabled=${!!j || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
+                disabled=${bootJob || !!jChat || S.ui.refining || !(S.drafts[S.mode] || '').trim()}
                 onClick=${refinePrompt}>${S.ui.refining ? '\u2726 ' + PDC.t('gui.composer.refining', null, 'Refining\u2026') : '\u2726 ' + PDC.t('gui.composer.refine', null, 'Refine Prompt')}</button>
         <button id="undoRefineBtn" class="ghost" hidden=${S.ui.previousPrompt == null}
                 title=${PDC.t('gui.composer.undo_refine_title', null, 'restore the prompt as it was before refining')}
@@ -3409,24 +3423,28 @@ function Composer() {
         </div>
         ${steerable ? html`<button class="small" disabled=${S.ui.steeringBusy}
               onClick=${() => send()}>Steer now</button>` : null}
-        ${j ? html`<button id="queueBtn" class="ghost"
+        ${jChat ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
-              disabled=${!!(j && j.cancelled && !forceStopReady)}
+              disabled=${!!(jChat && jChat.cancelled && !forceStopReady)}
               onClick=${queuePrompt}>Queue next</button>` : null}
         ${(() => {
-          const preflightBusy = !j && !!S.ui.preflightBusy;
-          const sendSem = j ? stopButtonLabel(j, forceStopReady)
+          // WP-91101: during an internal boot job the send button stays a calm,
+          // disabled Send — it must never render the chat-run Stop/danger state.
+          const preflightBusy = !jChat && !!S.ui.preflightBusy;
+          const sendSem = jChat ? stopButtonLabel(jChat, forceStopReady)
             : preflightBusy ? PDC.t('gui.composer.sending', null, 'Sending\u2026')
             : (S.mode === 'auto' ? (opt('auto', 'plan_only') ? PDC.t('gui.composer.plan_only', null, 'Plan only') : PDC.t('gui.mode.auto.send', null, 'Apply & run')) : PDC.t('gui.mode.' + S.mode + '.send', null, m.send));
-          const usePicard = !j && !preflightBusy;
+          const usePicard = !jChat && !preflightBusy;
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
-          const sendTitle = j ? stopButtonTitle(j, forceStopReady) : (usePicard ? PDC.picardTitle(sendSem) : '');
-          const sendClass = (j ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
-          return html`<button id="sendBtn" key=${j ? 'stop-' + j.id : 'send'} class=${sendClass}
+          const sendTitle = bootJob
+            ? PDC.t('gui.project_opening.send_title', null, 'Project is opening\u2026')
+            : jChat ? stopButtonTitle(jChat, forceStopReady) : (usePicard ? PDC.picardTitle(sendSem) : '');
+          const sendClass = (jChat ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
+          return html`<button id="sendBtn" key=${jChat ? 'stop-' + jChat.id : 'send'} class=${sendClass}
                   title=${sendTitle || null}
                   aria-busy=${preflightBusy ? 'true' : null}
-                  disabled=${preflightBusy || !!(j && j.cancelled && !forceStopReady)}
-                  onClick=${() => { if (j) stop(forceStopReady); else submitComposer(); }}>
+                  disabled=${preflightBusy || bootJob || !!(jChat && jChat.cancelled && !forceStopReady)}
+                  onClick=${() => { if (jChat) stop(forceStopReady); else submitComposer(); }}>
             ${sendLabel}
           </button>`;
         })()}

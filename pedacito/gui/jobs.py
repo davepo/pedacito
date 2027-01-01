@@ -40,8 +40,9 @@ from ..config import ConfigError
 from ..llm import (BudgetExceeded, CancelledError, LLMClient, LLMError,
                    SecretConfirmationRequired)
 from ..llm.errors import RateLimitPausedError
-from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
-                   args_for, remember_recent, saved_thread_profile,
+from .core import (PROJECT_OPEN_LABELS, REGISTRY, RUN_KINDS, STATE, Job,
+                   apply_thinking_override, args_for, job_is_internal_boot,
+                   remember_recent, saved_thread_profile,
                    thinking_status_fields)
 
 logger = logging.getLogger(__name__)
@@ -2709,7 +2710,8 @@ def stop_job(force: bool = False) -> bool:
     if callable(cancel_waiters):
         cancel_waiters("Stopped by user")
     STATE.bus.publish("job", job=job.id, state="stopping", kind=job.kind,
-                      reason=job.stop_reason)
+                      reason=job.stop_reason,
+                      internal_boot=job_is_internal_boot(job, STATE))
     return True
 
 
@@ -4305,156 +4307,446 @@ def _sync_index_watcher(idx, cfg) -> None:
             STATE.index_watcher = None
 
 
+_PROJECT_OPEN_GRACE_S = 0.5
+_PROJECT_OPEN_HANDSHAKE_S = 0.15
+_PROJECT_OPEN_MIGRATION_WAIT_S = 0.12
+_PROJECT_OPEN_HEARTBEAT_S = 0.5
+
+
+def _project_open_set_phase(state, job, token, phase, label=None) -> None:
+    """Update project_open + boot-job progress (lock-short, best-effort)."""
+    if label is None:
+        label = PROJECT_OPEN_LABELS.get(phase, phase)
+    updater = getattr(state, "update_project_open", None)
+    if callable(updater):
+        try:
+            updater(phase, label, token=token)
+        except Exception:
+            pass
+    if job is not None and job_is_internal_boot(job, state):
+        try:
+            job.progress = {
+                "phase": str(phase),
+                "label": str(label),
+                "heartbeat": time.time(),
+                "internal_boot": True,
+            }
+        except Exception:
+            pass
+
+
+def _project_open_token_current(state, token, root) -> bool:
+    if state is None:
+        return False
+    with state.lock:
+        if int(token) != int(getattr(state, "_project_open_token", 0) or 0):
+            return False
+        cur_root = getattr(state, "root", None)
+        if root is not None and cur_root is not None:
+            if Path(str(cur_root)) != Path(str(root)):
+                return False
+    return True
+
+
+def _project_open_owned(state, token, root, job) -> bool:
+    """Token+root+job-slot ownership for background project-open state writes."""
+    if not _project_open_token_current(state, token, root):
+        return False
+    if job is not None and not _owns_state(state, job):
+        return False
+    return True
+
+
+def _project_open_heartbeat_loop(state, token, stop_event) -> None:
+    while not stop_event.wait(_PROJECT_OPEN_HEARTBEAT_S):
+        toucher = getattr(state, "touch_project_open", None)
+        if callable(toucher):
+            try:
+                if not toucher(token):
+                    return
+            except Exception:
+                return
+        else:
+            return
+
+
 def open_project(path: str, profile: str, announce: bool = True,
                  job: Job | None = None) -> None:
     """Make a directory the active project: load its config, ensure workspace
-    scaffolding, load (never build) its index, and test the server cheaply."""
+    scaffolding, load (never build) its index, and return as soon as the
+    interactive state is ready.
+
+    WP-91101: the full-repo index refresh/re-hash walk, legacy migration check,
+    project environment/git detection, model-server probe and full security
+    scan run on a non-blocking daemon worker after critical readiness. The
+    worker updates `STATE.project_open` phases + a periodic heartbeat, never
+    holds `STATE.lock` across disk/index/git I/O, and cannot overwrite a newer
+    project open (token + root + job-slot ownership fence).
+    """
     p = Path(path).expanduser()
     if not p.is_dir():
         raise ConfigError(f"not a directory: {p}")
-    # E-08: restore the thread's own profile on reopen (local-only policy).
-    # Only when the caller passed no explicit profile, and only when the saved
-    # name still exists in the project's config -- never silently switching a
-    # local session to a hosted profile the thread did not explicitly choose.
-    from . import core as core_mod
-    requested = str(profile or "").strip()
-    restored = ""
-    preloaded_records = None
-    if not requested:
-        if saved_thread_profile is core_mod.saved_thread_profile:
-            preloaded_records = core_mod.load_thread_records(p)
-            candidate = (str(preloaded_records[0].get("profile") or "")
-                         if preloaded_records else "")
-        else:
-            candidate = saved_thread_profile(p)
-        if candidate:
+    state = STATE
+    started_at = time.time()
+    with state.lock:
+        boot_job = job if job is not None else (
+            state.job if state.job is not None and state.job.active else None)
+    begin_open = getattr(state, "begin_project_open", None)
+    token = int(begin_open(started_at)) if callable(begin_open) else 0
+    hb_stop = threading.Event()
+    if token:
+        threading.Thread(
+            target=_project_open_heartbeat_loop,
+            args=(state, token, hb_stop),
+            daemon=True,
+            name="pedacito-project-heartbeat",
+        ).start()
+    _project_open_set_phase(state, boot_job, token, "loading_config")
+    bg_done = threading.Event()
+    critical_ready = threading.Event()
+    migration_done = threading.Event()
+    cancel_bg = threading.Event()
+    bg_error: list[BaseException] = []
+
+    def _abort_project_open() -> None:
+        cancel_bg.set()
+        hb_stop.set()
+        finish = getattr(state, "finish_project_open", None)
+        if callable(finish):
             try:
-                probe = cli_mod._config(args_for(str(p), candidate))
-                from ..config.profile_alias import (
-                    split_profile_effort_alias,
-                )
-                resolved_candidate, _effort = split_profile_effort_alias(
-                    candidate, probe.profiles or {})
-                if resolved_candidate in (probe.profiles or {}):
-                    restored = candidate
-            except (ConfigError, OSError, ValueError):
-                restored = ""
-    active_profile = requested or restored
-    args = args_for(str(p), active_profile)
+                finish(token, phase="aborted")
+            except Exception:
+                pass
+        critical_ready.set()
+        migration_done.set()
+
     try:
-        cfg = cli_mod._config(args)
-    except ConfigError as exc:
-        # Keep the loader's actionable diagnostics for any later GUI job on
-        # this root (index build, model check) while no cfg/client is loaded.
-        with STATE.lock:
-            STATE._config_error = str(exc)
-        raise
-    with STATE.lock:
-        STATE._config_error = ""
-    root = cli_mod._root(args)
-    with STATE.lock:
-        active_job = job if job is not None else (
-            STATE.job if STATE.job is not None and STATE.job.active else None)
-    # WP-9103 3A-B2: propagate the job's Stop token BEFORE `_refresh` so a
-    # force-detached open can abort mid-refresh instead of overwriting later.
-    if active_job is not None:
-        cfg._cancel_event = active_job.cancel_event
-    if (preloaded_records is not None
-            and core_mod.threads_dir(p).resolve() == core_mod.threads_dir(root).resolve()):
-        STATE.set_root(root, thread_records=preloaded_records)
-    else:
-        STATE.set_root(root)            # adopt + auto-detect any existing index
-    workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
-
-    # WP-9101: auto-migrate a legacy JSON-era index or outdated
-    # sessions/calibration state on open (idempotent, fast no-op when already
-    # current). Best-effort: a migration failure must never abort opening.
-    migration_note = ""
-    try:
-        from .. import migrations as migrations_mod
-        res = migrations_mod.detect_and_migrate_workspace(
-            root, cfg, refresh_index=False)
-        if getattr(res, "changed", False):
-            backups = [str(b) for b in (getattr(res, "backups", None) or []) if b]
-            suffix = (f" (backup: {', '.join(backups)})" if backups else "")
-            migration_note = ("Upgraded a legacy project index/state to the "
-                              f"current format safely{suffix}.")
-    except Exception as exc:
-        logger.warning("Workspace migration skipped on open (%s): %s", root, exc)
-
-    idx = index_mod.Index.load(root)
-    if idx is not None:
-        idx = cli_mod._refresh(idx, args, cfg, root, verbose=False)
-
-    client = LLMClient(cfg)
-    with STATE.lock:
+        # E-08: restore the thread's own profile on reopen (local-only policy).
+        # Only when the caller passed no explicit profile, and only when the
+        # saved name still exists in the project's config -- never silently
+        # switching a local session to a hosted profile the thread did not
+        # explicitly choose.
+        from . import core as core_mod
+        requested = str(profile or "").strip()
+        restored = ""
+        preloaded_records = None
+        if not requested:
+            if saved_thread_profile is core_mod.saved_thread_profile:
+                preloaded_records = core_mod.load_thread_records(p)
+                candidate = (str(preloaded_records[0].get("profile") or "")
+                             if preloaded_records else "")
+            else:
+                candidate = saved_thread_profile(p)
+            if candidate:
+                try:
+                    probe = cli_mod._config(args_for(str(p), candidate))
+                    from ..config.profile_alias import (
+                        split_profile_effort_alias,
+                    )
+                    resolved_candidate, _effort = split_profile_effort_alias(
+                        candidate, probe.profiles or {})
+                    if resolved_candidate in (probe.profiles or {}):
+                        restored = candidate
+                except (ConfigError, OSError, ValueError):
+                    restored = ""
+        active_profile = requested or restored
+        args = args_for(str(p), active_profile)
+        try:
+            cfg = cli_mod._config(args)
+        except ConfigError as exc:
+            # Keep the loader's actionable diagnostics for any later GUI job on
+            # this root (index build, model check) while no cfg/client is loaded.
+            with state.lock:
+                state._config_error = str(exc)
+            raise
+        with state.lock:
+            state._config_error = ""
+        root = cli_mod._root(args)
+        with state.lock:
+            active_job = job if job is not None else (
+                state.job if state.job is not None and state.job.active else None)
+        # WP-9103 3A-B2: propagate the job's Stop token BEFORE `_refresh` so a
+        # force-detached open can abort mid-refresh instead of overwriting later.
         if active_job is not None:
-            active_job.client = client
-            if hasattr(client, "cancel_event"):
-                client.cancel_event = active_job.cancel_event
-    agent = Agent(idx, client, cfg) if idx is not None else None
+            cfg._cancel_event = active_job.cancel_event
+        _project_open_set_phase(state, boot_job, token, "loading_index")
+        if (preloaded_records is not None
+                and core_mod.threads_dir(p).resolve()
+                == core_mod.threads_dir(root).resolve()):
+            state.set_root(root, thread_records=preloaded_records)
+        else:
+            state.set_root(root)        # adopt + auto-detect any existing index
+        workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
 
-    # WP-9103 3A-B2: a force-detached open_project() worker (job A) that wakes
-    # up after a newer job (B) claimed the slot must never overwrite B's
-    # cfg/client/idx/agent/review or append a phantom "Opened ..." message.
-    owns = _owns_state(STATE, active_job) if active_job is not None else True
-    project_detection: dict = {}
-    if owns:
-        try:
-            project_detection = workspace.detect_project_environment(root)
-        except Exception:
-            project_detection = {}
-    if active_job is not None:
-        try:
-            active_job.project_detection = project_detection
-        except Exception:
-            pass
-    if owns:
-        with STATE.lock:
-            STATE.args, STATE.cfg = args, cfg
-            STATE.client, STATE.idx, STATE.agent = client, idx, agent
-            STATE.profile_request = active_profile or ""
-            STATE.thinking_override = None
-            STATE.project_detection = project_detection
-            STATE.index_gen += 1
-            STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
-            # set_root attached this thread's pending review, if any.
-            if STATE.review is not None and STATE.review.outcome:
-                STATE.review = None
-            STATE.plan_path = None
-            STATE.last_auto = {}
-            STATE.last_resolved_route = ""
-            # A project that opts out of update checks must not keep showing the
-            # startup check's banner (pedacito.update).
-            if not update_mod.updates_enabled(cfg):
-                STATE.update = None
-        STATE.apply_index(idx)
-        _sync_index_watcher(idx, cfg)
-        remember_recent(str(root))
-    if active_job is not None and active_job.cancel_event.is_set():
-        raise CancelledError("Stopped by user")
-    if owns:
-        _probe_server(client, cfg)
-    if active_job is not None and active_job.cancel_event.is_set():
-        raise CancelledError("Stopped by user")
-    if announce and owns:
-        root_str = str(root)
-        already_opened = any(
-            str((m or {}).get("kind") or "") == "opened"
-            and root_str in str((m or {}).get("text") or "")
-            for m in STATE.messages_snapshot()
+        # Fast index load only; the full `_refresh` rehash walk runs below on
+        # the background daemon worker. Client/Agent construction happens after
+        # the short handshake so a synchronously-cancelled refresh can abort
+        # before touching any model-config fields.
+        idx = index_mod.Index.load(root)
+        client_box: dict = {"client": None}
+
+        def _bg_owned() -> bool:
+            return _project_open_owned(state, token, root, active_job)
+
+        def _bg_cancelled() -> bool:
+            if cancel_bg.is_set():
+                return True
+            if active_job is not None and active_job.cancel_event.is_set():
+                return True
+            with state.lock:
+                if int(token) != int(getattr(
+                        state, "_project_open_token", 0) or 0):
+                    return True
+            return False
+
+        def _bg_probe() -> None:
+            client = client_box.get("client")
+            if client is None or not _bg_owned():
+                return
+            if _probe_server is _DEFAULT_PROBE_SERVER:
+                _probe_server_guarded(
+                    client, cfg, state=state, job=active_job,
+                    token=token, root=root)
+            else:
+                _probe_server(client, cfg)
+
+        def _bg_owned_slot() -> bool:
+            return active_job is None or getattr(
+                state, "job", None) is active_job
+
+        def _run_background() -> None:
+            nonlocal idx
+            ready_done = False
+            try:
+                # Phase 1 (still loading_index): legacy migration check, then
+                # the full incremental refresh walk. Both are idempotent.
+                _project_open_set_phase(
+                    state, active_job, token, "loading_index",
+                    "Checking workspace format and refreshing index")
+                migration_res = None
+                migration_note = ""
+                try:
+                    from .. import migrations as migrations_mod
+                    migration_res = migrations_mod.detect_and_migrate_workspace(
+                        root, cfg, refresh_index=False)
+                    if getattr(migration_res, "changed", False):
+                        backups = [str(b) for b in (
+                            getattr(migration_res, "backups", None) or [])
+                            if b]
+                        suffix = (f" (backup: {', '.join(backups)})"
+                                  if backups else "")
+                        migration_note = (
+                            "Upgraded a legacy project index/state to the "
+                            f"current format safely{suffix}.")
+                except Exception as exc:
+                    logger.warning(
+                        "Workspace migration skipped on open (%s): %s",
+                        root, exc)
+                if migration_note and announce:
+                    critical_ready.wait()
+                    if _bg_owned() and not _bg_cancelled():
+                        try:
+                            state.add_message(
+                                "system", migration_note, kind="system")
+                        except Exception:
+                            pass
+                migration_done.set()
+                # Run the heavy refresh walk BEFORE waiting for critical state
+                # so a cancelled/stolen worker is observed by the handshake.
+                migrated_idx = None
+                if getattr(migration_res, "changed", False):
+                    if not _bg_owned():
+                        return
+                    try:
+                        migrated_idx = index_mod.Index.load(root)
+                    except Exception:
+                        migrated_idx = None
+                if _bg_cancelled() or not _bg_owned():
+                    return
+                if idx is not None:
+                    idx = cli_mod._refresh(
+                        idx, args, cfg, root, verbose=False)
+                if _bg_cancelled() or not _bg_owned():
+                    return
+                critical_ready.wait()
+                if _bg_cancelled() or not _bg_owned():
+                    return
+                if (migrated_idx is not None and migrated_idx is not idx
+                        and _bg_owned_slot()
+                        and client_box.get("client") is not None):
+                    migrated_agent = Agent(
+                        migrated_idx, client_box["client"], cfg)
+                    applied_migrated = False
+                    with state.lock:
+                        if state._idx is None and state.root == root:
+                            state._idx = migrated_idx
+                            state._agent = migrated_agent
+                            state.index_gen += 1
+                            applied_migrated = True
+                    if applied_migrated:
+                        try:
+                            state.apply_index(migrated_idx)
+                        except Exception:
+                            pass
+                        idx = migrated_idx
+
+                # Phase 2: environment/git/test-runner detection + model probe.
+                _project_open_set_phase(
+                    state, active_job, token, "checking_git")
+                project_detection: dict = {}
+                try:
+                    project_detection = workspace.detect_project_environment(
+                        root)
+                except Exception:
+                    project_detection = {}
+                if _bg_cancelled() or not _bg_owned():
+                    return
+                if active_job is not None:
+                    try:
+                        active_job.project_detection = project_detection
+                    except Exception:
+                        pass
+                with state.lock:
+                    if (int(token) == int(getattr(
+                            state, "_project_open_token", 0) or 0)
+                            and state.root == root):
+                        state.project_detection = project_detection
+                _bg_probe()
+                if _bg_cancelled() or not _bg_owned():
+                    return
+
+                # Phase 3: full-repo security scan (warms the stale-while-
+                # revalidate cache; never holds STATE.lock during scan I/O).
+                _project_open_set_phase(
+                    state, active_job, token, "security_scan")
+                try:
+                    security_mod.security_status(
+                        root, cfg, use_cache=False)
+                except Exception as exc:
+                    logger.debug(
+                        "Background security scan failed on open (%s): %s",
+                        root, exc)
+                if not _bg_owned():
+                    return
+                _project_open_set_phase(
+                    state, active_job, token, "ready")
+                finish = getattr(state, "finish_project_open", None)
+                if callable(finish):
+                    finish(token, phase="ready")
+                ready_done = True
+            except BaseException as exc:
+                if not isinstance(exc, CancelledError):
+                    logger.debug(
+                        "Background project-open task failed (%s): %s",
+                        root, exc)
+                bg_error.append(exc)
+            finally:
+                migration_done.set()
+                hb_stop.set()
+                if not ready_done and token:
+                    finish = getattr(state, "finish_project_open", None)
+                    if callable(finish):
+                        try:
+                            finish(token, phase="aborted")
+                        except Exception:
+                            pass
+                bg_done.set()
+
+        # Start the background worker BEFORE applying critical state so a
+        # monkeypatched/cancelled refresh that claims the job slot or raises
+        # synchronously is observed before any state swap.
+        bg_started = time.monotonic()
+        bg_thread = threading.Thread(
+            target=_run_background,
+            daemon=True,
+            name="pedacito-project-open-bg",
         )
-        if not already_opened:
-            bits = [f"model {cfg.model}"]
-            if cfg.active_profile:
-                bits.insert(0, f"profile {cfg.active_profile}")
-            state = (f"index: {len(idx.files)} files" if idx is not None
-                     else "no index yet")
-            STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
-                              f"{state}.", kind="opened",
-                              needs_index=idx is None)
-        if migration_note:
-            STATE.add_message("system", migration_note, kind="system")
+        bg_thread.start()
+
+        # Short handshake: if the worker failed/finished immediately (e.g.
+        # Cancel during refresh, or the slot was stolen), honor it now.
+        bg_done.wait(_PROJECT_OPEN_HANDSHAKE_S)
+        if bg_done.is_set() and bg_error:
+            raise bg_error[0]
+
+        # WP-9103 3A-B2: a force-detached open_project() worker (job A) that
+        # wakes up after a newer job (B) claimed the slot must never overwrite
+        # B's cfg/client/idx/agent/review or append a phantom "Opened ..."
+        # message.
+        owns = _owns_state(state, active_job) if active_job is not None else True
+        if owns:
+            client = LLMClient(cfg)
+            client_box["client"] = client
+            with state.lock:
+                if active_job is not None:
+                    active_job.client = client
+                    if hasattr(client, "cancel_event"):
+                        client.cancel_event = active_job.cancel_event
+            agent = Agent(idx, client, cfg) if idx is not None else None
+            update_off = not update_mod.updates_enabled(cfg)
+            with state.lock:
+                state.args, state.cfg = args, cfg
+                state.client, state.idx, state.agent = client, idx, agent
+                state.profile_request = active_profile or ""
+                state.thinking_override = None
+                state.project_detection = {}
+                state.index_gen += 1
+                state.model_checked, state.model_status, state.model_ok = False, "", None
+                # set_root attached this thread's pending review, if any.
+                if state.review is not None and state.review.outcome:
+                    state.review = None
+                state.plan_path = None
+                state.last_auto = {}
+                state.last_resolved_route = ""
+                # A project that opts out of update checks must not keep showing
+                # the startup check's banner (pedacito.update).
+                if update_off:
+                    state.update = None
+            state.apply_index(idx)
+            _sync_index_watcher(idx, cfg)
+            remember_recent(str(root))
+            if announce:
+                root_str = str(root)
+                already_opened = any(
+                    str((m or {}).get("kind") or "") == "opened"
+                    and root_str in str((m or {}).get("text") or "")
+                    for m in state.messages_snapshot()
+                )
+                if not already_opened:
+                    bits = [f"model {cfg.model}"]
+                    if cfg.active_profile:
+                        bits.insert(0, f"profile {cfg.active_profile}")
+                    state_text = (
+                        f"index: {len(idx.files)} files" if idx is not None
+                        else "no index yet")
+                    state.add_message(
+                        "system",
+                        f"Opened {root} \u2014 {', '.join(bits)}; "
+                        f"{state_text}.",
+                        kind="opened",
+                        needs_index=idx is None)
+        critical_ready.set()
+        if active_job is not None and active_job.cancel_event.is_set():
+            raise CancelledError("Stopped by user")
+        if not owns:
+            _abort_project_open()
+            return
+        # Let quick migration notices land deterministically (bounded so a
+        # slow legacy workspace never blocks interactive readiness).
+        migration_done.wait(_PROJECT_OPEN_MIGRATION_WAIT_S)
+        # Allow fast unit-test projects/background work to settle within a
+        # small bounded grace; real repos return immediately and keep going.
+        if not bg_done.is_set():
+            remaining = max(
+                0.0,
+                _PROJECT_OPEN_GRACE_S - (time.monotonic() - bg_started))
+            if remaining > 0.0:
+                bg_done.wait(remaining)
+        if bg_done.is_set() and bg_error:
+            raise bg_error[0]
+    except BaseException:
+        _abort_project_open()
+        raise
 
 
 def _client_identity(cfg) -> tuple:
@@ -4722,6 +5014,29 @@ def switch_session_profile(target_state, profile_name: str, *, model: str = "") 
             **thinking_status_fields(cfg)}
 
 
+def _probe_server_guarded(client, cfg, *, state=None, job=None,
+                          token=0, root=None) -> None:
+    """`_probe_server` with a token/root/job ownership fence before writing."""
+    state = state if state is not None else STATE
+    try:
+        loaded = client.check(warn=False).split(", ")
+    except LLMError as e:
+        if _project_open_owned(state, token, root, job):
+            with state.lock:
+                if _project_open_token_current(state, token, root):
+                    state.model_ok = False
+                    state.model_status = str(e).splitlines()[0][:200]
+        return
+    listed = cfg.model in loaded
+    status = ("server reachable" if listed else
+              f"server reachable, but model '{cfg.model}' is not in its list")
+    if _project_open_owned(state, token, root, job):
+        with state.lock:
+            if _project_open_token_current(state, token, root):
+                state.model_ok = listed
+                state.model_status = status
+
+
 def _probe_server(client, cfg) -> None:
     """Cheap reachability check (no model load) for the header light."""
     try:
@@ -4737,6 +5052,9 @@ def _probe_server(client, cfg) -> None:
         STATE.model_status = ("server reachable" if listed else
                               f"server reachable, but model '{cfg.model}' is "
                               "not in its list")
+
+
+_DEFAULT_PROBE_SERVER = _probe_server
 
 
 def check_model(job: Job):
@@ -6532,7 +6850,10 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
             state = None
     if job is None and state is not None:
         job = getattr(state, "job", None)
-    running = bool(job is not None and getattr(job, "active", False))
+    running = bool(
+        job is not None
+        and getattr(job, "active", False)
+        and not job_is_internal_boot(job, state))
     cfg = None
     client = None
     if state is not None:

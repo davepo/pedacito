@@ -871,7 +871,7 @@ def test_static_js_lite_poll_and_preflight_sending_state():
 
     # Subtle sending state on #sendBtn during preflight (reactive via S.ui.preflightBusy).
     assert "S.ui.preflightBusy" in app_js
-    assert "const preflightBusy = !j && !!S.ui.preflightBusy;" in chat_js
+    assert "const preflightBusy = !jChat && !!S.ui.preflightBusy;" in chat_js
     assert "aria-busy=${preflightBusy ? 'true' : null}" in chat_js
     assert "gui.composer.sending" in chat_js
 

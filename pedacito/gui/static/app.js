@@ -7,7 +7,7 @@
 // open dropdowns survive live updates. Model-written text always becomes
 // vnodes / text, never innerHTML.
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
-import { composerControl, loopPill } from './views/controls.js';
+import { ProjectOpenBar, composerControl, isInternalBootJob, loopPill, projectOpenActive, projectOpenInfo } from './views/controls.js';
 
 import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem, calibrationStepLabel, applySoftModalChrome, restoreSoftModalChrome } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
@@ -3135,7 +3135,7 @@ function App() {
         : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
       <${SessionTabBar} />
-      <${SecurityBanner} />
+      <${SecurityBanner} /><${ProjectOpenBar} />
       <${UpdateBanner} />
       ${S.connLost ? html`
         <div class="conn-banner" id="connBanner" role="status"
@@ -3149,7 +3149,7 @@ function App() {
           <div class="panel-head">
             <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
             <span class="muted small-text grow" id="busyLbl">
-              ${s.job ? (s.job.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : s.job.title + calibrationStepLabel(s.job) + '\u2026') : ''}</span>
+              ${s.job ? (isInternalBootJob(s.job) ? '' : (s.job.cancelled ? PDC.t('gui.stopping', null, 'Stopping\u2026') : s.job.title + calibrationStepLabel(s.job) + '\u2026')) : ''}</span>
             <${LlmHeartbeat} />
             ${dm === 'collapsed' ? html`
               <button class="small primary" id="diffPill" title=${PDC.t('gui.diff.pill_title', null, 'show the staged diff beside the chat')}
@@ -3384,7 +3384,7 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     if (document.querySelector('.overlay, .dropdown, #ctxMenu, #slashMenu, #modeMenu, #optsBox, #helpDrawer, #btwOverlay')) return;
     const j = job();
     const forceReady = isForceStopReady(j);
-    if (j && (!j.cancelled || forceReady)) {
+    if (j && !isInternalBootJob(j) && (!j.cancelled || forceReady)) {
       e.preventDefault();
       stop(forceReady);
     }
@@ -3396,4 +3396,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
   });
 }
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isInternalBootJob, isNewerVersion, isReminderDismissed, job, jobActive, liveCostText, liveTelemetryOf, liveTokenText, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, projectOpenActive, projectOpenInfo, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setCriticPass, setCriticProfile, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

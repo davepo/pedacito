@@ -129,6 +129,57 @@ def test_shard_manifest_on_repo_is_complete_and_hashed():
     assert len(report["sha256"]) == 64
 
 
+def test_prepush_partition_is_exhaustive_disjoint_and_routes_browser_modules():
+    report = ci_preflight.prepush_manifest(REPO)
+    assert report["ok"], report["errors"]
+    universe = set(ci_preflight.discover_test_files(REPO))
+    unit = set(report["unit"])
+    browser_modules = set(report["browser_modules"])
+    assert not (unit & browser_modules), sorted(unit & browser_modules)[:10]
+    assert unit | browser_modules == universe
+    for rel in ci_preflight.BROWSER_HEAVY_TESTS:
+        assert rel in browser_modules, f"browser module missing from pass 2: {rel}"
+    for rel in ci_preflight.SERIAL_ONLY_TESTS:
+        assert rel not in unit
+        assert rel in report["browser"]
+    for node in ci_preflight.SERIAL_ONLY_NODES:
+        assert node in report["browser"]
+        module = node.split("::", 1)[0]
+        if module not in browser_modules:
+            assert module in unit
+    # Browser-heavy modules must not leak into the bounded xdist Pass 1.
+    assert "tests/test_domcheck.py" not in unit
+    assert "tests/test_wp9106_desktop_pyside6.py" not in unit
+    assert "tests/test_domcheck.py" in browser_modules
+    assert "tests/test_wp9106_desktop_pyside6.py" in browser_modules
+
+
+def test_cli_select_prepush_unit_and_browser_outputs(tmp_path, capsys):
+    rc = ci_preflight.main([
+        "select-prepush", "--pass", "unit", "--json", "--root", str(REPO),
+    ])
+    assert rc == 0
+    unit_payload = json.loads(capsys.readouterr().out)
+    assert unit_payload["ok"] is True
+    assert unit_payload["files"]
+    assert unit_payload["manifest"]["ok"] is True
+    assert not set(unit_payload["files"]) & set(
+        ci_preflight.BROWSER_HEAVY_TESTS)
+
+    rc = ci_preflight.main([
+        "select-prepush", "--pass", "browser", "--json", "--root", str(REPO),
+    ])
+    assert rc == 0
+    browser_payload = json.loads(capsys.readouterr().out)
+    assert browser_payload["ok"] is True
+    for rel in ci_preflight.BROWSER_HEAVY_TESTS:
+        assert rel in browser_payload["files"]
+    for node in ci_preflight.SERIAL_ONLY_NODES:
+        assert node in browser_payload["files"]
+    assert set(unit_payload["files"]).isdisjoint(
+        {f for f in browser_payload["files"] if "::" not in f})
+
+
 def test_shard_manifest_detects_missing_serial_module_and_empty_shards(tmp_path):
     root = _workflow_repo(tmp_path)
     (root / ci_preflight.SERIAL_ONLY_TESTS[0]).unlink()

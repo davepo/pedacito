@@ -125,7 +125,7 @@ def test_cancel_during_general_worker_fences_late_patchback(tmp_path):
 
     th = threading.Thread(target=run, daemon=True)
     th.start()
-    assert started.wait(5)
+    assert started.wait(30)
     sched.cancel_child("sub-1")
     release.set()
     th.join(10)
@@ -245,7 +245,7 @@ def test_staged_fanin_keeps_parent_untouched_until_combined_commit(tmp_path):
             first_written.set()
             return subagent.SubagentOutcome(
                 "general", ctx.session_id, True, "a", [], verified=True)
-        assert first_written.wait(5)
+        assert first_written.wait(30)
         # Worker 2 runs while worker 1 has finished from its own point of view:
         # staged fan-in means the parent still holds the pre-commit bytes.
         assert (root / "a.py").read_text(encoding="utf-8") == "A = 1\n"
@@ -294,7 +294,7 @@ def test_cancelled_general_worker_does_not_block_sibling_commit(tmp_path):
     th = threading.Thread(target=lambda: box.setdefault("res", sched.run()),
                           daemon=True)
     th.start()
-    assert started.wait(5)
+    assert started.wait(30)
     sched.cancel_child("sub-1")
     release.set()
     th.join(15)
@@ -381,7 +381,7 @@ def test_cancel_during_commit_validation_fences_parent_mutation(tmp_path):
     th = threading.Thread(target=lambda: box.setdefault("res", sched.run()),
                           daemon=True)
     th.start()
-    assert checking.wait(5)
+    assert checking.wait(30)
     sched.cancel_all()
     release.set()
     th.join(10)

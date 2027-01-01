@@ -3944,5 +3944,16 @@
   "conflict.preview_title": "Conflict preview before merge",
   "conflict.preview_body": "{files} files conflict; review the diff before merging",
   "delegation.brief_label": "Per-slice brief",
-  "settings.hosted.catalog_verified_title": "Verified catalog price — persisted at import."
+  "settings.hosted.catalog_verified_title": "Verified catalog price — persisted at import.",
+  "gui.project_opening.title": "Opening project…",
+  "gui.project_opening.phase_loading_config": "Loading configuration…",
+  "gui.project_opening.phase_loading_index": "Loading index…",
+  "gui.project_opening.phase_checking_git": "Checking Git…",
+  "gui.project_opening.phase_security_scan": "Running security scan…",
+  "gui.project_opening.phase_ready": "Project ready",
+  "gui.project_opening.step_of": "step {step}/{total}",
+  "gui.project_opening.alive": "Starting up… alive {secs}s ago",
+  "gui.project_opening.still_working": "Still working…",
+  "gui.project_opening.elapsed": "{secs}s elapsed",
+  "gui.project_opening.send_title": "Project is opening…"
 }

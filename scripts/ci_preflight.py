@@ -9,6 +9,9 @@ CI validation used both locally and by ``.github/workflows/ci.yml``:
   and never selects the serial-only modules under xdist.
 * ``select-serial`` prints the serial-only modules once for the
   non-xdist ``-n 0`` step.
+* ``select-prepush`` partitions the local pre-push suite into a bounded
+  parallel non-browser ``unit`` pass and a small low-concurrency/serial
+  ``browser`` pass (Playwright/Qt/domcheck + serial-only selections).
 * ``validate-ci`` checks workflow YAML syntax, the full CI job coverage,
   matrix/shard consistency, serial-step placement, Playwright cache/version
   wiring and wheel/data-file assets declared in ``pyproject.toml``.
@@ -60,6 +63,74 @@ SERIAL_ONLY_TESTS: tuple[str, ...] = (
 # node id and explicitly deselected from the xdist shard step (no overlap).
 SERIAL_ONLY_NODES: tuple[str, ...] = (
     "tests/test_wp9102_state_polling.py::test_api_state_p95_under_40ms_on_1000_file_repo",
+)
+
+# WP-91105A: browser/Qt-heavy modules run in the dedicated low-concurrency
+# Pass 2 of the local pre-push gate (Playwright/Chromium, PySide6 QApplication
+# and domcheck launches are timing/resource sensitive under xdist). Explicit,
+# exhaustive and disjoint from pass 1; the partition is proven by
+# `prepush_manifest()`.
+BROWSER_HEAVY_TESTS: tuple[str, ...] = (
+    "tests/test_browser_crucible.py",
+    "tests/test_buglog3_validation.py",
+    "tests/test_buglog9_validation.py",
+    "tests/test_desktop_linux.py",
+    "tests/test_domcheck.py",
+    "tests/test_gui_popout_session.py",
+    "tests/test_gui_preview_cors.py",
+    "tests/test_gui_servers_dialog.py",
+    "tests/test_gui_theme_schemes.py",
+    "tests/test_gui_views_v082.py",
+    "tests/test_high_contrast_v081.py",
+    "tests/test_i01_cleanup_order.py",
+    "tests/test_r03_gui_review_null_guard.py",
+    "tests/test_r03_policy_gui.py",
+    "tests/test_tools.py",
+    "tests/test_v093_layout_overlaps.py",
+    "tests/test_v094_gui_execution_controls.py",
+    "tests/test_v094_gui_truthful_previews.py",
+    "tests/test_v095_dogfood_fixes.py",
+    "tests/test_v096_func10_composer_overlap.py",
+    "tests/test_v096_func11_btw_routing.py",
+    "tests/test_v096_func6_theme_cancel_focus.py",
+    "tests/test_wp3307_gui_tui.py",
+    "tests/test_wp9016a_gui_desktop_fixes.py",
+    "tests/test_wp9022a_gui_modularization.py",
+    "tests/test_wp91000_gui_send.py",
+    "tests/test_wp91000_protect_config_split_desktop.py",
+    "tests/test_wp91000_settings_layout.py",
+    "tests/test_wp91001a_mobile_pairing_viewonly.py",
+    "tests/test_wp91001b_mobile_scoped_controls.py",
+    "tests/test_wp91002b_lora_adapter_trajectories.py",
+    "tests/test_wp9103_review_ui.py",
+    "tests/test_wp9103_stop_ui.py",
+    "tests/test_wp9104_composer_drafts.py",
+    "tests/test_wp9104_onboarding_settings.py",
+    "tests/test_wp9104_preview_mcp.py",
+    "tests/test_wp9104_sessions_sse.py",
+    "tests/test_wp9104_sw_perm_runner.py",
+    "tests/test_wp9106_desktop_pyside6.py",
+    "tests/test_wp9109_delegation_ux.py",
+    "tests/test_wp9112_session_naming_and_nesting.py",
+    "tests/test_wp9113_session_status_indicators.py",
+    "tests/test_wp9200c_settings_exit_confirm.py",
+    "tests/test_wp9200d_gui_ux_modals.py",
+    "tests/test_wp9200e_git_runner_notify.py",
+    "tests/test_wp9201b2b_stop_w041_surfaces.py",
+    "tests/test_wp9202b_remote_pwa_restart.py",
+    "tests/test_wp9206a_p2_wargames.py",
+    "tests/test_wp9206b_cli_migrations_i18n_ci.py",
+    "tests/test_wp92_rep3_frontend_cas_layout.py",
+    "tests/test_wp9303_a11y_profiles.py",
+    "tests/test_wp9303_virtualization.py",
+    "tests/test_wp9308_layout_tui.py",
+    "tests/test_wp9308_themes.py",
+    "tests/test_wp9316_slice16c.py",
+    "tests/test_wp9316_slice16d.py",
+    "tests/test_wp9317_workspace_ux.py",
+    "tests/test_wp9900_settings_layering.py",
+    "tests/test_wp9903_visual_debugging.py",
+    "tests/test_wp9905a_gui_self_hosting.py",
 )
 
 # WP-9620: committed-scope CI preflight keeps small diffs targeted, but a
@@ -242,6 +313,99 @@ def serial_only_tests(root: str | Path = REPO_ROOT) -> list[str]:
     return sorted(
         [normalize_path(item) for item in SERIAL_ONLY_TESTS]
         + [normalize_path(item) for item in SERIAL_ONLY_NODES])
+
+
+def browser_heavy_tests(root: str | Path = REPO_ROOT) -> list[str]:
+    """Browser/Qt-heavy test modules (normalized), sorted for determinism."""
+    return sorted({normalize_path(item) for item in BROWSER_HEAVY_TESTS})
+
+
+def select_prepush(
+    test_files: Iterable[str],
+    pass_name: str,
+    root: str | Path = REPO_ROOT,
+) -> list[str]:
+    """WP-91105A local `--prepush` partition.
+
+    ``pass_name="unit"`` returns the non-browser modules for the bounded
+    parallel Pass 1 (serial-only modules and serial wall-clock nodes are
+    excluded/deselected by the runner); ``pass_name="browser"`` returns the
+    dedicated Pass 2 selection: every browser/Qt-heavy module plus the
+    serial-only modules and serial-only node selectors. The two file partitions
+    are disjoint and exhaustive over all discovered test files.
+    """
+    name = str(pass_name or "").strip().lower()
+    if name not in ("unit", "browser"):
+        raise ValueError("pass name must be 'unit' or 'browser'")
+    files = sorted({
+        normalize_path(f) for f in test_files if normalize_path(f)
+    })
+    file_set = set(files)
+    pass2_modules = {
+        normalize_path(item)
+        for item in (*SERIAL_ONLY_TESTS, *BROWSER_HEAVY_TESTS)
+    }
+    if name == "unit":
+        return [rel for rel in files if rel not in pass2_modules]
+    selected = [rel for rel in files if rel in pass2_modules]
+    for node in sorted({normalize_path(item) for item in SERIAL_ONLY_NODES}):
+        module = node.split("::", 1)[0]
+        if module in file_set and module not in pass2_modules:
+            selected.append(node)
+    return sorted(selected)
+
+
+def prepush_manifest(root: str | Path = REPO_ROOT) -> dict[str, Any]:
+    """Build and prove the WP-91105A prepush Pass 1 / Pass 2 partition."""
+    base = Path(root).resolve()
+    universe = discover_test_files(base)
+    unit = select_prepush(universe, "unit", base)
+    browser = select_prepush(universe, "browser", base)
+    browser_modules = [item for item in browser if "::" not in item]
+    overlap = sorted(set(unit) & set(browser_modules))
+    omitted = sorted(set(universe) - set(unit) - set(browser_modules))
+    unexpected = sorted((set(unit) | set(browser_modules)) - set(universe))
+    browser_expected = browser_heavy_tests(base)
+    browser_missing = [item for item in browser_expected
+                       if item not in set(universe)]
+    serial_expected = [normalize_path(item) for item in SERIAL_ONLY_TESTS]
+    serial_missing = [item for item in serial_expected
+                      if item not in set(universe)]
+    dupes = sorted({
+        item for item in browser if browser.count(item) > 1
+    })
+    errors: list[str] = []
+    if overlap:
+        errors.append("prepush passes overlap: " + ", ".join(overlap))
+    if omitted:
+        errors.append("prepush omitted tests: " + ", ".join(omitted))
+    if unexpected:
+        errors.append("unexpected prepush tests: " + ", ".join(unexpected))
+    if dupes:
+        errors.append("duplicated prepush selections: " + ", ".join(dupes))
+    if browser_missing:
+        errors.append(
+            "browser-heavy modules missing: " + ", ".join(browser_missing))
+    if serial_missing:
+        errors.append(
+            "serial-only modules missing: " + ", ".join(serial_missing))
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "total_test_files": len(universe),
+        "unit": unit,
+        "browser": browser,
+        "browser_modules": browser_modules,
+        "browser_expected": browser_expected,
+        "browser_missing": browser_missing,
+        "serial_nodes": [normalize_path(item) for item in SERIAL_ONLY_NODES],
+        "sha256": hashlib.sha256(
+            "\n".join(
+                ["unit:" + ",".join(unit),
+                 "browser:" + ",".join(browser)]
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
 
 
 def shard_manifest(
@@ -516,6 +680,7 @@ def _has_capability_guard(
     kind: str = "any",
     *,
     module_skip: bool = False,
+    guard_text: str | None = None,
 ) -> bool:
     """True when the test body/decorators guard the given capability.
 
@@ -523,9 +688,10 @@ def _has_capability_guard(
     native ``--isolated`` (macOS is POSIX but may lack a native backend), and
     vice versa; each capability class requires its own token.
     """
-    guard_text = _function_guard_text(func)
     if module_skip or _decorator_has_skip(func):
         return True
+    if guard_text is None:
+        guard_text = _function_guard_text(func)
     if kind == "isolated":
         return any(token in guard_text for token in (
             "MODE_ISOLATED", "supports", "available_backends",
@@ -579,12 +745,12 @@ def _path_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set
                       "project_dir", "state_dir", "config_dir", "root_dir"}
                 or label.endswith(("_path", "_dir"))):
             names.add(arg.arg)
+    assigns = [node for node in ast.walk(func)
+               if isinstance(node, ast.Assign)]
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(func):
-            if not isinstance(node, ast.Assign):
-                continue
+        for node in assigns:
             value = node.value
             uses_path = (
                 isinstance(value, ast.BinOp) and isinstance(value.op, ast.Div)
@@ -719,12 +885,12 @@ def _root_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set
     """Names that refer to a user-config/state directory (not a file path)."""
     dir_names: set[str] = set()
     file_paths: set[str] = set()
+    assigns = [node for node in ast.walk(func)
+               if isinstance(node, ast.Assign)]
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(func):
-            if not isinstance(node, ast.Assign):
-                continue
+        for node in assigns:
             value = node.value
             suspicious_dir = _is_user_root_dir_expr(
                 value, dir_names, file_paths)
@@ -797,7 +963,10 @@ def _open_call_mode(call: ast.Call) -> str | None:
     return mode
 
 
-def _encoding_findings_for_tree(tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+def _encoding_findings_for_tree(
+    tree: ast.AST, rel: str, *,
+    nodes: Sequence[ast.AST] | None = None,
+) -> list[dict[str, Any]]:
     """Flag text I/O missing explicit ``encoding=`` (Windows cp1252 guard)."""
     if normalize_path(rel) in _ENCODING_ALLOWLIST:
         return []
@@ -811,7 +980,7 @@ def _encoding_findings_for_tree(tree: ast.AST, rel: str) -> list[dict[str, Any]]
             "message": message,
         })
 
-    for node in ast.walk(tree):
+    for node in (nodes if nodes is not None else ast.walk(tree)):
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
@@ -887,19 +1056,27 @@ def _is_path_replace_call(call: ast.Call) -> bool:
     return False
 
 
-def _raw_replace_findings_for_tree(tree: ast.AST,
-                                   rel: str) -> list[dict[str, Any]]:
+def _raw_replace_findings_for_tree(
+    tree: ast.AST,
+    rel: str,
+    *,
+    parents: dict[int, ast.AST] | None = None,
+    nodes: Sequence[ast.AST] | None = None,
+) -> list[dict[str, Any]]:
     """Flag raw os.replace()/Path.replace() outside the retry helper."""
     norm = normalize_path(rel)
     if norm == "pedacito/fileio.py" or norm in _RAW_REPLACE_ALLOWLIST:
         return []
-    parents: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[id(child)] = parent
+    if nodes is None:
+        nodes = list(ast.walk(tree))
+    if parents is None:
+        parents = {}
+        for parent in nodes:
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
     os_modules = {"os"}
     replace_names: set[str] = set()
-    for sub in ast.walk(tree):
+    for sub in nodes:
         if isinstance(sub, ast.Import):
             for alias in sub.names:
                 if alias.name == "os":
@@ -909,7 +1086,7 @@ def _raw_replace_findings_for_tree(tree: ast.AST,
                 if alias.name == "replace":
                     replace_names.add(alias.asname or "replace")
     findings: list[dict[str, Any]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         dotted = _dotted_name(node.func)
@@ -1089,13 +1266,17 @@ def _expr_has_path_env(expr: ast.AST) -> bool:
 
 
 def _fake_binary_findings_for_tree(
-        tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+        tree: ast.AST, rel: str, *,
+        nodes: Sequence[ast.AST] | None = None,
+        skip_windows_cache: dict[int, bool] | None = None,
+) -> list[dict[str, Any]]:
     """Flag extensionless fake-binary scripts used as PATH shims without a
     Windows .exe/.cmd shim (Windows shutil.which/CreateProcess needs PATHEXT)."""
     norm = normalize_path(rel)
     if norm in _FAKE_BINARY_ALLOWLIST:
         return []
     findings: list[dict[str, Any]] = []
+    all_nodes = nodes if nodes is not None else list(ast.walk(tree))
 
     def add(node: ast.AST, message: str) -> None:
         findings.append({
@@ -1105,16 +1286,46 @@ def _fake_binary_findings_for_tree(
             "message": message,
         })
 
-    for func in ast.walk(tree):
+    def _skips_windows(func: ast.AST) -> bool:
+        if skip_windows_cache is None:
+            return _function_skips_windows(func)
+        key = id(func)
+        hit = skip_windows_cache.get(key)
+        if hit is None:
+            hit = _function_skips_windows(func)
+            skip_windows_cache[key] = hit
+        return hit
+
+    for func in all_nodes:
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if _function_skips_windows(func) or _has_windows_shim_marker(func):
+        func_nodes = list(ast.walk(func))
+        calls = [node for node in func_nodes if isinstance(node, ast.Call)]
+        write_calls: list[tuple[ast.Call, ast.AST, list[ast.AST]]] = []
+        for node in calls:
+            fn = node.func
+            target_expr = None
+            content_nodes: list[ast.AST] = []
+            if isinstance(fn, ast.Attribute) and fn.attr in (
+                    "write_text", "write_bytes"):
+                target_expr = fn.value
+                content_nodes = list(node.args) + [
+                    kw.value for kw in node.keywords
+                    if kw.arg in ("data", "s")]
+            elif _dotted_name(fn) in ("open", "builtins.open", "io.open"):
+                if node.args:
+                    target_expr = node.args[0]
+                    content_nodes = list(node.args[1:2]) + [
+                        kw.value for kw in node.keywords
+                        if kw.arg in ("data",)]
+            if target_expr is not None:
+                write_calls.append((node, target_expr, content_nodes))
+        if not write_calls:
+            continue
+        if _skips_windows(func) or _has_windows_shim_marker(func):
             continue
         # Does this function manipulate PATH or is it a fake-bin helper?
-        path_env = any(
-            _expr_has_path_env(call) for call in ast.walk(func)
-            if isinstance(call, ast.Call)
-        ) or _expr_has_path_env(func)
+        path_env = _expr_has_path_env(func)
         helper_name = func.name.lower()
         arg_names = [str(getattr(a, "arg", "") or "").lower()
                      for a in getattr(getattr(func, "args", None),
@@ -1127,67 +1338,53 @@ def _fake_binary_findings_for_tree(
                 "script")))
         var_info: dict[str, tuple[str | None, list[str], bool]] = {}
         # Collect simple assignments and direct writes.
-        for node in ast.walk(func):
+        for node in func_nodes:
             if isinstance(node, ast.Assign):
                 tail, parts, aware = _path_tail_info(node.value)
                 if tail is not None or parts:
                     for tgt in node.targets:
                         if isinstance(tgt, ast.Name):
                             var_info[tgt.id] = (tail, parts, aware)
-            if isinstance(node, ast.Call):
-                fn = node.func
-                target_expr = None
-                content_nodes: list[ast.AST] = []
-                if isinstance(fn, ast.Attribute) and fn.attr in (
-                        "write_text", "write_bytes"):
-                    target_expr = fn.value
-                    content_nodes = list(node.args) + [
-                        kw.value for kw in node.keywords
-                        if kw.arg in ("data", "s")]
-                elif _dotted_name(fn) in ("open", "builtins.open", "io.open"):
-                    if node.args:
-                        target_expr = node.args[0]
-                        content_nodes = list(node.args[1:2]) + [
-                            kw.value for kw in node.keywords
-                            if kw.arg in ("data",)]
-                if target_expr is None:
-                    continue
-                tail, parts, aware = None, [], False
-                if isinstance(target_expr, ast.Name):
-                    tail, parts, aware = var_info.get(
-                        target_expr.id, (None, [], False))
-                else:
-                    tail, parts, aware = _path_tail_info(target_expr)
-                if not tail or aware:
-                    continue
-                if tail != "<dynamic>" and "." in tail:
-                    continue
-                content = " ".join(
-                    str(_str_literal(c) or "")
-                    for c in content_nodes if _str_literal(c) is not None)
-                has_shebang = ("#!" in content or "@echo off" in
-                               content.lower())
-                chmodded = any(
-                    isinstance(other, ast.Call)
-                    and isinstance(other.func, ast.Attribute)
-                    and other.func.attr == "chmod"
-                    for other in ast.walk(func))
-                if not (has_shebang or (
-                        chmodded and (path_env or bin_helper))):
-                    continue
-                if not (path_env or bin_helper):
-                    continue
-                add(node, (
-                    f"{func.name}: bare fake-binary script {tail!r} "
-                    + ("on PATH " if path_env else "in a fake-bin helper ")
-                    + "is missing a Windows .exe/.cmd PATH shim; add a "
-                    ".cmd/.exe sibling (or a Windows branch) and skip the "
-                    "script test on win32"))
+        chmodded = any(
+            isinstance(other.func, ast.Attribute)
+            and other.func.attr == "chmod"
+            for other in calls)
+        for node, target_expr, content_nodes in write_calls:
+            tail, parts, aware = None, [], False
+            if isinstance(target_expr, ast.Name):
+                tail, parts, aware = var_info.get(
+                    target_expr.id, (None, [], False))
+            else:
+                tail, parts, aware = _path_tail_info(target_expr)
+            if not tail or aware:
+                continue
+            if tail != "<dynamic>" and "." in tail:
+                continue
+            content = " ".join(
+                str(_str_literal(c) or "")
+                for c in content_nodes if _str_literal(c) is not None)
+            has_shebang = ("#!" in content or "@echo off" in
+                           content.lower())
+            if not (has_shebang or (
+                    chmodded and (path_env or bin_helper))):
+                continue
+            if not (path_env or bin_helper):
+                continue
+            add(node, (
+                f"{func.name}: bare fake-binary script {tail!r} "
+                + ("on PATH " if path_env else "in a fake-bin helper ")
+                + "is missing a Windows .exe/.cmd PATH shim; add a "
+                ".cmd/.exe sibling (or a Windows branch) and skip the "
+                "script test on win32"))
     return findings
 
 
 def _drive_path_findings_for_tree(
-        tree: ast.AST, rel: str) -> list[dict[str, Any]]:
+        tree: ast.AST, rel: str, *,
+        parents: dict[int, ast.AST] | None = None,
+        nodes: Sequence[ast.AST] | None = None,
+        skip_windows_cache: dict[int, bool] | None = None,
+) -> list[dict[str, Any]]:
     """Flag POSIX-only assumptions about Windows drive-letter paths."""
     norm = normalize_path(rel)
     if norm in _DRIVE_PATH_ALLOWLIST:
@@ -1197,22 +1394,54 @@ def _drive_path_findings_for_tree(
     # Match a Windows drive prefix even when a test wrote a non-raw
     # backslash literal ("C:\\repo" parses \r as a control character).
     drive_re = re.compile(r"^[A-Za-z]:")
+    all_nodes = nodes if nodes is not None else list(ast.walk(tree))
 
-    parents: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[id(child)] = parent
+    # Fast path: no drive-letter string literal anywhere in the file.
+    has_drive = False
+    for node in all_nodes:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and drive_re.match(node.value):
+            has_drive = True
+            break
+    if not has_drive:
+        return []
+
+    if parents is None:
+        parents = {}
+        for parent in all_nodes:
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
+
+    # Precompute whether each node lives under a Windows-platform guard in
+    # ONE top-down pass (the old ancestor walk called _windows_platform_guard
+    # millions of times on Windows-parity tests).
+    inside_guard: set[int] = set()
+    stack: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while stack:
+        node, guarded = stack.pop()
+        if guarded:
+            inside_guard.add(id(node))
+        guard_children = guarded
+        if isinstance(node, ast.If) and _windows_platform_guard(node.test):
+            guard_children = True
+        elif isinstance(node, ast.IfExp) \
+                and _windows_platform_guard(node.test):
+            guard_children = True
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, guard_children))
 
     def inside_windows_guard(node: ast.AST) -> bool:
-        cur = node
-        while id(cur) in parents:
-            cur = parents[id(cur)]
-            if isinstance(cur, ast.If) and _windows_platform_guard(cur.test):
-                return True
-            if isinstance(cur, ast.IfExp) and _windows_platform_guard(
-                    cur.test):
-                return True
-        return False
+        return id(node) in inside_guard
+
+    def _skips_windows(func: ast.AST) -> bool:
+        if skip_windows_cache is None:
+            return _function_skips_windows(func)
+        key = id(func)
+        hit = skip_windows_cache.get(key)
+        if hit is None:
+            hit = _function_skips_windows(func)
+            skip_windows_cache[key] = hit
+        return hit
 
     def is_drive_literal(node: ast.AST) -> bool:
         lit = _str_literal(node)
@@ -1238,16 +1467,17 @@ def _drive_path_findings_for_tree(
                 for tgt in stmt.targets:
                     if isinstance(tgt, ast.Name):
                         module_drive_vars.add(tgt.id)
-    funcs = [f for f in ast.walk(tree)
+    funcs = [f for f in all_nodes
              if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))]
     scopes: list[ast.AST] = funcs or [tree]
     for scope in scopes:
-        if _function_skips_windows(scope):
+        if _skips_windows(scope):
             continue
+        scope_nodes = list(ast.walk(scope))
         drive_vars: set[str] = set(module_drive_vars)
         path_result_vars: set[str] = set()
         parsed_vars: set[str] = set()
-        for node in ast.walk(scope):
+        for node in scope_nodes:
             if inside_windows_guard(node):
                 continue
             if isinstance(node, ast.Assign) and is_drive_literal(node.value):
@@ -1275,7 +1505,7 @@ def _drive_path_findings_for_tree(
                         for tgt in node.targets:
                             if isinstance(tgt, ast.Name):
                                 parsed_vars.add(tgt.id)
-        for node in ast.walk(scope):
+        for node in scope_nodes:
             if inside_windows_guard(node):
                 continue
             if isinstance(node, ast.Call):
@@ -1343,8 +1573,9 @@ def _portability_findings_for_tree(
                 and _is_autouse_fixture(node):
             module_autouse.add(node.name)
     class_autouse: dict[int, set[str]] = {}
+    all_nodes = list(ast.walk(tree))
     parents: dict[int, ast.AST] = {}
-    for parent_node in ast.walk(tree):
+    for parent_node in all_nodes:
         for child in ast.iter_child_nodes(parent_node):
             parents[id(child)] = parent_node
         if isinstance(parent_node, ast.ClassDef):
@@ -1353,36 +1584,40 @@ def _portability_findings_for_tree(
                 if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and _is_autouse_fixture(stmt)
             }
+    skip_windows_cache: dict[int, bool] = {}
+    rel_norm = normalize_path(rel)
 
-    for node in ast.walk(tree):
+    for node in all_nodes:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if not node.name.startswith("test_"):
             continue
-        guarded = {
-            "isolated": _has_capability_guard(
-                node, "isolated", module_skip=module_skip),
-            "fork": _has_capability_guard(
-                node, "fork", module_skip=module_skip),
-            "posix_mode": _has_capability_guard(
-                node, "posix_mode", module_skip=module_skip),
-        }
+        sub_nodes = list(ast.walk(node))
+        guarded: dict[str, bool] = {}
+
+        def _guarded(kind: str) -> bool:
+            if kind not in guarded:
+                guarded[kind] = _has_capability_guard(
+                    node, kind, module_skip=module_skip)
+            return guarded[kind]
+
         monkeypatched_backend = any(
             isinstance(sub, ast.Call)
             and _dotted_name(sub.func).endswith("setattr")
             and any(isinstance(a, ast.Constant) and a.value == "select_backend"
                     for a in sub.args)
-            for sub in ast.walk(node)
+            for sub in sub_nodes
         )
+        asserts = [sub for sub in sub_nodes if isinstance(sub, ast.Assert)]
         # 1. Capability guards: native --isolated, os.fork, POSIX modes.
-        for sub in ast.walk(node):
+        for sub in sub_nodes:
             if isinstance(sub, ast.Call):
                 dotted = _dotted_name(sub.func)
                 leaf = dotted.rsplit(".", 1)[-1]
                 if leaf in _CAPABILITY_CALLS:
                     kind = "fork" if "fork" in _CAPABILITY_CALLS[leaf].lower() \
                         else "isolated"
-                    if not guarded[kind] and not (
+                    if not _guarded(kind) and not (
                             leaf == "enforce_isolated"
                             and monkeypatched_backend):
                         add(
@@ -1390,7 +1625,7 @@ def _portability_findings_for_tree(
                             f"{node.name}: calls {leaf} without a platform/"
                             "capability guard (native --isolated/os.fork)")
                 if dotted.startswith(("os.", "pty.")) and leaf in _FORK_CALLS:
-                    if not guarded["fork"]:
+                    if not _guarded("fork"):
                         add(
                             "missing-capability-guard", sub,
                             f"{node.name}: calls {dotted} without an "
@@ -1415,7 +1650,7 @@ def _portability_findings_for_tree(
                                 for x in ast.walk(c)))
                     for c in ast.walk(sub)
                 )
-                if mode_literal and mode_expr and not guarded["posix_mode"]:
+                if mode_literal and mode_expr and not _guarded("posix_mode"):
                     add(
                         "missing-capability-guard", sub,
                         f"{node.name}: asserts POSIX permission bits without "
@@ -1437,11 +1672,9 @@ def _portability_findings_for_tree(
                         f"{node.name}: parametrize arg {pname!r} shadows "
                         "an autouse fixture reset")
         # 3. Raw/shell-quoted str(Path) assertions.
-        if normalize_path(rel) not in _PATH_ASSERT_ALLOWLIST:
+        if asserts and rel_norm not in _PATH_ASSERT_ALLOWLIST:
             path_vars = _path_vars_for_function(node)
-            for sub in ast.walk(node):
-                if not isinstance(sub, ast.Assert):
-                    continue
+            for sub in asserts:
                 test = sub.test
                 for cmp_node in ast.walk(test):
                     if not isinstance(cmp_node, ast.Compare):
@@ -1449,7 +1682,8 @@ def _portability_findings_for_tree(
                     for op, comparator in zip(cmp_node.ops, cmp_node.comparators):
                         if not isinstance(op, (ast.In, ast.Eq)):
                             continue
-                        if _contains_raw_path_string(cmp_node.left, path_vars) or                                 _contains_raw_path_string(comparator, path_vars):
+                        if _contains_raw_path_string(cmp_node.left, path_vars) or \
+                                _contains_raw_path_string(comparator, path_vars):
                             add(
                                 "raw-path-assertion", sub,
                                 f"{node.name}: asserts raw str(Path)/shlex.quote "
@@ -1459,23 +1693,28 @@ def _portability_findings_for_tree(
                         continue
                     break
         # 4. Empty-root assumptions where Windows fixtures create APPDATA/LOCALAPPDATA.
-        root_vars = _root_vars_for_function(node)
-        if root_vars:
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Assert) and _assert_checks_empty_root(sub, root_vars):
-                    add(
-                        "empty-root-assumption", sub,
-                        f"{node.name}: assumes user-config/state root is empty or "
-                        "missing; snapshot before/after instead (Windows fixtures "
-                        "create APPDATA/LOCALAPPDATA)")
+        if asserts:
+            root_vars = _root_vars_for_function(node)
+            if root_vars:
+                for sub in asserts:
+                    if _assert_checks_empty_root(sub, root_vars):
+                        add(
+                            "empty-root-assumption", sub,
+                            f"{node.name}: assumes user-config/state root is empty or "
+                            "missing; snapshot before/after instead (Windows fixtures "
+                            "create APPDATA/LOCALAPPDATA)")
     # 5. Cross-platform text-encoding and atomic-replace guards (whole file,
     # including helpers and non-test modules when scanned explicitly).
-    findings.extend(_encoding_findings_for_tree(tree, rel))
-    findings.extend(_raw_replace_findings_for_tree(tree, rel))
-    findings.extend(_fake_binary_findings_for_tree(tree, rel))
-    findings.extend(_drive_path_findings_for_tree(tree, rel))
+    findings.extend(_encoding_findings_for_tree(tree, rel, nodes=all_nodes))
+    findings.extend(_raw_replace_findings_for_tree(
+        tree, rel, parents=parents, nodes=all_nodes))
+    findings.extend(_fake_binary_findings_for_tree(
+        tree, rel, nodes=all_nodes,
+        skip_windows_cache=skip_windows_cache))
+    findings.extend(_drive_path_findings_for_tree(
+        tree, rel, parents=parents, nodes=all_nodes,
+        skip_windows_cache=skip_windows_cache))
     return findings
-
 
 def check_portability(
     root: str | Path = REPO_ROOT,
@@ -3362,6 +3601,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_root(serial)
     serial.add_argument("--json", action="store_true")
 
+    prepush = sub.add_parser(
+        "select-prepush",
+        help="Print one WP-91105A prepush pass (unit or browser/serial).")
+    _add_common_root(prepush)
+    prepush.add_argument("--pass", dest="pass_name",
+                         choices=("unit", "browser"), required=True)
+    prepush.add_argument("--json", action="store_true")
+
     manifest = sub.add_parser("manifest", help="Emit and prove the shard manifest.")
     _add_common_root(manifest)
     manifest.add_argument("--windows-total", type=int, default=3)
@@ -3445,6 +3692,36 @@ def main(argv: list[str] | None = None) -> int:
             print(" ".join(files))
         return 1 if missing else 0
 
+    if args.command == "select-prepush":
+        root = Path(args.root).resolve()
+        try:
+            files = select_prepush(
+                discover_test_files(root), args.pass_name, root=root)
+        except ValueError as exc:
+            if json_out:
+                _print_json({"ok": False, "error": str(exc)})
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 2
+        missing = [
+            item for item in files
+            if not (root / item.split("::", 1)[0]).is_file()]
+        if json_out:
+            _print_json({
+                "ok": not missing,
+                "pass": args.pass_name,
+                "files": files,
+                "missing": missing,
+                "manifest": prepush_manifest(root),
+            })
+        else:
+            if missing:
+                print("missing prepush tests: " + ", ".join(missing),
+                      file=sys.stderr)
+                return 1
+            print(" ".join(files))
+        return 1 if missing else 0
+
     if args.command == "manifest":
         report = shard_manifest(args.root, windows_total=args.windows_total)
         if json_out:
@@ -3462,11 +3739,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate-ci":
         report = validate_workflows(args.root)
         manifest = shard_manifest(args.root)
+        prepush = prepush_manifest(args.root)
         wheel_report = validate_wheel_manifest(args.root)
         browser_report = check_browser_install(args.root, require=False)
         portability_report = check_portability(args.root)
         errors = sorted(set(
-            report["errors"] + manifest["errors"]
+            report["errors"] + manifest["errors"] + prepush["errors"]
             + wheel_report["errors"] + browser_report.get("errors", [])
             + portability_report["errors"]))
         payload = {
@@ -3474,6 +3752,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": errors,
             "workflows": report,
             "shard_manifest": manifest,
+            "prepush_manifest": prepush,
             "wheel": wheel_report,
             "browser": browser_report,
             "portability": portability_report,

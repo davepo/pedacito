@@ -3944,5 +3944,16 @@
   "conflict.preview_title": "Konfliktvorschau vor dem Zusammenführen",
   "conflict.preview_body": "{files} Dateien stehen im Konflikt; prüfe den Diff vor dem Zusammenführen",
   "delegation.brief_label": "Brief pro Slice",
-  "settings.hosted.catalog_verified_title": "Verifizierter Katalogpreis – wird beim Import gespeichert."
+  "settings.hosted.catalog_verified_title": "Verifizierter Katalogpreis – wird beim Import gespeichert.",
+  "gui.project_opening.title": "Projekt wird geöffnet…",
+  "gui.project_opening.phase_loading_config": "Konfiguration wird geladen…",
+  "gui.project_opening.phase_loading_index": "Index wird geladen…",
+  "gui.project_opening.phase_checking_git": "Git wird geprüft…",
+  "gui.project_opening.phase_security_scan": "Sicherheitsscan läuft…",
+  "gui.project_opening.phase_ready": "Projekt bereit",
+  "gui.project_opening.step_of": "Schritt {step}/{total}",
+  "gui.project_opening.alive": "Startet… zuletzt aktiv vor {secs}s",
+  "gui.project_opening.still_working": "Arbeitet noch…",
+  "gui.project_opening.elapsed": "{secs}s vergangen",
+  "gui.project_opening.send_title": "Projekt wird geöffnet…"
 }
