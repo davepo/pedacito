@@ -312,6 +312,40 @@ def test_syntax_error_is_rejected_rolled_back_and_fixed_next_turn(tmp_path,
     assert ("a + b + 1" in on_disk) is apply
 
 
+def test_line_number_edit_syntax_rejection_guides_search_replace(tmp_path):
+    """A start_line/end_line edit_file rejected by the syntax gate must show
+    the numbered snippet and explicitly direct the model to search/replace."""
+    client = ScriptedTools([
+        [("edit_file", {"file": "calc.py", "start_line": 6, "end_line": 6,
+                        "replace": "    return a + b\n}"})],
+        [("finish", {"summary": "giving up"})]])
+    root, agent = make_agent(tmp_path, client)
+    res = run_interleaved(agent, "x", apply=True)
+    msg = tool_msgs(res, "edit_file")[0]
+    assert msg.startswith("ERROR") and "REJECTED" in msg
+    assert "syntax error" in msg and "unchanged" in msg
+    assert "start_line" in msg and "search" in msg and "replace" in msg
+    assert "> 6 |     return a + b" in msg
+    assert (root / "calc.py").read_text(encoding="utf-8") == CALC
+    assert not res.workspace.has_changes()
+
+
+def test_line_number_edit_syntax_rejection_recovers_with_search_replace(
+        tmp_path):
+    client = ScriptedTools([
+        [("edit_file", {"file": "calc.py", "start_line": 6, "end_line": 6,
+                        "replace": "    return a + b\n}"})],
+        [edit("calc.py", "    return a + b", "    return a + b + 1")],
+        [("finish", {"summary": "fixed"})]])
+    root, agent = make_agent(tmp_path, client)
+    res = run_interleaved(agent, "x", apply=True)
+    first, second = tool_msgs(res, "edit_file")
+    assert first.startswith("ERROR") and "REJECTED" in first
+    assert "search" in first and "replace" in first
+    assert second.startswith("APPLIED") and res.ok
+    assert "a + b + 1" in (root / "calc.py").read_text(encoding="utf-8")
+
+
 def test_defensive_gate_rolls_back_a_staged_edit(tmp_path, monkeypatch):
     """Even if the edit engine lets a broken file through, the post-stage
     syntax gate rolls the edit back (apply mode restores the bytes)."""

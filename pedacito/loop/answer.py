@@ -1097,6 +1097,45 @@ def _cli_script_rel(root: Path, script: str) -> str:
 
 _CLI_VALIDATE_SUFFIXES = (".py", ".pyw", ".sh")
 
+_FULL_TEST_RUNNER_NAMES = frozenset({
+    "run_local_full_pytest.sh",
+    "run_local_full_pytest.py",
+    "run_full_pytest.sh",
+    "run_full_pytest.py",
+})
+
+
+def _cli_help_requested(argv) -> bool:
+    return any(str(tok) in ("--help", "-h") for tok in (argv or ()))
+
+
+def _is_full_test_runner_command(argv, rel: str = "") -> bool:
+    """True for full test-suite runners the internal CLI probe must not run
+    without an explicit --help (run_local_full_pytest.sh, pytest, ...)."""
+    toks = [str(t) for t in (argv or ())]
+    i = 0
+    while i < len(toks) and "=" in toks[i] and not toks[i].startswith("-"):
+        i += 1
+    candidates = [str(rel or "")] if rel else []
+    candidates.extend(toks[i:i + 2])
+    names = {Path(tok).name.lower() for tok in candidates if tok}
+    if names & _FULL_TEST_RUNNER_NAMES:
+        return True
+    if i >= len(toks):
+        return False
+    head = Path(toks[i]).name.lower()
+    if head in ("pytest", "pytest.exe", "pytest.cmd",
+                "py.test", "py.test.exe", "py.test.cmd"):
+        return True
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", head):
+        for j in range(i + 1, min(len(toks), i + 4)):
+            if toks[j] == "-m" and j + 1 < len(toks):
+                mod = Path(toks[j + 1]).name.lower()
+                return mod in ("pytest", "py.test")
+            if not toks[j].startswith("-"):
+                break
+    return False
+
 
 def _is_package_library_script(rel: str) -> bool:
     """True for an installed-package library module, never a CLI entrypoint."""
@@ -1331,8 +1370,16 @@ def validate_requested_cli_behavior(root, task: str, files,
         return []
     findings: list[tuple[str, str]] = []
     for argv, rel, is_help in commands:
+        # Internal short-timeout probe: never auto-promote to a detached
+        # background job (that path is for long-lived model commands, not
+        # harness validation), and never launch a full test-suite runner
+        # without an explicit --help.
+        if _is_full_test_runner_command(argv, rel) \
+                and not (is_help or _cli_help_requested(argv)):
+            continue
         try:
-            res = runner.run_project_command(run_base, argv, timeout=8)
+            res = runner.run_project_command(
+                run_base, argv, timeout=8, auto_background_after=0)
         except Exception as exc:
             findings.append((
                 rel, f"requested CLI behavior failed for `{rel}`: "

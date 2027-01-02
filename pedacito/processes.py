@@ -137,6 +137,9 @@ _PROC_LOCKS: dict[str, threading.RLock] = {}
 # only while THIS process stays alive to hold the handle.
 _JOB_LOCK = threading.Lock()
 _JOB_HANDLES: dict[str, int] = {}
+# Serializes duplicate-command checks and async job reservation/promotion so
+# two identical commands cannot both detach into `.pedacito/procs/async/`.
+_ASYNC_START_LOCK = threading.RLock()
 
 
 def _current_session_id() -> str:
@@ -1532,6 +1535,43 @@ def _child_exit_code(pid: int) -> int | None:
         return None
 
 
+def _async_command_key(command_text: str) -> str:
+    return " ".join(str(command_text or "").strip().split())
+
+
+def _find_running_async_job(root, command_text: str, *,
+                            exclude_job_id: str = "") -> AsyncJobInfo | None:
+    """Return the live async job already running `command_text` in this
+    session, reaping stale/timed-out records as it scans."""
+    root = Path(root).resolve()
+    key = _async_command_key(command_text)
+    if not key:
+        return None
+    try:
+        paths = sorted(_async_dir(root).glob("*.json"))
+    except OSError:
+        return None
+    session_id = _current_session_id()
+    for path in paths:
+        rec = _read_record(path)
+        if not isinstance(rec, dict):
+            continue
+        job_id = str(rec.get("job_id") or "")
+        if not job_id or job_id == exclude_job_id:
+            continue
+        if _async_command_key(rec.get("command") or "") != key:
+            continue
+        rec_session = str(rec.get("session_id") or "")
+        if session_id and rec_session and rec_session != session_id:
+            continue
+        if str(rec.get("status") or "") not in ("running", "starting"):
+            continue
+        info = poll_async_job(root, job_id)
+        if info.status == "running":
+            return info
+    return None
+
+
 def start_async_job(root, command, *, cfg, timeout_s: int = 300,
                     _approved: bool = False) -> AsyncJobInfo:
     """Start `command` as a task-scoped background job and return its snapshot.
@@ -1546,7 +1586,17 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
     caller cannot bypass policy/allowlist/install/broker checks. `tool_run`'s
     async branch has already gated the command and passes the cleared argv with
     `_approved=True`; every other caller is gated here.
+
+    An identical command already running in this session is reused instead of
+    detaching a duplicate child.
     """
+    with _ASYNC_START_LOCK:
+        return _start_async_job_locked(
+            root, command, cfg=cfg, timeout_s=timeout_s, _approved=_approved)
+
+
+def _start_async_job_locked(root, command, *, cfg, timeout_s: int = 300,
+                            _approved: bool = False) -> AsyncJobInfo:
     root = Path(root).resolve()
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     if not _approved:
@@ -1567,6 +1617,9 @@ def start_async_job(root, command, *, cfg, timeout_s: int = 300,
         argv = _argv(command_text) if command_text else []
     if not argv:
         raise ValueError("empty command")
+    existing = _find_running_async_job(root, command_text)
+    if existing is not None:
+        return existing
     # WP-8502b: dynamic sandbox scope for THIS command only (a local admin CLI
     # or loopback port grant is approved through the broker, and only the
     # approved external-write folder(s) actually referenced are bind-mounted).
@@ -1801,6 +1854,18 @@ def _promote_child_to_async(root: Path, p, *, job_id: str,
         log_tail=_async_log_tail(root, job_id))
 
 
+def _existing_async_result(root: Path, info: AsyncJobInfo, *,
+                           elapsed: float = 0.0) -> dict:
+    return {
+        "promoted": True, "job_id": info.job_id, "pid": info.pid,
+        "rc": None, "output": "", "stopped": "backgrounded",
+        "elapsed": elapsed,
+        "log_path": str(_async_log_path(root, info.job_id)),
+        "log_tail": info.log_tail, "status": info.status,
+        "deduplicated": True,
+    }
+
+
 def run_with_auto_background(root, argv, *, env: dict | None = None,
                              timeout_s: float = 15.0,
                              idle_timeout: float = 0.0,
@@ -1847,6 +1912,10 @@ def run_with_auto_background(root, argv, *, env: dict | None = None,
         return {"promoted": False, "job_id": "", "pid": 0, "rc": None,
                 "output": "", "stopped": "cancelled", "elapsed": 0.0,
                 "log_path": "", "log_tail": ""}
+    with _ASYNC_START_LOCK:
+        existing = _find_running_async_job(root, command_text)
+    if existing is not None:
+        return _existing_async_result(root, existing)
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     log_path = _async_log_path(root, job_id)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1968,13 +2037,38 @@ def run_with_auto_background(root, argv, *, env: dict | None = None,
                 proc.terminate(p)
                 break
             if threshold > 0 and elapsed >= threshold and not stopped:
-                info = _promote_child_to_async(
-                    root, p, job_id=job_id, log_path=log_path,
-                    command_text=command_text, started_at=started_at_wall,
-                    timeout_s=wall_s, born=born, job=job, job_note=job_note,
-                    born_ft=born_ft, win_desc=win_desc)
-                promoted = True
-                proc._unregister_subprocess(resource_id)
+                with _ASYNC_START_LOCK:
+                    existing = _find_running_async_job(
+                        root, command_text, exclude_job_id=job_id)
+                    if existing is not None:
+                        # Another identical command was promoted concurrently:
+                        # reap our duplicate child and reuse the live job.
+                        proc.terminate(p)
+                        try:
+                            p.wait(timeout=5)
+                        except (OSError, subprocess.SubprocessError):
+                            proc.terminate(p)
+                            try:
+                                p.wait(timeout=5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                        proc._unregister_subprocess(resource_id)
+                        _forget_child(p.pid)
+                        try:
+                            log_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        promoted = True
+                        return _existing_async_result(
+                            root, existing,
+                            elapsed=time.monotonic() - started)
+                    info = _promote_child_to_async(
+                        root, p, job_id=job_id, log_path=log_path,
+                        command_text=command_text, started_at=started_at_wall,
+                        timeout_s=wall_s, born=born, job=job, job_note=job_note,
+                        born_ft=born_ft, win_desc=win_desc)
+                    promoted = True
+                    proc._unregister_subprocess(resource_id)
                 return {
                     "promoted": True, "job_id": info.job_id,
                     "pid": info.pid, "rc": None,

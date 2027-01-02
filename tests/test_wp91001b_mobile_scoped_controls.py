@@ -1697,7 +1697,7 @@ def test_cli_gate_skips_package_modules_and_js(monkeypatch, tmp_path):
     root = _gate_proj(tmp_path)
     executed: list = []
 
-    def fake_run(base, argv, timeout=8):
+    def fake_run(base, argv, timeout=8, **kwargs):
         executed.append((str(base), list(argv)))
         return {"ok": True, "stdout": "", "stderr": "",
                 "command": " ".join(argv), "exit_code": 0}
@@ -1735,7 +1735,7 @@ def test_cli_gate_still_validates_real_cli_script(monkeypatch, tmp_path):
         "    main()\n", encoding="utf-8")
     executed: list = []
 
-    def fake_run(base, argv, timeout=8):
+    def fake_run(base, argv, timeout=8, **kwargs):
         executed.append((str(base), list(argv)))
         return {"ok": True, "stdout": "PEDACITO-CLI-OK\n", "stderr": "",
                 "command": " ".join(argv), "exit_code": 0}
@@ -1752,13 +1752,68 @@ def test_cli_gate_still_validates_real_cli_script(monkeypatch, tmp_path):
         "if __name__ == '__main__':\n"
         "    pass\n", encoding="utf-8")
     monkeypatch.setattr(runner, "run_project_command",
-                        lambda base, argv, timeout=8: {
+                        lambda base, argv, timeout=8, **kwargs: {
                             "ok": False, "exit_code": 1, "stdout": "",
                             "stderr": "Traceback ... NameError: boom",
                             "command": " ".join(argv)})
     findings = validate_requested_cli_behavior(
         root, "fix it: `python tools/broken.py` must run", ["tools/broken.py"])
     assert findings, "a failing real CLI script must still be reported"
+
+
+def test_cli_gate_probe_disables_auto_background_and_filters_full_runner(
+        monkeypatch, tmp_path):
+    """Internal CLI probe must pass auto_background_after=0 (never detach a
+    background job) and skip full test-suite runners without explicit --help."""
+    from pedacito import runner
+    from pedacito.loop.answer import validate_requested_cli_behavior
+    root = _gate_proj(tmp_path)
+    (root / "tools").mkdir()
+    (root / "tools" / "cli.py").write_text(
+        "import argparse\n\n\n"
+        "def main():\n"
+        "    parser = argparse.ArgumentParser(prog='cli')\n"
+        "    parser.parse_args()\n"
+        "    print('PEDACITO-CLI-OK')\n\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n", encoding="utf-8")
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "run_local_full_pytest.sh").write_text(
+        "#!/usr/bin/env bash\necho FULL-SUITE-RAN\n", encoding="utf-8")
+    executed: list = []
+
+    def fake_run(base, argv, timeout=8, **kwargs):
+        executed.append((list(argv), dict(kwargs), timeout))
+        return {"ok": True, "stdout": "PEDACITO-CLI-OK\nusage: cli\n",
+                "stderr": "", "command": " ".join(argv), "exit_code": 0}
+
+    monkeypatch.setattr(runner, "run_project_command", fake_run)
+    # Positive control: normal CLI probe runs with auto-background disabled.
+    findings = validate_requested_cli_behavior(
+        root, "Add a flag: the CLI `python tools/cli.py --help` must print "
+        "'PEDACITO-CLI-OK'.", ["tools/cli.py"])
+    assert findings == []
+    assert len(executed) == 1
+    argv, kwargs, timeout = executed[0]
+    assert "--help" in argv and timeout == 8
+    assert kwargs.get("auto_background_after") == 0
+    # Negative control: full-suite runner without --help is skipped.
+    executed.clear()
+    findings = validate_requested_cli_behavior(
+        root, "Run `scripts/run_local_full_pytest.sh --prepush`; the CLI "
+        "must still work.", ["scripts/run_local_full_pytest.sh"])
+    assert findings == []
+    assert executed == [], executed
+    # Explicit --help is allowed, still with auto-background disabled.
+    executed.clear()
+    findings = validate_requested_cli_behavior(
+        root, "Run `scripts/run_local_full_pytest.sh --help`; the CLI must "
+        "print usage.", ["scripts/run_local_full_pytest.sh"])
+    assert findings == []
+    assert len(executed) == 1
+    assert "--help" in executed[0][0]
+    assert executed[0][1].get("auto_background_after") == 0
 
 
 # ---------------------------------------------------------------------------

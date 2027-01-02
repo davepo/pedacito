@@ -297,6 +297,74 @@ def test_async_job_lifecycle_start_poll_stop(tmp_path):
     assert stopped.status == "stopped"
 
 
+def test_async_job_duplicate_running_command_is_reused_not_respawned(tmp_path):
+    """A second identical start while the first is still running reuses the
+    live job instead of detaching a duplicate process."""
+    argv = [sys.executable, "-c", "import time; time.sleep(30)"]
+    cfg = _job_cfg()
+    first = processes.start_async_job(tmp_path, argv, cfg=cfg)
+    try:
+        second = processes.start_async_job(tmp_path, argv, cfg=cfg)
+        assert second.job_id == first.job_id
+        assert second.pid == first.pid
+        records = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(processes._async_dir(tmp_path).glob("*.json"))
+        ]
+        running = [rec for rec in records if rec.get("status") == "running"]
+        assert len(running) == 1, records
+        assert running[0]["job_id"] == first.job_id
+        stopped = processes.stop_async_job(tmp_path, first.job_id)
+        assert stopped.status == "stopped"
+        # Positive control: once stopped, the same command may start fresh.
+        third = processes.start_async_job(tmp_path, argv, cfg=cfg)
+        try:
+            assert third.job_id != first.job_id
+        finally:
+            processes.stop_async_job(tmp_path, third.job_id)
+    finally:
+        processes.stop_async_job(tmp_path, first.job_id)
+
+
+def test_auto_background_duplicate_running_command_reuses_existing_job(
+        tmp_path):
+    """run_with_auto_background never detaches a duplicate of an identical
+    running command; it reuses the live job, then allows a new one after stop."""
+    argv = [sys.executable, "-c",
+            "import time; print('dup-bg', flush=True); time.sleep(30)"]
+    command_text = "sleep-dup-background-command"
+    first = processes.run_with_auto_background(
+        tmp_path, argv, timeout_s=30, threshold_s=0.2,
+        command_text=command_text)
+    assert first["promoted"] is True, first
+    try:
+        second = processes.run_with_auto_background(
+            tmp_path, argv, timeout_s=30, threshold_s=0.2,
+            command_text=command_text)
+        assert second["promoted"] is True, second
+        assert second["job_id"] == first["job_id"]
+        assert second.get("deduplicated") is True
+        records = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(processes._async_dir(tmp_path).glob("*.json"))
+        ]
+        running = [rec for rec in records if rec.get("status") == "running"]
+        assert len(running) == 1, records
+        assert running[0]["job_id"] == first["job_id"]
+        processes.stop_async_job(tmp_path, first["job_id"])
+        # Positive control: after the existing job stops, a fresh one starts.
+        third = processes.run_with_auto_background(
+            tmp_path, argv, timeout_s=30, threshold_s=0.2,
+            command_text=command_text)
+        try:
+            assert third["promoted"] is True, third
+            assert third["job_id"] != first["job_id"]
+        finally:
+            processes.stop_async_job(tmp_path, third["job_id"])
+    finally:
+        processes.stop_async_job(tmp_path, first["job_id"])
+
+
 def test_async_job_log_tail_is_redacted(tmp_path):
     info = processes.start_async_job(
         tmp_path,

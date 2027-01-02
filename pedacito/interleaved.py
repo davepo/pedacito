@@ -2566,7 +2566,10 @@ class _ToolRunner:
         snap = self.ws.snapshot()
         res = self.ws.edit(file, search, replace, start_line=first,
                            end_line=last, symbol=symbol)
-        return self._after_mutation(res, snap, search=search, replace=replace)
+        line_range = ((first, last) if first is not None and not symbol
+                      and not search.strip() else None)
+        return self._after_mutation(res, snap, search=search,
+                                    replace=replace, line_range=line_range)
 
     def _t_write_file(self, args: dict) -> ToolOutcome:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
@@ -2725,8 +2728,52 @@ class _ToolRunner:
             return None
         return cur[:span.start] + span.replacement + cur[span.stop:]
 
+    def _line_mode_syntax_hint(self, rel: str, line_range,
+                               message: str) -> str:
+        """Recovery guidance for a rejected line-number edit_file: show the
+        current numbered snippet and direct the model to exact search/replace
+        instead of blindly adjusting start_line/end_line offsets."""
+        try:
+            first, last = int(line_range[0]), int(line_range[1])
+        except (TypeError, ValueError, IndexError):
+            first, last = 1, 1
+        first = max(1, first)
+        last = max(first, last)
+        try:
+            cur = self.ws.read(rel)
+        except (WorkspaceError, OSError):
+            cur = ""
+        lines = cur.splitlines()
+        focus = first
+        m = re.search(r"\bline\s+(\d+)\b", str(message or ""), re.I)
+        if m:
+            try:
+                focus = max(1, int(m.group(1)))
+            except ValueError:
+                focus = first
+        snippet = ""
+        if lines:
+            lo = max(1, min(first, focus) - 3)
+            hi = min(len(lines), max(last, focus) + 3)
+            width = len(str(hi))
+            shown = []
+            for no in range(lo, hi + 1):
+                mark = ">" if first <= no <= last else " "
+                shown.append(f"{mark} {no:>{width}} | {lines[no - 1]}")
+            snippet = (
+                f"Current lines around the rejected range {first}-{last} "
+                f"(file is unchanged):\n" + "\n".join(shown) + "\n")
+        return (
+            f"Line-number edit_file (start_line={first}, end_line={last} "
+            f"without `search`) was rejected by the syntax gate at line "
+            f"{focus}; do NOT retry with another start_line/end_line offset.\n"
+            f"{snippet}"
+            "Switch to exact `search` + `replace`: copy the existing lines "
+            "to change verbatim into `search` (exact indentation from the "
+            "numbered snippet above) and put the corrected text in `replace`.")
+
     def _after_mutation(self, res: Result, snap, *, search: str = "",
-                        replace: str = "") -> ToolOutcome:
+                        replace: str = "", line_range=None) -> ToolOutcome:
         rel = res.file
         if not res.ok:
             low = res.message.lower()
@@ -2743,11 +2790,14 @@ class _ToolRunner:
                         detail = "\n" + msgs[0]
                 self.emit("gate_error", file=rel, gate="syntax",
                           message=res.message, rolled_back=True)
+                tail = ("Fix the replacement and call edit_file again.")
+                if line_range is not None:
+                    tail = self._line_mode_syntax_hint(
+                        rel, line_range, res.message)
                 return ToolOutcome(
                     f"ERROR: this edit to {rel} was REJECTED -- {res.message}. "
-                    f"The file is unchanged.{detail}\nFix the replacement and "
-                    "call edit_file again.", ok=False, rolled_back=True,
-                    file=rel, gate_errors=[res.message])
+                    f"The file is unchanged.{detail}\n{tail}", ok=False,
+                    rolled_back=True, file=rel, gate_errors=[res.message])
             if res.message.startswith("refusing to create this file: its content "
                                       "is only a placeholder"):
                 return ToolOutcome(
@@ -2789,6 +2839,14 @@ class _ToolRunner:
                 self.ws.rollback(snap)
                 self.emit("gate_error", file=rel, gate="syntax",
                           message=msgs[0], rolled_back=True)
+                if line_range is not None:
+                    hint = self._line_mode_syntax_hint(
+                        rel, line_range, msgs[0])
+                    return ToolOutcome(
+                        f"ERROR: this edit to {rel} was ROLLED BACK -- it "
+                        f"introduced a syntax error.\n{msgs[0]}\nThe file is "
+                        f"unchanged.\n{hint}", ok=False,
+                        rolled_back=True, file=rel, gate_errors=msgs)
                 return ToolOutcome(
                     f"ERROR: this edit to {rel} was ROLLED BACK -- it "
                     f"introduced a syntax error.\n{msgs[0]}\nThe file is "
