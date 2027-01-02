@@ -662,6 +662,20 @@ function cancelChildAgent(cid) {
     'Could not reach the daemon for that action.'), true));
 }
 
+// WP-91103B Defect 6: a subagent card title summarizes the worker's task
+// brief -- never an unrelated harness/tool label (`tool_call`, `finish`, raw
+// `task` metadata, ...). Empty or generic briefs fall back to a localized
+// neutral line instead of echoing unrelated tool vocabulary.
+function subagentBriefText(sub) {
+  const raw = String((sub && (sub.brief || sub.task)) || '')
+    .replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const generic = /^(task|tasks|subtask|tool_call|toolcall|finish|finished|done|ok|build|run|step|subagent|worker|agent|child|-|--|none|n\/a)$/i;
+  if (!raw || generic.test(raw.replace(/[.]+$/, '').trim())) {
+    return PDC.t('gui.subagent.no_brief', null, 'Working on the delegated brief');
+  }
+  return raw.slice(0, 120);
+}
+
 function subagentCardState(sub, scope) {
   const cid = String((sub && (sub.child_id || sub.session_id)) || '');
   let st = String((sub && (sub.status || sub.state)) || 'running').toLowerCase();
@@ -722,17 +736,37 @@ function SubagentCard(props) {
       ? ' \u00b7 ' + requested + ' (' + effective + ')'
       : ' \u00b7 ' + requested;
   const modelLabel = sub.model ? String(sub.model) + thinkingSuffix : '';
+  const briefText = subagentBriefText(sub);
   const title = PDC.t('gui.subagent.card_title', { id: cid }, 'Subagent ' + cid);
   const toggle = () => {
     S.ui.subagentCardsOpen[cid] = !open;
     emit();
   };
+  // WP-91103B: live per-child counters -- tokens in/out breakdown, cached
+  // input and reasoning (a subset of output, never double-counted) ride in
+  // the expanded card when the daemon reports them. Missing counters are
+  // omitted, never faked.
+  const subNum = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const tokIn = subNum(sub.tokens_in);
+  const tokOut = subNum(sub.tokens_out);
+  const subTokObj = (sub.tokens && typeof sub.tokens === 'object') ? sub.tokens : {};
+  const cachedTok = subNum(sub.cached_tokens) || subNum(subTokObj.cached);
+  const reasoningTok = subNum(sub.reasoning_tokens) || subNum(subTokObj.reasoning);
   const fields = [
     sub.profile ? [PDC.t('gui.subagent.profile', null, 'Profile'), sub.profile] : null,
     modelLabel ? [PDC.t('gui.subagent.model', null, 'Model'), modelLabel] : null,
     branch ? [PDC.t('gui.subagent.branch', null, 'Branch'), branch] : null,
     activity ? [PDC.t('gui.subagent.activity', null, 'Activity'), activity] : null,
     [PDC.t('gui.subagent.turns', null, 'Turns'), String(turns)],
+    (tokIn || tokOut) ? [PDC.t('gui.subagent.tokens_io', null, 'Tokens in / out'),
+      PDC.fmtInt(tokIn) + ' / ' + PDC.fmtInt(tokOut)] : null,
+    cachedTok ? [PDC.t('gui.subagent.cached', null, 'Cached'),
+      PDC.fmtInt(cachedTok)] : null,
+    reasoningTok ? [PDC.t('gui.subagent.reasoning', null, 'Reasoning'),
+      PDC.fmtInt(reasoningTok) + ' ' + PDC.t('gui.subagent.reasoning_subset', null, '(subset of output)')] : null,
     [PDC.t('gui.subagent.tokens', null, 'Tokens'), PDC.fmtInt(tokens)],
     [PDC.t('gui.subagent.cost', null, 'Cost'), costText],
   ].filter(Boolean);
@@ -747,7 +781,7 @@ function SubagentCard(props) {
                 title=${title} onClick=${toggle}>
           <span class="subagent-card-chevron" aria-hidden="true">\u25B8</span>
           <span class="tag">${sub.role || 'subagent'}</span>
-          <span class="subagent-card-title">${sub.brief || sub.task || cid}</span>
+          <span class="subagent-card-title">${briefText}</span>
           <span class="subagent-card-id" title=${cid}>${cid}</span>
           ${modelLabel ? html`<span class="subagent-card-model"
               data-thinking-level=${thinkingOmitted ? null : requested}

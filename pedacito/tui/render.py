@@ -1177,6 +1177,30 @@ class RenderMixin:
             "live_inclusive_cost_usd": inclusive_usd,
             "live_headroom_usd": remaining_usd,
         })
+        # WP-91103B: additive live counters shared with the GUI strip and the
+        # CLI ribbon. Fresh input prefers an explicit stat; otherwise it is
+        # the honest prompt-minus-cached-minus-cache-write read of the same
+        # totals (never a guess beyond that, never double-counted with
+        # cached or cache-write).
+        live_cached = (_as_int(stats.get("cached_tokens")) or self._event_cached)
+        live_write_fb = _as_int(stats.get("cache_write_tokens"))
+        live_fresh = stats.get("fresh_input_tokens")
+        if live_fresh is None:
+            live_fresh = max(0, live_prompt - live_cached - live_write_fb) \
+                if (live_cached or live_write_fb) else live_prompt
+        result.update({
+            "live_tokens_fresh": _as_int(live_fresh),
+            "live_cache_write_tokens": _as_int(stats.get("cache_write_tokens")),
+            "live_call_count": (_as_int(stats.get("call_count"))
+                                or _as_int(stats.get("calls"))
+                                # RenderMixin consumers (test doubles,
+                                # embedders) need not own the TuiSession
+                                # event counters -- degrade to 0, never crash.
+                                or getattr(self, "_event_calls", 0)),
+            "live_active_subagent_count": max(
+                _as_int(stats.get("active_subagent_count")),
+                getattr(self, "_event_active_subagents", 0)),
+        })
         return result
 
     def _usage_token_text(self, tokens: dict, evidence: str,
@@ -1759,9 +1783,13 @@ class RenderMixin:
             t_in = t.get("live_tokens_in") or 0
             t_out = t.get("live_tokens_out") or 0
             t_cached = t.get("live_tokens_cached") or 0
+            t_fresh = t.get("live_tokens_fresh") or 0
+            t_cw = t.get("live_cache_write_tokens") or 0
             t_reason = t.get("live_tokens_reasoning") or 0
             t_total = t.get("live_tokens_total") or 0
             t_cost = float(t.get("live_cost_usd") or 0.0)
+            t_calls = t.get("live_call_count") or 0
+            t_subs = t.get("live_active_subagent_count") or 0
             if not (t_total or t_out):
                 return []
             headroom = t.get("live_headroom_usd")
@@ -1773,7 +1801,12 @@ class RenderMixin:
             if (isinstance(inclusive, (int, float)) and inclusive > t_cost):
                 cost += f" (incl ${inclusive:.4f})"
             full = (f"{t_in:,}" + (f"+{t_cached:,}c" if t_cached else "")
+                    + (f"+{t_fresh:,}f" if t_fresh else "")
+                    + (f"+{t_cw:,}w" if t_cw else "")
                     + f"/{t_out:,}o" + (f"+{t_reason:,}r" if t_reason else ""))
+            calls_txt = (f" {t_calls:,} calls"
+                         + (f" · {t_subs} agents" if t_subs else "")
+                         if (t_calls or t_subs) else "")
             live_lbl = self._tt("tui.footer.live", "Live")
             compact = (
                 f"{live_lbl} {_compact_tokens(t_total)} tok "
@@ -1781,8 +1814,19 @@ class RenderMixin:
                 + (f"/${inclusive:.4f}"
                    if isinstance(inclusive, (int, float)) and inclusive > 0
                    else "")
+                + (f" {t_calls:,}c" if t_calls else "")
+                + (f"·{t_subs}a" if t_subs else "")
                 + head)
-            return [f"{live_lbl} {full} {cost}" + head, compact]
+            mid = (f"{live_lbl} {_compact_tokens(t_total)} tok"
+                   + (f" {_compact_tokens(t_fresh)}f" if t_fresh else "")
+                   + (f" {_compact_tokens(t_cached)}c" if t_cached else "")
+                   + (f" {_compact_tokens(t_cw)}w" if t_cw else "")
+                   + f" ${t_cost:.4f}"
+                   + (f"/${inclusive:.4f}"
+                      if isinstance(inclusive, (int, float)) and inclusive > 0
+                      else "")
+                   + calls_txt + head)
+            return [f"{live_lbl} {full}{calls_txt} {cost}" + head, mid, compact]
 
         turn_label = label(i18n.t("tui.footer.turn", lang=self.lang))
         session_label = label(i18n.t("tui.footer.session", lang=self.lang))

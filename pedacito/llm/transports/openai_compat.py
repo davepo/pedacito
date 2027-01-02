@@ -835,9 +835,33 @@ class _OpenAICompatMixin:
                     continue
                 # Final usage-only SSE frames (OpenAi-compatible / OpenRouter
                 # with stream_options.include_usage) carry `choices: []` or
-                # omit `choices` entirely. Always consume their usage/timings
-                # BEFORE deciding whether there is a content delta to parse.
+                # omit `choices` entirely. DashScope/Qwen streams may nest the
+                # choices (and their usage) under `output`. Always consume
+                # usage/timings BEFORE deciding whether there is a content
+                # delta to parse.
+                output_obj = obj.get("output")
+                nested_choices = (
+                    output_obj.get("choices")
+                    if isinstance(output_obj, dict)
+                    and isinstance(output_obj.get("choices"), list)
+                    else None
+                )
                 frame_usage = obj.get("usage")
+                if not (isinstance(frame_usage, dict) and frame_usage):
+                    frame_usage = None
+                    if isinstance(output_obj, dict):
+                        cand = output_obj.get("usage")
+                        if isinstance(cand, dict) and cand:
+                            frame_usage = cand
+                    if frame_usage is None:
+                        for choice in list(obj.get("choices") or ()) + list(
+                                nested_choices or ()):
+                            if not isinstance(choice, dict):
+                                continue
+                            cand = choice.get("usage")
+                            if isinstance(cand, dict) and cand:
+                                frame_usage = cand
+                                break
                 if isinstance(frame_usage, dict) and frame_usage:
                     usage = frame_usage
                     # A usage frame can land before the last deltas; switch
@@ -852,6 +876,8 @@ class _OpenAICompatMixin:
                 if obj.get("timings"):
                     timings = obj["timings"]
                 choices = obj.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    choices = nested_choices
                 if not isinstance(choices, list) or not choices:
                     continue
                 try:
@@ -1281,7 +1307,29 @@ class _OpenAICompatMixin:
                     continue
                 if not isinstance(obj, dict):
                     continue
+                output_obj = obj.get("output")
+                nested_choices = (
+                    output_obj.get("choices")
+                    if isinstance(output_obj, dict)
+                    and isinstance(output_obj.get("choices"), list)
+                    else None
+                )
                 frame_usage = obj.get("usage")
+                if not (isinstance(frame_usage, dict) and frame_usage):
+                    frame_usage = None
+                    if isinstance(output_obj, dict):
+                        cand = output_obj.get("usage")
+                        if isinstance(cand, dict) and cand:
+                            frame_usage = cand
+                    if frame_usage is None:
+                        for choice in list(obj.get("choices") or ()) + list(
+                                nested_choices or ()):
+                            if not isinstance(choice, dict):
+                                continue
+                            cand = choice.get("usage")
+                            if isinstance(cand, dict) and cand:
+                                frame_usage = cand
+                                break
                 if isinstance(frame_usage, dict) and frame_usage:
                     usage = frame_usage
                     # A usage frame can land before the last deltas; switch
@@ -1296,6 +1344,8 @@ class _OpenAICompatMixin:
                 if obj.get("timings"):
                     timings = obj["timings"]
                 choices = obj.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    choices = nested_choices
                 if not isinstance(choices, list) or not choices:
                     continue
                 try:

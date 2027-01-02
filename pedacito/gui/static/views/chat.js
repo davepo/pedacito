@@ -950,9 +950,40 @@ function _foldLiveSubagentSse(kind, ev) {
     if (S.ui.subagentRetrying) delete S.ui.subagentRetrying[cid];
     if (S.ui.subagentCancelReq) delete S.ui.subagentCancelReq[cid];
     if (next.retry_pending) delete next.retry_pending;
+    next.cancel_requested = false;
     next.status = String(ev.status || 'running');
-    if (!Number(next.started_at || next.started_ts || 0)) {
-      next.started_at = next.started_at || (Date.now() / 1000);
+    // WP-91103B Defect 4: a start that opens a NEW run (new run_id, or the
+    // previous card was already terminal) must drop the old run's terminal
+    // residue -- stale [cancelled]/error text, an old digest, old steps or
+    // conflict/swap debris must never show on an actively running card.
+    const prevTerminal = SUBAGENT_TERMINAL.indexOf(
+      String(prev.status || '').toLowerCase()) >= 0;
+    const freshRun = !!(ev.run_id && prev.run_id && ev.run_id !== prev.run_id)
+      || (ev.run_id && !prev.run_id) || prevTerminal;
+    if (freshRun) {
+      next.error = '';
+      next.digest_preview = '';
+      next.steps = [];
+      delete next.conflict;
+      delete next.swap;
+      next.files_touched = [];
+      next.checks = [];
+      next.tokens_in = 0;
+      next.tokens_out = 0;
+      next.tokens = 0;
+      next.cost_usd = 0;
+      next.turns = 0;
+      next.duration_s = 0;
+      next.activity = '';
+      next.ok = null;
+      next.worktree_branch = String(ev.worktree_branch || ev.branch || '');
+    } else {
+      // Even an ordinary restart never carries the old terminal text.
+      next.error = '';
+      next.digest_preview = '';
+    }
+    if (!Number(next.started_at || next.started_ts || 0) || freshRun) {
+      next.started_at = Number(ev.started_at || 0) || (Date.now() / 1000);
     }
     next.updated_at = Number(ev.updated_at || 0) || (Date.now() / 1000);
   } else if (kind === 'subagent_step') {
@@ -1170,7 +1201,7 @@ function LiveUsageLine() {
       <span class="live-usage-chip live-usage-tokens" data-live-tokens=${lt.total}>
         ${PDC.t('gui.tele.live', null, 'LIVE')} \u00B7 ${liveTokenText(lt)}
       </span>
-      <span class="live-usage-chip live-usage-cost" data-live-cost=${lt.inclusive.toFixed(4)}>
+      <span class="live-usage-chip live-usage-cost" data-live-cost=${lt.shownInclusive.toFixed(4)}>
         ${liveCostText(lt)}
       </span>
       ${lt.hasCap ? html`

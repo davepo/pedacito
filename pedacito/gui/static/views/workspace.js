@@ -1919,12 +1919,17 @@ function sessionPickItems(query) {
     && sessionPickCache.root === root;
   const load = fresh ? Promise.resolve(sessionPickCache.rows)
     : PDC.api('/api/sessions').then((j) => {
-      const rows = ((j && j.sessions) || []).filter((s) => !s.archived).map((s) => ({
-        kind: 'session',
-        label: s.title || s.session_id,
-        insert: '@session:' + s.session_id,
-        detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
-      }));
+      // WP-91103B Defect 3: child subagent sessions nest under their parent
+      // in the sidebar/cards only -- they never project as top-level session
+      // picks (or tabs) in any live listing.
+      const rows = ((j && j.sessions) || [])
+        .filter((s) => !s.archived && !s.is_subagent)
+        .map((s) => ({
+          kind: 'session',
+          label: s.title || s.session_id,
+          insert: '@session:' + s.session_id,
+          detail: (s.mode || 'chat') + ' \u00B7 ' + s.session_id,
+        }));
       sessionPickCache = { at: Date.now(), root, rows };
       return rows;
     }, () => []);
@@ -2175,9 +2180,19 @@ function liveTelemetryOf() {
     const subt = (st && typeof st === 'object')
       ? Number(st.total || (Number(st.input || 0) + Number(st.output || 0)) || 0)
       : Number(st || 0);
+    // WP-91103B: the newer/richest snapshot must win -- counters the older
+    // shapes lack (fresh input, cache write, call/subagent counts) count in.
+    const fresh = Number(tk.fresh_input || tk.fresh_input_tokens
+      || c.fresh_input_tokens || 0);
+    const cw = Number(tk.cache_write || tk.cache_write_tokens
+      || c.cache_write_tokens || 0);
+    const calls = Number(c.call_count || c.calls || 0);
+    const subs = Number(c.active_subagent_count || 0);
     const cost = Number(c.inclusive_cost_usd != null ? c.inclusive_cost_usd
-      : (Number(c.cost_usd || 0) + Number(c.subagent_cost_usd || 0))) || 0;
-    return total + subt + Math.round(cost * 1000000) + (c.running ? 0.5 : 0);
+      : (Number(c.inclusive_session_cost_usd || 0)
+        + Number(c.cost_usd || 0) + Number(c.subagent_cost_usd || 0))) || 0;
+    return total + subt + fresh + cw + calls + subs
+      + Math.round(cost * 1000000) + (c.running ? 0.5 : 0);
   };
   const cands = [S.liveTelemetry, s.live_telemetry, s.job && s.job.live_telemetry];
   let raw = null;
@@ -2196,11 +2211,26 @@ function liveTelemetryOf() {
     for (const k of keys) { const v = src ? src[k] : null; if (num(v)) return num(v); }
     return 0;
   };
+  // Presence flags: a real 0 from the backend stays a real 0 (rendered),
+  // a key the backend never sent is omitted (never faked).
+  const rawKeySet = new Set();
+  const addKeys = (o, pfx) => {
+    if (o && typeof o === 'object' && !Array.isArray(o)) {
+      Object.keys(o).forEach((k) => rawKeySet.add(pfx + k));
+    }
+  };
+  addKeys(raw, '');
+  addKeys(tk, 'tokens.');
+  const hasKey = (...keys) => keys.some((k) => rawKeySet.has(k));
   const usage = (s.usage && typeof s.usage === 'object') ? s.usage : {};
   const input = pick(tk, ['input', 'prompt_tokens', 'tokens_in'])
     || pick(raw, ['input_tokens', 'tokens_in']) || num(usage.tokens_in);
+  const freshInput = pick(tk, ['fresh_input', 'fresh_input_tokens', 'fresh'])
+    || pick(raw, ['fresh_input_tokens', 'fresh_input']);
   const cached = pick(tk, ['cached', 'cached_tokens'])
     || pick(raw, ['cached_tokens']) || num(usage.cached_tokens);
+  const cacheWrite = pick(tk, ['cache_write', 'cache_write_tokens'])
+    || pick(raw, ['cache_write_tokens', 'cache_write']);
   const output = pick(tk, ['output', 'completion_tokens', 'tokens_out'])
     || pick(raw, ['output_tokens', 'tokens_out']) || num(usage.tokens_out);
   const reasoning = pick(tk, ['reasoning', 'reasoning_tokens'])
@@ -2216,28 +2246,77 @@ function liveTelemetryOf() {
   const costUsd = num(raw && raw.cost_usd) || num(usage.cost_usd);
   const subagentCost = num(raw && raw.subagent_cost_usd);
   const inclusive = num(raw && raw.inclusive_cost_usd) || (costUsd + subagentCost);
+  // WP-91103B Resume continuity: the snapshot may carry the CUMULATIVE
+  // session spend (prior spend carried across Resume + this run) and the
+  // remaining session budget. Show the cumulative truth -- never let a
+  // fresh-run snapshot reset the visible spend to $0.00 or the cap to full.
+  const sessionCost = num(raw && raw.session_cost_usd);
+  const inclusiveSession = num(raw && raw.inclusive_session_cost_usd);
+  const priorSpend = num(raw && (raw.prior_spend_usd != null
+    ? raw.prior_spend_usd : raw.prior_cost_usd));
+  const shownInclusive = Math.max(inclusive, inclusiveSession,
+    priorSpend, sessionCost ? sessionCost + subagentCost : 0);
   const cap = num(raw && raw.cap_usd);
   const hasCap = !!(cap > 0 && raw && raw.cap_usd != null);
-  const remaining = (raw && raw.remaining_usd != null)
-    ? Math.max(0, Number(raw.remaining_usd) || 0)
-    : (hasCap ? Math.max(0, cap - inclusive) : 0);
+  let remaining;
+  if (raw && raw.remaining_session_budget_usd != null) {
+    remaining = Math.max(0, Number(raw.remaining_session_budget_usd) || 0);
+  } else if (raw && raw.remaining_usd != null) {
+    remaining = Math.max(0, Number(raw.remaining_usd) || 0);
+    if (shownInclusive > inclusive && hasCap) {
+      // The flat remaining belongs to the run-scoped spend; keep it honest
+      // against the cumulative view when a prior spend exists.
+      remaining = Math.max(0, Math.min(remaining, cap - shownInclusive));
+    }
+  } else {
+    remaining = hasCap ? Math.max(0, cap - shownInclusive) : 0;
+  }
   const turn = (raw && raw.turn && typeof raw.turn === 'object') ? raw.turn : {};
   const turnIn = num(turn.tokens_in);
   const turnOut = num(turn.tokens_out);
   const turnCost = num(turn.cost_usd);
+  // WP-91103B additive counters (Slice 5A shared contract; bucket OR flat).
+  const calls = num(raw && (raw.call_count != null ? raw.call_count : raw.calls))
+    || num(usage.calls);
+  const activeSubs = num(raw && raw.active_subagent_count);
+  const cacheHit = num(raw && raw.cache_hit_pct);
+  const ctxPct = num(raw && raw.context_fill_pct)
+    || num(raw && raw.context_utilization_pct);
+  const tokPerSec = num(raw && (raw.tok_per_sec != null ? raw.tok_per_sec
+    : raw.tokens_per_sec));
+  const contextTokens = num(raw && raw.context_tokens);
+  const contextWindow = num(raw && raw.context_window);
   const running = raw && raw.running != null ? !!raw.running : !!(s.job);
-  const hasData = !!(total || inclusive || turnIn + turnOut || subagentTokens);
-  return { running, input, cached, output, reasoning, total, subagentTokens,
-    costUsd, subagentCost, inclusive, cap, hasCap, remaining, turnIn, turnOut,
-    turnCost, hasData };
+  const hasData = !!(total || shownInclusive || turnIn + turnOut
+    || subagentTokens || freshInput || cacheWrite || calls || activeSubs);
+  return { running, input, freshInput, cached, cacheWrite, output, reasoning,
+    total, subagentTokens, costUsd, subagentCost, inclusive,
+    shownInclusive, sessionCost, priorSpend, cap, hasCap, remaining,
+    turnIn, turnOut, turnCost, calls, activeSubs, cacheHit, ctxPct,
+    tokPerSec, contextTokens, contextWindow,
+    hasFresh: hasKey('tokens.fresh_input', 'tokens.fresh_input_tokens',
+      'fresh_input_tokens', 'fresh_input') || freshInput > 0,
+    hasCacheWrite: hasKey('tokens.cache_write', 'tokens.cache_write_tokens',
+      'cache_write_tokens', 'cache_write') || cacheWrite > 0,
+    hasCalls: hasKey('call_count', 'calls') || calls > 0,
+    hasActiveSubs: hasKey('active_subagent_count') || activeSubs > 0,
+    hasCacheHit: hasKey('cache_hit_pct') || cacheHit > 0,
+    hasCtxPct: hasKey('context_fill_pct', 'context_utilization_pct') || ctxPct > 0,
+    hasTokPerSec: hasKey('tok_per_sec', 'tokens_per_sec') || tokPerSec > 0,
+    hasData };
 }
 
 function liveTokenText(lt) {
-  const parts = [
+  const parts = [];
+  if (lt.freshInput) {
+    parts.push(PDC.fmtTokens(lt.freshInput) + ' '
+      + PDC.t('gui.tele.live_fresh', null, 'fresh'));
+  }
+  parts.push(
     PDC.fmtTokens(lt.input) + ' ' + PDC.t('gui.tele.live_in', null, 'in'),
     PDC.fmtTokens(lt.cached) + ' ' + PDC.t('gui.tele.live_cached', null, 'cached'),
     PDC.fmtTokens(lt.output) + ' ' + PDC.t('gui.tele.live_out', null, 'out'),
-  ];
+  );
   if (lt.reasoning) parts.push(PDC.fmtTokens(lt.reasoning) + ' '
     + PDC.t('gui.tele.live_reasoning', null, 'reasoning'));
   return parts.join(' \u00B7 ');
@@ -2247,7 +2326,13 @@ function liveCostText(lt) {
   let own = '$' + lt.costUsd.toFixed(4);
   if (lt.subagentCost) own += ' + $' + lt.subagentCost.toFixed(4) + ' '
     + PDC.t('gui.tele.live_agents', null, 'agents');
-  return own + ' \u00B7 $' + lt.inclusive.toFixed(4) + ' '
+  // WP-91103B: when a prior spend was carried across Resume the strip shows
+  // the cumulative session spend, never a run-local $0.0000 reset.
+  const shown = Math.max(lt.inclusive, lt.shownInclusive || 0);
+  if (shown !== lt.inclusive && lt.priorSpend) {
+    own += ' \u00B7 ' + PDC.t('gui.tele.live_prior', { usd: lt.priorSpend.toFixed(4) },
+      'incl. $' + lt.priorSpend.toFixed(4) + ' prior');
+  }  return own + ' \u00B7 $' + shown.toFixed(4) + ' '
     + PDC.t('gui.tele.live_inclusive', null, 'incl.');
 }
 
@@ -2302,6 +2387,46 @@ function LiveTelemetryStrip() {
   if (S.ui && S.ui.popout) return null; // pop-out windows hide the main footer
   if (!lt.hasData) return null;
   const final = !lt.running;
+  // WP-91103B: cache-write is INCLUSIVE (own + subagent total) and must read
+  // consistent with cache_hit_pct; reasoning is a subset of output and is
+  // never added on top of it.
+  const cacheWriteHit = (lt.hasCacheWrite || lt.hasCacheHit)
+    ? html`
+      <span class="live-tele-item live-tele-cachew" data-live-cache-write=${lt.cacheWrite}
+            data-live-cache-hit=${lt.cacheHit}
+            title=${PDC.t('gui.tele.live_cache_title', null,
+              'Inclusive cache-write tokens and cache hit rate (own + subagents)')}>
+        ${lt.cacheWrite ? PDC.fmtTokens(lt.cacheWrite) + ' '
+          + PDC.t('gui.tele.live_cache_write', null, 'c-write') : ''}
+        ${lt.cacheHit ? (lt.cacheWrite ? ' \u00B7 ' : '')
+          + Math.round(lt.cacheHit) + '% '
+          + PDC.t('gui.tele.live_cache_hit', null, 'hit') : ''}
+      </span>`
+    : null;
+  const callsChip = (lt.hasCalls || lt.hasActiveSubs)
+    ? html`
+      <span class="live-tele-item live-tele-calls" data-live-calls=${lt.calls}
+            data-live-active-subagents=${lt.activeSubs}
+            title=${PDC.t('gui.tele.live_calls_title', null,
+              'Total model calls and active subagents')}>
+        ${lt.calls ? PDC.fmtInt(lt.calls) + ' '
+          + PDC.t('gui.tele.live_calls', null, 'calls') : ''}
+        ${lt.activeSubs ? (lt.calls ? ' \u00B7 ' : '') + lt.activeSubs + ' '
+          + PDC.t('gui.tele.live_agents', null, 'agents') : ''}
+      </span>`
+    : null;
+  const ctxChip = (lt.hasCtxPct || lt.hasTokPerSec)
+    ? html`
+      <span class="live-tele-item live-tele-ctx" data-live-context-pct=${lt.ctxPct}
+            data-live-tok-s=${lt.tokPerSec}
+            title=${PDC.t('gui.tele.live_ctx_title', null,
+              'Context fill and generation speed')}>
+        ${lt.ctxPct ? Math.round(lt.ctxPct) + '% '
+          + PDC.t('gui.tele.live_ctx', null, 'ctx') : ''}
+        ${lt.tokPerSec ? (lt.ctxPct ? ' \u00B7 ' : '') + lt.tokPerSec.toFixed(1) + ' '
+          + PDC.t('gui.tele.live_tok_s', null, 'tok/s') : ''}
+      </span>`
+    : null;
   return html`
     <div class=${'live-tele' + (final ? ' final' : '')} id="liveTelemetryStrip"
          data-live-usage="1" data-live-running=${final ? 'false' : 'true'}
@@ -2311,19 +2436,26 @@ function LiveTelemetryStrip() {
         ? PDC.t('gui.tele.live_final', null, 'Final')
         : PDC.t('gui.tele.live', null, 'LIVE')}</span>
       <span class="live-tele-item" data-live-tokens=${lt.total}
+            data-live-fresh-input=${lt.freshInput}
+            data-live-cached=${lt.cached}
+            data-live-output=${lt.output}
+            data-live-reasoning=${lt.reasoning}
             title=${PDC.t('gui.tele.live_tokens_title', null, 'Running input / cached / output tokens')}>
         ${liveTokenText(lt)}
       </span>
+      ${cacheWriteHit}
       ${lt.subagentTokens ? html`
         <span class="live-tele-item" data-live-subagent-tokens=${lt.subagentTokens}>
           ${PDC.fmtTokens(lt.subagentTokens)} ${PDC.t('gui.tele.live_agents', null, 'agents')}</span>` : null}
-      <span class="live-tele-item" data-live-cost=${lt.inclusive.toFixed(4)}>
+      <span class="live-tele-item" data-live-cost=${lt.shownInclusive.toFixed(4)}>
         ${liveCostText(lt)}
       </span>
       ${lt.hasCap ? html`
         <span class="live-tele-item live-tele-headroom" data-live-headroom=${lt.remaining.toFixed(4)}
               title=${PDC.t('gui.tele.live_headroom_title', null, 'Remaining strict spend cap')}>
           $${lt.remaining.toFixed(4)} ${PDC.t('gui.tele.live_headroom', null, 'cap left')}</span>` : null}
+      ${callsChip}
+      ${ctxChip}
       ${(lt.turnIn || lt.turnOut || lt.turnCost) ? html`
         <span class="live-tele-item live-tele-turn" data-live-turn="1"
               title=${PDC.t('gui.tele.live_turn_title', null, 'Running turn usage')}>

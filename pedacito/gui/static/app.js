@@ -1310,7 +1310,7 @@ function eventsUrl(seq) {
 function switchGuiSession(sid, opts) {
   const next = String(sid || GUI_DEFAULT_SESSION);
   const prev = S.activeSessionId || GUI_DEFAULT_SESSION;
-  if (next === prev) return;
+  if (next === prev && !(opts && opts.force)) return; // WP-91103B: force switch on reseeded last tab
   const prevId = RT.resolvedIdentity || scopeIdentityOf(S.status, prev);
   if (!opts || opts.keep !== false) {
     const msgs = $('messages');
@@ -1356,7 +1356,7 @@ function switchGuiSession(sid, opts) {
   S.peek = null;
   RT.peeked = '';
   S.msgs = []; S.msgTick++;
-  S.rateLimit = null; S.loop = null;  // no stale loop pill across sessions
+  S.rateLimit = null; S.loop = null; S.liveTelemetry = {}; S.ui.liveSubagentEvents = {}; S.ui.subagentRetrying = {}; S.ui.subagentCancelReq = {};  // no stale loop/telemetry across sessions
   S.pendingScroll = { sid: next, top: S.sessionScroll[next] || 0 };
   // GUI-03: load the fresh snapshot (which reconnects the SSE stream at the
   // right seq) instead of `connect(0)` + `refreshState({ full: true });`

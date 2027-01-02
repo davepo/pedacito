@@ -287,7 +287,13 @@ function closeGuiSession(sid) {
       if (j.fresh_session_id) {
         PDC.toast(PDC.t('gui.session.fresh_tab', null, 'Fresh tab opened.'));
       }
-      switchGuiSession(next, { keep: false });
+      // WP-91103B Defect 1: closing the LAST tab reseeds the SAME default
+      // tab id server-side. The plain switch no-ops for the same id, which
+      // used to leave the just-closed conversation on screen with an SSE
+      // stream bound to the replaced state's bus (frozen UI). `force` runs
+      // the full switch (fresh snapshot + SSE reconnect) even for the same
+      // id, and `keep: false` drops the closed tab's draft/scroll state.
+      switchGuiSession(next, { keep: false, force: next === (S.activeSessionId || GUI_DEFAULT_SESSION) });
     }
     emit();
   });

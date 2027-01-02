@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import fnmatch
 import json
@@ -31,6 +32,19 @@ from ._common import (
     _rel_or_abs as _rel_or_abs,
     _root_rel as _root_rel,
 )
+_ACTION_PARENT_ACTION_ID: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("pedacito_action_parent_action_id", default=None)
+)
+_PARENT_EVIDENCE_LOCK = threading.RLock()
+
+
+def _action_parent_override() -> str | None:
+    try:
+        return _ACTION_PARENT_ACTION_ID.get()
+    except Exception:
+        return None
+
+
 from .schema import (
     API_ACTION as API_ACTION,
     APPEND_ACTION as APPEND_ACTION,
@@ -2873,8 +2887,10 @@ def _build_child_cfg(
         child._action_source = "subagent"
         child._action_source_override = ""
         child._action_role = str(role or "subagent")
+        _ctx_parent = _action_parent_override()
         child._action_parent_action_id = (
-            getattr(parent_cfg, "_action_parent_action_id", None)
+            _ctx_parent if _ctx_parent is not None
+            else getattr(parent_cfg, "_action_parent_action_id", None)
             if getattr(parent_cfg, "_action_parent_action_id", None) is not None
             else getattr(base_cfg, "_action_parent_action_id", None))
     except Exception:
@@ -3651,9 +3667,12 @@ def _run_prepared_child(
             )
         except Exception:
             pass
-        if getattr(parent_cfg, "_action_parent_action_id", None) is not None:
-            child_cfg._action_parent_action_id = getattr(
-                parent_cfg, "_action_parent_action_id", None)
+        _ctx_parent = _action_parent_override()
+        _parent_action = (
+            _ctx_parent if _ctx_parent is not None
+            else getattr(parent_cfg, "_action_parent_action_id", None))
+        if _parent_action is not None:
+            child_cfg._action_parent_action_id = _parent_action
     except Exception:
         pass
     use_interleaved = _child_uses_interleaved(child_cfg, item_client)
@@ -3827,7 +3846,8 @@ def _run_prepared_child(
         steps_summary = "; ".join(getattr(child_agent, "steps_log", [])[:6]) or "no steps"
         if parent_agent is not None and hasattr(parent_agent, "absorb_subagent_evidence"):
             try:
-                spans = parent_agent.absorb_subagent_evidence(child_agent)
+                with _PARENT_EVIDENCE_LOCK:
+                    spans = parent_agent.absorb_subagent_evidence(child_agent)
             except Exception:
                 spans = []
         else:

@@ -756,6 +756,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._event_cached = 0
         self._event_cost = 0.0
         self._event_active = ""
+        # WP-91103B: live-telemetry counters shared with the GUI footer/CLI
+        # ribbon -- fresh (non-cached) input tokens, total model calls and the
+        # active subagent count.
+        self._event_fresh = 0
+        self._event_calls = 0
+        self._event_active_subagents = 0
+        self._subagent_live_ids: set[str] = set()
         self._context_override: int | None = None
         self._prompt_banner = ""
         # Compact live stream indicator, updated by `llm_stream` events and
@@ -1928,6 +1935,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._event_session_prompt += pt
             self._event_session_completion += ct
             self._event_cached += cached
+            # WP-91103B: fresh (non-cached) input -- explicit when the
+            # payload carries it, else the honest prompt-minus-cached read
+            # of the same call (cached==0 means every input token was fresh).
+            fresh = fields.get("fresh_input_tokens")
+            fresh = _as_int(fresh) if fresh is not None else max(0, pt - cached)
+            self._event_fresh += fresh
+            self._event_calls += 1
             self._event_cost += _as_float(fields.get("cost"))
             if seconds > 0:
                 self._event_speed = ct / seconds
@@ -1986,6 +2000,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.activity.append(text)
             self._append(f"verification: {errors} error(s), "
                          f"{warnings} warning(s){skipped_note}", "receipt")
+        elif kind in ("subagent_start", "subagent_started", "subagent_finished",
+                      "subagent_failed", "subagent_cancelled"):
+            # WP-91103B: the footer's live counter must reflect reality --
+            # increment on a fresh start (a new run_id with the same child id
+            # is a fresh card, not a double count) and drop the child on any
+            # terminal event.
+            cid = str(fields.get("child_id") or fields.get("session_id") or "")
+            if kind in ("subagent_start", "subagent_started"):
+                self._subagent_live_ids.add(cid or str(len(self._subagent_live_ids)))
+            else:
+                self._subagent_live_ids.discard(cid)
+            self._event_active_subagents = len(self._subagent_live_ids)
+            self._dirty = True
         elif kind == "fold":
             n = _as_int(fields.get("n"), self.folds + 1)
             self.folds = max(self.folds + 1, n)

@@ -3275,8 +3275,13 @@ _USAGE_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
         "cached_tokens",
         "prompt_cache_hit_tokens",
         "cache_read_input_tokens",
+        "cache_read_tokens",
     ),
-    "cache_write": ("cache_creation_input_tokens", "cache_write_tokens"),
+    "cache_write": (
+        "cache_creation_input_tokens",
+        "cache_write_tokens",
+        "cache_creation_tokens",
+    ),
     "reasoning": ("reasoning_tokens",),
     "total": ("total_tokens", "totalTokenCount"),
 }
@@ -3452,6 +3457,8 @@ def normalize_usage_evidence(
             usage, _USAGE_ALIAS_GROUPS["completion"],
             inclusion=INCLUSION_STANDALONE)
         _nested_details = usage.get("prompt_tokens_details")
+        if not isinstance(_nested_details, dict):
+            _nested_details = usage.get("input_tokens_details")
         cached_rec = _evidence_field(
             usage, _USAGE_ALIAS_GROUPS["cached"],
             inclusion=INCLUSION_SUBSET_OF_PROMPT,
@@ -3626,17 +3633,21 @@ def _stream_usage_numbers(usage: Mapping[str, Any]) -> dict[str, int]:
         "completion": ("completion_tokens", "output_tokens",
                        "candidatesTokenCount"),
         "cached": ("cached_tokens", "prompt_cache_hit_tokens",
-                   "cache_read_input_tokens"),
-        "cache_write": ("cache_creation_input_tokens", "cache_write_tokens"),
-        "reasoning": ("reasoning_tokens",),
+                   "cache_read_input_tokens", "cache_read_tokens",
+                   "cachedContentTokenCount"),
+        "cache_write": ("cache_creation_input_tokens", "cache_write_tokens",
+                        "cache_creation_tokens"),
+        "reasoning": ("reasoning_tokens", "thoughtsTokenCount"),
         "total": ("total_tokens", "totalTokenCount"),
     }
     nested = {
-        "cached": ("prompt_tokens_details", ("cached_tokens",)),
-        "cache_write": ("prompt_tokens_details",
-                        ("cache_creation_tokens", "cache_write_tokens")),
-        "reasoning": ("completion_tokens_details",
-                      ("reasoning_tokens",)),
+        "cached": (("prompt_tokens_details", "input_tokens_details"),
+                   ("cached_tokens", "cache_read_input_tokens")),
+        "cache_write": (("prompt_tokens_details", "input_tokens_details"),
+                        ("cache_creation_tokens", "cache_creation_input_tokens",
+                         "cache_write_tokens")),
+        "reasoning": (("completion_tokens_details",
+                       "output_tokens_details"), ("reasoning_tokens",)),
     }
     out: dict[str, int] = {}
     for name, keys in aliases.items():
@@ -3647,14 +3658,16 @@ def _stream_usage_numbers(usage: Mapping[str, Any]) -> dict[str, int]:
         if value is not None:
             values.append(value)
         if name in nested and isinstance(usage, Mapping):
-            nkey, nkeys = nested[name]
-            details = usage.get(nkey)
-            if isinstance(details, Mapping):
-                npresent, nvalue = usage_component_field(dict(details), *nkeys)
-                if npresent and nvalue is None:
-                    return {}
-                if nvalue is not None:
-                    values.append(nvalue)
+            nkeys_containers, nkeys = nested[name]
+            for nkey in nkeys_containers:
+                details = usage.get(nkey)
+                if isinstance(details, Mapping):
+                    npresent, nvalue = usage_component_field(
+                        dict(details), *nkeys)
+                    if npresent and nvalue is None:
+                        return {}
+                    if nvalue is not None:
+                        values.append(nvalue)
         if values:
             out[name] = max(values)
     return out
@@ -6624,8 +6637,14 @@ class BillingLedger:
         """
         scope_root = str(root_task_id or "").strip()
         with self._locked_state(mutate=False) as state:
-            own = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
-            child = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+            own = {"input": 0, "cached": 0, "cache_write": 0,
+                   "output": 0, "reasoning": 0}
+            child = {"input": 0, "cached": 0, "cache_write": 0,
+                     "output": 0, "reasoning": 0}
+            own_fresh = 0
+            child_fresh = 0
+            own_calls = 0
+            child_calls = 0
             own_cost = Decimal("0")
             child_cost = Decimal("0")
             seen: set[str] = set()
@@ -6642,11 +6661,28 @@ class BillingLedger:
                 status = str(ent.get("status") or "")
                 if status not in ("settled", "ambiguous_retained"):
                     continue
-                bucket = child if not _is_coordinator_entry(ent) else own
-                bucket["input"] += int(ent.get("prompt_tokens") or 0)
-                bucket["cached"] += int(ent.get("cached_tokens") or 0)
+                is_child = not _is_coordinator_entry(ent)
+                bucket = child if is_child else own
+                prompt_n = int(ent.get("prompt_tokens") or 0)
+                cached_n = int(ent.get("cached_tokens") or 0)
+                write_n = int(ent.get("cache_write_tokens") or 0)
+                bucket["input"] += prompt_n
+                bucket["cached"] += cached_n
+                bucket["cache_write"] += write_n
                 bucket["output"] += int(ent.get("completion_tokens") or 0)
                 bucket["reasoning"] += int(ent.get("reasoning_tokens") or 0)
+                try:
+                    fresh_n = int(ent.get("fresh_input_tokens"))
+                except (TypeError, ValueError):
+                    fresh_n = max(0, prompt_n - cached_n - write_n)
+                if fresh_n < 0:
+                    fresh_n = max(0, prompt_n - cached_n - write_n)
+                if is_child:
+                    child_fresh += fresh_n
+                    child_calls += 1
+                else:
+                    own_fresh += fresh_n
+                    own_calls += 1
                 amt = ent.get("actual_usd")
                 if amt is None:
                     amt = (ent.get("estimated_usd")
@@ -6655,7 +6691,7 @@ class BillingLedger:
                 amt_d = _dec(amt)
                 if amt_d < 0:
                     amt_d = Decimal("0")
-                if bucket is child:
+                if is_child:
                     child_cost += amt_d
                 else:
                     own_cost += amt_d
@@ -6678,6 +6714,12 @@ class BillingLedger:
                 "subagent_tokens": {
                     **child, "total": child["input"] + child["output"],
                 },
+                "own_fresh_input_tokens": own_fresh,
+                "subagent_fresh_input_tokens": child_fresh,
+                "fresh_input_tokens": own_fresh + child_fresh,
+                "calls": own_calls + child_calls,
+                "own_calls": own_calls,
+                "subagent_calls": child_calls,
                 "cost_usd": own_f,
                 "subagent_cost_usd": child_f,
                 "inclusive_cost_usd": inclusive_f,

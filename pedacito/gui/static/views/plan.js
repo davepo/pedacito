@@ -6,6 +6,7 @@ import { html, useEffect, useMemo, useState } from '../vendor.js';
 import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, stopButtonTitle, useForceStopReady } from '../app.js';
 import { UsageEvidence, usageCostText, usageFooterCostText } from './usage.js';
 import { PanelHeadButtons } from './workspace.js';
+import { liveTelemetryOf } from './workspace.js';
 
 const planEdit = { current: null };
 let planDiff = '';
@@ -444,6 +445,55 @@ function TelemetryBar({ children }) {
   const usageRoot = usageScope === 'tree'
     ? String(usageQuery.root_task_id || '') : '';
   const hasCtx = !!t.context_tokens;
+  // WP-91103B: the drawer carries the FULL live-telemetry breakdown while a
+  // run streams (the footer ribbon stays compact). Reads the same shared
+  // snapshot as the ribbon; a counter the backend never sent stays omitted.
+  const ltDrawer = liveTelemetryOf();
+  const liveRows = [];
+  if (ltDrawer.hasData) {
+    liveRows.push(html`
+      <div><span class="muted">${PDC.t('gui.tele.live_breakdown', null, 'Live run')}</span>
+        <b>${(ltDrawer.freshInput ? PDC.fmtTokens(ltDrawer.freshInput) + ' '
+          + PDC.t('gui.tele.live_fresh', null, 'fresh') + ' \u00B7 ' : '')
+        + PDC.fmtTokens(ltDrawer.input) + ' '
+        + PDC.t('gui.tele.live_in', null, 'in') + ' \u00B7 '
+        + PDC.fmtTokens(ltDrawer.output) + ' '
+        + PDC.t('gui.tele.live_out', null, 'out')
+        + (ltDrawer.reasoning ? ' \u00B7 ' + PDC.fmtTokens(ltDrawer.reasoning) + ' '
+          + PDC.t('gui.tele.live_reasoning', null, 'reasoning') : '')}</b></div>`);
+    if (ltDrawer.hasCacheWrite || ltDrawer.hasCacheHit) {
+      liveRows.push(html`
+        <div><span class="muted">${PDC.t('gui.tele.live_cache_row', null, 'Live cache')}</span>
+          <b>${(ltDrawer.cacheWrite ? PDC.fmtTokens(ltDrawer.cacheWrite) + ' '
+            + PDC.t('gui.tele.live_cache_write', null, 'c-write') : '')
+          + (ltDrawer.cacheHit ? (ltDrawer.cacheWrite ? ' \u00B7 ' : '')
+            + Math.round(ltDrawer.cacheHit) + '% '
+            + PDC.t('gui.tele.live_cache_hit', null, 'hit') : '')}</b></div>`);
+    }
+    if (ltDrawer.hasCalls || ltDrawer.hasActiveSubs) {
+      liveRows.push(html`
+        <div><span class="muted">${PDC.t('gui.tele.live_calls_row', null, 'Calls / agents')}</span>
+          <b>${(ltDrawer.calls ? PDC.fmtInt(ltDrawer.calls) + ' '
+            + PDC.t('gui.tele.live_calls', null, 'calls') : '')
+          + (ltDrawer.activeSubs ? (ltDrawer.calls ? ' \u00B7 ' : '')
+            + ltDrawer.activeSubs + ' ' + PDC.t('gui.tele.live_agents', null, 'agents') : '')}</b></div>`);
+    }
+    if (ltDrawer.hasCtxPct || ltDrawer.hasTokPerSec) {
+      liveRows.push(html`
+        <div><span class="muted">${PDC.t('gui.tele.live_speed_row', null, 'Context / speed')}</span>
+          <b>${(ltDrawer.ctxPct ? Math.round(ltDrawer.ctxPct) + '% '
+            + PDC.t('gui.tele.live_ctx', null, 'ctx') : '')
+          + (ltDrawer.tokPerSec ? (ltDrawer.ctxPct ? ' \u00B7 ' : '')
+            + ltDrawer.tokPerSec.toFixed(1) + ' '
+            + PDC.t('gui.tele.live_tok_s', null, 'tok/s') : '')}</b></div>`);
+    }
+    if (ltDrawer.priorSpend || ltDrawer.sessionCost) {
+      liveRows.push(html`
+        <div><span class="muted">${PDC.t('gui.tele.live_session_spend', null, 'Session spend (Resume)')}</span>
+          <b>$${ltDrawer.shownInclusive.toFixed(4)}</b></div>`);
+    }
+  }
+  const liveDrawerRows = liveRows.length ? html`${liveRows}` : null;
   const remaining = hasCtx ? Math.max(0, 100 - pct).toFixed(1) + '%'
     // WP-9805B: "Context — left" on a fresh session was ambiguous empty-state
     // copy; localized "Context ready" says the same thing without the dashes.
@@ -464,6 +514,7 @@ function TelemetryBar({ children }) {
         <div><span class="muted">${PDC.t('gui.tele.session', null, 'Session')}</span><b>${PDC.fmtInt(u.calls)} calls \u00B7 ${PDC.fmtTokens(u.tokens_in)} in / ${PDC.fmtTokens(u.tokens_out)} out \u00B7 ${Math.round(u.seconds || 0)}s</b></div>
         <div><span class="muted">${PDC.t('gui.tele.session_total', null, 'Session total')}</span><b>${PDC.fmtInt(t.session_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.session_reasoning_tokens)} reasoning</b></div>
         <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit / write')}</span><b>${fmt1(t.cache_hit_pct)}% \u00B7 ${PDC.fmtTokens(cacheWrite)} write</b></div>
+        ${liveDrawerRows}
         <div><span class="muted">${PDC.t('gui.tele.vram_ram', null, 'GPU VRAM / System RAM')}</span><b>${vramText} \u00B7 ${ramText}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.folds', null, 'Context folds')}</span><b>${s.folds || 0}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>${spend}</b></div>

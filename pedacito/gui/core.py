@@ -7467,7 +7467,14 @@ class SessionRegistry:
             st = self.get(session_id, create=False)
             return st if st is not None else self.default()
         sess = session_ctx.current_session()
-        if sess is not None and sess.session_id:
+        # WP-91103B Defect 3: a child subagent worker runs inside a
+        # `SessionContext(mode="subagent")`. Any `STATE` proxy access made
+        # from inside that window used to auto-create a registry State for
+        # the child's session id, and `list_summaries()` then projected it as
+        # a stray top-level GUI tab. Subagent scopes resolve to the parent
+        # (default) tab instead; children stay nested in the sidebar/cards.
+        if sess is not None and sess.session_id \
+                and str(getattr(sess, "mode", "") or "") != "subagent":
             return self.get_or_create(sess.session_id)
         return self.default()
 
@@ -7549,21 +7556,78 @@ class SessionRegistry:
 
         Closing the last remaining tab must never orphan the shell, and the
         replacement has to be EMPTY: a reused thread/messages list would look
-        like the closed conversation came back.
+        like the closed conversation came back. WP-91103B Defect 1: the
+        replacement also stays INSIDE the currently open project -- root,
+        config/profile and the project's saved threads are inherited from the
+        closing tab (a fresh empty active thread, never the closed
+        conversation), and the live SSE bus is transferred instead of closed
+        so a browser that is still listening keeps its stream alive instead
+        of freezing on a dead/closed bus.
         """
         with self._lock:
             old = self._states.get(self._default_id)
             self._hidden.discard(self._default_id)
+        old_root: Path | None = None
+        old_cfg = None
+        old_profile_req = ""
+        old_thinking = None
+        old_bus = None
         if old is not None:
             try:
+                with old.lock:
+                    old_root = old.root
+                    old_cfg = old.cfg
+                    old_profile_req = str(old.profile_request or "")
+                    old_thinking = old.thinking_override
+                    old_bus = old.bus
+            except Exception:
+                pass
+            try:
                 old.deny_all_permissions("session closed")
-                old.bus.close()
             except Exception:
                 pass
             self._audit_closed_tab(self._default_id)
         fresh = State(session_id=self._default_id,
                       load_global_threads=False)
-        fresh._deferred_global_threads = True
+        # WP-91103B Defect 1: the browser may still hold an EventSource on
+        # the old bus; closing it would strand that stream (`while not
+        # bus.closed` exits and the socket only recovers after a reconnect
+        # race). Move the live bus onto the fresh State so existing
+        # subscribers keep receiving the new tab's events seamlessly.
+        if old_bus is not None and not old_bus.closed:
+            try:
+                fresh.bus = old_bus
+            except Exception:
+                pass
+        if old_root is not None:
+            # Inherit the project context (root/config/profile) exactly like
+            # `create_session` does for a `+ New Tab`, then start a fresh
+            # EMPTY active thread inside it.
+            fresh.root = old_root
+            try:
+                fresh._load_threads(start_fresh=True)
+                fresh._deferred_global_threads = False
+            except Exception:
+                logger.debug("Reseeded default tab could not load threads",
+                             exc_info=True)
+            fresh.profile_request = old_profile_req
+            if old_cfg is not None:
+                try:
+                    fresh.cfg = session_ctx.clone_config(old_cfg)
+                    fresh.thinking_override = old_thinking
+                except Exception:
+                    pass
+            else:
+                fresh.profile_request = old_profile_req
+            try:
+                fresh.index_meta = detect_index_meta(old_root)
+                fresh.args = args_for(str(old_root),
+                                      fresh.profile_request or None)
+            except Exception:
+                logger.debug("Reseeded default tab could not read index meta",
+                             exc_info=True)
+        else:
+            fresh._deferred_global_threads = True
         with self._lock:
             self._states[self._default_id] = fresh
             self._active_id = self._default_id

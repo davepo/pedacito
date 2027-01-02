@@ -459,7 +459,8 @@ def tool_task(index, cfg, client, brief: str, parent=None,
         spans = []
         if parent is not None and hasattr(parent, "absorb_subagent_evidence"):
             try:
-                spans = parent.absorb_subagent_evidence(child)
+                with _PARENT_EVIDENCE_LOCK:
+                    spans = parent.absorb_subagent_evidence(child)
             except Exception:
                 spans = []
         if not digest:
@@ -469,7 +470,8 @@ def tool_task(index, cfg, client, brief: str, parent=None,
             digest = digest[:DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
         if spans and hasattr(parent, "append_subagent_evidence"):
             try:
-                digest = parent.append_subagent_evidence(digest, spans)
+                with _PARENT_EVIDENCE_LOCK:
+                    digest = parent.append_subagent_evidence(digest, spans)
             except Exception:
                 pass
         thinking_fields = _thinking_event_fields(child_cfg)
@@ -824,8 +826,15 @@ def _child_context(
         cfg._action_source_override = ""
         cfg._action_role = str(spec.role or "subagent")
         cfg._action_child_id = str(spec.child_id or "")
-        cfg._action_parent_action_id = getattr(
-            parent_cfg_for_actions, "_action_parent_action_id", None)
+        _ctx_parent = None
+        try:
+            from .tools import execution as _exec_mod
+            _ctx_parent = _exec_mod._action_parent_override()
+        except Exception:
+            _ctx_parent = None
+        cfg._action_parent_action_id = (
+            _ctx_parent if _ctx_parent is not None
+            else getattr(parent_cfg_for_actions, "_action_parent_action_id", None))
     except Exception:
         pass
     # ARCH-18: a child is exactly one level deeper and may never spawn another
@@ -1474,6 +1483,8 @@ def _profile_resolution(parent_ctx: session_ctx.SessionContext,
 # billing buckets.  Allocation is thread-safe and keyed by the active run_id.
 # With no run_id (unit/direct scheduler use) the historical per-scheduler
 # 1-based allocation is preserved byte-for-byte.
+_PARENT_EVIDENCE_LOCK = threading.RLock()
+_WORKTREE_OPS_LOCK = threading.RLock()
 _RUN_CHILD_ID_LOCK = threading.RLock()
 _RUN_CHILD_IDS: OrderedDict[str, set[str]] = OrderedDict()
 _RUN_CHILD_NEXT: dict[str, int] = {}
@@ -3405,9 +3416,10 @@ class SubagentScheduler:
         if root is None:
             return None
         from . import subagent_patchback as sp
-        staging = sp.prepare_staging(
-            root, session_id=child.session_id, name=f"sub-{spec.child_id}",
-            dirty_policy="carry_over", ephemeral=True)
+        with _WORKTREE_OPS_LOCK:
+            staging = sp.prepare_staging(
+                root, session_id=child.session_id, name=f"sub-{spec.child_id}",
+                dirty_policy="carry_over", ephemeral=True)
         child.root = staging.path
         child.worktree = staging.handle
         child.worktree_branch = staging.branch
@@ -3683,11 +3695,13 @@ class SubagentScheduler:
                         # completed/no-op/conflicted workers never leak temp
                         # branches. cleanup_staging only removes the worktree.
                         from . import worktree as worktree_mod
-                        worktree_mod.remove_session_worktree(
-                            handle, force=True, delete_branch=True)
+                        with _WORKTREE_OPS_LOCK:
+                            worktree_mod.remove_session_worktree(
+                                handle, force=True, delete_branch=True)
                     else:
                         from . import subagent_patchback as sp
-                        sp.cleanup_staging(staging)
+                        with _WORKTREE_OPS_LOCK:
+                            sp.cleanup_staging(staging)
                 except Exception:
                     try:
                         from . import subagent_patchback as sp
@@ -3769,8 +3783,9 @@ class SubagentScheduler:
             return False
 
         try:
-            result = self.commit_authority.commit(
-                submissions, extra_cancelled=_batch_cancelled)
+            with _WORKTREE_OPS_LOCK:
+                result = self.commit_authority.commit(
+                    submissions, extra_cancelled=_batch_cancelled)
             commit_error = ""
         except Exception as exc:
             result = None

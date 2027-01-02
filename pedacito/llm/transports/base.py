@@ -285,6 +285,11 @@ class _BaseTransportMixin:
             self.stream_truncated = True
         self.last_reasoning_chars = len(reasoning_text)
         self.partial_text = text
+        # WP-91103B: the streamed parse is the authoritative final view of
+        # the turn -- publish its tool calls exactly like the buffered
+        # consumers do, or a native streaming run (Gemini) would silently
+        # drop every delegated call and never dispatch it.
+        self.last_tool_calls = list(parsed.get("tool_calls") or [])
         if native and parsed.get("tool_calls"):
             text = parsed["tool_calls"][0]["arguments_json"]
             if self._native_ok is None and text:

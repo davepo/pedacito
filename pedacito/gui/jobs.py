@@ -221,11 +221,57 @@ class _JobBudgetScope:
         self.usage_report = None
         self.usage_error = ""
         self.session_id = ""
+        self.prior_session: dict | None = None
+        self._prior_session: dict | None = None
+        self._prior_cap_exhausted = False
+
+    def _consume_prior_session(self) -> None:
+        job = self.job
+        state = getattr(job, "_state", None) if job is not None else None
+        if state is None:
+            try:
+                from .core import STATE as _STATE
+                state = _STATE
+            except Exception:
+                state = None
+        prior = getattr(state, "resume_prior_session", None) \
+            if state is not None else None
+        if not isinstance(prior, dict) or not prior:
+            prior = getattr(job, "_prior_session", None) \
+                if job is not None else None
+        if not isinstance(prior, dict) or not prior:
+            return
+        self.prior_session = prior
+        self._prior_session = prior
+        if job is not None:
+            try:
+                job._prior_session = prior
+            except Exception:
+                pass
+        prior_cost = max(0.0, float(prior.get("cost_usd") or 0.0))
+        if self.max_cost > 0.0 and prior_cost > 0.0:
+            remaining_cap = round(max(0.0, self.max_cost - prior_cost), 9)
+            if remaining_cap <= 0.0:
+                self._prior_cap_exhausted = True
+                self.max_cost = 0.0
+            else:
+                self.max_cost = remaining_cap
+        if job is not None:
+            try:
+                job._prior_cap_exhausted = self._prior_cap_exhausted
+            except Exception:
+                pass
+        if state is not None:
+            try:
+                state.resume_prior_session = None
+            except Exception:
+                pass
 
     def __enter__(self):
         from .. import billing
         self.billing = billing
         self.strict, self.max_cost, self.mode = _budget_settings(self.cfg)
+        self._consume_prior_session()
         # ``active`` describes enforcement, not capture.  Uncapped GUI runs
         # also need a durable ledger so their later evidence report is real.
         self.active = bool(self.strict or self.max_cost > 0.0)
@@ -361,6 +407,15 @@ class _JobBudgetScope:
         return ""
 
     def guard(self) -> None:
+        # Scopes built via ``object.__new__`` (test doubles) skip
+        # ``__init__``: degrade to "no exhausted prior cap", never crash.
+        if getattr(self, "_prior_cap_exhausted", False):
+            from ..llm import BudgetExceeded
+            self._refused = True
+            raise BudgetExceeded(
+                "Session budget exhausted: the prior run already spent "
+                "the configured strict cap. Raise the budget or start a "
+                "new session before resuming.")
         if self.preflight_error:
             from ..llm import BudgetExceeded
             self._refused = True
@@ -427,6 +482,11 @@ class _JobBudgetScope:
         return len(own)
 
     def refusal_detail(self, result=None) -> str:
+        if getattr(self, "_prior_cap_exhausted", False):
+            return (
+                "Session budget exhausted: the prior run already spent "
+                "the configured strict cap. Raise the budget or start a "
+                "new session before resuming.")
         texts: list[str] = []
         if isinstance(result, str):
             texts.append(result)
@@ -1521,6 +1581,20 @@ def _emit_run_start(run_key: str, root, run_cfg, job: Job, *,
         }
         events_mod.get(root, run_cfg, session_id=run_key).emit(
             "run_start", **fields)
+        try:
+            snapshot = {
+                "model": str(ident.get("model") or ""),
+                "provider": str(ident.get("provider") or ""),
+                "profile": str(ident.get("profile") or ""),
+            }
+            job._run_identity = dict(snapshot)
+            by_run = getattr(job, "_run_identity_by_run", None)
+            if not isinstance(by_run, dict):
+                by_run = {}
+                job._run_identity_by_run = by_run
+            by_run[str(run_key or "")] = dict(snapshot)
+        except Exception:
+            pass
         job._run_starts = int(getattr(job, "_run_starts", 0) or 0) + 1
     except _GUI_JOB_ERRORS:
         pass
@@ -1548,18 +1622,39 @@ def _emit_run_finish(run_key: str, root, run_cfg, job: Job, err: str = "",
         tele = getattr(job, "telemetry", None)
         if not isinstance(tele, dict):
             tele = {}
+        # The parent run's model/provider/profile are snapshotted at run_start;
+        # child worker telemetry may overwrite job.telemetry's last model, but
+        # it must never bleed into the parent's terminal finish event.
+        snap_ident = None
+        by_run = getattr(job, "_run_identity_by_run", None)
+        if isinstance(by_run, dict):
+            cand = by_run.get(str(run_key or ""))
+            if isinstance(cand, dict) and cand:
+                snap_ident = cand
+        if snap_ident is None:
+            cand = getattr(job, "_run_identity", None)
+            if isinstance(cand, dict) and cand:
+                snap_ident = cand
+        snap_model = str((snap_ident or {}).get("model") or "").strip()
+        snap_profile = str((snap_ident or {}).get("profile") or "").strip()
+        snap_provider = str((snap_ident or {}).get("provider") or "").strip()
         eff_model = str(
-            model if model is not None else
-            (getattr(job, "target_model", "") or
-             tele.get("model") or getattr(run_cfg, "model", "") or ""))[:160]
+            snap_model or (
+                model if model is not None else
+                (getattr(job, "target_model", "") or
+                 getattr(run_cfg, "model", "") or
+                 tele.get("model") or "")))[:160]
         eff_profile = str(
-            profile if profile is not None else
-            (getattr(job, "target_profile", "") or
-             getattr(run_cfg, "active_profile", "") or ""))[:160]
+            snap_profile or (
+                profile if profile is not None else
+                (getattr(job, "target_profile", "") or
+                 getattr(run_cfg, "active_profile", "") or "")))[:160]
         eff_provider = str(
-            provider if provider is not None else
-            (getattr(job, "target_provider", "") or
-             tele.get("provider") or getattr(run_cfg, "provider", "") or ""))[:160]
+            snap_provider or (
+                provider if provider is not None else
+                (getattr(job, "target_provider", "") or
+                 getattr(run_cfg, "provider", "") or
+                 tele.get("provider") or "")))[:160]
         ident = _run_event_identity(
             run_cfg, job, model=eff_model, profile=eff_profile,
             provider=eff_provider)
@@ -1595,7 +1690,7 @@ def _merge_client_usage(shared, isolated) -> None:
             with getattr(shared, "_stats_lock", threading.RLock()):
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens",
                             "reasoning_tokens", "cached_tokens",
-                            "cache_write_tokens"):
+                            "cache_write_tokens", "fresh_input_tokens"):
                     try:
                         s_dst[key] = int(s_dst.get(key, 0) or 0) + int(src.get(key, 0) or 0)
                     except (TypeError, ValueError):
@@ -1619,9 +1714,11 @@ def _merge_client_usage(shared, isolated) -> None:
                         target = by_dst.setdefault(site, {
                             "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                             "cached_tokens": 0, "cache_write_tokens": 0,
+                            "reasoning_tokens": 0, "fresh_input_tokens": 0,
                             "cost": 0.0})
                         for k in ("calls", "prompt_tokens", "completion_tokens",
-                                  "cached_tokens", "cache_write_tokens"):
+                                  "cached_tokens", "cache_write_tokens",
+                                  "reasoning_tokens", "fresh_input_tokens"):
                             try:
                                 target[k] = int(target.get(k, 0) or 0) + int(row.get(k, 0) or 0)
                             except (TypeError, ValueError):
@@ -1720,6 +1817,10 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     # so session isolation is preserved.
     run_key = f"{sid}-{uuid.uuid4().hex[:8]}"
     job.run_id = run_key
+    try:
+        run_cfg._run_id = run_key
+    except Exception:
+        pass
     run_log = events_mod._get_root_log(root, run_cfg)
     run_bus = events_mod.SessionEventBus(
         run_key,
@@ -2018,15 +2119,23 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             # failed before emitting anything, emit a matched fallback pair.
             try:
                 tele = job.telemetry if isinstance(job.telemetry, dict) else {}
+                snap_ident = getattr(job, "_run_identity", None)
+                if not isinstance(snap_ident, dict):
+                    snap_ident = {}
                 eff_model = str(
-                    getattr(job, "target_model", "") or
-                    tele.get("model") or getattr(run_cfg, "model", "") or "")
+                    snap_ident.get("model")
+                    or getattr(job, "target_model", "") or
+                    getattr(run_cfg, "model", "") or
+                    tele.get("model") or "")
                 eff_profile = str(
-                    getattr(job, "target_profile", "") or
+                    snap_ident.get("profile")
+                    or getattr(job, "target_profile", "") or
                     getattr(run_cfg, "active_profile", "") or "")
                 eff_provider = str(
-                    getattr(job, "target_provider", "") or
-                    tele.get("provider") or getattr(run_cfg, "provider", "") or "")
+                    snap_ident.get("provider")
+                    or getattr(job, "target_provider", "") or
+                    getattr(run_cfg, "provider", "") or
+                    tele.get("provider") or "")
                 starts = int(getattr(job, "_run_starts", 0) or 0)
                 finishes = int(getattr(job, "_run_finishes", 0) or 0)
                 if starts <= 0:
@@ -2108,10 +2217,25 @@ def resume_pending_run(target_state=None, *, explicit: bool = True):
         return None
     payload = dict(request)
     payload.pop("idempotency_key", None)
+    prior = _session_prior_usage(state)
+    prev_prior = getattr(state, "resume_prior_session", None)
+    carry_prior = bool(prior) and (
+        float(prior.get("cost_usd") or 0.0) > 0.0
+        or int(prior.get("call_count") or 0) > 0)
+    if carry_prior:
+        try:
+            state.resume_prior_session = prior
+        except Exception:
+            pass
     try:
         from .routes import jobs as route_jobs
         code, reply = route_jobs._run_impl({}, payload)
         if code != 202:
+            if carry_prior:
+                try:
+                    state.resume_prior_session = prev_prior
+                except Exception:
+                    pass
             return None
         with state.lock:
             state.resumable_run = None
@@ -6766,11 +6890,13 @@ def _note_plan_dir(root: Path, since: float) -> None:
 
 # --- WP-9902 live running token/USD telemetry -------------------------------
 
-_LIVE_TOKEN_KEYS = ("input", "cached", "output", "reasoning")
+_LIVE_TOKEN_KEYS = ("input", "cached", "cache_write", "output", "reasoning")
+_LIVE_TELEMETRY_LOCK = threading.RLock()
 
 
 def _empty_token_bucket() -> dict:
-    return {"input": 0, "cached": 0, "output": 0, "reasoning": 0, "total": 0}
+    return {"input": 0, "cached": 0, "cache_write": 0, "fresh_input": 0,
+            "output": 0, "reasoning": 0, "total": 0}
 
 
 def _client_stats_snapshot(client) -> dict:
@@ -6785,17 +6911,39 @@ def _client_stats_snapshot(client) -> dict:
     return stats
 
 
+def _fresh_from_counts(input_tokens: int, cached: int, written: int,
+                       explicit=None) -> int:
+    try:
+        if explicit is not None:
+            n = int(explicit)
+            if n >= 0:
+                return n
+    except (TypeError, ValueError):
+        pass
+    return max(0, int(input_tokens or 0) - int(cached or 0)
+               - int(written or 0))
+
+
 def _tokens_from_stats(stats: dict) -> dict:
     if not isinstance(stats, dict):
         return _empty_token_bucket()
-    inp = int(stats.get("prompt_tokens") or stats.get("tokens_in") or 0)
-    out = int(stats.get("completion_tokens") or stats.get("tokens_out") or 0)
+    inp = max(0, int(stats.get("prompt_tokens")
+                     or stats.get("tokens_in") or 0))
+    out = max(0, int(stats.get("completion_tokens")
+                     or stats.get("tokens_out") or 0))
+    cached = max(0, int(stats.get("cached_tokens") or 0))
+    written = max(0, int(stats.get("cache_write_tokens") or 0))
+    explicit_fresh = (stats.get("fresh_input_tokens")
+                      if "fresh_input_tokens" in stats else None)
     return {
-        "input": max(0, inp),
-        "cached": max(0, int(stats.get("cached_tokens") or 0)),
-        "output": max(0, out),
+        "input": inp,
+        "cached": cached,
+        "cache_write": written,
+        "fresh_input": _fresh_from_counts(inp, cached, written,
+                                          explicit_fresh),
+        "output": out,
         "reasoning": max(0, int(stats.get("reasoning_tokens") or 0)),
-        "total": max(0, inp + out),
+        "total": inp + out,
     }
 
 
@@ -6810,19 +6958,29 @@ def _split_client_stats(stats: dict) -> tuple[dict, dict, float, float]:
     sub_in = max(0, int(sub_row.get("prompt_tokens") or 0))
     sub_out = max(0, int(sub_row.get("completion_tokens") or 0))
     sub_cached = max(0, int(sub_row.get("cached_tokens") or 0))
+    sub_written = max(0, int(sub_row.get("cache_write_tokens") or 0))
     sub_cost = max(0.0, float(sub_row.get("cost") or 0.0))
+    sub_explicit_fresh = (
+        sub_row.get("fresh_input_tokens")
+        if "fresh_input_tokens" in sub_row else None)
+    sub_fresh = _fresh_from_counts(
+        sub_in, sub_cached, sub_written, sub_explicit_fresh)
     sub_tok = {
         "input": sub_in,
         "cached": sub_cached,
+        "cache_write": sub_written,
+        "fresh_input": sub_fresh,
         "output": sub_out,
-        "reasoning": 0,
+        "reasoning": max(0, int(sub_row.get("reasoning_tokens") or 0)),
         "total": sub_in + sub_out,
     }
     own_tok = {
         "input": max(0, total_tok["input"] - sub_in),
         "cached": max(0, total_tok["cached"] - sub_cached),
+        "cache_write": max(0, total_tok["cache_write"] - sub_written),
+        "fresh_input": max(0, total_tok["fresh_input"] - sub_fresh),
         "output": max(0, total_tok["output"] - sub_out),
-        "reasoning": total_tok["reasoning"],
+        "reasoning": max(0, total_tok["reasoning"] - sub_tok["reasoning"]),
         "total": max(0, total_tok["total"] - sub_tok["total"]),
     }
     return own_tok, sub_tok, max(0.0, total_cost - sub_cost), sub_cost
@@ -6852,6 +7010,138 @@ def _job_live_scope(job, cfg):
     if not root_task_id and ledger is not None:
         root_task_id = str(getattr(ledger, "root_task_id", "") or "").strip()
     return ledger, root_task_id
+
+
+def _normalized_token_bucket(tok, *,
+                             fresh_explicit=None) -> dict:
+    src = tok if isinstance(tok, dict) else {}
+    inp = max(0, int(src.get("input") or 0))
+    cached = max(0, int(src.get("cached") or 0))
+    written = max(0, int(src.get("cache_write")
+                         or src.get("cache_write_tokens") or 0))
+    out = max(0, int(src.get("output") or 0))
+    reasoning = max(0, int(src.get("reasoning") or 0))
+    explicit_fresh = fresh_explicit
+    if explicit_fresh is None and "fresh_input" in src:
+        explicit_fresh = src.get("fresh_input")
+    fresh = _fresh_from_counts(inp, cached, written, explicit_fresh)
+    return {
+        "input": inp,
+        "cached": cached,
+        "cache_write": written,
+        "fresh_input": fresh,
+        "output": out,
+        "reasoning": reasoning,
+        "total": max(0, int(src.get("total") or 0) or (inp + out)),
+    }
+
+
+def _job_prior_session(job, state) -> dict:
+    for holder in (job, getattr(job, "_budget_scope", None),
+                   state):
+        if holder is None:
+            continue
+        val = getattr(holder, "prior_session", None)
+        if not isinstance(val, dict):
+            val = getattr(holder, "_prior_session", None)
+        if not isinstance(val, dict):
+            val = getattr(holder, "resume_prior_session", None)
+        if isinstance(val, dict) and val:
+            return val
+    return {}
+
+
+def _active_subagents_count(job) -> int:
+    if job is None:
+        return 0
+    active = getattr(job, "_live_active_subagents", None)
+    if isinstance(active, dict):
+        return max(0, len(active))
+    if isinstance(active, set):
+        return max(0, len(active))
+    try:
+        tracked = int(getattr(job, "_live_active_subagent_count", 0) or 0)
+    except (TypeError, ValueError):
+        tracked = 0
+    if tracked > 0:
+        return tracked
+    subs = getattr(job, "subagents", None)
+    if isinstance(subs, (list, tuple)) and subs:
+        terminal = {"done", "failed", "error", "cancelled", "canceled",
+                    "interrupted", "stopped", "timeout"}
+        count = 0
+        for item in subs:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status and status not in terminal:
+                count += 1
+        return count
+    return 0
+
+
+def _session_prior_usage(state) -> dict:
+    """Cumulative prior-session spend for Resume continuity.
+
+    Reads the last job's durable task ledger (plus any prior chain already
+    carried into that job) so an explicit Resume can both display session
+    spend and enforce the remaining strict session cap.
+    """
+    if state is None:
+        return {}
+    job = getattr(state, "job", None)
+    scope = getattr(job, "_budget_scope", None) if job is not None else None
+    ledger = getattr(scope, "ledger", None) if scope is not None else None
+    root_id = ""
+    if scope is not None:
+        root_id = str(
+            getattr(scope, "root_task_id", "")
+            or getattr(ledger, "root_task_id", "")
+            or "").strip()
+    if ledger is None:
+        cfg = getattr(state, "cfg", None)
+        if cfg is not None:
+            try:
+                from .. import billing as _billing
+                ledger = _billing.current_ledger(cfg)
+            except Exception:
+                ledger = None
+        if ledger is not None and not root_id:
+            root_id = str(getattr(ledger, "root_task_id", "") or "").strip()
+    if ledger is None:
+        prior = getattr(state, "resume_prior_session", None)
+        return dict(prior) if isinstance(prior, dict) else {}
+    try:
+        summary = ledger.live_usage_summary(root_task_id=root_id or None)
+    except Exception:
+        summary = {}
+    if not isinstance(summary, dict):
+        summary = {}
+    own = summary.get("own_tokens") or {}
+    sub = summary.get("subagent_tokens") or {}
+    tokens = {}
+    for key in ("input", "cached", "cache_write", "output", "reasoning"):
+        tokens[key] = (max(0, int(own.get(key) or 0))
+                       + max(0, int(sub.get(key) or 0)))
+    tokens["total"] = tokens["input"] + tokens["output"]
+    cost = round(float(summary.get("inclusive_cost_usd") or 0.0), 6)
+    calls = int(summary.get("calls")
+                or summary.get("attempts") or 0)
+    root = str(root_id or getattr(ledger, "root_task_id", "") or "")
+    prev = getattr(job, "_prior_session", None) if job is not None else None
+    if isinstance(prev, dict) and prev:
+        cost = round(cost + float(prev.get("cost_usd") or 0.0), 6)
+        calls += int(prev.get("call_count") or 0)
+        ptok = prev.get("tokens") if isinstance(prev.get("tokens"), dict) else {}
+        for key in ("input", "cached", "cache_write", "output", "reasoning"):
+            tokens[key] += max(0, int(ptok.get(key) or 0))
+        tokens["total"] = tokens["input"] + tokens["output"]
+    return {
+        "cost_usd": cost,
+        "call_count": calls,
+        "root_task_id": root,
+        "tokens": tokens,
+    }
 
 
 def live_telemetry_snapshot(state=None, job=None) -> dict:
@@ -6897,8 +7187,11 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
 
     own_tok = _empty_token_bucket()
     sub_tok = _empty_token_bucket()
+    own_fresh_explicit: int | None = None
+    sub_fresh_explicit: int | None = None
     own_cost = 0.0
     sub_cost = 0.0
+    call_count = 0
     cap_usd: float | None = None
     ledger, root_id = _job_live_scope(job, cfg)
     ledger_has_usage = False
@@ -6910,9 +7203,17 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         if isinstance(summary, dict):
             own_tok = dict(summary.get("own_tokens") or _empty_token_bucket())
             sub_tok = dict(summary.get("subagent_tokens") or _empty_token_bucket())
+            if "own_fresh_input_tokens" in summary:
+                own_fresh_explicit = int(
+                    summary.get("own_fresh_input_tokens") or 0)
+            if "subagent_fresh_input_tokens" in summary:
+                sub_fresh_explicit = int(
+                    summary.get("subagent_fresh_input_tokens") or 0)
             own_cost = float(summary.get("cost_usd") or 0.0)
             sub_cost = float(summary.get("subagent_cost_usd") or 0.0)
             cap_usd = summary.get("cap_usd")
+            call_count = int(summary.get("calls")
+                             or summary.get("attempts") or 0)
             ledger_has_usage = bool(
                 any(int(own_tok.get(k) or 0) for k in _LIVE_TOKEN_KEYS)
                 or any(int(sub_tok.get(k) or 0) for k in _LIVE_TOKEN_KEYS)
@@ -6924,6 +7225,7 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         s_own, s_sub, s_own_cost, s_sub_cost = _split_client_stats(stats)
         own_tok, sub_tok = s_own, s_sub
         own_cost, sub_cost = s_own_cost, s_sub_cost
+        call_count = int(stats.get("calls") or 0) if isinstance(stats, dict) else 0
         if s_own_cost == 0.0 and s_own["total"] == 0 and s_sub_cost == 0.0 \
                 and s_sub["total"] == 0:
             # Fall back to event-derived job accumulators, then the active run
@@ -6934,15 +7236,7 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
                 or int(ev_own.get("output") or 0)
                 or float(ev_own.get("cost_usd") or 0.0)
             ):
-                own_tok = {
-                    "input": int(ev_own.get("input") or 0),
-                    "cached": int(ev_own.get("cached") or 0),
-                    "output": int(ev_own.get("output") or 0),
-                    "reasoning": int(ev_own.get("reasoning") or 0),
-                    "total": int(ev_own.get("total") or 0)
-                    or int(ev_own.get("input") or 0)
-                    + int(ev_own.get("output") or 0),
-                }
+                own_tok = _normalized_token_bucket(ev_own)
                 own_cost = float(ev_own.get("cost_usd") or 0.0)
             else:
                 run = getattr(job, "_run_telemetry", None) if job is not None else None
@@ -6952,7 +7246,7 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
                     except Exception:
                         sm = {}
                     if sm:
-                        own_tok = {
+                        own_tok = _normalized_token_bucket({
                             "input": int(sm.get("prompt_tokens") or 0),
                             "cached": 0,
                             "output": int(sm.get("completion_tokens") or 0),
@@ -6960,18 +7254,29 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
                             "total": int(sm.get("total_tokens") or 0)
                             or int(sm.get("prompt_tokens") or 0)
                             + int(sm.get("completion_tokens") or 0),
-                        }
-    if sub_tok["total"] == 0 and sub_cost == 0.0 and job is not None:
+                        })
+        if call_count <= 0 and job is not None:
+            call_count = int(getattr(job, "_live_call_count", 0) or 0)
+        if call_count <= 0:
+            run = getattr(job, "_run_telemetry", None) if job is not None else None
+            if run is not None:
+                try:
+                    call_count = int(run.summary().get("calls") or 0)
+                except Exception:
+                    pass
+    if sub_tok.get("total", 0) == 0 and sub_cost == 0.0 and job is not None:
         ev_sub = getattr(job, "_live_subagent_usage", None)
         if isinstance(ev_sub, dict):
-            sub_tok = {
+            sub_tok = _normalized_token_bucket({
                 "input": int(ev_sub.get("tokens_in") or 0),
                 "cached": int(ev_sub.get("cached_tokens") or 0),
+                "cache_write": int(ev_sub.get("cache_write_tokens") or 0),
+                "fresh_input": ev_sub.get("fresh_input_tokens"),
                 "output": int(ev_sub.get("tokens_out") or 0),
                 "reasoning": int(ev_sub.get("reasoning_tokens") or 0),
                 "total": int(ev_sub.get("tokens_in") or 0)
                 + int(ev_sub.get("tokens_out") or 0),
-            }
+            })
             sub_cost = float(ev_sub.get("cost_usd") or 0.0)
 
     if cap_usd is None:
@@ -6991,27 +7296,19 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         except (TypeError, ValueError):
             cap_usd = None
 
-    own_tok = {
-        "input": int(own_tok.get("input") or 0),
-        "cached": int(own_tok.get("cached") or 0),
-        "output": int(own_tok.get("output") or 0),
-        "reasoning": int(own_tok.get("reasoning") or 0),
-        "total": int(own_tok.get("total") or 0)
-        or int(own_tok.get("input") or 0) + int(own_tok.get("output") or 0),
-    }
-    sub_tok = {
-        "input": int(sub_tok.get("input") or 0),
-        "cached": int(sub_tok.get("cached") or 0),
-        "output": int(sub_tok.get("output") or 0),
-        "reasoning": int(sub_tok.get("reasoning") or 0),
-        "total": int(sub_tok.get("total") or 0)
-        or int(sub_tok.get("input") or 0) + int(sub_tok.get("output") or 0),
-    }
+    own_tok = _normalized_token_bucket(own_tok, fresh_explicit=own_fresh_explicit)
+    sub_tok = _normalized_token_bucket(sub_tok, fresh_explicit=sub_fresh_explicit)
     own_cost = round(max(0.0, float(own_cost or 0.0)), 6)
     sub_cost = round(max(0.0, float(sub_cost or 0.0)), 6)
-    inclusive = round(own_cost + sub_cost, 6)
+    prior = _job_prior_session(job, state)
+    prior_cost = round(max(0.0, float(prior.get("cost_usd") or 0.0)), 6)
+    inclusive = round(prior_cost + own_cost + sub_cost, 6)
+    # The ledger cap already carries the REDUCED remaining session budget
+    # (`_consume_prior_session` subtracts the prior spend once), so the flat
+    # remaining must NOT subtract the prior spend a second time -- it is the
+    # full session cap minus ALL spend so far (own + delegated this run).
     remaining = (
-        max(0.0, round(cap_usd - inclusive, 6))
+        max(0.0, round(cap_usd - own_cost - sub_cost, 6))
         if cap_usd is not None else None
     )
     turn = getattr(job, "_live_turn", None) if job is not None else None
@@ -7028,6 +7325,86 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         "tokens_out": int(turn.get("tokens_out") or 0),
         "cost_usd": round(max(0.0, float(turn.get("cost_usd") or 0.0)), 6),
     }
+    total_cached = own_tok["cached"] + sub_tok["cached"]
+    total_write = own_tok["cache_write"] + sub_tok["cache_write"]
+    total_fresh = own_tok["fresh_input"] + sub_tok["fresh_input"]
+    total_output = own_tok["output"] + sub_tok["output"]
+    total_input = own_tok["input"] + sub_tok["input"]
+    total_reasoning = own_tok["reasoning"] + sub_tok["reasoning"]
+    cache_hit_pct = (
+        round(total_cached / (total_cached + total_fresh) * 100, 2)
+        if (total_cached + total_fresh) > 0 else 0.0
+    )
+    context_tokens = int(getattr(client, "last_prompt_tokens", 0) or 0) \
+        if client is not None else 0
+    if context_tokens <= 0:
+        context_tokens = own_tok["input"]
+    context_window = 0
+    if client is not None:
+        try:
+            context_window = int(getattr(client, "context_tokens", 0) or 0)
+        except Exception:
+            context_window = 0
+    if context_window <= 0 and cfg is not None:
+        try:
+            context_window = int(getattr(cfg, "context_tokens", 0) or 0)
+        except Exception:
+            context_window = 0
+    context_fill_pct = (
+        round(context_tokens / context_window * 100, 2)
+        if context_window > 0 else 0.0
+    )
+    tok_per_s = 0.0
+    if client is not None:
+        for attr in ("last_tok_per_s", "last_decode_tok_per_s",
+                     "avg_tok_per_s"):
+            try:
+                val = float(getattr(client, attr, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if val > 0.0:
+                tok_per_s = val
+                break
+    if tok_per_s <= 0.0 and job is not None:
+        try:
+            tok_per_s = max(0.0, float(
+                getattr(job, "_live_tok_per_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            tok_per_s = 0.0
+    tok_per_s = round(tok_per_s, 1)
+    prior_tok = (prior.get("tokens")
+                 if isinstance(prior.get("tokens"), dict) else {})
+    prior_input = max(0, int(prior_tok.get("input") or 0))
+    prior_cached = max(0, int(prior_tok.get("cached") or 0))
+    prior_write = max(0, int(prior_tok.get("cache_write") or 0))
+    prior_output = max(0, int(prior_tok.get("output") or 0))
+    prior_reasoning = max(0, int(prior_tok.get("reasoning") or 0))
+    prior_total = int(prior_tok.get("total") or 0) or (
+        prior_input + prior_output)
+    prior_fresh = _fresh_from_counts(
+        prior_input, prior_cached, prior_write,
+        prior_tok.get("fresh_input") if "fresh_input" in prior_tok else None)
+    prior_calls = max(0, int(prior.get("call_count") or 0))
+    session_tokens = {
+        "input": prior_input + total_input,
+        "cached": prior_cached + total_cached,
+        "cache_write": prior_write + total_write,
+        "fresh_input": prior_fresh + total_fresh,
+        "output": prior_output + total_output,
+        "reasoning": prior_reasoning + total_reasoning,
+        "total": prior_total + own_tok["total"] + sub_tok["total"],
+    }
+    active_subagents = _active_subagents_count(job)
+    session = {
+        "cost_usd": inclusive,
+        "call_count": prior_calls + int(call_count or 0),
+        "tokens": session_tokens,
+    }
+    session_cap = (
+        round(cap_usd + prior_cost, 9) if cap_usd is not None else None)
+    remaining_session = (
+        max(0.0, round(cap_usd - own_cost - sub_cost, 6))
+        if cap_usd is not None else None)
     snap = {
         "running": running,
         "tokens": own_tok,
@@ -7037,7 +7414,31 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         "inclusive_cost_usd": inclusive,
         "cap_usd": cap_usd,
         "remaining_usd": remaining,
+        "prior_spend_usd": prior_cost,
+        "prior_cost_usd": prior_cost,
+        "session_cost_usd": round(prior_cost + own_cost, 6),
+        "inclusive_session_cost_usd": inclusive,
+        "session_cap_usd": session_cap,
+        "remaining_session_budget_usd": remaining_session,
+        "session_tokens": session_tokens,
         "turn": turn_out,
+        "fresh_input_tokens": total_fresh,
+        "cached_tokens": total_cached,
+        "cache_write_tokens": total_write,
+        "output_tokens": total_output,
+        "reasoning_tokens": total_reasoning,
+        "cache_hit_pct": cache_hit_pct,
+        "context_tokens": context_tokens,
+        "context_window": context_window,
+        "context_fill_pct": context_fill_pct,
+        "call_count": int(call_count or 0),
+        "model_calls": int(call_count or 0),
+        "calls": int(call_count or 0),
+        "active_subagents": active_subagents,
+        "active_subagent_count": active_subagents,
+        "tok_per_s": tok_per_s,
+        "tok_per_sec": tok_per_s,
+        "session": session,
     }
     if job is not None:
         try:
@@ -7047,6 +7448,73 @@ def live_telemetry_snapshot(state=None, job=None) -> dict:
         except Exception:
             pass
     return snap
+
+
+def _subagent_event_key(f: dict) -> str:
+    run_id = str(f.get("run_id") or "").strip()
+    child = str(f.get("child_id") or "").strip()
+    attempt = str(f.get("attempt_id") or "").strip()
+    if child:
+        return f"{run_id}|{child}|{attempt}"
+    sess = str(f.get("session_id") or f.get("parent_session_id") or "").strip()
+    return f"{run_id}|{sess or 'unknown'}|{attempt}"
+
+
+def _live_subagent_started(job, f: dict) -> None:
+    with _LIVE_TELEMETRY_LOCK:
+        active = getattr(job, "_live_active_subagents", None)
+        if not isinstance(active, dict):
+            active = {}
+            try:
+                job._live_active_subagents = active
+            except Exception:
+                return
+        terminal = getattr(job, "_live_terminal_subagents", None)
+        if not isinstance(terminal, set):
+            terminal = set()
+            try:
+                job._live_terminal_subagents = terminal
+            except Exception:
+                pass
+        key = _subagent_event_key(f)
+        if key in terminal:
+            return
+        active[key] = {
+            "child_id": str(f.get("child_id") or ""),
+            "run_id": str(f.get("run_id") or ""),
+            "attempt_id": str(f.get("attempt_id") or ""),
+        }
+
+
+def _live_subagent_ended(job, f: dict) -> None:
+    with _LIVE_TELEMETRY_LOCK:
+        active = getattr(job, "_live_active_subagents", None)
+        if not isinstance(active, dict):
+            active = {}
+            try:
+                job._live_active_subagents = active
+            except Exception:
+                return
+        terminal = getattr(job, "_live_terminal_subagents", None)
+        if not isinstance(terminal, set):
+            terminal = set()
+            try:
+                job._live_terminal_subagents = terminal
+            except Exception:
+                pass
+        key = _subagent_event_key(f)
+        run_id = str(f.get("run_id") or "").strip()
+        child = str(f.get("child_id") or "").strip()
+        if key in active:
+            active.pop(key, None)
+        elif child:
+            prefix = f"{run_id}|{child}|"
+            for existing in list(active):
+                if existing == key or existing.startswith(prefix):
+                    active.pop(existing, None)
+        terminal.add(key)
+        if child and key.split("|")[2] == "":
+            terminal.add(f"{run_id}|{child}|")
 
 
 def update_live_telemetry_event(state, kind: str, fields: dict | None = None,
@@ -7060,65 +7528,137 @@ def update_live_telemetry_event(state, kind: str, fields: dict | None = None,
         is_child = bool(str(f.get("child_id") or "").strip()) \
             or str(f.get("site") or "").strip().lower() == "subagent"
         try:
-            inp = int(f.get("prompt_tokens") or 0)
-            out = int(f.get("completion_tokens") or 0)
+            inp = int(f.get("prompt_tokens")
+                      or f.get("input_tokens") or 0)
+            out = int(f.get("completion_tokens")
+                      or f.get("output_tokens") or 0)
             cached = int(f.get("cached_tokens") or 0)
+            written = int(f.get("cache_write_tokens")
+                          or f.get("cache_write") or 0)
             reasoning = int(f.get("reasoning_tokens") or 0)
-            cost = float(f.get("cost") or 0.0)
+            cost = float(f.get("cost")
+                         if f.get("cost") is not None
+                         else f.get("cost_usd") or 0.0)
+            fresh_explicit = (f.get("fresh_input_tokens")
+                              if "fresh_input_tokens" in f
+                              else f.get("fresh_input"))
         except (TypeError, ValueError):
-            inp = out = cached = reasoning = 0
+            inp = out = cached = written = reasoning = 0
+            fresh_explicit = None
             cost = 0.0
-        if not is_child:
+        fresh = _fresh_from_counts(inp, cached, written, fresh_explicit)
+        try:
+            tok_s = float(f.get("tok_per_s")
+                          if f.get("tok_per_s") is not None
+                          else f.get("tok_per_sec") or 0.0)
+        except (TypeError, ValueError):
+            tok_s = 0.0
+        with _LIVE_TELEMETRY_LOCK:
             try:
-                job._live_turn = {
-                    "tokens_in": inp,
-                    "tokens_out": out,
-                    "cost_usd": cost,
-                }
-                prev = getattr(job, "_live_own_usage", None)
-                if not isinstance(prev, dict):
-                    prev = {}
-                job._live_own_usage = {
-                    "input": int(prev.get("input") or 0) + inp,
-                    "cached": int(prev.get("cached") or 0) + cached,
-                    "output": int(prev.get("output") or 0) + out,
-                    "reasoning": int(prev.get("reasoning") or 0) + reasoning,
-                    "total": int(prev.get("total") or 0) + inp + out,
-                    "cost_usd": float(prev.get("cost_usd") or 0.0) + cost,
-                }
+                job._live_call_count = int(
+                    getattr(job, "_live_call_count", 0) or 0) + 1
+                if tok_s > 0:
+                    job._live_tok_per_s = tok_s
             except Exception:
                 pass
-        else:
-            try:
-                prev = getattr(job, "_live_subagent_usage", None)
-                if not isinstance(prev, dict):
-                    prev = {}
-                job._live_subagent_usage = {
-                    "tokens_in": int(prev.get("tokens_in") or 0) + inp,
-                    "tokens_out": int(prev.get("tokens_out") or 0) + out,
-                    "cached_tokens": int(prev.get("cached_tokens") or 0) + cached,
-                    "reasoning_tokens": int(prev.get("reasoning_tokens") or 0)
-                    + reasoning,
-                    "cost_usd": float(prev.get("cost_usd") or 0.0) + cost,
-                }
-            except Exception:
-                pass
-    elif kind in ("subagent_step", "subagent_finished", "subagent_failed"):
+            if not is_child:
+                try:
+                    job._live_turn = {
+                        "tokens_in": inp,
+                        "tokens_out": out,
+                        "cost_usd": cost,
+                    }
+                    prev = getattr(job, "_live_own_usage", None)
+                    if not isinstance(prev, dict):
+                        prev = {}
+                    job._live_own_usage = {
+                        "input": int(prev.get("input") or 0) + inp,
+                        "cached": int(prev.get("cached") or 0) + cached,
+                        "cache_write": int(prev.get("cache_write") or 0)
+                        + written,
+                        "fresh_input": int(prev.get("fresh_input") or 0)
+                        + fresh,
+                        "output": int(prev.get("output") or 0) + out,
+                        "reasoning": int(prev.get("reasoning") or 0)
+                        + reasoning,
+                        "total": int(prev.get("total") or 0) + inp + out,
+                        "cost_usd": float(prev.get("cost_usd") or 0.0)
+                        + cost,
+                    }
+                except Exception:
+                    pass
+            else:
+                try:
+                    prev = getattr(job, "_live_subagent_usage", None)
+                    if not isinstance(prev, dict):
+                        prev = {}
+                    job._live_subagent_usage = {
+                        "tokens_in": int(prev.get("tokens_in") or 0) + inp,
+                        "tokens_out": int(prev.get("tokens_out") or 0) + out,
+                        "cached_tokens": int(prev.get("cached_tokens") or 0)
+                        + cached,
+                        "cache_write_tokens": int(
+                            prev.get("cache_write_tokens") or 0) + written,
+                        "fresh_input_tokens": int(
+                            prev.get("fresh_input_tokens") or 0) + fresh,
+                        "reasoning_tokens": int(
+                            prev.get("reasoning_tokens") or 0) + reasoning,
+                        "cost_usd": float(prev.get("cost_usd") or 0.0)
+                        + cost,
+                    }
+                except Exception:
+                    pass
+    elif kind in ("subagent_start", "subagent_started"):
+        _live_subagent_started(job, f)
+    elif kind in ("subagent_finished", "subagent_failed",
+                  "subagent_cancel", "subagent_cancelled",
+                  "subagent_error"):
+        _live_subagent_ended(job, f)
         try:
             if any(k in f for k in ("tokens_in", "tokens_out", "cost_usd")):
-                prev = getattr(job, "_live_subagent_usage", None)
-                if not isinstance(prev, dict):
-                    prev = {}
-                job._live_subagent_usage = {
-                    "tokens_in": max(int(prev.get("tokens_in") or 0),
-                                     int(f.get("tokens_in") or 0)),
-                    "tokens_out": max(int(prev.get("tokens_out") or 0),
-                                      int(f.get("tokens_out") or 0)),
-                    "cached_tokens": int(prev.get("cached_tokens") or 0),
-                    "reasoning_tokens": int(prev.get("reasoning_tokens") or 0),
-                    "cost_usd": max(float(prev.get("cost_usd") or 0.0),
-                                    float(f.get("cost_usd") or 0.0)),
-                }
+                with _LIVE_TELEMETRY_LOCK:
+                    prev = getattr(job, "_live_subagent_usage", None)
+                    if not isinstance(prev, dict):
+                        prev = {}
+                    job._live_subagent_usage = {
+                        "tokens_in": max(int(prev.get("tokens_in") or 0),
+                                         int(f.get("tokens_in") or 0)),
+                        "tokens_out": max(int(prev.get("tokens_out") or 0),
+                                          int(f.get("tokens_out") or 0)),
+                        "cached_tokens": int(prev.get("cached_tokens") or 0),
+                        "cache_write_tokens": int(
+                            prev.get("cache_write_tokens") or 0),
+                        "fresh_input_tokens": int(
+                            prev.get("fresh_input_tokens") or 0),
+                        "reasoning_tokens": int(
+                            prev.get("reasoning_tokens") or 0),
+                        "cost_usd": max(float(prev.get("cost_usd") or 0.0),
+                                        float(f.get("cost_usd") or 0.0)),
+                    }
+        except Exception:
+            pass
+    elif kind == "subagent_step":
+        try:
+            if any(k in f for k in ("tokens_in", "tokens_out", "cost_usd")):
+                with _LIVE_TELEMETRY_LOCK:
+                    prev = getattr(job, "_live_subagent_usage", None)
+                    if not isinstance(prev, dict):
+                        prev = {}
+                    job._live_subagent_usage = {
+                        "tokens_in": max(int(prev.get("tokens_in") or 0),
+                                         int(f.get("tokens_in") or 0)),
+                        "tokens_out": max(int(prev.get("tokens_out") or 0),
+                                          int(f.get("tokens_out") or 0)),
+                        "cached_tokens": int(prev.get("cached_tokens") or 0),
+                        "cache_write_tokens": int(
+                            prev.get("cache_write_tokens") or 0),
+                        "fresh_input_tokens": int(
+                            prev.get("fresh_input_tokens") or 0),
+                        "reasoning_tokens": int(
+                            prev.get("reasoning_tokens") or 0),
+                        "cost_usd": max(float(prev.get("cost_usd") or 0.0),
+                                        float(f.get("cost_usd") or 0.0)),
+                    }
         except Exception:
             pass
     return live_telemetry_snapshot(state, job)

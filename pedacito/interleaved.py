@@ -4927,18 +4927,34 @@ class _Loop:
         entry = self._pending_calls.get(str(call.id))
         handle = entry.get("handle") if entry else None
         act = entry.get("action") if entry else None
+        parent_id = ""
+        if act == "delegate" and handle is not None:
+            parent_id = str(getattr(handle, "action_id", "") or "")
+        ctx_var = None
+        token = None
         old_parent = getattr(self.cfg, "_action_parent_action_id", None)
-        if act == "delegate" and handle is not None \
-                and getattr(handle, "action_id", ""):
+        if parent_id:
             try:
-                self.cfg._action_parent_action_id = handle.action_id
+                from .tools import execution as _exec_mod
+                ctx_var = getattr(_exec_mod, "_ACTION_PARENT_ACTION_ID", None)
             except Exception:
-                pass
+                ctx_var = None
+            if ctx_var is not None:
+                token = ctx_var.set(parent_id)
+            else:
+                try:
+                    self.cfg._action_parent_action_id = parent_id
+                except Exception:
+                    pass
         try:
             return self.runner.run(call)
         finally:
-            if act == "delegate" and handle is not None \
-                    and getattr(handle, "action_id", ""):
+            if token is not None and ctx_var is not None:
+                try:
+                    ctx_var.reset(token)
+                except Exception:
+                    pass
+            elif parent_id:
                 try:
                     if old_parent is None:
                         delattr(self.cfg, "_action_parent_action_id")
@@ -4968,6 +4984,36 @@ class _Loop:
             self.cfg, "max_read_batch_workers", 4) or 1)))
 
         def is_batchable(call: ToolCall) -> bool:
+            if call.name == "task":
+                # Multiple delegated `task(...)` calls in one turn may run
+                # concurrently when each target is isolated (read-only worker
+                # or a general worker staged into its own worktree). Continuation
+                # calls and malformed/unsafe args stay serial.
+                args = call.arguments if isinstance(call.arguments, dict) else {}
+                if str(args.get("session_id") or "").strip():
+                    return False
+                raw_tasks = args.get("tasks")
+                items = (list(raw_tasks)
+                         if isinstance(raw_tasks, (list, tuple)) and raw_tasks
+                         else [args])
+                for item in items:
+                    if isinstance(item, str):
+                        role = "explore"
+                        sess = ""
+                    elif isinstance(item, dict):
+                        role = str(item.get("role") or item.get("agent")
+                                   or args.get("role") or "explore").strip().lower()
+                        sess = str(item.get("session_id") or "").strip()
+                    else:
+                        return False
+                    if sess or role not in ("explore", "verifier", "general"):
+                        return False
+                    if role == "general":
+                        root = getattr(getattr(self, "ws", None), "root", None) \
+                            or getattr(self.cfg, "_root", None)
+                        if not root:
+                            return False
+                return True
             if call.name not in READ_ONLY_INTERLEAVED_TOOLS:
                 return False
             # A sensitive read may trigger an interactive permission request;
@@ -5182,10 +5228,19 @@ class _Loop:
             batch = end - index >= 2
             if batch:
                 batch_calls = calls[index:end]
+                batch_workers = workers
+                if any(c.name == "task" for c in batch_calls):
+                    task_workers = int(
+                        getattr(self.cfg, "max_task_batch_workers", 0) or 0)
+                    if task_workers <= 0:
+                        task_workers = int(
+                            getattr(self.cfg, "subagent_max_parallel", 0) or 4)
+                    batch_workers = max(1, min(8, task_workers, workers
+                                               if workers > 1 else task_workers))
                 submitted: list[tuple[int, ToolCall, concurrent.futures.Future]] = []
                 with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=min(len(batch_calls), workers),
-                        thread_name_prefix="pedacito-read") as executor:
+                        max_workers=max(1, min(len(batch_calls), batch_workers)),
+                        thread_name_prefix="pedacito-batch") as executor:
                     for offset, call in enumerate(batch_calls):
                         if stop or _cancelled(self.cancel_event, self.agent):
                             stop = STOP_CANCELLED

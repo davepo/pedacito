@@ -327,6 +327,7 @@ class LLMClient(
         self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
+                      "fresh_input_tokens": 0,
                       "provider_total_tokens": 0,
                       "seconds": 0.0, "cost": 0.0, "by_site": {},
                       "usage_complete_calls": 0, "usage_partial_calls": 0,
@@ -371,7 +372,10 @@ class LLMClient(
         self.on_start = None
         # Label for the current call site (gather / answer / repair / ...);
         # set with `client.site = "answer"` and read by usage accounting.
-        self.site = ""
+        # Per-thread so concurrent subagent task workers sharing a parent
+        # client never leak "subagent" attribution into the coordinator thread.
+        self._site_local = threading.local()
+        self._site_default = ""
         # Reservation token held against a strict RunBudget for the in-flight
         # call in THIS thread; set by `_reserve_call` before the request and
         # settled in `_account` (or released cleanly on a failed attempt). It
@@ -479,6 +483,9 @@ class LLMClient(
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.last_reasoning_tokens = 0
+        self.last_cached_tokens = 0
+        self.last_cache_write_tokens = 0
+        self.last_fresh_input_tokens = 0
         self.last_elapsed_s = 0.0
         self.last_tok_per_s = 0.0
         # Separate TTFT / prefill / decode speed (ARCH-27): the last call's
@@ -1117,6 +1124,23 @@ class LLMClient(
             return ""
         return "flex" if str(self._provider().id or "") == "openai" else ""
 
+    @property
+    def site(self) -> str:
+        try:
+            val = getattr(self._site_local, "value", None)
+            if val is not None:
+                return str(val)
+        except Exception:
+            pass
+        return str(getattr(self, "_site_default", "") or "")
+
+    @site.setter
+    def site(self, value) -> None:
+        try:
+            self._site_local.value = str(value or "")
+        except Exception:
+            self._site_default = str(value or "")
+
     def _role_max_tokens(self, max_tokens: int) -> int:
         """Clamp one reply budget to ``cfg.role_max_tokens`` (site or role)."""
         caps = getattr(self.cfg, "role_max_tokens", None)
@@ -1203,10 +1227,15 @@ class LLMClient(
             "avg_tok_per_s": round(self.avg_tok_per_s, 1),
             "context_tokens": self.context_tokens,
             "context_utilization_pct": self.context_utilization_pct,
+            "context_fill_pct": self.context_utilization_pct,
             "session_prompt_tokens": pt_total,
             "session_completion_tokens": stats.get("completion_tokens", 0),
             "session_total_tokens": stats.get("total_tokens", 0),
             "session_reasoning_tokens": stats.get("reasoning_tokens", 0),
+            "session_cached_tokens": stats.get("cached_tokens", 0),
+            "session_cache_write_tokens": stats.get("cache_write_tokens", 0),
+            "session_fresh_input_tokens": stats.get("fresh_input_tokens", 0),
+            "session_calls": int(stats.get("calls") or 0),
             "session_seconds": round(stats.get("seconds", 0.0), 1),
             "cache_hit_pct": round(cached / pt_total * 100, 1)
             if pt_total else 0.0,
@@ -4615,6 +4644,16 @@ class LLMClient(
         reasoning = attempt_cost.reasoning_tokens
         cached = attempt_cost.cached_tokens
         written = attempt_cost.cache_write_tokens
+        fresh = int(getattr(attempt_cost, "fresh_input_tokens", 0) or 0)
+        cache_hit_pct = (
+            round(cached / (cached + fresh) * 100, 2)
+            if (cached + fresh) > 0 else 0.0
+        )
+        context_window = int(self.context_tokens or 0)
+        context_fill_pct = (
+            round(pt / context_window * 100, 2)
+            if context_window > 0 else 0.0
+        )
         # Advisory/legacy stats show actual_usd when known, else estimated_usd
         # (with `estimated=True` clearly flagged on the record).
         cost = (
@@ -4682,6 +4721,7 @@ class LLMClient(
             self.stats["reasoning_tokens"] += reasoning
             self.stats["cached_tokens"] += cached
             self.stats["cache_write_tokens"] += written
+            self.stats["fresh_input_tokens"] += fresh
             # WP-9619: provider-reported totals stay distinct from derived
             # component sums; a total-only response never fills components.
             self.stats["provider_total_tokens"] += (
@@ -4710,6 +4750,9 @@ class LLMClient(
             self.last_completion_tokens = ct
             self.last_total_tokens = total
             self.last_reasoning_tokens = reasoning
+            self.last_cached_tokens = cached
+            self.last_cache_write_tokens = written
+            self.last_fresh_input_tokens = fresh
             self.last_elapsed_s = float(seconds or 0.0)
             self.last_tok_per_s = decode_speed if decode_speed > 0 else (
                 ct / seconds if seconds > 0 else 0.0)
@@ -4722,12 +4765,15 @@ class LLMClient(
             row = self.stats["by_site"].setdefault(
                 site, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                        "cached_tokens": 0, "cache_write_tokens": 0,
+                       "reasoning_tokens": 0, "fresh_input_tokens": 0,
                        "cost": 0.0})
             row["calls"] += 1
             row["prompt_tokens"] += pt
             row["completion_tokens"] += ct
             row["cached_tokens"] += cached
             row["cache_write_tokens"] += written
+            row["reasoning_tokens"] += reasoning
+            row["fresh_input_tokens"] += fresh
             row["cost"] = float(row.get("cost", 0.0) or 0.0) + cost
         # WP-8106: mark whether this call went to a hosted (remote) endpoint so
         # the run summary can report hosted_calls (0 for a local-only run).
@@ -4744,8 +4790,14 @@ class LLMClient(
         record = {"site": site, "prompt_tokens": pt, "completion_tokens": ct,
                   "total_tokens": total, "reasoning_tokens": reasoning,
                   "cached_tokens": cached, "cache_write_tokens": written,
+                  "fresh_input_tokens": fresh,
+                  "cache_hit_pct": cache_hit_pct,
+                  "context_tokens": pt,
+                  "context_window": context_window,
+                  "context_fill_pct": context_fill_pct,
                   "seconds": round(seconds, 3),
                   "tok_per_sec": round(self.last_tok_per_s, 1),
+                  "tok_per_s": round(self.last_tok_per_s, 1),
                   "ttft_s": round(ttft, 3),
                   "prefill_tok_per_sec": round(prefill_speed, 1),
                   "decode_tok_per_sec": round(decode_speed, 1),

@@ -59,17 +59,62 @@ def _ascii_bar(pct: float, width: int = 10) -> str:
 
 def _telemetry_ribbon(client) -> str:
     """The one-line stderr ribbon printed after each task: context bar,
-    turn tokens, generation speed, session cache hit."""
+    turn tokens, generation speed, session cache hit -- plus the WP-91103B
+    additive counters (fresh input, cached, inclusive cache-write, reasoning
+    subset, call count, active subagents, cost) when the client reports
+    them. Missing counters are omitted, never faked."""
     t = client.telemetry()
     pct = t["context_utilization_pct"]
     filled = max(0, min(10, int(round(pct / 10))))
     bar = "\u2588" * filled + "\u2591" * (10 - filled)
+    stats = getattr(client, "stats", {}) or {}
+
+    def _n(key, default=0):
+        try:
+            v = t.get(key, stats.get(key, default))
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    fresh = t.get("fresh_input_tokens", stats.get("fresh_input_tokens"))
+    cached = _n("session_cached_tokens", _n("cached_tokens"))
+    cache_write = _n("session_cache_write_tokens", _n("cache_write_tokens"))
+    if fresh is None:
+        pt_all = _n("session_prompt_tokens", _n("prompt_tokens"))
+        # Canonical fresh read: prompt minus cached MINUS cache-write
+        # (same contract as the billing/GUI snapshots), never a guess.
+        fresh = max(0, pt_all - cached - cache_write) \
+            if (cached or cache_write) else pt_all
+    reasoning = _n("session_reasoning_tokens", _n("reasoning_tokens"))
+    calls = _n("call_count", _n("calls"))
+    agents = _n("active_subagent_count")
+    cost = t.get("session_cost_usd", stats.get("cost", 0.0))
+    try:
+        cost = float(cost or 0.0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    extra = ""
+    if fresh:
+        extra += f" | fresh: {fresh:,} in"
+    if cached:
+        extra += f" · {cached:,} cached"
+    if cache_write:
+        extra += f" · {cache_write:,} c-write"
+    if reasoning:
+        extra += f" · {reasoning:,} reasoning"
+    if calls:
+        extra += f" | {calls:,} calls"
+        if agents:
+            extra += f" · {agents} active agents"
+    if cost:
+        extra += f" | ${cost:.4f}"
     return (f"[telemetry | ctx: {bar} {pct:.0f}% "
             f"({t['last_prompt_tokens']:,}/{t['context_tokens']:,}) | turn: "
             f"{t['last_prompt_tokens']:,} in / "
             f"{t['last_completion_tokens']:,} out | "
             f"{t['last_tok_per_s']:.1f} tok/s | "
-            f"cache: {t['cache_hit_pct']:.0f}%]")
+            f"cache: {t['cache_hit_pct']:.0f}%"
+            + extra + "]")
 
 
 def _print_telemetry_ribbon(args, locals_ref: dict) -> None:

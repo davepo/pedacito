@@ -736,6 +736,9 @@ class RunTelemetry:
         self.completion_tokens = 0
         self.total_tokens = 0
         self.reasoning_tokens = 0
+        self.cached_tokens = 0
+        self.cache_write_tokens = 0
+        self.fresh_input_tokens = 0
         self.seconds = 0.0
         self.model = ""
         self.provider = ""
@@ -749,15 +752,26 @@ class RunTelemetry:
             self.completion_tokens += int(rec.get("completion_tokens") or 0)
             self.total_tokens += int(rec.get("total_tokens") or 0)
             self.reasoning_tokens += int(rec.get("reasoning_tokens") or 0)
+            self.cached_tokens += int(rec.get("cached_tokens") or 0)
+            self.cache_write_tokens += int(
+                rec.get("cache_write_tokens") or 0)
+            self.fresh_input_tokens += int(
+                rec.get("fresh_input_tokens") or 0)
             self.seconds += float(rec.get("seconds") or 0.0)
             if rec.get("hosted"):
                 self.hosted_calls += 1
-            if rec.get("model"):
-                self.model = str(rec["model"])
-            if rec.get("provider"):
-                self.provider = str(rec["provider"])
-            if rec.get("thinking_level"):
-                self.thinking_level = str(rec["thinking_level"])
+            # Child/subagent calls accrue usage into the run but must never
+            # rewrite the parent run's own model/provider/thinking identity.
+            _is_child = bool(str(rec.get("child_id") or "").strip()) \
+                or str(rec.get("site") or "").strip().lower() in (
+                    "subagent", "scout")
+            if not _is_child:
+                if rec.get("model"):
+                    self.model = str(rec["model"])
+                if rec.get("provider"):
+                    self.provider = str(rec["provider"])
+                if rec.get("thinking_level"):
+                    self.thinking_level = str(rec["thinking_level"])
 
     def summary(self) -> dict:
         with self._lock:
@@ -768,6 +782,9 @@ class RunTelemetry:
                     "completion_tokens": self.completion_tokens,
                     "total_tokens": self.total_tokens,
                     "reasoning_tokens": self.reasoning_tokens,
+                    "cached_tokens": self.cached_tokens,
+                    "cache_write_tokens": self.cache_write_tokens,
+                    "fresh_input_tokens": self.fresh_input_tokens,
                     "elapsed_s": round(self.seconds, 3),
                     "tok_per_sec": round(tok_s, 1),
                     "model": self.model,

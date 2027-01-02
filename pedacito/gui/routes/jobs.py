@@ -2113,13 +2113,76 @@ def _redact_child_text(value: Any, limit: int = 400) -> str:
     return text[:limit]
 
 
+# WP-91103B Defect 6: bare harness/tool vocabulary that must never surface as
+# a subagent card title -- the card would read like the worker did nothing
+# meaningful ("tool_call", "finish", a raw `task(...)` label, ...).
+_CHILD_GENERIC_TITLES = frozenset({
+    "", "task", "tasks", "subtask", "subagent", "worker", "agent", "child",
+    "run", "job", "build", "tool", "tool_call", "toolcall", "tool_call()",
+    "finish", "finished", "done", "ok", "true", "false", "null", "none",
+    "n/a", "na", "-", "--", "step", "steps", "start", "started", "spawn",
+    "spawned", "delegated", "delegation", "the task", "the subtask",
+})
+
+
+def _child_brief_title(value: Any, limit: int = 200) -> str:
+    """Clean, redacted one-line summary of a child's task brief.
+
+    WP-91103B Defect 6: subagent card titles must summarize the worker's
+    actual brief -- never raw tool_call/finish/task metadata, JSON blobs or
+    generic harness labels. Returns "" when nothing human remains, so the
+    caller (frontend) falls back to a localized neutral label instead of
+    echoing unrelated tool vocabulary.
+    """
+    text = _redact_child_text(value, limit * 6)
+    text = text.replace("```", " ")
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if text[:1] in ("{", "["):
+        # A brief that is just a JSON payload: keep only a human field if
+        # one exists, never the raw serialized metadata.
+        human = ""
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                human = str(parsed.get("brief") or parsed.get("task")
+                            or parsed.get("content")
+                            or parsed.get("description") or "")
+        except Exception:
+            human = ""
+        text = human
+    text = text.strip().strip("\"'`").strip()
+    if text.lower().rstrip(".").strip() in _CHILD_GENERIC_TITLES:
+        return ""
+    return text[:limit].strip()
+
+
+def _child_activity_label(action: Any, summary: Any, limit: int = 120) -> str:
+    """Sanitized live activity label for a subagent card (Defect 6).
+
+    Generic harness step actions (`tool_call`, `finish`, `task`, ...) carry
+    no useful information on their own; only surface them when a summary
+    says what actually happened. Never emits raw tool-call metadata.
+    """
+    act = str(action or "").strip()
+    summ = _redact_child_text(summary, limit)
+    summ = re.sub(r"\s+", " ", summ).strip()
+    generic = act.lower().replace("_", " ").strip() in _CHILD_GENERIC_TITLES \
+        or act.lower() in ("finish", "tool_call", "task", "step")
+    if generic and not summ:
+        return ""
+    label = (act + " " + summ).strip() if act and not generic else \
+        (summ or act)
+    return label[:limit].strip()
+
+
 def _sanitize_child_record(rec: dict) -> dict:
     out = dict(rec)
     cid = str(out.get("child_id") or out.get("session_id") or "")
     out["kind"] = "subagent"
     out["child_id"] = cid
     out["session_id"] = cid
-    out["brief"] = _redact_child_text(out.get("brief") or out.get("task") or "", 400)
+    out["brief"] = _child_brief_title(out.get("brief") or out.get("task") or "")
     out["task"] = out["brief"]
     out["role"] = str(out.get("role") or "explore")
     out["profile"] = str(out.get("profile") or "")
@@ -2179,10 +2242,11 @@ def _job_subagent_view(rec: dict) -> dict:
     clean = _sanitize_child_record(rec)
     steps = clean["steps"]
     last_step = steps[-1] if steps else {}
-    activity = ""
-    if last_step:
-        activity = (str(last_step.get("action") or "") + " "
-                    + str(last_step.get("summary") or "")).strip()[:120]
+    # WP-91103B Defect 6: the activity label is a cleaned action+summary,
+    # never a bare harness/tool label like `tool_call` or `finish`.
+    activity = _child_activity_label(last_step.get("action"),
+                                     last_step.get("summary")) \
+        if last_step else ""
     return {
         "child_id": clean["child_id"],
         "session_id": clean["child_id"],
@@ -2344,6 +2408,25 @@ def _ingest_subagent_event(state_obj, kind: str, f: dict) -> None:
             _CHILD_RECORDS[cid] = rec
             _prune_child_records_locked()
 
+        # WP-91103B Defect 4: capture the record's PREVIOUS run identity and
+        # status before the incoming run_id overwrites it, so a reused child
+        # id from a new run is detected below.
+        prev_run = str(rec.get("run_id") or "")
+        prev_terminal = rec.get("status") in _TERMINAL_CHILD_STATUSES
+
+        # WP-91103B Defect 4 (continued): a step/finish/conflict from a
+        # PREVIOUS run must never mutate the fresh card a new run just
+        # opened. Only an event with an explicit, differing run_id is
+        # dropped (run-less retries/cancels still land). This guard runs
+        # BEFORE any record mutation: a dropped straggler must not roll the
+        # record's run_id back to the old run either, or every later
+        # legitimate event of the new run would look stale as well.
+        if (run_id and prev_run and run_id != prev_run
+                and kind in ("subagent_step", "subagent_finished",
+                             "subagent_failed", "subagent_conflict",
+                             "subagent_evidence")):
+            return
+
         if run_id:
             rec["run_id"] = run_id
         if parent_sid:
@@ -2368,12 +2451,43 @@ def _ingest_subagent_event(state_obj, kind: str, f: dict) -> None:
             rec["evidence_scope"] = list(f.get("evidence_scope") or [])
 
         explicitly_cancelled = cid in _CHILD_CANCELLED_IDS
+        # WP-91103B Defect 4: a cancel recorded for Run 1 must never poison
+        # Run 2's fresh `subagent_start` when the allocator hands out the
+        # same child id ('1'/'2'/'3') again. A start that carries a NEW
+        # run_id (or revives a terminal record) drops the stale cancellation
+        # mark and opens a clean card.
+        fresh_run_start = bool(
+            kind in ("subagent_start", "subagent_started")
+            and ((run_id and prev_run and run_id != prev_run)
+                 or (run_id and not prev_run)
+                 or (not run_id and prev_terminal)
+                 or prev_terminal))
+        if explicitly_cancelled and fresh_run_start:
+            _CHILD_CANCELLED_IDS.discard(cid)
+            explicitly_cancelled = False
 
         if kind in ("subagent_start", "subagent_started"):
             if not explicitly_cancelled:
                 rec["status"] = _normalize_child_status(f.get("status"), default="running")
                 rec["ok"] = None
+                # WP-91103B Defect 4: a fresh start must never inherit the
+                # previous run's terminal residue -- stale `[cancelled]`
+                # text, an old digest, old steps or conflict/swap debris all
+                # read like the NEW child already failed. Fresh metadata
+                # (role/brief/profile/model/worktree) set below survives.
                 rec["error"] = ""
+                rec["digest_preview"] = ""
+                rec["steps"] = []
+                rec["conflict"] = None
+                rec["swap"] = None
+                rec["files_touched"] = []
+                rec["checks"] = []
+                rec["tokens_in"] = 0
+                rec["tokens_out"] = 0
+                rec["cost_usd"] = 0.0
+                rec["duration_s"] = 0.0
+                if fresh_run_start:
+                    rec["worktree_branch"] = ""
             rec["started_at"] = now
         elif kind == "subagent_step":
             if not explicitly_cancelled and rec.get("status") not in _TERMINAL_CHILD_STATUSES:
