@@ -3794,13 +3794,6 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                     agent.events = saved_agent_events
                 except (AttributeError, TypeError, ValueError):
                     pass
-            if bus is not None and bus_listener is not None:
-                bus.remove_listener(bus_listener)
-            else:
-                try:
-                    elog.listeners.remove(feed.event)
-                except ValueError:
-                    pass
             for k, v in had.items():
                 if v is _MISSING:
                     cfg.__dict__.pop(k, None)
@@ -3835,6 +3828,20 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                     except (AttributeError, TypeError, ValueError):
                         pass
 
+        # Always detach this job's event listener, even for a detached
+        # worker: the shared `_NULL` EventLog (log_events=False / root None)
+        # is process-global, so a leaked feed would keep feeding a newer job's
+        # STATE with this run's subagent events.
+        if bus is not None and bus_listener is not None:
+            try:
+                bus.remove_listener(bus_listener)
+            except Exception:
+                pass
+        else:
+            try:
+                elog.listeners.remove(feed.event)
+            except ValueError:
+                pass
         owns = _owns_state(target_state, job)
         if owns:
             _uninterruptible(_restore_session)

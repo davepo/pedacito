@@ -1839,11 +1839,8 @@ def save_tab_order(order: Any) -> None:
     path = tab_order_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"order": ids}, fh)
-        os.replace(tmp, path)
-    except OSError:
+        fileio.write(path, json.dumps({"order": ids}))
+    except Exception:
         logger.debug("Could not persist the GUI tab order", exc_info=True)
 
 
@@ -4801,6 +4798,8 @@ class State:
                         f.get("task") or f.get("brief") or ""))[:200],
                     "profile": str(f.get("profile") or ""),
                     "model": str(f.get("model") or ""),
+                    "thinking_level": str(f.get("thinking_level") or ""),
+                    "thinking_effective": str(f.get("thinking_effective") or ""),
                     "status": "running",
                     "ok": None,
                     "error": "",
@@ -4821,7 +4820,8 @@ class State:
                     del job.subagents[:-32]
             if cid:
                 matched["child_id"] = cid
-            for key in ("role", "profile", "model"):
+            for key in ("role", "profile", "model",
+                        "thinking_level", "thinking_effective"):
                 val = str(f.get(key) or "").strip()
                 if val:
                     matched[key] = val

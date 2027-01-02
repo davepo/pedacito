@@ -600,6 +600,31 @@ def _norm_thinking_effort(effort: str) -> str:
                                thinking_mod.normalize_level(effort))
 
 
+def _is_openrouter_glm_target(model_id: str, base_url: str,
+                              provider: str) -> bool:
+    """True when the profile targets OpenRouter's z-ai/glm-* family.
+
+    These endpoints accept a concrete top-level ``reasoning_effort`` dial even
+    though the bundled family DB lists GLM as a binary toggle, so effort
+    aliases must not be collapsed onto ``on``.
+    """
+    model = str(model_id or "").strip().lower()
+    if not (model.startswith("z-ai/glm") or model.startswith("zai/glm")):
+        return False
+    try:
+        from . import providers
+        label = str(provider or "").strip().lower()
+        prov = providers.provider_by_id(label) if label else None
+        if prov is None:
+            prov = providers.provider_for(str(base_url or ""), model)
+        pid = str(getattr(prov, "id", "") or "").strip().lower()
+    except Exception:
+        pid = str(provider or "").strip().lower()
+    if not pid and "openrouter.ai" in str(base_url or "").lower():
+        pid = "openrouter"
+    return pid == "openrouter"
+
+
 def _check_thinking_effort(cfg: Any, body: Mapping[str, Any],
                            model_id: str, base_url: str, provider: str,
                            effort: str) -> tuple[bool, str]:
@@ -654,6 +679,10 @@ def _resolve_thinking_effort(cfg: Any, body: Mapping[str, Any],
     if not ok:
         return False, err, norm_effort
     if not norm_effort or norm_effort == "default":
+        return True, "", norm_effort
+    if _is_openrouter_glm_target(model_id, base_url, provider):
+        # OpenRouter z-ai/glm-* preserves the concrete effort as
+        # reasoning_effort; the family DB toggle must not collapse it.
         return True, "", norm_effort
     explicit_levels = body.get("supported_thinking_levels")
     if explicit_levels is not None:

@@ -993,6 +993,9 @@ function _foldLiveSubagentSse(kind, ev) {
     next.updated_at = Number(ev.updated_at || 0) || (Date.now() / 1000);
   }
   map[cid] = next;
+  // Terminal subagent SSE: refresh the live-agents cache so a stale
+  // pre-finish poll row cannot resurrect a running badge on the next merge.
+  if (kind === 'subagent_finished' || kind === 'subagent_conflict') refreshLiveAgents();
   emit();
 }
 
@@ -1028,18 +1031,20 @@ function SubagentTree({ items, liveAgents, parentLive: parentLiveProp }) {
       Object.assign(byId[cid], raw);
     }
   };
-  jobSubs.forEach(mergeChild);
-  Object.keys(sseMap).forEach((k) => mergeChild(sseMap[k]));
+  // Merge precedence: parent-owned truth wins. `S.liveAgents` may hold a stale
+  // pre-finish poll row (it is not refreshed on every subagent SSE), so merge
+  // it FIRST; `job.subagents` and the SSE events override it last.
   const bgDaemons = [];
   bgRows.forEach((ag) => {
     if (ag && (ag.kind === 'subagent' || ag.child_id)) mergeChild(ag);
     else if (ag) bgDaemons.push(ag);
   });
+  jobSubs.forEach(mergeChild);
+  Object.keys(sseMap).forEach((k) => mergeChild(sseMap[k]));
   const swapInfo = S.ui && S.ui.lastSubagentSwap;
-  // WP-91103A Slice 4B: while the parent run is live the tree shows an honest
-  // "no subagents yet" line instead of popping in only at the first start.
-  const showEmpty = parentLive && !childRows.length && !bgDaemons.length && !swapInfo;
-  if (!childRows.length && !bgDaemons.length && !swapInfo && !showEmpty) return null;
+  // WP-91103A Slice 4B / Invariant #7: the tree panel only appears when there
+  // is real content -- ordinary single-agent turns render nothing here.
+  if (!childRows.length && !bgDaemons.length && !swapInfo) return null;
 
   // Effective status: retries read as queued (never running until
   // subagent_start) and a ended parent forces every surviving card terminal.
@@ -1112,9 +1117,6 @@ function SubagentTree({ items, liveAgents, parentLive: parentLiveProp }) {
           + (swapInfo.loaded_model ? ' (' + swapInfo.loaded_model + ')' : '')}
       </div>` : null}
       <div class="ist-list">
-        ${showEmpty ? html`
-          <div class="subagent-none muted small-text" data-subagent-none="1">${
-            PDC.t('gui.subagent.none_yet', null, 'No subagents yet.')}</div>` : null}
         ${childRows.map((sub, i) => {
           const cid = sub.child_id || sub.session_id || ('sub-' + i);
           const conflictSlot = sub.conflict ? html`

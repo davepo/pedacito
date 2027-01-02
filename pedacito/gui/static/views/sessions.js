@@ -9,7 +9,7 @@ import { securityPreflight } from './dialogs.js';
 import { startRun, openProject } from './workspace.js';
 import { openCheckpointsDialog } from './review.js';
 import { openCutover } from './cutover.js';
-import { MODES, PDC, RT, S, applyTabOrder, currentScope, emit, loadSnapshot, lsGet, lsSet, reorderGuiTabs, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
+import { GUI_TABS_REORDER_API, MODES, PDC, RT, S, TAB_ORDER_KEY, currentScope, emit, loadSnapshot, lsGet, lsSet, setView, ssGet, ssSet, switchGuiSession, writeDraft } from '../app.js';
 
 const GUI_DEFAULT_SESSION = 'gui-default';
 const SCOPED_DRAFTS_KEY = 'pdc_scoped_drafts_v1';
@@ -136,9 +136,84 @@ function persistSessionDrafts() {
 }
 
 // ---- WP-91103A Slice 4B: GUI tab reorder (drag, arrow buttons, Alt+Arrows) ----
-// The tab bar order lives in S.tabOrder (app.js); these helpers turn a user
-// gesture into the next full id order and hand it to `reorderGuiTabs`, which
-// applies it optimistically and persists it.
+function sortRowsByOrder(list, order) {
+  const rank = new Map((order || []).map((id, i) => [id, i]));
+  const end = (order || []).length;
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) => {
+    const ra = rank.get(String(a.session_id));
+    const rb = rank.get(String(b.session_id));
+    return (ra === undefined ? end : ra) - (rb === undefined ? end : rb);
+  });
+}
+
+function applyTabOrder(rows) {
+  const raw = Array.isArray(rows) ? rows : [];
+  if (!raw.length) return Array.isArray(S.guiSessions) ? S.guiSessions : [];
+  if (raw.every((r) => typeof r === 'string')) {
+    const current = Array.isArray(S.guiSessions) ? S.guiSessions.slice() : [];
+    const currentIds = current.map((r) => String(r.session_id));
+    const order = [];
+    const seen = new Set();
+    raw.forEach((id) => {
+      const k = String(id || '');
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      order.push(k);
+    });
+    currentIds.forEach((id) => {
+      if (!seen.has(id)) { seen.add(id); order.push(id); }
+    });
+    S.tabOrder = order;
+    lsSet(TAB_ORDER_KEY, JSON.stringify(order));
+    S.guiSessions = sortRowsByOrder(current, order);
+    return S.guiSessions;
+  }
+  const list = raw.filter((r) => r && typeof r === 'object' && r.session_id);
+  if (!list.length) return Array.isArray(S.guiSessions) ? S.guiSessions : [];
+  const ids = list.map((r) => String(r.session_id));
+  const known = new Set(ids);
+  const order = [];
+  const seen = new Set();
+  (Array.isArray(S.tabOrder) ? S.tabOrder : []).forEach((id) => {
+    const k = String(id || '');
+    if (!k || seen.has(k) || !known.has(k)) return;
+    seen.add(k);
+    order.push(k);
+  });
+  ids.forEach((id) => { if (!seen.has(id)) { seen.add(id); order.push(id); } });
+  S.tabOrder = order;
+  lsSet(TAB_ORDER_KEY, JSON.stringify(order));
+  S.guiSessions = sortRowsByOrder(list, order);
+  return S.guiSessions;
+}
+
+function reorderGuiTabs(order) {
+  const wanted = (Array.isArray(order) ? order : [])
+    .map((id) => String(id || '')).filter(Boolean);
+  if (!wanted.length) return;
+  const prevOrder = Array.isArray(S.tabOrder) ? S.tabOrder.slice() : [];
+  const prevRows = Array.isArray(S.guiSessions) ? S.guiSessions.slice() : [];
+  applyTabOrder(wanted);
+  emit();
+  PDC.api(GUI_TABS_REORDER_API, { order: S.tabOrder.slice() }).then((j) => {
+    if (j && j.ok) {
+      if (Array.isArray(j.tab_order)) applyTabOrder(j.tab_order);
+      else if (Array.isArray(j.sessions)) applyTabOrder(j.sessions);
+      emit();
+      return;
+    }
+    S.tabOrder = prevOrder;
+    S.guiSessions = prevRows;
+    emit();
+    PDC.toast((j && j.detail) || 'Could not save the new tab order.', true);
+  }, () => {
+    S.tabOrder = prevOrder;
+    S.guiSessions = prevRows;
+    emit();
+    PDC.toast('Could not save the new tab order.', true);
+  });
+}
+
 function guiTabCount() {
   return Array.isArray(S.guiSessions) ? S.guiSessions.length : 0;
 }
@@ -193,19 +268,10 @@ function clearTabDrag() {
 function closeGuiSession(sid) {
   sid = String(sid || '');
   if (!sid) return;
-  // WP-91103A Slice 4B: the main tab anchors the workspace (the server refuses
-  // to close it) and the last remaining tab must not orphan the shell -- both
-  // explain themselves instead of failing silently.
-  if (sid === GUI_DEFAULT_SESSION || guiTabCount() <= 1) {
-    PDC.toast(PDC.t('gui.session.close_last_hint', null,
-      'The main tab stays open \u2014 close the other tabs instead.'));
-    return;
-  }
+  // WP-91103A Slice 4B: every tab is closable -- the server decides whether to
+  // answer a fresh replacement tab (`replace: true`), so POST first and adopt
+  // the server truth before moving if we closed the active tab.
   const wasActive = sid === (S.activeSessionId || GUI_DEFAULT_SESSION);
-  // POST first (with `replace: true`): the server may answer a fresh
-  // replacement tab, so switching away before the round-trip would land the
-  // user on a stale tab. Adopt the server truth, then move if we closed the
-  // active tab.
   PDC.api('/api/gui/sessions/close', { session_id: sid, replace: true }).then((j) => {
     if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not close that tab.', true); return; }
     if (Array.isArray(j.tab_order)) applyTabOrder(j.tab_order);
@@ -243,7 +309,6 @@ function SessionTabItem({ row, active, index, count, onSwitch, onClose }) {
   const renaming = S.ui.renamingGuiTab === sid;
   const total = Math.max(1, Number(count) || guiTabCount() || 1);
   const idx = Math.max(0, Math.min(Number(index) || 0, total - 1));
-  const isDefault = sid === GUI_DEFAULT_SESSION;
   const dragging = S.ui.dragGuiTab === sid;
   const dragOver = !!S.ui.dragGuiTab && S.ui.dragOverGuiTab === sid && !dragging;
   // WP-91103A Slice 4B: every tab is a drag source/target and carries
@@ -349,14 +414,8 @@ function SessionTabItem({ row, active, index, count, onSwitch, onClose }) {
               aria-label=${PDC.t('gui.session.rename_tab', null, 'Rename this session tab')}
               onClick=${(e) => { stop(e); startGuiTabRename(row); }}>\u270e</button>
       <button class="sess-tab-close" data-session-id=${sid}
-              title=${isDefault
-                ? PDC.t('gui.session.close_last_hint', null,
-                    'The main tab stays open \u2014 close the other tabs instead.')
-                : PDC.t('gui.session.close', null, 'Close tab')}
-              aria-label=${isDefault
-                ? PDC.t('gui.session.close_last_hint', null,
-                    'The main tab stays open \u2014 close the other tabs instead.')
-                : PDC.t('gui.session.close', null, 'Close tab')}
+              title=${PDC.t('gui.session.close', null, 'Close tab')}
+              aria-label=${PDC.t('gui.session.close', null, 'Close tab')}
               onClick=${(e) => { stop(e); onClose(sid); }}>\u00d7</button>
     </div>`;
 }
@@ -2770,4 +2829,4 @@ function SearchMessageList() {
     </div>`;
 }
 
-export { ATTN_LABELS, InboxCard, LinkedDrawer, ProjectInboxPanel, SearchMessageList, SessionTabItem, SessionsSidebar, SupervisionSection, WorkspaceSwitcher, attentionBadge, clearScopedDraft, clearSessionFilters, clearSessionSelection, closeGuiSession, dedupeWorkspacePaths, ensureOrgState, groupSessionRows, inboxEntry, inboxList, inboxUrlFocus, loadInbox, loadRecentSessions, loadSessionFolders, loadWorkspaceBadges, normalizeInbox, normalizeWorkspacePath, persistSessionDrafts, pruneScopedMap, readPinnedWorkspaces, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, sessionBulk, sessionStatusMeta, setSessionFilter, threadScopeKey, toggleSessionsSidebar, workspaceEntries, writePinnedWorkspaces, writeScopedDraft };
+export { ATTN_LABELS, InboxCard, LinkedDrawer, ProjectInboxPanel, SearchMessageList, SessionTabItem, SessionsSidebar, SupervisionSection, WorkspaceSwitcher, applyTabOrder, attentionBadge, clearScopedDraft, clearSessionFilters, clearSessionSelection, closeGuiSession, dedupeWorkspacePaths, ensureOrgState, groupSessionRows, inboxEntry, inboxList, inboxUrlFocus, loadInbox, loadRecentSessions, loadSessionFolders, loadWorkspaceBadges, normalizeInbox, normalizeWorkspacePath, persistSessionDrafts, pruneScopedMap, readPinnedWorkspaces, readScopedDraft, readSessionDrafts, rememberComposerSelection, reorderGuiTabs, restoreComposerEditor, safeJsonMap, scopeKey, sessionBulk, sessionStatusMeta, setSessionFilter, threadScopeKey, toggleSessionsSidebar, workspaceEntries, writePinnedWorkspaces, writeScopedDraft };

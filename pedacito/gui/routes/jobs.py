@@ -2124,6 +2124,8 @@ def _sanitize_child_record(rec: dict) -> dict:
     out["role"] = str(out.get("role") or "explore")
     out["profile"] = str(out.get("profile") or "")
     out["model"] = str(out.get("model") or "")
+    out["thinking_level"] = str(out.get("thinking_level") or "")
+    out["thinking_effective"] = str(out.get("thinking_effective") or "")
     out["status"] = _normalize_child_status(out.get("status"), default="running")
     out["state"] = out["status"]
     out["error"] = _redact_child_text(out.get("error") or "", 1000)
@@ -2191,6 +2193,8 @@ def _job_subagent_view(rec: dict) -> dict:
         "task": clean["brief"],
         "profile": clean["profile"],
         "model": clean["model"],
+        "thinking_level": clean["thinking_level"],
+        "thinking_effective": clean["thinking_effective"],
         "is_hosted": bool(clean.get("is_hosted")),
         "status": clean["status"],
         "ok": clean.get("ok"),
@@ -2314,6 +2318,8 @@ def _ingest_subagent_event(state_obj, kind: str, f: dict) -> None:
                 "brief": str(f.get("brief") or f.get("task") or ""),
                 "profile": str(f.get("profile") or ""),
                 "model": str(f.get("model") or ""),
+                "thinking_level": str(f.get("thinking_level") or ""),
+                "thinking_effective": str(f.get("thinking_effective") or ""),
                 "is_hosted": bool(f.get("is_hosted")),
                 "evidence_scope": list(f.get("evidence_scope") or []),
                 "status": "queued",
@@ -2352,6 +2358,10 @@ def _ingest_subagent_event(state_obj, kind: str, f: dict) -> None:
             rec["profile"] = str(f.get("profile"))
         if f.get("model"):
             rec["model"] = str(f.get("model"))
+        if f.get("thinking_level"):
+            rec["thinking_level"] = str(f.get("thinking_level"))
+        if f.get("thinking_effective"):
+            rec["thinking_effective"] = str(f.get("thinking_effective"))
         if "is_hosted" in f:
             rec["is_hosted"] = bool(f.get("is_hosted"))
         if f.get("evidence_scope") is not None:

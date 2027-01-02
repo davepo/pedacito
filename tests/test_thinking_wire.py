@@ -18,7 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito.llm.thinking_wire import (
     ThinkingWirePayload,
     build_thinking_wire,
+    build_thinking_wire_for_cfg,
     resolve_requested_thinking_level,
+    resolve_thinking_summary,
     strip_unsupported_thinking_fields,
     thinking_level_is_set,
 )
@@ -202,6 +204,162 @@ def test_zai_and_moonshot_toggle_object():
     for provider in ("zai", "moonshot"):
         off = build_thinking_wire(_cfg(provider=provider), level="off")
         assert off.top_level == {"thinking": {"type": "disabled"}}
+
+
+# --------------------------------------------------------------------------
+# OpenRouter z-ai/glm-* reasoning_effort wire (WP-91103A)
+# --------------------------------------------------------------------------
+
+def _openrouter_glm_cfg(**kw):
+    cfg = _cfg(provider="openrouter",
+               base_url="https://openrouter.ai/api/v1",
+               model="z-ai/glm-5.3-flash")
+    for key, value in kw.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+def test_openrouter_glm_concrete_levels_send_reasoning_effort():
+    # The family DB describes GLM as a binary toggle, which would otherwise
+    # clamp every concrete level onto "on". The OpenRouter adapter runs on the
+    # REQUESTED level before toggle clamping, so low/medium/high survive as a
+    # top-level reasoning_effort dial (xhigh folds onto the high ceiling).
+    for level, expected in (("low", "low"), ("medium", "medium"),
+                            ("high", "high"), ("xhigh", "high")):
+        wire = build_thinking_wire(_openrouter_glm_cfg(), level=level)
+        assert wire.top_level == {"reasoning_effort": expected}
+        assert wire.sends_fields
+        assert wire.mechanism == "openrouter_reasoning_effort"
+        assert wire.mechanism != "none"
+        assert wire.effective_level == expected
+        # The effort dial itself is never in the strip list.
+        assert "reasoning_effort" not in wire.strip_fields
+
+
+def test_openrouter_glm_toggle_and_off_spellings():
+    on = build_thinking_wire(_openrouter_glm_cfg(), level="on")
+    assert on.top_level == {"reasoning_effort": "medium"}
+    assert on.effective_level == "medium"
+    assert on.mechanism == "openrouter_reasoning_effort"
+
+    off = build_thinking_wire(_openrouter_glm_cfg(), level="off")
+    assert off.top_level == {"reasoning_effort": "none"}
+    assert off.effective_level == "off"
+    assert off.mechanism == "openrouter_reasoning_effort"
+
+
+def test_openrouter_glm_default_or_unset_sends_nothing():
+    wire = build_thinking_wire_for_cfg(_openrouter_glm_cfg())
+    assert wire.mechanism == "none"
+    assert wire.top_level == {}
+    assert not wire.sends_fields
+    assert wire.effective_level == "default"
+
+
+def test_openrouter_glm_cfg_driven_level_via_for_cfg():
+    cfg = _openrouter_glm_cfg(thinking_level="high", max_thinking_level="high")
+    wire = build_thinking_wire_for_cfg(cfg)
+    assert wire.top_level == {"reasoning_effort": "high"}
+    assert wire.effective_level == "high"
+    assert wire.mechanism == "openrouter_reasoning_effort"
+
+
+def test_openrouter_glm_sanitizer_keeps_reasoning_effort():
+    wire = build_thinking_wire(_openrouter_glm_cfg(), level="high")
+    payload = {
+        "model": "z-ai/glm-5.3-flash",
+        "messages": [],
+        "reasoning_effort": "high",
+        # Generic vendor keys must still be stripped/sanitised away.
+        "reasoning": "high",
+        "enable_thinking": True,
+        "think": True,
+        "thinking": {"type": "enabled"},
+        "chat_template_kwargs": {"x": 1},
+        "thinking_budget": 1024,
+    }
+    out = strip_unsupported_thinking_fields(
+        payload, allowed_keys=set(wire.top_level),
+        strip_fields=wire.strip_fields)
+    assert out["reasoning_effort"] == "high"
+    for gone in ("reasoning", "enable_thinking", "think", "thinking",
+                 "chat_template_kwargs", "thinking_budget"):
+        assert gone not in out
+    # Unknown vendor keys outside the GLM list are still stripped.
+    out2 = strip_unsupported_thinking_fields(
+        {"model": "m", "messages": [], "thinkingConfig": {"x": 1}},
+        allowed_keys=set(wire.top_level), strip_fields=wire.strip_fields)
+    assert "thinkingConfig" not in out2
+
+
+def test_non_glm_openrouter_model_is_not_hijacked():
+    # Only the z-ai/glm-* family gets the OpenRouter effort adapter; other
+    # OpenRouter models keep the generic behaviour unchanged.
+    for model in ("qwen/qwen3-coder", "openai/gpt-4o"):
+        wire = build_thinking_wire(
+            _cfg(provider="openrouter",
+                 base_url="https://openrouter.ai/api/v1", model=model),
+            level="high")
+        assert wire.mechanism != "openrouter_reasoning_effort"
+
+
+def test_zai_direct_provider_still_emits_toggle_object():
+    # The direct z.ai provider keeps the thinking toggle object -- the
+    # OpenRouter GLM reasoning_effort adapter never leaks into it.
+    wire = build_thinking_wire(_cfg(provider="zai"), level="high")
+    assert wire.top_level == {"thinking": {"type": "enabled"}}
+    assert wire.mechanism == "zai_thinking"
+
+
+def test_openrouter_glm_summary_matches_wire_effective_effort():
+    for level in ("high", "medium", "low", "off"):
+        cfg = _openrouter_glm_cfg(thinking_level=level,
+                                  max_thinking_level="high")
+        wire = build_thinking_wire(cfg)
+        summary = resolve_thinking_summary(cfg)
+        assert summary["thinking_level"] == level, level
+        assert summary["thinking_effective"] == wire.effective_level, level
+        assert summary["thinking_effective"] == (
+            "off" if level == "off" else level), level
+    # A legacy toggle "on" reports the concrete effort actually sent.
+    on_cfg = _openrouter_glm_cfg(thinking_level="on",
+                                 max_thinking_level="high")
+    on_summary = resolve_thinking_summary(on_cfg)
+    assert on_summary["thinking_level"] == "medium"
+    assert on_summary["thinking_effective"] == "medium"
+
+
+def test_openrouter_glm_profile_alias_summary_and_subagent(tmp_path):
+    from pedacito import roles, session_ctx, subagent
+    from pedacito.config import Config
+
+    cfg = Config()
+    cfg.provider = "openrouter"
+    cfg.base_url = "https://openrouter.ai/api/v1"
+    cfg.model = "z-ai/glm-5.3-flash"
+    cfg.profiles = {
+        "glm-5_3-flash": {
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": "z-ai/glm-5.3-flash",
+        },
+    }
+    derived = roles.derive_config(cfg, "glm-5_3-flash-high")
+    assert resolve_thinking_summary(derived) == {
+        "thinking_level": "high", "thinking_effective": "high"}
+
+    parent = session_ctx.SessionContext(
+        root=tmp_path, cfg=cfg, mode="interactive")
+    target = subagent._spec_target(
+        parent,
+        subagent.SubagentSpec(
+            "general", "probe", profile="glm-5_3-flash-high",
+            child_id="glm_summary_child"))
+    child_cfg = target.get("child_cfg")
+    assert resolve_thinking_summary(child_cfg) == {
+        "thinking_level": "high", "thinking_effective": "high"}
+    assert subagent._thinking_event_fields(child_cfg) == {
+        "thinking_level": "high", "thinking_effective": "high"}
 
 
 # --------------------------------------------------------------------------

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import os
@@ -3012,6 +3013,34 @@ def _child_uses_interleaved(child_cfg, child_client) -> bool:
         return False
 
 
+def _thinking_fields_for(cfg) -> dict[str, str]:
+    """Requested/effective thinking fields for a child cfg (never raises)."""
+    if cfg is None:
+        return {"thinking_level": "default", "thinking_effective": "default"}
+    try:
+        from ..llm import thinking_wire
+        summary = thinking_wire.resolve_thinking_summary(cfg)
+        level = str(summary.get("thinking_level") or "default")
+        effective = str(summary.get("thinking_effective") or level)
+        return {"thinking_level": level, "thinking_effective": effective}
+    except Exception:
+        return {"thinking_level": "default", "thinking_effective": "default"}
+
+
+def _thinking_result_fragment(level, effective) -> str:
+    """Format ``thinking_level=...`` (and effective when it differs)."""
+    lvl = str(level or "").strip()
+    eff = str(effective or "").strip()
+    parts: list[str] = []
+    if lvl:
+        parts.append(f"thinking_level={lvl}")
+    if eff and eff != lvl:
+        parts.append(f"thinking_effective={eff}")
+    if not parts and eff:
+        parts.append(f"thinking_effective={eff}")
+    return ", ".join(parts)
+
+
 def _prepare_child_plan_item(
     index,
     cfg,
@@ -3026,6 +3055,17 @@ def _prepare_child_plan_item(
 
     role = str(item.get("role") or "explore").strip().lower()
     brief = str(item.get("content") or item.get("brief") or "").strip()
+    req_thinking_raw = str(item.get("thinking_level") or "").strip()
+    req_thinking = ""
+    if req_thinking_raw:
+        try:
+            from .. import thinking as _thinking_mod
+            _lvl = _thinking_mod.normalize_level(req_thinking_raw)
+            if (_lvl in _thinking_mod.CANONICAL_THINKING_LEVELS
+                    and _lvl != "default"):
+                req_thinking = _lvl
+        except Exception:
+            req_thinking = ""
     if not brief:
         return None, "ERROR: task needs a question or brief in `content`."
     scope = tuple(item.get("evidence_scope") or ())
@@ -3194,6 +3234,7 @@ def _prepare_child_plan_item(
             parent_prof.profile_name
             and prof_res.profile_name == parent_prof.profile_name
             and not prof_res.thinking_effort
+            and not req_thinking
             and client_matches_prof
             and cfg_matches_prof
         )
@@ -3327,10 +3368,50 @@ def _prepare_child_plan_item(
             item_base_cfg = cfg
             needs_client = False
 
+    # Explicit task(thinking_level=...) wins over any profile alias effort.
+    # Never mutate the live parent cfg: clone when the target base cfg is the
+    # shared parent config.
+    if req_thinking:
+        if item_base_cfg is None:
+            item_base_cfg = cfg
+        if item_base_cfg is cfg:
+            try:
+                from .. import session_ctx as _session_ctx
+                item_base_cfg = _session_ctx.clone_config(cfg)
+            except Exception:
+                item_base_cfg = copy.copy(cfg)
+        try:
+            from ..llm import thinking_wire as _tw
+            _clamped = _tw.resolve_requested_thinking_level(
+                item_base_cfg, thinking_level=req_thinking)
+            if _clamped and _clamped != "default":
+                req_thinking = _clamped
+        except Exception:
+            pass
+        try:
+            from ..config.profile_alias import apply_profile_effort_alias
+            apply_profile_effort_alias(
+                item_base_cfg, req_thinking,
+                source=f"task thinking_level={req_thinking_raw}")
+        except Exception:
+            try:
+                item_base_cfg.thinking_level = req_thinking
+                item_base_cfg.reasoning_effort = req_thinking
+                item_base_cfg.disable_thinking = (req_thinking == "off")
+            except Exception:
+                pass
+        # A client reused from the parent carries the parent cfg; force a
+        # derived child client so the explicit thinking level reaches the wire.
+        if item_client is not None and item_client is client:
+            item_client = None
+            needs_client = True
+
     independent = (
         delegation_plan.is_independent_verification(parent_prof, prof_res)
         if role == "verifier" else False
     )
+    thinking_fields = _thinking_fields_for(
+        item_base_cfg if item_base_cfg is not None else cfg)
 
     return {
         "role": role,
@@ -3345,6 +3426,8 @@ def _prepare_child_plan_item(
         "parent_client": client,
         "needs_client": needs_client,
         "base_cfg": item_base_cfg,
+        "thinking_level": thinking_fields["thinking_level"],
+        "thinking_effective": thinking_fields["thinking_effective"],
         "narrowed_policy": narrowed_policy,
         "session_id": session_id,
         "is_followup": bool(session_id),
@@ -3444,6 +3527,13 @@ def _run_prepared_child(
     # when present, otherwise the child session id. subagent_step,
     # subagent_finished and BillingLedger.by_child all use this same key.
     event_cid = str(child_event_id or "").strip() or sid
+    thinking_fields = {
+        "thinking_level": str(
+            prepared.get("thinking_level") or "default"),
+        "thinking_effective": str(
+            prepared.get("thinking_effective")
+            or prepared.get("thinking_level") or "default"),
+    }
 
     if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
         return {
@@ -3452,6 +3542,8 @@ def _run_prepared_child(
             "session_id": sid,
             "profile": prof_res.profile_name,
             "model": prof_res.model_id,
+            "thinking_level": thinking_fields["thinking_level"],
+            "thinking_effective": thinking_fields["thinking_effective"],
             "digest": "",
             "error": "cancelled",
             "spans": [],
@@ -3472,6 +3564,8 @@ def _run_prepared_child(
             "session_id": sid,
             "profile": prof_res.profile_name,
             "model": prof_res.model_id,
+            "thinking_level": thinking_fields["thinking_level"],
+            "thinking_effective": thinking_fields["thinking_effective"],
             "digest": "",
             "error": "economy execution bound reached: the child budget for "
                      "this root task is exhausted",
@@ -3493,6 +3587,8 @@ def _run_prepared_child(
                 "session_id": sid,
                 "profile": prof_res.profile_name,
                 "model": prof_res.model_id,
+                "thinking_level": thinking_fields["thinking_level"],
+                "thinking_effective": thinking_fields["thinking_effective"],
                 "digest": "",
                 "error": cli_err or "missing model client",
                 "spans": [],
@@ -3509,6 +3605,8 @@ def _run_prepared_child(
             "session_id": sid,
             "profile": prof_res.profile_name,
             "model": prof_res.model_id,
+            "thinking_level": thinking_fields["thinking_level"],
+            "thinking_effective": thinking_fields["thinking_effective"],
             "digest": "",
             "error": "missing model client",
             "spans": [],
@@ -3533,6 +3631,7 @@ def _run_prepared_child(
             child_cfg._subagent_timeout_source = timeout_source_cfg
         except Exception:
             pass
+    thinking_fields = _thinking_fields_for(child_cfg)
     try:
         child_cfg._action_role = str(role or "subagent")
         child_cfg._action_child_id = str(event_cid)
@@ -3574,6 +3673,8 @@ def _run_prepared_child(
             brief=brief[:200],
             profile=prof_res.profile_name,
             model=prof_res.model_id,
+            thinking_level=thinking_fields["thinking_level"],
+            thinking_effective=thinking_fields["thinking_effective"],
             is_hosted=bool(prof_res.is_hosted),
             evidence_scope=list(prepared["evidence_scope"]),
             status="running",
@@ -3866,6 +3967,8 @@ def _run_prepared_child(
             role=role,
             profile=prof_res.profile_name,
             model=prof_res.model_id,
+            thinking_level=thinking_fields["thinking_level"],
+            thinking_effective=thinking_fields["thinking_effective"],
             is_hosted=bool(prof_res.is_hosted),
             ok=ok,
             status=("done" if ok else ("cancelled" if error == "cancelled" else "failed")),
@@ -3888,6 +3991,8 @@ def _run_prepared_child(
         "child_id": event_cid,
         "profile": prof_res.profile_name,
         "model": prof_res.model_id,
+        "thinking_level": thinking_fields["thinking_level"],
+        "thinking_effective": thinking_fields["thinking_effective"],
         "digest": digest,
         "error": error,
         "spans": spans,
@@ -4013,6 +4118,8 @@ def make_subagent_runner(
                 "role": spec.role,
                 "content": spec.brief,
                 "profile": spec.profile,
+                "thinking_level": str(
+                    getattr(spec, "thinking_level", "") or ""),
                 "evidence_scope": spec.evidence_scope,
                 "session_id": "",
             },
@@ -4112,6 +4219,8 @@ def make_subagent_runner(
                 cross_family=res["cross_family"],
                 error=res["error"],
                 child_id=str(getattr(spec, "child_id", "") or ""),
+                thinking_level=str(res.get("thinking_level") or ""),
+                thinking_effective=str(res.get("thinking_effective") or ""),
                 cost_usd=float(res.get("cost_usd") or 0.0),
                 tokens_used=int(res.get("tokens_in") or 0)
                 + int(res.get("tokens_out") or 0),
@@ -4132,6 +4241,8 @@ def _format_single_outcome(res: dict, *, parent_agent=None) -> str:
     sid = res["session_id"]
     prof = res["profile"]
     model = res["model"]
+    thinking = _thinking_result_fragment(
+        res.get("thinking_level"), res.get("thinking_effective"))
     if role == "explore":
         if not digest:
             return f"HELPER RESULT: the helper produced no answer ({res.get('steps_summary') or 'no steps'})."
@@ -4141,9 +4252,10 @@ def _format_single_outcome(res: dict, *, parent_agent=None) -> str:
                 digest = parent_agent.append_subagent_evidence(digest, spans)
             except Exception:
                 pass
+        thinking_part = f"; {thinking}" if thinking else ""
         return (
             "HELPER RESULT (a read-only helper's digest; verify what you will "
-            f"rely on):\n{digest}\n[session_id: {sid}; role: {role}; profile: {prof}; model: {model}]"
+            f"rely on):\n{digest}\n[session_id: {sid}; role: {role}; profile: {prof}; model: {model}{thinking_part}]"
         )
     if role == "verifier":
         indep = bool(res["independent_verification"])
@@ -4152,13 +4264,17 @@ def _format_single_outcome(res: dict, *, parent_agent=None) -> str:
             if indep else
             "NOT independent verification (ran on parent/same-family model)"
         )
+        thinking_part = f", {thinking}" if thinking else ""
         return (
-            f"VERIFIER RESULT (role=verifier, profile={prof}, model={model}, "
+            f"VERIFIER RESULT (role=verifier, profile={prof}, model={model}"
+            f"{thinking_part}, "
             f"independent_verification={indep}, cross_family={bool(res['cross_family'])}, "
             f"session_id={sid}; {note}):\n{digest or '(no findings)'}"
         )
     # general
     extra = []
+    if thinking:
+        extra.append(thinking)
     if res.get("worktree_branch"):
         extra.append(f"worktree_branch={res['worktree_branch']}")
     if res.get("files_touched"):
@@ -4179,12 +4295,18 @@ def _format_batch_outcomes(outcomes, outcomes_meta: dict[str, dict]) -> str:
         meta = outcomes_meta.get(out.session_id, {})
         prof = meta.get("profile") or ""
         model = meta.get("model") or ""
+        thinking = _thinking_result_fragment(
+            meta.get("thinking_level") or getattr(out, "thinking_level", ""),
+            meta.get("thinking_effective")
+            or getattr(out, "thinking_effective", ""),
+        )
         indep = bool(meta.get("independent_verification", False))
         status = "done" if out.ok else "failed"
         header = (
             f"[{idx_i}] role={out.role} session_id={out.session_id} status={status}"
             + (f" profile={prof}" if prof else "")
             + (f" model={model}" if model else "")
+            + (f" {thinking}" if thinking else "")
             + (f" worktree_branch={out.worktree_branch}" if out.worktree_branch else "")
             + (f" independent_verification={indep}" if out.role == "verifier" else "")
         )
@@ -4243,6 +4365,7 @@ def tool_task_dispatch(
             "role": norm["role"],
             "content": norm["content"],
             "profile": norm["profile"],
+            "thinking_level": norm["thinking_level"],
             "evidence_scope": norm["evidence_scope"],
             "session_id": norm["session_id"],
         }]
@@ -4296,6 +4419,10 @@ def tool_task_dispatch(
                 brief=p["brief"],
                 evidence_scope=p["evidence_scope"],
                 profile=p.get("effective_profile") or p["profile_ref"],
+                thinking_level=str(
+                    p.get("thinking_level")
+                    if p.get("thinking_level") not in (None, "", "default")
+                    else ""),
                 evidence_scope_inferred=bool(
                     p.get("evidence_scope_inferred", False)),
             )
@@ -4361,8 +4488,11 @@ def tool_task_dispatch(
         and ws is None
         and cur_sess is None
         and not _child_uses_interleaved(cfg, client)
+        and not norm["thinking_level"]
     ):
-        return subagent.tool_task(index, cfg, client, prep["brief"], parent=parent)
+        return subagent.tool_task(
+            index, cfg, client, prep["brief"], parent=parent,
+            thinking_level=norm["thinking_level"])
 
     # Route ALL `general` tasks (git, unborn git, and non-git isolated staging)
     # AND any single cross-profile / implicit-role task under an active parent
@@ -4391,6 +4521,10 @@ def tool_task_dispatch(
             brief=prep["brief"],
             evidence_scope=prep["evidence_scope"],
             profile=prep.get("effective_profile") or prep["profile_ref"],
+            thinking_level=str(
+                prep.get("thinking_level")
+                if prep.get("thinking_level") not in (None, "", "default")
+                else ""),
             evidence_scope_inferred=bool(
                 prep.get("evidence_scope_inferred", False)),
         )

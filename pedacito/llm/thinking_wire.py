@@ -96,6 +96,15 @@ _MOONSHOT_STRIP = ("enable_thinking", "chat_template_kwargs", "reasoning_effort"
 _OPENAI_STRIP = ("enable_thinking", "chat_template_kwargs", "think", "thinking",
                  "thinking_budget", "thinkingConfig", "generationConfig",
                  "preserve_thinking")
+# OpenRouter's z-ai/glm-* endpoints accept the standard top-level
+# ``reasoning_effort`` dial, so reasoning_effort must never be stripped.
+_OPENROUTER_GLM_STRIP = ("enable_thinking", "chat_template_kwargs", "think",
+                         "thinking", "thinking_budget", "thinkingConfig",
+                         "generationConfig", "preserve_thinking")
+_OPENROUTER_GLM_EFFORT = {
+    "off": "none", "on": "medium", "low": "low", "medium": "medium",
+    "high": "high", "xhigh": "high",
+}
 
 _HOSTED_PROVIDER_STRIP = {
     "deepseek": _DEEPSEEK_STRIP,
@@ -611,6 +620,37 @@ def _anthropic_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     return _payload(effective, "anthropic_thinking", strip, top=top)
 
 
+def _is_openrouter_glm(provider_id: str, cfg) -> bool:
+    """True only for OpenRouter's z-ai/glm-* model family."""
+    if str(provider_id or "").strip().lower() != "openrouter":
+        return False
+    model = _model_id(cfg)
+    return (model.startswith("z-ai/glm")
+            or model.startswith("zai/glm"))
+
+
+def _openrouter_glm_wire(cfg, requested: str, spec) -> ThinkingWirePayload:
+    """OpenRouter z-ai/glm-* takes top-level ``reasoning_effort``.
+
+    The family DB catalogues GLM as a binary toggle (off/on), which would
+    otherwise clamp every concrete level (low/medium/high) to ``on`` and lose
+    the user's requested effort.  This adapter runs on the *requested* level
+    before toggle clamping and maps it to OpenRouter's effort spelling.
+    """
+    if requested == "default" or requested not in _OPENROUTER_GLM_EFFORT:
+        return ThinkingWirePayload(
+            strip_fields=_ALL_VENDOR_FIELDS, effective_level="default",
+            mechanism="none")
+    effort = _OPENROUTER_GLM_EFFORT[requested]
+    effective = "off" if effort == "none" else effort
+    return _payload(
+        effective,
+        "openrouter_reasoning_effort",
+        _OPENROUTER_GLM_STRIP,
+        top={"reasoning_effort": effort},
+    )
+
+
 def _generic_wire(cfg, effective: str, spec) -> ThinkingWirePayload:
     strip = ("enable_thinking", "chat_template_kwargs", "think", "thinking",
              "thinking_budget", "thinkingConfig", "generationConfig",
@@ -663,6 +703,12 @@ def build_thinking_wire(
     if provider_id == "deepseek" and _model_id(cfg) in (
             "deepseek-chat", "deepseek-reasoner"):
         return _deepseek_wire(cfg, requested, spec)
+
+    # OpenRouter's z-ai/glm-* endpoints expose reasoning_effort even though the
+    # family DB describes GLM as a binary toggle.  Handle the requested level
+    # before toggle clamping/default short-circuits.
+    if _is_openrouter_glm(provider_id, cfg):
+        return _openrouter_glm_wire(cfg, requested, spec)
 
     if effective == "default" or spec.mode == "none":
         return ThinkingWirePayload(
@@ -725,6 +771,52 @@ def build_thinking_wire_for_cfg(
         provider_id=provider_id)
 
 
+def resolve_thinking_summary(
+    cfg,
+    *,
+    level: str | None = None,
+) -> dict[str, str]:
+    """Resolve ``thinking_level`` / ``thinking_effective`` for a config.
+
+    Never raises: requested falls back to ``"default"`` and effective falls
+    back to the requested level if wire construction fails for any reason.
+    """
+    requested = "default"
+    try:
+        requested = resolve_requested_thinking_level(
+            cfg, thinking_level=level) or "default"
+    except Exception:
+        requested = "default"
+    effective = requested
+    wire_effective = ""
+    try:
+        wire = build_thinking_wire(cfg, level=level)
+        wire_effective = str(getattr(wire, "effective_level", "") or "")
+        if wire_effective:
+            effective = wire_effective
+    except Exception:
+        effective = requested
+    # OpenRouter's z-ai/glm-* family maps concrete effort onto top-level
+    # reasoning_effort even though the family DB describes it as a toggle.
+    # Report the concrete effort actually sent, never the binary toggle
+    # spelling ("on") or a collapsed "medium" for a requested "high".
+    try:
+        if _is_openrouter_glm(_provider_id(cfg), cfg):
+            eff = wire_effective or effective
+            if eff and eff != "default":
+                effective = eff
+                if requested in ("on", "default", ""):
+                    requested = eff
+                elif requested == "xhigh" and eff == "high":
+                    requested = eff
+    except Exception:
+        pass
+    return {
+        "thinking_level": str(requested or "default"),
+        "thinking_effective": str(effective or requested or "default"),
+    }
+
+
 def strip_unsupported_thinking_fields(
     payload: dict,
     *,
@@ -754,6 +846,7 @@ __all__ = [
     "build_thinking_wire_for_cfg",
     "hosted_provider_strip_fields",
     "resolve_requested_thinking_level",
+    "resolve_thinking_summary",
     "strip_unsupported_thinking_fields",
     "thinking_level_is_set",
 ]

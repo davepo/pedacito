@@ -138,6 +138,14 @@ completion_evidence - requirement-to-diff/check completion verdict and remaining
 recipe   - load a read-only evidence recipe checklist by name. args: symbol
 done     - stop gathering; you have enough.  args: none"""
 
+THINKING_LEVEL_OPTIONS = (
+    "default", "off", "on", "low", "medium", "high", "xhigh")
+
+_TASK_THINKING_DESCRIPTION = (
+    "Optional thinking level override (default/off/on/low/medium/high/xhigh); "
+    "overrides and works with <profile>-high/-medium/-low aliases."
+)
+
 # Field order is load-bearing: grammar-constrained decoding emits keys in
 # schema order. By default `reasoning` is last, so a reply cut off by the token
 # limit loses only the trailing note, not the action. With step_reasoning_first
@@ -325,6 +333,9 @@ STEP_SCHEMA = {
                   "description": "For task: optional model ID or profile "
                                  "reference alias for `profile`.",
                   "maxLength": 160},
+        "thinking_level": {"type": "string",
+                           "description": "For task: " + _TASK_THINKING_DESCRIPTION,
+                           "maxLength": 20},
         "evidence_scope": {
             "type": "array",
             "items": {"type": "string", "maxLength": 200},
@@ -342,6 +353,7 @@ STEP_SCHEMA = {
                     "brief": {"type": "string", "maxLength": 4000},
                     "profile": {"type": "string", "maxLength": 120},
                     "model": {"type": "string", "maxLength": 160},
+                    "thinking_level": {"type": "string", "maxLength": 20},
                     "evidence_scope": {
                         "type": "array",
                         "items": {"type": "string", "maxLength": 200},
@@ -987,8 +999,8 @@ def build_gather_json_schema(allowed_actions: list[str],
         # legacy single-string `content` calls remain 100% valid while
         # tiny/small/default schemas stay byte-identical (Gate 4).
         ordered = ordered[:ordered.index("reasoning")] \
-            + ["role", "profile", "model", "evidence_scope", "tasks",
-               "session_id"] \
+            + ["role", "profile", "model", "thinking_level", "evidence_scope",
+               "tasks", "session_id"] \
             + ordered[ordered.index("reasoning"):]
     if step_reasoning_first:
         ordered = ["reasoning"] + [k for k in ordered if k != "reasoning"]
@@ -1535,6 +1547,10 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                             "for `profile` (e.g. provider/model)."
                         ),
                     },
+                    "thinking_level": {
+                        "type": "string",
+                        "description": _TASK_THINKING_DESCRIPTION,
+                    },
                     "evidence_scope": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -1551,6 +1567,10 @@ def task_tool_schema(cfg=None, *, extended: bool | None = None) -> dict:
                                 "brief": {"type": "string"},
                                 "profile": {"type": "string"},
                                 "model": {"type": "string"},
+                                "thinking_level": {
+                                    "type": "string",
+                                    "description": _TASK_THINKING_DESCRIPTION,
+                                },
                                 "evidence_scope": {
                                     "type": "array",
                                     "items": {"type": "string"},
@@ -1599,6 +1619,7 @@ def normalize_task_step_args(step: dict) -> dict:
         raise ValueError(f"invalid task role {role!r}; expected one of {TASK_ROLES}")
     top_profile = str(step.get("profile") or "").strip() or str(
         step.get("model") or "").strip()
+    top_thinking = str(step.get("thinking_level") or "").strip().lower()
     raw_scope = step.get("evidence_scope")
     if isinstance(raw_scope, str):
         scope = tuple(s.strip() for s in raw_scope.split(",") if s.strip())
@@ -1622,6 +1643,7 @@ def normalize_task_step_args(step: dict) -> dict:
                     "role": role,
                     "content": text,
                     "profile": top_profile,
+                    "thinking_level": top_thinking,
                     "evidence_scope": item_scope,
                     "session_id": "",
                 })
@@ -1652,10 +1674,15 @@ def normalize_task_step_args(step: dict) -> dict:
                 item.get("model") or "").strip()
             if not item_profile and item_role == role:
                 item_profile = top_profile
+            item_thinking = str(
+                item.get("thinking_level") or "").strip().lower()
+            if not item_thinking:
+                item_thinking = top_thinking
             norm_tasks.append({
                 "role": item_role,
                 "content": _extract_task_content(item),
                 "profile": item_profile,
+                "thinking_level": item_thinking,
                 "evidence_scope": item_scope,
                 "session_id": str(item.get("session_id") or "").strip(),
             })
@@ -1664,6 +1691,7 @@ def normalize_task_step_args(step: dict) -> dict:
         "role": role,
         "profile": top_profile,
         "model": str(step.get("model") or "").strip(),
+        "thinking_level": top_thinking,
         "evidence_scope": scope,
         "tasks": tuple(norm_tasks),
         "session_id": str(step.get("session_id") or "").strip(),

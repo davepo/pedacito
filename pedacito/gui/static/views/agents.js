@@ -706,9 +706,22 @@ function SubagentCard(props) {
     || (active ? Date.now() / 1000 : 0);
   const elapsed = (startedAt && updatedAt > startedAt)
     ? fmtElapsedSec(updatedAt - startedAt) : '';
-  const tokens = (sub.tokens && sub.tokens.total) || Number((sub.tokens_in || 0) + (sub.tokens_out || 0));
+  const tokens = typeof sub.tokens === 'number' ? sub.tokens
+    : (sub.tokens && sub.tokens.total) || Number((sub.tokens_in || 0) + (sub.tokens_out || 0));
   const costText = sub.cost_display || (sub.cost_usd != null
     ? '$' + Number(sub.cost_usd).toFixed(4) : '\u2014');
+  // SSE-driven job.subagents rows may carry `branch` instead of `worktree_branch`.
+  const branch = String(sub.worktree_branch || sub.branch || '').trim();
+  // Thinking level suffix: requested level, and when the daemon reports a
+  // different effective level, show both (`deepseek-flash · high (on)`).
+  const requested = String(sub.thinking_level || '').trim().toLowerCase();
+  const effective = String(sub.thinking_effective || '').trim().toLowerCase();
+  const thinkingOmitted = !requested || requested === 'default' || requested === 'unset';
+  const thinkingSuffix = thinkingOmitted ? ''
+    : (effective && effective !== 'default' && effective !== requested)
+      ? ' \u00b7 ' + requested + ' (' + effective + ')'
+      : ' \u00b7 ' + requested;
+  const modelLabel = sub.model ? String(sub.model) + thinkingSuffix : '';
   const title = PDC.t('gui.subagent.card_title', { id: cid }, 'Subagent ' + cid);
   const toggle = () => {
     S.ui.subagentCardsOpen[cid] = !open;
@@ -716,13 +729,16 @@ function SubagentCard(props) {
   };
   const fields = [
     sub.profile ? [PDC.t('gui.subagent.profile', null, 'Profile'), sub.profile] : null,
-    sub.model ? [PDC.t('gui.subagent.model', null, 'Model'), sub.model] : null,
-    sub.worktree_branch ? [PDC.t('gui.subagent.branch', null, 'Branch'), sub.worktree_branch] : null,
+    modelLabel ? [PDC.t('gui.subagent.model', null, 'Model'), modelLabel] : null,
+    branch ? [PDC.t('gui.subagent.branch', null, 'Branch'), branch] : null,
     activity ? [PDC.t('gui.subagent.activity', null, 'Activity'), activity] : null,
     [PDC.t('gui.subagent.turns', null, 'Turns'), String(turns)],
     [PDC.t('gui.subagent.tokens', null, 'Tokens'), PDC.fmtInt(tokens)],
     [PDC.t('gui.subagent.cost', null, 'Cost'), costText],
   ].filter(Boolean);
+  // Collapsed live cards keep the pulse visible even when folded: compact
+  // activity + turns ride along in the header next to the status pill.
+  const liveCollapsed = !open && active && !state.cancelReq;
   return html`
     <div class=${'subagent-card st-' + st + (state.cancelReq ? ' cancelling' : '')}
          data-child-id=${cid} data-status=${st} aria-label=${title}>
@@ -732,9 +748,18 @@ function SubagentCard(props) {
           <span class="subagent-card-chevron" aria-hidden="true">\u25B8</span>
           <span class="tag">${sub.role || 'subagent'}</span>
           <span class="subagent-card-title">${sub.brief || sub.task || cid}</span>
+          <span class="subagent-card-id" title=${cid}>${cid}</span>
+          ${modelLabel ? html`<span class="subagent-card-model"
+              data-thinking-level=${thinkingOmitted ? null : requested}
+              data-thinking-effective=${effective || null}>${modelLabel}</span>` : null}
           <span class=${subagentStatusClass(st)}>${subagentStatusLabel(st)}</span>
           ${elapsed ? html`<span class="subagent-card-elapsed"
               title=${PDC.t('gui.subagent.elapsed', null, 'Elapsed')}>${elapsed}</span>` : null}
+          ${liveCollapsed && activity ? html`<span class="subagent-card-live-activity"
+              title=${activity}>${activity}</span>` : null}
+          ${liveCollapsed && turns > 0 ? html`<span class="subagent-card-live-turns"
+              title=${PDC.t('gui.subagent.turns', null, 'Turns')}
+              >${PDC.t('gui.subagent.turns', null, 'Turns')} ${turns}</span>` : null}
         </button>
         <span class="subagent-card-actions">
           <button type="button" class="ghost small"

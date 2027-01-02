@@ -311,7 +311,25 @@ def child_config(cfg):
     return child
 
 
-def tool_task(index, cfg, client, brief: str, parent=None) -> str:
+def _thinking_event_fields(cfg: Any) -> dict[str, str]:
+    """Requested/effective thinking levels for event/result payloads.
+
+    Never raises: a missing or unresolved config degrades to ``"default"``.
+    """
+    if cfg is None:
+        return {"thinking_level": "default", "thinking_effective": "default"}
+    try:
+        from .llm import thinking_wire
+        summary = thinking_wire.resolve_thinking_summary(cfg)
+        level = str(summary.get("thinking_level") or "default")
+        effective = str(summary.get("thinking_effective") or level)
+        return {"thinking_level": level, "thinking_effective": effective}
+    except Exception:
+        return {"thinking_level": "default", "thinking_effective": "default"}
+
+
+def tool_task(index, cfg, client, brief: str, parent=None,
+              thinking_level: str = "") -> str:
     """Run a child agent on `brief` and return its digest.
 
     `parent`, when given, receives the child's best 1-2 content-addressed
@@ -375,6 +393,36 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
 
     try:
         child_cfg = child_config(cfg)
+        explicit_thinking = str(thinking_level or "").strip()
+        if explicit_thinking:
+            try:
+                from . import thinking as _thinking_mod
+                _norm_level = _thinking_mod.normalize_level(explicit_thinking)
+            except Exception:
+                _norm_level = ""
+            if _norm_level in ("off", "on", "low", "medium", "high", "xhigh"):
+                try:
+                    from .llm import thinking_wire as _tw
+                    _clamped = _tw.resolve_requested_thinking_level(
+                        child_cfg, thinking_level=_norm_level)
+                    if _clamped and _clamped != "default":
+                        _norm_level = _clamped
+                except Exception:
+                    pass
+                try:
+                    from .config.profile_alias import (
+                        apply_profile_effort_alias,
+                    )
+                    apply_profile_effort_alias(
+                        child_cfg, _norm_level,
+                        source=f"task thinking_level={explicit_thinking}")
+                except Exception:
+                    try:
+                        child_cfg.thinking_level = _norm_level
+                        child_cfg.reasoning_effort = _norm_level
+                        child_cfg.disable_thinking = (_norm_level == "off")
+                    except Exception:
+                        pass
         # Single-slot shared-prefix forking: with no scout on a local tiny/small
         # profile, reuse the parent's System Prompt + First User Turn byte-for-byte
         # and append the helper brief, instead of wiping the server's cached KV.
@@ -424,8 +472,12 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
                 digest = parent.append_subagent_evidence(digest, spans)
             except Exception:
                 pass
-        return ("HELPER RESULT (a read-only helper's digest; verify what you will "
-                "rely on):\n" + digest)
+        thinking_fields = _thinking_event_fields(child_cfg)
+        return ("HELPER RESULT (a read-only helper's digest; verify what you "
+                "will rely on; "
+                f"thinking_level={thinking_fields['thinking_level']}; "
+                f"thinking_effective={thinking_fields['thinking_effective']}"
+                "):\n" + digest)
     finally:
         if _fan_state is not None:
             _fan_state.release_fan_out()
@@ -445,6 +497,7 @@ class SubagentSpec:
     brief: str
     evidence_scope: tuple[str, ...] = ()   # disjoint path/glob partition
     profile: str = ""               # verifier: prefer a distinct model family
+    thinking_level: str = ""        # optional per-worker thinking override
     depends_on: tuple[str, ...] = ()       # child_ids this worker must wait for
     child_id: str = ""              # explicit stable id (defaults to 1-based index)
     # Per-worker execution bounds (0 = inherit scheduler/cfg; 0 everywhere = off)
@@ -473,6 +526,8 @@ class SubagentOutcome:
     cross_family: bool = False
     error: str = ""
     child_id: str = ""
+    thinking_level: str = ""
+    thinking_effective: str = ""
     attempt_id: int = 0
     cost_usd: float = 0.0
     files_touched: tuple[str, ...] = ()
@@ -753,12 +808,14 @@ def _child_context(
     *,
     root: Path | None = None,
     client_override: Any = None,
+    base_cfg: Any = None,
 ) -> session_ctx.SessionContext:
     from . import events as events_mod
     from . import security
 
     parent_cfg_for_actions = getattr(parent_ctx, "cfg", None)
-    cfg = session_ctx.clone_config(parent_cfg_for_actions)
+    cfg = session_ctx.clone_config(
+        base_cfg if base_cfg is not None else parent_cfg_for_actions)
     try:
         rec = getattr(parent_cfg_for_actions, "_action_recorder", None)
         if rec is not None:
@@ -1226,6 +1283,40 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
                     cfg, policy_res.route, selected_profile=sel_prof)
                 if sel_prof:
                     profile = sel_prof
+    explicit_thinking = str(
+        getattr(spec, "thinking_level", "") or "").strip()
+    if cfg is not None and explicit_thinking:
+        try:
+            from . import thinking as _thinking_mod
+            _req_level = _thinking_mod.normalize_level(explicit_thinking)
+        except Exception:
+            _req_level = ""
+        if _req_level in ("off", "on", "low", "medium", "high", "xhigh"):
+            if child_cfg is None:
+                child_cfg = cfg
+            # Explicit per-seed thinking must never mutate the live parent cfg.
+            if child_cfg is cfg:
+                child_cfg = session_ctx.clone_config(cfg)
+            try:
+                from .llm import thinking_wire as _tw
+                _clamped = _tw.resolve_requested_thinking_level(
+                    child_cfg, thinking_level=_req_level)
+                if _clamped and _clamped != "default":
+                    _req_level = _clamped
+            except Exception:
+                pass
+            try:
+                from .config.profile_alias import apply_profile_effort_alias
+                apply_profile_effort_alias(
+                    child_cfg, _req_level,
+                    source=f"task thinking_level={explicit_thinking}")
+            except Exception:
+                try:
+                    child_cfg.thinking_level = _req_level
+                    child_cfg.reasoning_effort = _req_level
+                    child_cfg.disable_thinking = (_req_level == "off")
+                except Exception:
+                    pass
     base_url = str(getattr(child_cfg, "base_url", "") or "").strip() \
         if child_cfg is not None else ""
     model = str(getattr(child_cfg, "model", "") or "").strip() \
@@ -2959,6 +3050,7 @@ class SubagentScheduler:
         if not getattr(self, "emit_events", False):
             return
         tgt = target if isinstance(target, dict) else {}
+        thinking_fields = _thinking_event_fields(tgt.get("child_cfg"))
         try:
             _emit_event(
                 self.parent_ctx, "subagent_finished",
@@ -2969,6 +3061,8 @@ class SubagentScheduler:
                 attempt_id=int(attempt or 0),
                 profile=str(tgt.get("profile") or ""),
                 model=str(tgt.get("model") or ""),
+                thinking_level=thinking_fields["thinking_level"],
+                thinking_effective=thinking_fields["thinking_effective"],
                 is_hosted=bool(tgt.get("is_hosted")),
                 ok=False,
                 status="interrupted",
@@ -3143,12 +3237,15 @@ class SubagentScheduler:
         if not self.emit_events:
             return
         target = self._targets[spec.child_id]
+        thinking_fields = _thinking_event_fields(target.get("child_cfg"))
         _emit(child, self.parent_ctx, "subagent_start",
               run_id=self.run_id,
               parent_session_id=self.parent_ctx.session_id,
               child_id=spec.child_id, role=spec.role, brief=spec.brief,
               profile=target.get("profile") or "",
               model=target.get("model") or "",
+              thinking_level=thinking_fields["thinking_level"],
+              thinking_effective=thinking_fields["thinking_effective"],
               is_hosted=bool(target.get("is_hosted")),
               evidence_scope=list(spec.evidence_scope),
               attempt_id=attempt, status="running")
@@ -3190,6 +3287,7 @@ class SubagentScheduler:
                         cost_usd = float(led.get("cost_usd") or 0.0)
             except Exception:
                 pass
+        thinking_fields = _thinking_event_fields(target.get("child_cfg"))
         _emit_event(self.parent_ctx, "subagent_finished",
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
@@ -3197,6 +3295,8 @@ class SubagentScheduler:
                     attempt_id=int(getattr(outcome, "attempt_id", 0) or 0),
                     profile=target.get("profile") or "",
                     model=target.get("model") or "",
+                    thinking_level=thinking_fields["thinking_level"],
+                    thinking_effective=thinking_fields["thinking_effective"],
                     is_hosted=bool(target.get("is_hosted")),
                     ok=bool(outcome.ok), status=outcome.status,
                     files_touched=list(outcome.files_touched),
@@ -3409,8 +3509,10 @@ class SubagentScheduler:
         with self._lock:
             self._attempts[cid] = self._attempts.get(cid, 1)
             attempt = self._attempts[cid]
+        target = self._targets.get(cid) or {}
         child = _child_context(self.parent_ctx, spec,
-                               client_override=client_override)
+                               client_override=client_override,
+                               base_cfg=target.get("child_cfg"))
         child.child_id = cid
         child.attempt_id = attempt
         try:

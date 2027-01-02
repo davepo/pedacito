@@ -434,9 +434,13 @@ def test_normalize_task_step_args_accepts_string_items_and_content_aliases():
         "role": "explore",
         "content": "List every broad except block in pedacito/interleaved.py",
         "profile": "qwen9_local",
+        # WP-91103A: normalized task dicts always carry the (possibly empty)
+        # per-item thinking level; no override was set here, so it stays "".
+        "thinking_level": "",
         "evidence_scope": ("pedacito/interleaved.py",),
         "session_id": "",
     }
+    assert norm_str["thinking_level"] == ""
 
     # Alias keys in `tasks` dicts and top-level `step`:
     for alias in ("goal", "prompt", "task", "description"):

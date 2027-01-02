@@ -188,6 +188,15 @@ details pre { background: var(--code-bg); border: 1px solid var(--border); borde
 .subagent-card-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .subagent-card-elapsed { flex: none; font-family: var(--mono); font-size: 10.5px;
   color: var(--muted); font-variant-numeric: tabular-nums; }
+/* Collapsed live header extras: compact, muted, never overflow the row. */
+.subagent-card-model, .subagent-card-id {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; flex: 0 1 auto; font-family: var(--mono); font-size: 10.5px;
+  color: var(--muted); }
+.subagent-card-live-activity, .subagent-card-live-turns {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 0 1 auto; font-size: 10.5px; color: var(--muted); }
+.subagent-card-live-turns { flex: none; font-variant-numeric: tabular-nums; }
 .subagent-card-actions { display: flex; align-items: center; gap: 3px; flex: none; flex-wrap: wrap; }
 .subagent-card-actions .small { min-height: 22px; padding: 1px 6px; font-size: 11px; }
 .subagent-pill { flex: none; font-size: 10px; font-weight: 700; padding: 1px 6px;
